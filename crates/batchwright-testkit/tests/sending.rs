@@ -46,6 +46,8 @@ struct Mail {
     max_rejects: u64,
     /// The function of these items fails.
     failing: Vec<i64>,
+    /// What it says then.
+    why: String,
     /// The function of these items leaves them out.
     left_out: Vec<i64>,
 }
@@ -59,6 +61,7 @@ impl Mail {
             chunks: 3,
             max_rejects: 0,
             failing: vec![],
+            why: "is not wanted".into(),
             left_out: vec![],
         }
     }
@@ -69,7 +72,7 @@ impl Mail {
             let items = items.max_rejects(self.max_rejects);
             let items = items.filter_map(async |n| {
                 if self.failing.contains(&n) {
-                    Err(format!("{n} is not wanted"))?;
+                    Err(format!("{n} {}", self.why))?;
                 }
                 Ok((!self.left_out.contains(&n)).then_some(n))
             });
@@ -477,6 +480,26 @@ async fn r22_an_item_in_doubt_that_is_sent_again_and_fails_now_is_a_bad_one() {
         let reason = &sim.rejects()[0].reason;
         assert!(reason.contains("may have been sent"), "{reason}");
         assert_eq!(counts(&sim), [7, 6, 1, 0]);
+    }
+}
+
+/// Together with what is said about the doubt.
+#[tokio::test(start_paused = true)]
+async fn r21_the_reason_of_an_item_in_doubt_has_at_most_4000_characters() {
+    for doubt in BOTH {
+        let sim = killed_while_sending(doubt).await;
+        let next = Mail {
+            failing: vec![5],
+            why: "\u{e9}".repeat(5000),
+            max_rejects: 1,
+            ..Mail::new(doubt)
+        };
+        next.start(sim.process("b")).await.completed();
+        let rejects = sim.rejects();
+        let reason = rejects.iter().map(|reject| &reject.reason);
+        let reason = reason.max_by_key(|reason| reason.len()).unwrap();
+        assert!(reason.contains("may have been sent"), "{reason}");
+        assert!((3900..=4000).contains(&reason.chars().count()), "{doubt:?}");
     }
 }
 

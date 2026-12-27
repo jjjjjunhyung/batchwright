@@ -118,9 +118,10 @@ impl Job {
     /// How long a part may go on without saving anything before its step fails. An hour
     /// unless set.
     ///
-    /// Without a limit, a call that never returns would keep the job from ending for ever. A statement on a
-    /// connection to a server that has vanished takes many minutes to fail, too: only the calls of the engine
-    /// itself have a shorter limit.
+    /// Without a limit, a call that never returns would keep the job from ending for ever. If the server of the
+    /// database vanishes, a function that works in a transaction is cut off much sooner, and called again: as soon as
+    /// a server answers that does not have this transaction. One that has a connection of its own can wait for many
+    /// minutes, unless it gives its queries a time limit.
     pub fn time_limit(mut self, limit: Duration) -> Self {
         self.settings.time_limit = limit;
         self

@@ -3,8 +3,8 @@
 use batchwright::store::Cause;
 use batchwright::{Error, ErrorKind, Job, Report, Result};
 use batchwright_testkit::process::{End, Fault, Process};
-use batchwright_testkit::sim::Sim;
-use std::cell::RefCell;
+use batchwright_testkit::sim::{Sim, SimTx};
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -79,6 +79,59 @@ async fn r21_no_item_is_to_blame_when_the_part_was_lost() {
     b.completed();
     assert_eq!(sim.keys("orders"), [1, 2, 3, 4, 5, 6, 7]);
     a.completed();
+}
+
+/// `a` loses its part while its function takes long and its heartbeats have no answer. So a row is there already when it
+/// writes it. Then a failover takes back what `b` has done, and also that the part belongs to `b`. If `a` has blamed an
+/// item by then, nothing in the database contradicts it.
+///
+/// It is the first call that takes long, or the last one before the item is to blame: the third.
+#[tokio::test(start_paused = true)]
+async fn r21_no_item_is_to_blame_for_a_row_that_a_failover_takes_back() {
+    let mut wrong = vec![];
+    for n in 0..360 {
+        let (seed, long, ms) = (n % 3, if n % 2 == 0 { 1 } else { 3 }, n / 6 + 30);
+        let calls = Cell::new(0);
+        let import = async |p: Process| {
+            p.job(Job::new("import", "1"), async |cx| {
+                let orders = cx.step("load").read(p.numbers(1..=3)).chunks(1);
+                let insert = async |tx: &mut SimTx, items: &[i64]| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() < long {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    if calls.get() == long {
+                        for _ in 0..2 {
+                            sleep(Duration::from_secs(15)).await;
+                            tx.get("orders", 0).await?;
+                        }
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                    tx.insert("orders", items[0], "new").await
+                };
+                orders.max_rejects(3).write(insert).await?;
+                Ok(())
+            })
+            .await
+        };
+        let sim = Sim::new(seed);
+        let (a, b) = (sim.process("a"), sim.process("b"));
+        let a = a.on("beat", 2, Fault::HangBefore);
+        let a = a.on("beat", 3, Fault::HangBefore);
+        let failover = async {
+            sleep(Duration::from_millis(31_000 + ms)).await;
+            // All that `b` has committed: that it has the part, four chunks and the end.
+            sim.failover(6);
+        };
+        tokio::join!(start_both(&import, a, b), failover);
+        sim.process("c").start(import).await.completed();
+        let mut rows = sim.keys("orders");
+        rows.sort();
+        if !sim.rejects().is_empty() || rows != [1, 2, 3] {
+            wrong.push((seed, long, ms, rows));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// The start ended as failed. It does not try again after it was asked to stop, because nobody

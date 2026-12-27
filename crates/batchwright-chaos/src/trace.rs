@@ -2,7 +2,8 @@
 
 use batchwright::Result;
 use batchwright::store::{
-    Cause, Claim, CommitError, Ending, Fut, Opened, Save, Settled, StepId, Store, Take, Unfinished,
+    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Save, Settled, StepId, Store, Take,
+    Unfinished,
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
@@ -171,6 +172,10 @@ impl<S: Store> Store for Traced<S> {
         traced("take", what, take)
     }
 
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
+        traced("done", &at.step, self.0.done(at))
+    }
+
     fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
         let what = format!("{owners:?}");
         traced("beat", what, self.0.beat(start, owners))
@@ -189,8 +194,12 @@ impl<S: Store> Store for Traced<S> {
         })
     }
 
-    fn check<'a>(&'a self, tx: &'a mut S::Tx) -> Fut<'a, Result<(), CommitError>> {
-        traced("check", "", self.0.check(tx))
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut S::Tx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        traced("check", part(claim), self.0.check(tx, claim))
     }
 
     fn commit<'a>(

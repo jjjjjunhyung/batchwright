@@ -160,6 +160,7 @@ macro_rules! conformance {
             r13_only_owners_that_saved_nothing_are_counted
             r13_what_is_saved_inside_of_a_part_counts
             r14_a_start_that_ended_has_no_parts
+            r15_a_transaction_that_is_there_is_not_gone
             r16_rows_and_state_are_saved_together
             r16_every_field_of_a_save_comes_back
             r16_rejects_are_saved_with_their_chunk
@@ -169,8 +170,10 @@ macro_rules! conformance {
             r20_check_notices_a_transaction_that_the_user_ended
             r21_a_constraint_at_the_end_blames_the_data
             r21_an_error_that_was_swallowed_is_no_success
+            r21_check_notices_that_the_part_has_another_owner
             r28_steps_that_are_not_there_are_unfinished
             r28_what_was_begun_inside_of_a_part_is_found
+            r29_whether_a_step_is_done_is_told_without_taking_a_part
         }
     };
     ($database:path: $($check:ident)*) => {
@@ -210,6 +213,15 @@ const LIMIT: Duration = Duration::from_secs(50);
 
 /// Runs a check, and removes the database after it, also if the check failed.
 pub fn run<D: Database>(database: impl Future<Output = Option<D>>, check: impl AsyncFnOnce(&D)) {
+    run_for(LIMIT, database, check);
+}
+
+/// The same for a check that lets time go by without waiting for it.
+pub fn run_for<D: Database>(
+    limit: Duration,
+    database: impl Future<Output = Option<D>>,
+    check: impl AsyncFnOnce(&D),
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -218,12 +230,12 @@ pub fn run<D: Database>(database: impl Future<Output = Option<D>>, check: impl A
         let Some(database) = database.await else {
             return;
         };
-        let checked = AssertUnwindSafe(timeout(LIMIT, check(&database))).catch_unwind();
+        let checked = AssertUnwindSafe(timeout(limit, check(&database))).catch_unwind();
         let checked = checked.await;
         database.remove().await;
         match checked {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("the check did not come to an end within {LIMIT:?}"),
+            Ok(Err(_)) => panic!("the check did not come to an end within {limit:?}"),
             Err(panic) => resume_unwind(panic),
         }
     });
@@ -2065,6 +2077,44 @@ pub async fn r28_what_was_begun_inside_of_a_part_is_found<D: Database>(db: &D) {
     assert!(!start.begun("many[0] > ").await.is_empty());
 }
 
+/// A start that was asked to stop takes no part any more. But it wants to know whether its last one was the last of all.
+pub async fn r29_whether_a_step_is_done_is_told_without_taking_a_part<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let done_by_now = async |step: &str| {
+        let at = start.at(step);
+        let done_by_now = insist(&start.store, || start.store.done(&at)).await;
+        done_by_now.expect("`done` failed")
+    };
+    let ends = |output: Value| Save {
+        output: Some(output),
+        counts: counts(3, 2, 1, 0),
+        ..done()
+    };
+    assert_eq!(done_by_now("step").await, None, "it was never split");
+    let at = start.split("step", 2).await;
+    assert_eq!(done_by_now("step").await, None, "no part has an owner");
+    let mut first = start.own(&at, LONG).await;
+    assert_eq!(done_by_now("step").await, None, "one part has an owner");
+    start.save(&mut first, number(), ends(json!(1))).await;
+    assert_eq!(done_by_now("step").await, None, "one part of two is done");
+    let mut second = start.own(&at, LONG).await;
+    assert!(!second.again, "somebody had this part before: {second:?}");
+    start.save(&mut second, number(), ends(json!(2))).await;
+    let mut only = start.own_step("one part", LONG).await;
+    start
+        .save(&mut only, number(), ends(json!("the result")))
+        .await;
+    start.split("no parts", 0).await;
+    let done = |output, counts| Some(Done { output, counts });
+    for (step, expected) in [
+        ("step", done(Value::Null, counts(6, 4, 2, 0))),
+        ("one part", done(json!("the result"), counts(3, 2, 1, 0))),
+        ("no parts", Some(Done::default())),
+    ] {
+        assert_eq!(done_by_now(step).await, expected, "{step}");
+    }
+}
+
 // ---------------------------------------------------------------- owners that vanish
 
 /// The part whose owners vanished least often is taken first, then the one with the lowest
@@ -2597,14 +2647,17 @@ pub async fn r12_a_commit_under_way_is_seen_by_the_next_owner<D: Remote>(db: &D)
 
 /// The last commit of an owner whose lease has run out can come while the part is being taken.
 pub async fn r12_a_part_that_is_done_is_not_given_away<D: Remote>(db: &D) {
-    let near = Start::new(db, "key").await;
-    let (store, line) = db.remote().await;
+    let (store, near_line) = db.remote().await;
+    let near = Start::by(db, store, "key").await;
+    let (store, far_line) = db.remote().await;
     let far = Start::by(db, store, "key").await;
     let late = (0..12).map(async |step: i32| near.own_step(&step.to_string(), SHORT).await);
     let late = join_all(late).await;
     run_out(&late[0]).await;
-    // If `take` asks the database more than once, the commit can come in between.
-    line.delay(Duration::from_millis(10));
+    // If `take` asks the database more than once, the commit can come in between. And if the owner has to say
+    // more after its commit, the part can be taken before that.
+    near_line.delay(Duration::from_millis(10));
+    far_line.delay(Duration::from_millis(10));
     for (i, claim) in (0..).zip(&late) {
         let row = number();
         let commit = async {
@@ -2614,6 +2667,11 @@ pub async fn r12_a_part_that_is_done_is_not_given_away<D: Remote>(db: &D) {
         let (taken, saved) = join(far.look(&claim.at), commit).await;
         let there = db.rows().await.contains(&row);
         assert!(is_true(&saved, there), "the old owner was told {saved:?}");
+        if there {
+            // It may not have heard of that, and ask (R18).
+            let settled = near.settle(claim, 1).await;
+            assert_eq!(settled, Settled::Saved, "the last owner of a part");
+        }
         assert_eq!(
             matches!(taken, Take::Part(_)),
             !there,
@@ -2851,10 +2909,10 @@ pub async fn r20_check_notices_a_transaction_that_the_user_ended<D: Database>(db
     let claim = start.own_step("step", LONG).await;
     for (row, commit) in [(1, true), (2, false)] {
         let mut begun = start.begin(&claim, row).await.expect("no transaction");
-        let checked = start.store.check(&mut begun).await;
+        let checked = start.store.check(&mut begun, &claim).await;
         checked.expect("it is the transaction that was begun");
         db.end(&mut begun, commit).await;
-        let checked = start.store.check(&mut begun).await;
+        let checked = start.store.check(&mut begun, &claim).await;
         assert!(
             matches!(checked, Err(CommitError::Ended)),
             "the user has ended the transaction (commit: {commit}), but the answer is {checked:?}"
@@ -2874,7 +2932,7 @@ pub async fn r21_a_constraint_at_the_end_blames_the_data<D: Database>(db: &D) {
         (begun, late)
     };
     let (mut begun, late) = broken().await;
-    let checked = start.store.check(&mut begun).await;
+    let checked = start.store.check(&mut begun, &claim).await;
     start.store.rollback(begun).await;
     if !late {
         // This database checks everything at once.
@@ -2892,6 +2950,34 @@ pub async fn r21_a_constraint_at_the_end_blames_the_data<D: Database>(db: &D) {
     }
     assert_eq!(db.rows().await, [0; 0], "rows of a chunk that was refused");
     assert_eq!(start.reread(&claim).await.seq, 0);
+}
+
+/// What another owner has written can be why a function fails, and a failover can take back both. So `check` tells whoever
+/// has lost its part, also after an error.
+pub async fn r21_check_notices_that_the_part_has_another_owner<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    for (step, fails) in [("one", false), ("other", true)] {
+        let claim = start.own_step(step, LEASE).await;
+        let mut begun = start.begin(&claim, 1).await.expect("no transaction");
+        let checked = start.store.check(&mut begun, &claim).await;
+        checked.expect("the part belongs to it");
+        // The database ends a transaction that is silent for as long as a lease.
+        sleep(LEASE / 2).await;
+        let put = db.put(&mut begun, 2).await;
+        put.expect("the transaction has not come to its end");
+        sleep(LEASE / 2 + Duration::from_millis(50)).await;
+        start.own(&claim.at, LONG).await;
+        if fails {
+            let twice = db.put(&mut begun, 1).await;
+            twice.expect_err("the number is there already");
+        }
+        let checked = start.store.check(&mut begun, &claim).await;
+        assert!(
+            matches!(checked, Err(CommitError::NotOwner)),
+            "the part has another owner (after an error: {fails}), but the answer is {checked:?}"
+        );
+        start.store.rollback(begun).await;
+    }
 }
 
 /// If a statement of the user failed and the user went on, the chunk is refused. No item is to
@@ -3195,6 +3281,28 @@ pub async fn r19_a_call_can_be_made_twice<D: Database>(db: &D) {
 pub async fn r19_a_call_can_be_made_again_wherever_it_was_cut_off<D: Remote>(db: &D) {
     let calls = ["open", "stop", "release", "beat", "abandon", "unblock"];
     join_all(calls.map(|name| again_after_a_cut(db, name, DIED))).await;
+}
+
+/// A function is cut off when its transaction is [`gone`](Store::gone). One that is there is not, however long the
+/// function takes. If the function has ended it itself, the store says so later (R20).
+pub async fn r15_a_transaction_that_is_there_is_not_gone<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let claim = start.own_step("step", LEASE).await;
+    let mut tx = start.begin(&claim, 1).await.expect("no transaction");
+    let gone = start.store.gone(&tx);
+    let work = async {
+        for row in 2..=7 {
+            sleep(LEASE / 3).await;
+            let put = db.put(&mut tx, row).await;
+            put.expect("the transaction has ended");
+        }
+        db.end(&mut tx, true).await;
+        sleep(LEASE).await;
+    };
+    tokio::select! {
+        why = gone => panic!("a transaction that is there is said to be gone: {why}"),
+        () = work => {}
+    }
 }
 
 /// The same for calls that a store may need a transaction for. What a dead process has left open

@@ -132,9 +132,9 @@ async fn a_deferred_key_is_seen_by_the_check_and_by_the_commit() {
     let claim = part(&sim).await;
     let mut tx = sim.begin(&claim).await.unwrap();
     tx.insert_deferred("t", 2, "").await.unwrap();
-    sim.check(&mut tx).await.unwrap();
+    sim.check(&mut tx, &claim).await.unwrap();
     tx.insert_deferred("t", 1, "").await.unwrap();
-    match sim.check(&mut tx).await {
+    match sim.check(&mut tx, &claim).await {
         Err(CommitError::Refused(error)) => assert_eq!(cause(error), Cause::Data),
         other => panic!("{other:?}"),
     }

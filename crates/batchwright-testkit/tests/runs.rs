@@ -1172,6 +1172,163 @@ async fn r29_a_job_that_was_done_anyway_is_completed() {
     }
 }
 
+/// The stop comes while the last parts are worked on. After that nothing is left of the step, and it is the last
+/// one of the job.
+#[tokio::test(start_paused = true)]
+async fn r29_a_split_step_whose_last_part_is_done_anyway_is_done() {
+    for (at_once, nth) in [(1, 3), (2, 3), (3, 3), (2, 2)] {
+        let sim = Sim::new(1);
+        let files = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    let write = async |tx: &mut SimTx| {
+                        p.point("writing").await?;
+                        takes(Duration::from_millis(100)).await?;
+                        tx.insert("files", file, "").await
+                    };
+                    Ok(part.tx(write).await?)
+                };
+                files.each(at_once, each).await?;
+                Ok(5)
+            };
+            p.job(Job::new("files", "1"), work).await
+        };
+        let a = sim.process("a").on("writing", nth, Fault::Stop);
+        let end = a.start(files).await;
+        if at_once == 2 && nth == 2 {
+            // Nobody has begun the third one yet.
+            assert_eq!(end.error().kind(), ErrorKind::Stopped);
+            assert_eq!(endings(&sim), [Some("stopped")]);
+            assert_eq!(sim.keys("files").len(), 2);
+            continue;
+        }
+        assert_eq!(end.ok().value, 5, "{at_once} {nth}");
+        assert_eq!(endings(&sim), [Some("completed")]);
+        assert_eq!(states(&sim), ["completed"]);
+        assert_eq!(sim.keys("files").len(), 3);
+    }
+}
+
+/// The database takes its time to say that nothing is left. It has as long for this as the steps have to come to the
+/// end of their chunks, which is half a lease. The last part can end later than that, because nobody interrupts a
+/// function. Then it has a tenth of a lease.
+#[tokio::test(start_paused = true)]
+async fn r29_a_slow_answer_does_not_hide_that_a_split_step_is_done() {
+    for (works, answers, in_time) in [
+        (0, 10, true),
+        (0, 20, false),
+        (13, 1, true),
+        (13, 4, false),
+        (20, 2, true),
+        (20, 4, false),
+    ] {
+        let sim = Sim::new(1);
+        let files = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![1]));
+                let write = async |tx: &mut SimTx| {
+                    p.point("writing").await?;
+                    takes(Duration::from_secs(works)).await?;
+                    tx.insert("files", 1, "").await
+                };
+                let each = async |part: Part<SimTx>, _: i64| Ok(part.tx(write).await?);
+                files.each(1, each).await?;
+                Ok(5)
+            };
+            p.job(Job::new("files", "1"), work).await
+        };
+        let a = sim.process("a").on("writing", 1, Fault::Stop);
+        let a = a.on("done", 1, Fault::FreezeBefore(answers));
+        let end = a.start(files).await;
+        let what = format!("the part ends {works} s after the stop, the answer takes {answers} s");
+        assert_eq!(sim.keys("files"), [1], "{what}");
+        match in_time {
+            true => assert_eq!(end.ok().value, 5, "{what}"),
+            false => assert_eq!(end.error().kind(), ErrorKind::Stopped, "{what}"),
+        }
+    }
+}
+
+/// The database loses the end of a split step, and another process splits it into more parts. There is one that the
+/// first process has not heard of when it looks whether anything is left. It has something else to finish then, and
+/// the part must not wait for that.
+#[tokio::test(start_paused = true)]
+async fn r29_a_start_that_looks_for_the_end_of_a_split_step_keeps_no_new_part() {
+    let sim = Sim::new(1);
+    let job = async |p: &Process, parts: i64, first: u64, long: u64| {
+        let work = async |cx: Cx<SimTx>| {
+            let since = tokio::time::Instant::now();
+            let files = async {
+                let files = cx.step("files").parts(async || Ok((1..=parts).collect()));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    let write = async |tx: &mut SimTx| {
+                        // The other step has begun by then.
+                        takes(Duration::from_millis(100)).await?;
+                        p.point("writing").await?;
+                        takes(Duration::from_secs(if file == 1 { first } else { 0 })).await?;
+                        tx.insert("files", file, "").await
+                    };
+                    Ok(part.tx(write).await?)
+                };
+                files.each(1, each).await?;
+                Ok::<_, Error>(since.elapsed().as_secs())
+            };
+            let other = cx.step("other");
+            let other = other.tx(async |_| takes(Duration::from_secs(long)).await);
+            Ok(tokio::try_join!(files, other)?.0)
+        };
+        p.job(Job::new("files", "1"), work).await
+    };
+    let a = sim.process("a").on("writing", 1, Fault::Stop);
+    let a = a.on("done", 1, Fault::FreezeBefore(2));
+    // Both splits, both takes and the save of the only part.
+    let b = sim.process("b").on("open", 1, Fault::Failover(5));
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        b.start(async |p| job(&p, 2, 3, 0).await).await
+    };
+    let (a, b) = tokio::join!(a.start(async |p| job(&p, 1, 0, 10).await), later);
+    assert_eq!(a.error().kind(), ErrorKind::Stopped);
+    assert_eq!(
+        b.ok().value,
+        3,
+        "it had to wait for the end of the first one"
+    );
+    assert_eq!(sim.keys("files"), [1, 2]);
+}
+
+/// A step ends because the answer to `take` was lost. Nobody knows of the part then, and its start goes on with something
+/// else for 20 seconds.
+#[tokio::test(start_paused = true)]
+async fn r29_a_part_is_given_back_if_the_step_never_heard_of_it() {
+    let sim = Sim::new(1);
+    let job = async |p: &Process, long: u64| {
+        let work = async |cx: Cx<SimTx>| {
+            let since = tokio::time::Instant::now();
+            let insert = async |tx: &mut SimTx| tx.insert("files", 1, "").await;
+            let _ = cx.step("files").tx(insert).await;
+            let took = since.elapsed().as_secs();
+            let other = async |_: &mut SimTx| takes(Duration::from_secs(long)).await;
+            cx.step("other").tx(other).await?;
+            Ok(took)
+        };
+        p.job(Job::new("files", "1"), work).await
+    };
+    // The second one splits the step before that.
+    let a = sim
+        .process("a")
+        .on("take", 2, Fault::FailAfter(Cause::Other));
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        sim.process("b").start(async |p| job(&p, 0).await).await
+    };
+    let (a, b) = tokio::join!(a.start(async |p| job(&p, 20).await), later);
+    a.completed();
+    assert_eq!(b.ok().value, 0, "it had to wait for the part");
+    assert_eq!(sim.keys("files"), [1]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn r29_nothing_begins_when_the_stop_comes_before_the_first_step() {
     let sim = Sim::new(1);

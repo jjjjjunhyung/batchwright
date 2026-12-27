@@ -3,7 +3,7 @@
 use crate::error::{BoxError, Error, ErrorKind, NotSent, Result, has};
 use crate::held::{Held, Tried, lost};
 use crate::json;
-use crate::shared::stopped;
+use crate::shared::{short, stopped};
 use crate::source::{Reader, Record, Source};
 use crate::step::{Next, Target};
 use crate::store::{Cause, Counts, Done, Reject, Save};
@@ -200,11 +200,11 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// Writes the items, chunk by chunk. **Exactly once**: the transaction of a chunk also
     /// saves how far the step has come.
     ///
-    /// The function has to use the transaction it is given and must not end it. It is called
-    /// again with the same items if the transaction lost against another one, and with fewer
-    /// of them to find out which one is bad, so it must not change anything else. It must not
-    /// let the transaction wait for longer than the [`lease`](crate::Job::lease) between two
-    /// statements.
+    /// The function has to use the transaction it is given and must not end it: what it commits
+    /// itself stays, whatever becomes of the chunk. It is called again with the same items if
+    /// the transaction lost against another one, and with fewer of them to find out which one
+    /// is bad, so it must not change anything else. It must not let the transaction wait for
+    /// longer than the [`lease`](crate::Job::lease) between two statements.
     ///
     /// An item can need the ones before it, but none that comes later, such as the row its foreign
     /// key refers to. A chunk can end between the two, and then the item is a bad one.
@@ -456,8 +456,11 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
 
     /// The same for one that was read just now. With one that JSON cannot bring back nobody could go on
     /// (R26).
-    fn kept<K: Serialize + DeserializeOwned>(&self, position: &K) -> Result<Value, Error> {
-        json::stored(position).map_err(|e| self.unusable(e))
+    fn kept<K>(&self, position: &K) -> Result<Value, Error>
+    where
+        K: Serialize + DeserializeOwned + PartialEq,
+    {
+        json::kept(position).map_err(|e| self.unusable(e))
     }
 
     fn unusable(&self, error: serde_json::Error) -> Error {
@@ -653,9 +656,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                         return Err(Halt::End(stopped().because(self.failed(what(), e))));
                     }
                     if chunk.again && doubt == Doubt::Record {
-                        let reason = self.held.shared.reason(&*e);
-                        let why = format!("it may have been sent, and fails now: {reason}");
-                        chunk.record(in_doubt(place, &why));
+                        chunk.record(in_doubt(place, &self.reason(true, &e)));
                     } else {
                         self.set_aside(chunk, kind, place, e)?;
                     }
@@ -683,17 +684,21 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         if already >= self.sizes.max_rejects {
             return Err(self.one_too_many(kind, &position, already, chunk.again, error));
         }
-        let reason = self.held.shared.reason(&*error);
-        let reason = match chunk.again {
-            true => format!("it may have been sent, and fails now: {reason}"),
-            false => reason,
-        };
         chunk.record(Reject {
             position,
             kind,
-            reason,
+            reason: self.reason(chunk.again, &error),
         });
         Ok(())
+    }
+
+    /// What is stored about an item that fails.
+    fn reason(&self, again: bool, error: &BoxError) -> String {
+        let text = self.held.shared.text(&**error);
+        match again {
+            true => short(&format!("it may have been sent, and fails now: {text}")),
+            false => short(&text),
+        }
     }
 
     fn one_too_many(
@@ -855,7 +860,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     let worked = if chunk.items.is_empty() {
                         Ok(())
                     } else {
-                        write(&mut tx, &chunk.items).await
+                        held.work_in(&mut tx, async |tx| write(tx, &chunk.items).await)
+                            .await
                     };
                     held.conclude(tx, worked, &save).await
                 }
@@ -953,14 +959,13 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             let tried = match self.held.begin().await {
                 Err(tried) => tried,
                 Ok(mut tx) => {
-                    let worked = match write(&mut tx, items).await {
-                        Ok(()) => self.held.check(&mut tx).await,
-                        Err(e) => Err(self.held.judge(e)),
-                    };
-                    self.held.undo(tx).await;
-                    match worked {
-                        Ok(()) => return Ok(None),
-                        Err(tried) => tried,
+                    let work = async |tx: &mut Tx| write(tx, items).await;
+                    match self.held.work_in(&mut tx, work).await {
+                        Ok(()) => match self.held.try_out(tx).await {
+                            Ok(()) => return Ok(None),
+                            Err(tried) => tried,
+                        },
+                        Err(e) => self.held.fail(tx, e).await,
                     }
                 }
             };
@@ -1127,7 +1132,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     let worked = if chunk.items.is_empty() {
                         Ok(())
                     } else {
-                        then(&mut tx, &chunk.items, answer).await
+                        let then = async |tx: &mut Tx| then(tx, &chunk.items, answer).await;
+                        self.held.work_in(&mut tx, then).await
                     };
                     self.held.conclude(tx, worked, save).await
                 }

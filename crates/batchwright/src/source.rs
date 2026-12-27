@@ -25,10 +25,10 @@ pub type Record<T, P> = (Result<T>, P);
 pub trait Source: Send + Sync {
     /// What it gives.
     type Item: Send;
-    /// Where to go on after an item. It is stored as JSON, and one that JSON cannot bring back ends the
-    /// step (R26). It has to keep its form while a run is open, or items that may have been sent could
+    /// Where to go on after an item. It is stored as JSON, and one that JSON cannot bring back as it was ends
+    /// the step (R26). It has to keep its form while a run is open, or items that may have been sent could
     /// not be found again (R22).
-    type Position: Serialize + DeserializeOwned + Send;
+    type Position: Serialize + DeserializeOwned + PartialEq + Send;
     /// What reads it.
     type Reader: Reader<Item = Self::Item, Position = Self::Position>;
 
@@ -123,7 +123,7 @@ impl<T, K, F> fmt::Debug for PagesReader<T, K, F> {
 impl<T, K, F, R> Source for Pages<T, K, F>
 where
     T: Send,
-    K: Serialize + DeserializeOwned + Clone + Send + Sync,
+    K: Serialize + DeserializeOwned + PartialEq + Clone + Send + Sync,
     F: Fn(Option<K>) -> R + Clone + Send + Sync,
     R: Future<Output = Result<Vec<T>>> + Send,
 {

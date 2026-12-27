@@ -8,16 +8,18 @@
 //! is stored. The engine makes every call again after its answer was lost, except for
 //! [`commit`](Store::commit), whose outcome [`settle`](Store::settle) finds out. The three calls
 //! of the operator are not made again: a second [`again`](Store::again) finds an open run and
-//! says so.
+//! says so, or begins one more round if somebody has completed that one since.
 
 pub use crate::error::causes;
 use crate::error::{BoxError, Error, Result};
+use crate::shared::NoAnswer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error as StdError;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::timeout;
 
 /// A future on the heap, so that a [`Store`] can be used without its type.
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -279,6 +281,14 @@ pub fn host() -> String {
     }
 }
 
+/// Waits for a call that nobody else limits, because the program or an operator makes it outside of a start. It fails
+/// if the database does not answer for as long as the engine tries, which is 2 minutes (R15).
+pub async fn limited<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
+    let limit = Duration::from_secs(120);
+    let answer = timeout(limit, call).await;
+    answer.unwrap_or_else(|_| Err(NoAnswer(limit).into()))
+}
+
 /// A database that keeps runs.
 ///
 /// `start` is the number of a start, which [`open`](Store::open) has written down for its run. In
@@ -383,6 +393,9 @@ pub trait Store: Send + Sync + 'static {
         seen: &'a [String],
     ) -> Fut<'a, Result<Take>>;
 
+    /// What a step came to, if every part of it is done, as [`Take::Done`] says it. Takes nothing, whatever there is.
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>>;
+
     /// Says that `start` is alive, and renews the leases of these owner numbers, each for
     /// its own time. Returns the numbers that do not own a part any more. Must not need a
     /// connection that the job can use up, and must not wait for the last save of a part (R11).
@@ -394,10 +407,35 @@ pub trait Store: Send + Sync + 'static {
     /// Begins a transaction. It must not outlive its process for longer than a lease.
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<Self::Tx>>;
 
+    /// Comes back with an error once the database does not know this transaction any more, although nobody
+    /// here has ended it. Its server may have vanished, and then a function that works in it can wait for an
+    /// answer that never comes. It is cut off after this (R15).
+    ///
+    /// Must not need the connection of the transaction, nor one that the job can use up. A store that cannot tell never
+    /// comes back.
+    fn gone<'a>(&'a self, tx: &Self::Tx) -> Fut<'a, BoxError> {
+        let _ = tx;
+        Box::pin(std::future::pending())
+    }
+
     /// Has the database check now what it would otherwise only check at the end, and whether
     /// this is still the transaction that [`begin`](Store::begin) began (R20). For a
     /// transaction that will be undone.
-    fn check<'a>(&'a self, tx: &'a mut Self::Tx) -> Fut<'a, Result<(), CommitError>>;
+    ///
+    /// The function that worked in it may have failed, and is called again if its error is a passing one. So
+    /// [`Refused`](CommitError::Refused) also says that it has not committed the transaction before that. If it has, the
+    /// answer is [`Ended`](CommitError::Ended), no matter what became of another one that it has begun then, as
+    /// far as the database can tell. [`Unknown`](CommitError::Unknown) is for a question without an answer.
+    ///
+    /// If the part has another owner by now, the answer is [`NotOwner`](CommitError::NotOwner), also after an error. What
+    /// that one has written can be why the function has failed (R21). A database that can lose commits in a failover
+    /// has to be asked over the connection of the transaction. On any other the failover could have come in between, and
+    /// have taken back both.
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>>;
 
     /// Puts `save` into the transaction as the last thing and commits it. Nothing stays if
     /// the owner number or the number of the save is not the right one (R12), or if a step
@@ -429,10 +467,16 @@ pub trait Store: Send + Sync + 'static {
 
     /// Gives an open run up. Whoever works on it cannot save anything any more (R5). If this fails
     /// half way, it can be done again, and [`again`](Store::again) does what is missing, too.
+    ///
+    /// Nobody limits this call and the two below, so they have to fail by themselves if the database does not
+    /// answer (R15). [`limited`] does that.
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Begins a completed or abandoned run anew under the same key. What the earlier round
     /// wrote stays where it is (R5).
+    ///
+    /// The new round can be there although this fails, if the answer was lost. So look at the run before you call it
+    /// once more. If the round is completed by then, another one would begin.
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Lets the parts of an open run that were given up be taken again (R13).

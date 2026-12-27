@@ -10,9 +10,29 @@ const DEEPEST: usize = 100;
 
 /// What is stored for a value. Refuses one that could not be read back later.
 pub(crate) fn stored<T: Serialize + DeserializeOwned>(value: &T) -> Result<Value, Error> {
+    Ok(there_and_back(value)?.0)
+}
+
+/// The same for a position. Reading goes on after the one that comes back, so it has to be the same.
+pub(crate) fn kept<T>(position: &T) -> Result<Value, Error>
+where
+    T: Serialize + DeserializeOwned + PartialEq,
+{
+    let (stored, back) = there_and_back(position)?;
+    match back == *position {
+        true => Ok(stored),
+        false => Err(Error::custom(format_args!(
+            "what comes back from {stored} is another one"
+        ))),
+    }
+}
+
+/// What is stored for a value, and what the next start makes of it. It has a [`Value`], which some types do not read,
+/// or read as something else, although they can read the text.
+fn there_and_back<T: Serialize + DeserializeOwned>(value: &T) -> Result<(Value, T), Error> {
     let stored = checked(value)?;
-    serde_json::from_str::<T>(&stored.to_string())?;
-    Ok(stored)
+    let back: Value = serde_json::from_str(&stored.to_string())?;
+    Ok((stored, serde_json::from_value(back)?))
 }
 
 /// The same for a value whose type can only be written.

@@ -8,7 +8,8 @@ use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::records::{RecordsReader, records};
 use batchwright_testkit::sim::{Sim, SimTx};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -337,35 +338,39 @@ async fn r26_a_position_that_json_cannot_bring_back_is_not_saved() {
 }
 
 /// The items 1, 2 and 3 at these positions.
-struct Wide([u128; 3]);
+struct At<P>([P; 3]);
 
-struct WideReader {
-    left: Vec<(i64, u128)>,
+struct AtReader<P> {
+    left: Vec<(i64, P)>,
 }
 
-impl Source for Wide {
+impl<P> Source for At<P>
+where
+    P: Serialize + DeserializeOwned + PartialEq + Clone + Send + Sync,
+{
     type Item = i64;
-    type Position = u128;
-    type Reader = WideReader;
+    type Position = P;
+    type Reader = AtReader<P>;
 
     async fn describe(&self) -> Result<Value> {
-        Ok("wide".into())
+        Ok("three items".into())
     }
 
-    async fn open(&self, after: Option<u128>) -> Result<WideReader> {
-        let done = after.and_then(|after| self.0.iter().position(|n| *n == after));
-        let left = (1..).zip(self.0).skip(done.map_or(0, |n| n + 1));
+    async fn open(&self, after: Option<P>) -> Result<AtReader<P>> {
+        let done = after.and_then(|after| self.0.iter().position(|at| *at == after));
+        let left = (1..).zip(self.0.clone());
+        let left = left.skip(done.map_or(0, |n| n + 1));
         let mut left: Vec<_> = left.collect();
         left.reverse();
-        Ok(WideReader { left })
+        Ok(AtReader { left })
     }
 }
 
-impl Reader for WideReader {
+impl<P: Send> Reader for AtReader<P> {
     type Item = i64;
-    type Position = u128;
+    type Position = P;
 
-    async fn next(&mut self) -> Result<Option<Record<i64, u128>>> {
+    async fn next(&mut self) -> Result<Option<Record<i64, P>>> {
         let next = self.left.pop();
         Ok(next.map(|(item, position)| (Ok(item), position)))
     }
@@ -380,7 +385,7 @@ async fn r26_a_position_that_is_too_large_ends_the_step_wherever_it_is() {
         let sim = Sim::new(1);
         let load = async |p: Process, keys: [u128; 3]| {
             p.job(Job::new("job", "1"), async |cx| {
-                cx.step("load").read(Wide(keys)).write(insert).await?;
+                cx.step("load").read(At(keys)).write(insert).await?;
                 Ok(())
             })
             .await
@@ -397,6 +402,79 @@ async fn r26_a_position_that_is_too_large_ends_the_step_wherever_it_is() {
             .completed();
         assert_eq!(sim.keys("rows"), [1, 2, 3]);
     }
+}
+
+/// A time that is stored in whole seconds.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "u64", into = "u64")]
+struct Seconds(Duration);
+
+impl From<u64> for Seconds {
+    fn from(seconds: u64) -> Self {
+        Seconds(Duration::from_secs(seconds))
+    }
+}
+
+impl From<Seconds> for u64 {
+    fn from(time: Seconds) -> Self {
+        time.0.as_secs()
+    }
+}
+
+/// It can be read back, but as another one. The next start would go on somewhere else, and do some items twice
+/// or not at all.
+#[tokio::test(start_paused = true)]
+async fn r26_a_position_that_comes_back_as_another_one_ends_the_step_wherever_it_is() {
+    for wrong in 0..3 {
+        let sim = Sim::new(1);
+        let load = async |p: Process, positions: [Seconds; 3]| {
+            p.job(Job::new("job", "1"), async |cx| {
+                let items = cx.step("load").read(At(positions));
+                items.write(insert).await?;
+                Ok(())
+            })
+            .await
+        };
+        let whole = [1, 2, 3].map(Seconds::from);
+        let mut positions = whole.clone();
+        positions[wrong].0 += Duration::from_millis(500);
+        let a = sim.process("a");
+        let error = a.start(async |p| load(p, positions).await).await.error();
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{wrong}: {error:?}");
+        assert_eq!(sim.keys("rows"), [1, 2, 3][..wrong]);
+        let b = sim.process("b");
+        b.start(async |p| load(p, whole).await).await.completed();
+        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+    }
+}
+
+/// A name that wants to borrow from the text it is read from. What comes out of a database is no text any more.
+#[derive(Clone, PartialEq, Serialize)]
+struct Borrowed(&'static str);
+
+impl<'de> Deserialize<'de> for Borrowed {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let name = <&str>::deserialize(from)?;
+        let same = ["a", "b", "c"].into_iter().find(|n| *n == name);
+        Ok(Borrowed(same.unwrap_or_default()))
+    }
+}
+
+/// The run could be done in one go, but not be carried on.
+#[tokio::test(start_paused = true)]
+async fn r26_a_position_that_the_next_start_could_not_read_ends_the_step() {
+    let sim = Sim::new(1);
+    let load = async |p: Process| {
+        p.job(Job::new("job", "1"), async |cx| {
+            let items = cx.step("load").read(At(["a", "b", "c"].map(Borrowed)));
+            items.write(insert).await?;
+            Ok(())
+        })
+        .await
+    };
+    let error = sim.process("a").start(load).await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+    assert!(sim.keys("rows").is_empty());
 }
 
 /// The position is in the middle of a chunk. The items before it are saved. Its own one is bad as

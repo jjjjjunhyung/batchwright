@@ -1691,6 +1691,67 @@ async fn r14_a_part_that_was_not_done_after_all_is_not_named() {
     assert_eq!((sim.keys("files"), sent), (vec![1], vec![1]));
 }
 
+/// The function has put its part somewhere else, where it lives for longer than the step.
+#[tokio::test(start_paused = true)]
+async fn r14_a_function_that_is_cut_off_is_named_although_its_part_lives_on() {
+    let sim = Sim::new(1);
+    let kept = RefCell::new(None);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            part.tx(async |tx| tx.insert("files", file, "").await)
+                .await?;
+            *kept.borrow_mut() = Some(part);
+            pending().await
+        };
+        let _ = timeout(Duration::from_secs(5), files.each(1, each)).await;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    let text = "step `files`, part 0 is done, but its function was cut off after that";
+    assert_eq!(
+        (error.kind(), whole(&error).as_str()),
+        (ErrorKind::Unfinished, text)
+    );
+    // It does not take long to end either, although nobody has dropped the part.
+    assert!(sim.elapsed() < Duration::from_secs(5) + AT_ONCE);
+}
+
+/// The same with a part that is not done. The step can be tried again at once, and the part that is still there
+/// cannot be used any more.
+#[tokio::test(start_paused = true)]
+async fn r14_a_part_that_lives_on_is_given_back_with_its_step() {
+    let sim = Sim::new(1);
+    let kept = RefCell::new(None);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let insert = async |part: &Part<SimTx>, file: i64| {
+            part.tx(async |tx| tx.insert("files", file, "").await).await
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, _: i64| {
+            *kept.borrow_mut() = Some(part);
+            pending().await
+        };
+        let _ = timeout(Duration::from_secs(5), files.each(1, each)).await;
+        let part = kept.take().expect("the function was not called");
+        let refused = insert(&part, 2).await.expect_err("it can be used");
+        assert_eq!(refused.kind(), ErrorKind::Misuse, "{refused}");
+
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, file: i64| Ok(insert(&part, file).await?);
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Misuse,
+        "the job cannot hide it (R30)"
+    );
+    assert_eq!(sim.keys("files"), [1]);
+    assert!(sim.elapsed() < Duration::from_secs(5) + AT_ONCE);
+}
+
 /// The second file is always broken.
 #[test]
 fn r14_every_other_part_is_done_once_whatever_happens() {
@@ -1769,6 +1830,14 @@ fn r15_a_function_that_keeps_its_thread_does_not_keep_its_part() {
     ended.unwrap();
 }
 
+/// Never returns, but its transaction stays.
+async fn forever(tx: &mut SimTx) -> Result<()> {
+    loop {
+        sleep(LEASE / 2).await;
+        tx.get("rows", 1).await?;
+    }
+}
+
 /// A function that never returns, of every kind there is.
 #[tokio::test(start_paused = true)]
 async fn r15_a_function_that_never_returns_ends_after_an_hour() {
@@ -1779,10 +1848,10 @@ async fn r15_a_function_that_never_returns_ends_after_an_hour() {
         assert!(took >= HOUR && took < HOUR + 2 * LEASE, "{took:?}");
     }
     ends(async |_, cx| Ok(cx.step("step").run(async |_| pending().await).await?)).await;
-    ends(async |_, cx| Ok(cx.step("step").tx(async |_| pending().await).await?)).await;
+    ends(async |_, cx| Ok(cx.step("step").tx(forever).await?)).await;
     ends(async |p, cx| {
         let numbers = cx.step("step").read(p.numbers(1..=3));
-        numbers.write(async |_, _| pending().await).await?;
+        numbers.write(async |tx, _| forever(tx).await).await?;
         Ok(())
     })
     .await;
@@ -1824,6 +1893,122 @@ async fn r15_a_function_that_never_returns_ends_after_an_hour() {
         Ok(())
     })
     .await;
+}
+
+/// The database ends a transaction of which it hears nothing for longer than a lease. What the function does after
+/// that would be for nothing, so it is cut off, and there is no need to wait for an hour.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_that_leaves_its_transaction_alone_ends_sooner() {
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        Ok(cx
+            .step("step")
+            .tx(async |_| pending::<Result<()>>().await)
+            .await?)
+    };
+    let (error, took) = never_ends(work).await;
+    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert!(error.to_string().contains("`step`"), "{error}");
+    let patience = Duration::from_secs(120);
+    assert!(took >= patience && took < patience + 2 * LEASE, "{took:?}");
+}
+
+/// Works with its transaction until the server vanishes. The answer never comes.
+async fn vanish(sim: &Sim, tx: &mut SimTx) -> Result<()> {
+    tx.upsert("rows", 9, "").await?;
+    sim.failover(0);
+    pending().await
+}
+
+/// The items 1 to 3, of which 2 is bad. In one of the calls of its function the server may vanish. Returns how often
+/// a transaction was undone, and how long it all took.
+async fn with_a_server_that_vanishes(kind: &str, call: Option<usize>) -> (usize, Duration) {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let write = async |tx: &mut SimTx, items: &[i64]| {
+        calls.set(calls.get() + 1);
+        if call == Some(calls.get()) {
+            vanish(&sim, tx).await?;
+        }
+        if kind == "bad item" && items.contains(&2) {
+            tx.fail(Cause::Data).await?;
+        }
+        for n in items {
+            tx.insert("rows", *n, "").await?;
+        }
+        Ok(())
+    };
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let step = cx.step("step");
+        let numbers = p.numbers(1..=3);
+        match kind {
+            "tx" => step.tx(async |tx| write(tx, &[1, 3]).await).await?,
+            "write" => {
+                step.read(numbers).write(write).await?;
+            }
+            "bad item" => {
+                step.read(numbers).max_rejects(1).write(write).await?;
+            }
+            _ => {
+                let send = async |_: &[i64], _| Ok(());
+                let then =
+                    async |tx: &mut SimTx, items: &[i64], _: Option<&()>| write(tx, items).await;
+                step.read(numbers)
+                    .send_then(Doubt::Resend, send, then)
+                    .await?;
+            }
+        }
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+    let there = sim.keys("rows");
+    let expected: &[i64] = if ["tx", "bad item"].contains(&kind) {
+        &[1, 3]
+    } else {
+        &[1, 2, 3]
+    };
+    assert_eq!(there, expected, "{kind}\n{}", sim.log());
+    (sim.log().matches("rollback").count(), sim.elapsed())
+}
+
+/// The server vanishes while a function waits for an answer. As soon as the new one says that it does not have the
+/// transaction, the function is cut off and called again. Nobody waits until the old transaction is undone.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_whose_transaction_is_gone_is_called_again() {
+    // The second call of the function with the bad item is one that looks for it.
+    for (kind, call) in [
+        ("tx", 1),
+        ("write", 1),
+        ("then", 1),
+        ("bad item", 1),
+        ("bad item", 2),
+    ] {
+        let (undone, _) = with_a_server_that_vanishes(kind, None).await;
+        let (undone_then, took) = with_a_server_that_vanishes(kind, Some(call)).await;
+        assert_eq!(undone, undone_then, "{kind}, call {call}");
+        assert!(took >= LEASE / 3, "{kind}, call {call}: {took:?}");
+        assert!(took < LEASE / 3 + AT_ONCE, "{kind}, call {call}: {took:?}");
+    }
+}
+
+/// However long it takes.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_goes_on_for_as_long_as_its_transaction_is_there() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let work = async |tx: &mut SimTx| {
+            calls.set(calls.get() + 1);
+            for n in 1..=10 {
+                takes(LEASE - AT_ONCE).await?;
+                tx.upsert("rows", n, "").await?;
+            }
+            Ok(())
+        };
+        Ok(cx.step("step").tx(work).await?)
+    };
+    start(&sim.process("a"), work).await.completed();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(sim.keys("rows").len(), 10);
 }
 
 /// There is no part yet, but this waits for ever, too.

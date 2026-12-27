@@ -6,7 +6,7 @@ use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -232,6 +232,15 @@ async fn r7_a_result_that_cannot_be_read_back_is_refused() {
         sum: i64,
     }
     is_refused(|| Total { sum: 1 }).await;
+    // It wants to borrow from a text, and what comes out of the database is none.
+    #[derive(Debug, Serialize)]
+    struct Name(String);
+    impl<'de> Deserialize<'de> for Name {
+        fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            <&str>::deserialize(from).map(|name| Name(name.into()))
+        }
+    }
+    is_refused(|| Name("a".into())).await;
 }
 
 /// `Some(())` and `None` are the same in JSON. It is fine to refuse such a result, or to return
@@ -668,6 +677,136 @@ async fn r8_a_new_step_waits_up_to_10_seconds_for_the_program_to_come_to_the_unf
             assert_eq!(took, 10);
         }
     }
+}
+
+/// The program comes to the unfinished step at some moment of the last second, or another process does. The new step
+/// only looks every now and then.
+#[tokio::test(start_paused = true)]
+async fn r8_a_new_step_hears_of_the_unfinished_one_until_the_10_seconds_are_over() {
+    let moments = (9_000..=9_990).step_by(30);
+    for (ms, is_here) in moments.flat_map(|ms| [(ms, true), (ms, false)]) {
+        let sim = Sim::new(ms);
+        leaves_load_unfinished(&sim).await;
+        let old = async |p: &Process, cx: &Cx<SimTx>| {
+            sleep(Duration::from_millis(ms)).await;
+            load(p, cx, "load").await
+        };
+        let new = async |p: &Process, cx: &Cx<SimTx>| row(p, cx, "new", "rows").await;
+        // It does not end before the other one had time to begin its new step.
+        let older = async |p: &Process, cx: &Cx<SimTx>| {
+            old(p, cx).await?;
+            takes(Duration::from_secs(5)).await
+        };
+        let both = async |p: &Process, cx: &Cx<SimTx>| {
+            tokio::try_join!(new(p, cx), old(p, cx))?;
+            Ok(())
+        };
+        let (b, c) = (sim.process("b"), sim.process("c"));
+        if is_here {
+            start(&b, both).await.completed();
+        } else {
+            let (b, c) = tokio::join!(start(&b, new), start(&c, older));
+            b.completed();
+            c.completed();
+        }
+        assert_eq!(sim.keys("rows"), [1], "{ms} ms, {is_here}");
+    }
+}
+
+/// The answer about the unfinished step takes so long that the 10 seconds are over when it comes. The step was done
+/// after the database had looked.
+#[tokio::test(start_paused = true)]
+async fn r8_an_old_answer_does_not_say_that_the_other_step_is_unfinished() {
+    let sim = Sim::new(1);
+    leaves_load_unfinished(&sim).await;
+    // It looks about five times in a second.
+    let b = sim.process("b").on("unfinished", 45, Fault::FreezeAfter(5));
+    let c = sim.process("c");
+    let since = sim.elapsed();
+    let later = async {
+        sleep(Duration::from_millis(9_500)).await;
+        start(&c, async |p, cx| {
+            load(p, cx, "load").await?;
+            // The run stays open for the other one.
+            takes(Duration::from_secs(10)).await
+        })
+        .await
+    };
+    let new = async |p: &Process, cx: &Cx<SimTx>| row(p, cx, "new", "rows").await;
+    let (b, c) = tokio::join!(start(&b, new), later);
+    assert!(sim.elapsed() - since > Duration::from_secs(14));
+    b.completed();
+    c.completed();
+    assert_eq!(sim.keys("rows"), [1]);
+}
+
+/// The first answer about the other step comes late, and that step had an owner until a second before it. The 10 seconds
+/// begin when it has none.
+#[tokio::test(start_paused = true)]
+async fn r8_a_late_answer_does_not_count_the_time_when_the_other_step_had_an_owner() {
+    let sim = Sim::new(1);
+    let fault = Fault::FailBefore(Cause::Other);
+    let a = sim.process("a").on("after 11 seconds", 1, fault);
+    let slow = async |p: &Process, cx: &Cx<SimTx>| {
+        let work = async |_: &mut SimTx| {
+            takes(Duration::from_secs(11)).await?;
+            p.point("after 11 seconds").await
+        };
+        Ok(cx.step("load").tx(work).await?)
+    };
+    let b = sim
+        .process("b")
+        .on("unfinished", 1, Fault::FreezeBefore(11));
+    let new = async |p: &Process, cx: &Cx<SimTx>| row(p, cx, "new", "rows").await;
+    let c = sim.process("c");
+    let quick = async |_: &Process, cx: &Cx<SimTx>| {
+        cx.step("load").tx(async |_| Ok(())).await?;
+        // The run stays open for the other one.
+        takes(Duration::from_secs(5)).await
+    };
+    let b = async {
+        sleep(Duration::from_secs(1)).await;
+        start(&b, new).await
+    };
+    let c = async {
+        sleep(Duration::from_secs(16)).await;
+        start(&c, quick).await
+    };
+    let (a, b, c) = tokio::join!(start(&a, slow), b, c);
+    assert_eq!(a.error().kind(), ErrorKind::Function);
+    b.completed();
+    c.completed();
+    assert_eq!(sim.keys("rows"), [1]);
+}
+
+/// The database says once more that the step is new, and the process is frozen before it hears that. Meanwhile another
+/// one does the unfinished step and the new one, and fails in the one after it, which is the unfinished one now.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_is_not_new_any_more_if_another_process_has_done_it_since() {
+    let sim = Sim::new(1);
+    leaves_load_unfinished(&sim).await;
+    // After a lease the answer would not count any more.
+    let b = sim.process("b").on("take", 3, Fault::FreezeAfter(20));
+    let fault = Fault::FailBefore(Cause::Other);
+    let c = sim.process("c").on("called", 2, fault);
+    let new = async |p: &Process, cx: &Cx<SimTx>| {
+        row(p, cx, "new", "rows").await?;
+        row(p, cx, "after it", "others").await
+    };
+    let older = async |p: &Process, cx: &Cx<SimTx>| {
+        load(p, cx, "load").await?;
+        new(p, cx).await
+    };
+    let since = sim.elapsed();
+    let later = async {
+        sleep(Duration::from_secs(2)).await;
+        start(&c, older).await
+    };
+    let (b, c) = tokio::join!(start(&b, new), later);
+    assert_eq!(c.error().kind(), ErrorKind::Function);
+    assert!(sim.elapsed() - since > Duration::from_secs(20));
+    b.completed();
+    assert_eq!((sim.keys("rows"), sim.keys("others")), (vec![1], vec![1]));
 }
 
 /// It does not wait for the end of the unfinished step, only until the program has come to it.

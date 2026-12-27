@@ -47,7 +47,7 @@ use batchwright::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
     Store, Take, Unfinished, VANISHED_LIMIT, causes,
 };
-use batchwright::{Error, ErrorKind, Result};
+use batchwright::{BoxError, Error, ErrorKind, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
@@ -92,6 +92,8 @@ struct State {
     down_until: Duration,
     /// The transactions that have not ended, by number.
     open: BTreeMap<u64, Open>,
+    /// Those that the database has ended by itself, together with their connections.
+    lost: BTreeSet<u64>,
     last_tx: u64,
     last_run: i64,
     processes: Vec<Who>,
@@ -346,6 +348,7 @@ impl Sim {
             failovers: 0,
             down_until: Duration::ZERO,
             open: BTreeMap::new(),
+            lost: BTreeSet::new(),
             last_tx: 0,
             last_run: 0,
             processes: vec![Who {
@@ -462,7 +465,7 @@ impl Sim {
     /// everything that was open or in flight.
     pub fn failover(&self, commits: usize) {
         let mut s = self.state();
-        s.open.clear();
+        s.lose(|_| true);
         s.failovers += 1;
         let keep = s.history.len().saturating_sub(commits);
         let then = s.history.drain(keep..).next();
@@ -479,7 +482,7 @@ impl Sim {
     /// lost, and every call fails with [`Cause::Passing`].
     pub fn outage(&self, secs: u64) {
         let mut s = self.state();
-        s.open.retain(|_, tx| tx.in_flight);
+        s.lose(|tx| !tx.in_flight);
         s.down_until = s.now() + Duration::from_secs(secs);
         s.log(self, format!("OUTAGE for {secs} s"));
         drop(s);
@@ -1000,7 +1003,19 @@ impl State {
     /// Ends the transactions of which nothing was heard for too long.
     fn end_silent(&mut self) {
         let now = self.now();
-        self.open.retain(|_, tx| tx.until(now) > now);
+        self.lose(|tx| tx.until(now) <= now);
+    }
+
+    fn lose(&mut self, which: impl Fn(&Open) -> bool) {
+        let lost = self.open.extract_if(.., |_, tx| which(tx));
+        self.lost.extend(lost.map(|(id, _)| id));
+    }
+
+    /// Whether there is an answer on the connection of a transaction, even if it is that it has failed.
+    fn answers(&mut self, id: u64) -> Result<(), SimError> {
+        self.reach()?;
+        let there = self.open.contains_key(&id);
+        there.then_some(()).ok_or_else(SimError::lost)
     }
 
     /// The transaction, if a statement can still work in it.
@@ -1096,6 +1111,11 @@ impl State {
     fn is_next(&mut self, claim: &Claim, save: &Save) -> bool {
         let part = self.tables.part(claim.at.run, &claim.at.step, claim.part);
         part.is_some_and(|p| p.owner == claim.owner && p.seq + 1 == save.seq)
+    }
+
+    fn is_owner(&mut self, claim: &Claim) -> bool {
+        let part = self.tables.part(claim.at.run, &claim.at.step, claim.part);
+        part.is_some_and(|p| p.owner == claim.owner)
     }
 
     fn open_run(
@@ -1579,6 +1599,19 @@ impl Store for Sim {
         Box::pin(self.call(what, take, show_take))
     }
 
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
+        let show = |_: &mut _, done: &Option<Done>| match done {
+            Some(_) => "done".into(),
+            None => "not done".into(),
+        };
+        let done = move |s: &mut State| {
+            let (run, step) = (at.run, &*at.step);
+            let is_done = s.tables.has_step(run, step) && !s.tables.is_undone(run, step);
+            Ok(is_done.then(|| s.done(at)))
+        };
+        Box::pin(self.call(format!("done {}", at.step), done, show))
+    }
+
     fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
         let what = format!(
             "beat {}",
@@ -1626,19 +1659,49 @@ impl Store for Sim {
         })
     }
 
-    fn check<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+    fn gone<'a>(&'a self, tx: &SimTx) -> Fut<'a, BoxError> {
+        let (id, pause) = (tx.id, tx.lease / 3);
+        Box::pin(async move {
+            loop {
+                sleep(pause).await;
+                self.travel().await;
+                let is_gone = {
+                    let s = self.state();
+                    s.reach().is_ok() && s.lost.contains(&id)
+                };
+                self.travel().await;
+                if is_gone {
+                    self.note("the transaction is gone");
+                    return SimError::lost().into();
+                }
+            }
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
             self.travel().await;
             let result = match tx.ended {
                 true => Err(CommitError::Ended),
                 false => {
                     let checked = self.constraints(tx.id).await;
-                    checked.map_err(|e| CommitError::Refused(e.into()))
+                    let mut s = self.state();
+                    match s.answers(tx.id) {
+                        Err(e) => Err(CommitError::Unknown(e.into())),
+                        Ok(()) if !s.is_owner(claim) => Err(CommitError::NotOwner),
+                        Ok(()) => checked.map_err(|e| CommitError::Refused(e.into())),
+                    }
                 }
             };
             let outcome = match &result {
                 Ok(()) => "ok".into(),
-                Err(CommitError::Refused(error)) => format!("error: {error}"),
+                Err(CommitError::Refused(error) | CommitError::Unknown(error)) => {
+                    format!("error: {error}")
+                }
                 Err(error) => format!("{error:?}"),
             };
             self.note(format!("check -> {outcome}"));

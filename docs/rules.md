@@ -98,10 +98,11 @@ error (R19). Two processes that come to a new step at the same moment can both c
 is stored first counts. A step that was split cannot become one that is not, and the other way round. Once
 it is done, only its result is looked at (R7).
 
-**R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and
-gets a new random owner number. It renews its leases while it lives, over a connection that the job
-cannot use up. Only the clock of the database counts. A lease is 30 seconds unless set. A start gives its
-parts back when it ends, and gets none after that. It also gives them back if the job drops a step half way.
+**R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and gets
+a new random owner number. It renews its leases while it lives, over a connection that the job cannot use up.
+In PostgreSQL the engine takes none of its connections from the pool of the job. Only the clock of the
+database counts. A lease is 30 seconds unless set. A start gives its parts back when it ends, and gets none
+after that. It also gives them back if the job drops a step half way.
 
 **R12. Only the owner saves, and only the next chunk.** The transaction of a chunk also checks the owner
 number and that the chunk follows the last one saved. If either is wrong, nothing of the chunk stays. A
@@ -145,6 +146,18 @@ has the same hour. A part that is taken from this start five times in a row, wit
 anything, ends the step with an error. What a dead process has left open holds nobody up for longer than
 its lease.
 
+If the server of the database vanishes, a statement of the job can wait for an answer that never comes. So a
+function that works in a transaction is cut off once another server, or the same one after it has started
+again, says that this transaction is not there any more, and its work is done again. In PostgreSQL the engine
+asks every third of a lease. The driver of MongoDB finds out by itself. As long as no server answers in
+PostgreSQL, the function waits, at most until the hour is over. PostgreSQL also ends a transaction of which it
+has heard nothing for longer than the lease, and MongoDB one that takes longer than a minute. So a function
+that waits for something slow does that before its step.
+
+The calls that are made outside of a start, such as `prepare` and `abandon`, fail within two minutes if the
+database does not answer. They can be made again. But look at the run before you repeat `again`: the new
+round can be there all the same, and once somebody has completed it this would begin one more.
+
 ## Chunks
 
 **R16. Data, position, counts and rejects are saved in one transaction.** The position is the one of the
@@ -179,7 +192,11 @@ hide it. An answer that ends too early counts as a lost connection. If a stored 
 again does not help, and its function has to return another error: `.map_err(|e| e.to_string())`.
 
 **R20. The writer leaves the transaction open.** If it commits or rolls back the transaction it was
-given, the chunk is refused with an error that says so.
+given, the chunk is refused with an error that says so. The engine asks the database about this after the
+function, and what the function has committed stays. If the process dies or loses its connection before the
+answer, nobody can tell any more, and the function is called again. In MongoDB that also happens if the
+function has committed and begun another transaction, and that fails with a passing error: the driver does not
+tell the two transactions apart. PostgreSQL does.
 
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
 (`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were
@@ -189,6 +206,10 @@ pieces in transactions it rolls back, also if the limit is 0, so that the error 
 blamed if the ones before it can be written without it and not with it, twice in a row, because other
 processes write as well. One that needs a later item is to blame too, because the chunk could have ended
 between the two.
+
+After an error of the data the database is also asked whether the part still belongs to this process. Another
+owner could have written the item already, and a failover could take back both. Without an answer nobody is to
+blame, and it is tried again. The error of an item's own function is not checked like that.
 
 An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
 step inside of the function of an item fails or does not begin any more, this ends the step around it. Each
@@ -226,8 +247,8 @@ recorded at the end of the part, and it changes nothing for the other items.
 ## Sources
 
 **R26. A reader gives every record with the position after it**, also a record it cannot read. An error
-without a position ends the step, and so does a position that JSON cannot bring back. What was read before it
-is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
+without a position ends the step, and so does a position that comes back from JSON as another one or not at
+all. What was read before it is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
 after it is inside of it. A file that was written without quotes is read with `quotes(false)`.
 
 **R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
@@ -264,7 +285,10 @@ start is noted. Each of these takes half a lease at most, also if the database d
 The start returns an error of the kind `Stopped`, even if the job swallows the one of the step, so that the
 process does not look as if it were done. If something else failed as well, the error and the row of the
 start show it. The next start goes on at once, without waiting for a lease. If the job was done anyway, it is
-completed, and if its last chunk fails, it has failed.
+completed, and if its last chunk fails, it has failed. The database has the rest of the half lease to say that
+nothing is left of a split step, but at least a tenth of a lease, because the last function can have taken
+longer than the half. If the answer takes longer, the start ends as stopped, and the next one completes the
+run.
 
 ## No silent settings
 
@@ -285,6 +309,10 @@ start its first 4,000 characters.
 ## What the engine cannot see
 
 - A writer that uses another connection than the transaction it was given. Its rows are not protected.
+- That the server has vanished to which a function has a connection of its own, for example one from the pool. In
+  PostgreSQL the function waits until the operating system gives up, which takes Linux a quarter of an hour. So
+  give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
+  `net.ipv4.tcp_retries2 = 8` Linux gives up in less than two minutes.
 - A value that changes the result but is neither among the parameters nor part of the source's own
   description, such as a changed `where` clause.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and

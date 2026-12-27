@@ -1,13 +1,18 @@
 //! A part that belongs to this start.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
-use crate::shared::{Counted, Flag, NoAnswer, Ownership, Patience, Shared, lock, names, refused};
+use crate::shared::{
+    Counted, Flag, Gone, NoAnswer, Ownership, Patience, Shared, lock, names, refused,
+};
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
+
+/// What [`Store::check`](crate::store::Store::check) is for, in an error.
+const CHECK: &str = "check a transaction";
 
 pub(crate) struct Held<Tx: Send + 'static> {
     pub shared: Arc<Shared<Tx>>,
@@ -289,6 +294,20 @@ impl<Tx: Send + 'static> Held<Tx> {
             .map_err(|e| self.refused("begin a transaction", e))
     }
 
+    /// Has a function of the job work in a transaction, for as long as the database knows that (R15).
+    pub async fn work_in<T>(
+        &self,
+        tx: &mut Tx,
+        work: impl AsyncFnOnce(&mut Tx) -> Result<T>,
+    ) -> Result<T> {
+        let gone = self.shared.store.gone(tx);
+        tokio::select! {
+            biased;
+            worked = work(tx) => worked,
+            why = gone => Err(Gone(why).into()),
+        }
+    }
+
     /// What an error of the function that works in a transaction means for it.
     pub fn judge(&self, error: BoxError) -> Tried {
         match self.shared.cause(&error) {
@@ -327,24 +346,66 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
     }
 
-    /// Whether what was done in a transaction could be committed. For one that will be undone.
-    pub async fn check(&self, tx: &mut Tx) -> Result<(), Tried> {
+    /// Undoes what was done in a transaction. Says whether it could have been committed.
+    pub async fn try_out(&self, tx: Tx) -> Result<(), Tried> {
+        let checked = self.check_and_undo(tx).await;
+        checked.map_err(|e| match e {
+            CommitError::Unknown(e) => self.refused(CHECK, e),
+            e => self.not_committed(e),
+        })
+    }
+
+    async fn check_and_undo(&self, mut tx: Tx) -> Result<(), CommitError> {
         let limit = self.shared.settings.lease;
-        let answer = timeout(limit, self.shared.store.check(tx)).await;
-        let answer = answer.unwrap_or_else(|_| Err(CommitError::Refused(NoAnswer(limit).into())));
-        answer.map_err(|e| self.not_committed(e))
+        let checked = self.shared.store.check(&mut tx, &self.claim);
+        match timeout(limit, checked).await {
+            Ok(checked) => {
+                self.undo(tx).await;
+                checked
+            }
+            // There would be no answer to a rollback either. The transaction ends with its connection.
+            Err(_) => Err(CommitError::Unknown(NoAnswer(limit).into())),
+        }
     }
 
     pub async fn undo(&self, tx: Tx) {
         let _ = timeout(self.shared.settings.lease, self.shared.store.rollback(tx)).await;
     }
 
+    /// Undoes a transaction in which a function of the job has failed, and says what that means.
+    pub async fn fail(&self, tx: Tx, error: BoxError) -> Tried {
+        // Nobody is there who could undo one that is gone.
+        if error.is::<Gone>() {
+            return self.judge(error);
+        }
+        match self.check_and_undo(tx).await {
+            // What the function has committed itself is still there, and it would do that once more (R20).
+            Err(CommitError::Ended) => Tried::Failed(ended().because(error).into()),
+            // Nobody will ever know if the connection is lost, and then it was hardly the function that ended the
+            // transaction. With any other error there is no reason to believe that.
+            Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {
+                let what = format!(
+                    "{CHECK} after its function has failed: {}",
+                    self.shared.text(&*error)
+                );
+                Tried::Failed(refused(&what, e).into())
+            }
+            Err(CommitError::NotOwner) => self.not_committed(CommitError::NotOwner),
+            // Another owner may have written the same, and nobody knows whether there was one. Then the data is not
+            // to blame (R21).
+            Err(CommitError::Unknown(_)) => match self.judge(error) {
+                Tried::Data(e) => Tried::Again(e),
+                tried => tried,
+            },
+            Ok(()) | Err(_) => self.judge(error),
+        }
+    }
+
     /// Ends a transaction in which something was done. Undoes it if that failed, else saves,
     /// commits, and finds out what became of it (R12, R16, R18).
     pub async fn conclude(&self, tx: Tx, worked: Result<()>, save: &Save) -> Tried {
         if let Err(e) = worked {
-            self.undo(tx).await;
-            return self.judge(e);
+            return self.fail(tx, e).await;
         }
         let around = self.and_around();
         let _saving: Vec<_> = around.map(|held| Counted::new(&held.saving)).collect();
@@ -428,22 +489,37 @@ impl<Tx: Send + 'static> Held<Tx> {
         // The job can drop the step before this.
         self.given_back.store(true, Relaxed);
     }
-}
 
-/// Gives the part back if the job was dropped while it worked on it.
-impl<Tx: Send + 'static> Drop for Held<Tx> {
-    fn drop(&mut self) {
-        if !self.whole && !self.closed.load(Relaxed) && self.may_be_done() {
+    /// Nobody works on the part here any more. Gives it back if the job has dropped the step.
+    fn let_go(&self) {
+        let was_closed = self.closed.load(Relaxed);
+        self.close();
+        if !self.whole && !was_closed && self.may_be_done() {
             let which = (Arc::clone(&self.claim.at.step), self.claim.part);
             let how = if self.is_done() { "is" } else { "may be" };
             let what = format!("{} {how} done", self.name());
             lock(&self.shared.cut_off).insert(which, what);
         }
-        if self.given_back.load(Relaxed) {
-            return;
+        if !self.given_back.swap(true, Relaxed) {
+            self.forget();
+            self.shared.release_later(self.claim.owner);
         }
-        self.forget();
-        self.shared.release_later(self.claim.owner);
+    }
+}
+
+impl<Tx: Send + 'static> Drop for Held<Tx> {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+/// A part as long as a function of the job works on it. The function can have put its part somewhere where it
+/// lives on after the job has dropped the step.
+pub(crate) struct AtWork<'a, Tx: Send + 'static>(pub &'a Held<Tx>);
+
+impl<Tx: Send + 'static> Drop for AtWork<'_, Tx> {
+    fn drop(&mut self) {
+        self.0.let_go();
     }
 }
 

@@ -20,28 +20,30 @@
 //! # Ok(()) }
 //! ```
 
+mod connections;
 mod errors;
 mod statements;
 
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
-    Store, Take, Unfinished, VANISHED_LIMIT, host,
+    Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
 };
-use batchwright::{Error, ErrorKind, Result};
+use batchwright::{BoxError, Error, ErrorKind, Result};
+use connections::{Connections, Lent};
 use errors::{code, error, severity};
 use serde_json::Value;
-use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgPoolOptions, PgRow, PgSeverity};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use statements::{
-    ANALYZE, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DONE, MANY, SAVE, UNDONE, UNFINISHED,
+    ANALYZE, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DONE, HAS, MANY, PROCESS, SAVE, UNDONE, UNFINISHED,
 };
 use std::error::Error as StdError;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
 
 /// The version of the tables this crate works with.
@@ -55,7 +57,9 @@ struct ReadmeExamples;
 /// The statements that make the tables, for databases that are changed by migrations only.
 pub const SCHEMA: &str = include_str!("schema.sql");
 
-/// Options for a pool that gets rid of connections that do not answer any more.
+/// Options for a pool that gets rid of connections that do not answer any more. They are for the functions
+/// of a job that use the pool themselves, for example to read from it. The engine has connections of its
+/// own, see [`Pg::new`].
 ///
 /// If a server vanishes, for example in a failover, connections to it often do not end but go
 /// silent. sqlx asks a connection for a sign of life when somebody takes it out of the pool, and gives up
@@ -65,7 +69,34 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// seconds to answer both times, and then a new one takes its place.
 ///
 /// sqlx still asks a connection that has come back once more after that, without an end, so one that goes silent
-/// just in between keeps its place. [`PgPool::close`] waits for such a one, too, so give it a time limit.
+/// just in between keeps its place until TCP gives up, which takes Linux a quarter of an hour. So let the pool
+/// have more connections than the job needs. [`PgPool::close`] waits for such a one, too, so give it a time
+/// limit.
+///
+/// A query waits just as long if the server vanishes before it has answered, and the engine cannot see that.
+/// So give the queries that a function makes over the pool a time limit as well, and say with
+/// [`passing`](batchwright::passing) that they are worth another try:
+///
+/// ```no_run
+/// # use batchwright::{Pages, Result, pages, passing};
+/// # use sqlx::PgPool;
+/// use std::time::Duration;
+/// use tokio::time::timeout;
+///
+/// # type Order = (i64, String);
+/// # fn job(pool: PgPool) -> impl batchwright::Source<Item = Order> {
+/// let page = move |after: Option<i64>| {
+///     let pool = pool.clone();
+///     async move {
+///         let page = sqlx::query_as("select id, text from orders where id > $1 order by id limit 500")
+///             .bind(after.unwrap_or(0))
+///             .fetch_all(&pool);
+///         Ok(timeout(Duration::from_secs(60), page).await.map_err(passing)??)
+///     }
+/// };
+/// let orders = pages("id", page, |order: &Order| order.0);
+/// # orders }
+/// ```
 ///
 /// Everything else is as in [`PgPoolOptions::new`]. A `before_acquire` or an `after_release` of your own takes
 /// the place of these, so ask the connection there.
@@ -87,11 +118,8 @@ async fn answers(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
 /// Runs in PostgreSQL. The tables are found through the `search_path` of the connections.
 #[derive(Debug, Clone)]
 pub struct Pg {
-    pool: PgPool,
+    connections: Arc<Connections>,
     known: Arc<OnceCell<Known>>,
-    /// For the heartbeat, because a job can use up the pool. It is taken out while it is used, so
-    /// that one that does not answer is thrown away.
-    own: Arc<Mutex<Option<PgConnection>>>,
 }
 
 /// What has to be found out only once.
@@ -119,74 +147,100 @@ impl Known {
 /// The last statement in it is one of `batchwright` itself. A function that changes the role for its
 /// transaction has to change it back.
 #[derive(Debug)]
-pub struct PgTx(Transaction<'static, Postgres>);
+pub struct PgTx {
+    connection: Lent,
+    process: Process,
+    /// No other transaction has the same.
+    mark: String,
+    lease: Duration,
+}
+
+/// How many transactions this process has begun for functions.
+static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+
+impl PgTx {
+    /// Sends something, and asks for a setting and whether the part still belongs to the owner.
+    async fn ask(
+        &mut self,
+        known: &Known,
+        first: &str,
+        setting: &str,
+        claim: &Claim,
+    ) -> Result<(Option<String>, bool), sqlx::Error> {
+        let sql = format!(
+            "{first}; select current_setting('batchwright.{setting}', true),
+                exists (select from batchwright_lease where owner = {} and owner <> 0)",
+            claim.owner
+        );
+        let row = sqlx::raw_sql(known.sql(&sql));
+        let row = row.fetch_one(&mut **self).await?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+
+    /// Why the database can have refused something in the transaction, if there is more to it: the function has
+    /// committed it before that (R20), or the part has another owner by now (R21).
+    ///
+    /// In a transaction in which a statement has failed PostgreSQL does not answer any more, and it could be another
+    /// one that the function has begun since. So this ends it, whatever it is. What a transaction has set for the whole
+    /// session only stays if it was committed.
+    async fn why(
+        &mut self,
+        known: &Known,
+        claim: &Claim,
+    ) -> Result<Option<CommitError>, sqlx::Error> {
+        // The new one is there to be rolled back like any other.
+        let (mark, owned) = self.ask(known, "rollback; begin", "mark", claim).await?;
+        Ok(match mark {
+            Some(mark) if mark == self.mark => Some(CommitError::Ended),
+            _ if !owned => Some(CommitError::NotOwner),
+            _ => None,
+        })
+    }
+}
+
+/// The process of the server that works for a connection. Another one can have its number later, but hardly after
+/// the same start of the server.
+#[derive(Debug, Clone, Copy)]
+struct Process {
+    number: i32,
+    server: i64,
+}
 
 impl Deref for PgTx {
     type Target = PgConnection;
     fn deref(&self) -> &PgConnection {
-        &self.0
+        &self.connection
     }
 }
 
 impl DerefMut for PgTx {
     fn deref_mut(&mut self) -> &mut PgConnection {
-        &mut self.0
-    }
-}
-
-/// A connection of the pool, for one call. It goes [`back`](Lent::back) after the last answer. If
-/// the call is cut off before that, the connection is thrown away.
-struct Lent(Option<PoolConnection<Postgres>>);
-
-impl Lent {
-    fn back(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for Lent {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take() {
-            drop(connection.detach());
-        }
-    }
-}
-
-impl Deref for Lent {
-    type Target = PgConnection;
-    fn deref(&self) -> &PgConnection {
-        self.0.as_deref().expect("it is there until it goes back")
-    }
-}
-
-impl DerefMut for Lent {
-    fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0
-            .as_deref_mut()
-            .expect("it is there until it goes back")
+        &mut self.connection
     }
 }
 
 impl Pg {
-    /// Keeps the runs in the database of this pool. [`pool_options`] makes one that also gets over
-    /// connections that have gone silent.
+    /// Keeps the runs in the database of this pool.
     ///
-    /// Besides the pool it opens one connection of its own, with the same options, so that a job
-    /// can use up the pool.
+    /// It takes no connection out of the pool, so a job can use it up. It opens connections of its own, with
+    /// the options of the pool: one for each part that is worked on, but no more than the pool may have, one
+    /// for the heartbeat, and one to ask whether a transaction is still there, once a function works in it for
+    /// longer than a third of the lease. They stay open until the `Pg` and its clones are dropped. A
+    /// `before_acquire` and an `after_release` are not called for them.
+    ///
+    /// [`pool_options`] makes a pool that also gets over connections that have gone silent.
     pub fn new(pool: PgPool) -> Self {
         Pg {
-            pool,
+            connections: Arc::new(Connections::new(pool)),
             known: Arc::default(),
-            own: Arc::default(),
         }
     }
 
     /// Creates the tables, or brings them up to date. Does nothing if they are.
     pub async fn prepare(&self) -> Result<(), Error> {
         let prepared = async {
-            let mut connection = self.lend().await?;
-            let prepared: Result<()> = async {
-                let mut tx = connection.begin_with(BEGIN).await?;
+            let mut tx = self.begin_own(BEGIN).await?;
+            let prepared = async {
                 // Others may be doing the same right now.
                 sqlx::query("select pg_advisory_xact_lock(hashtext('batchwright'))")
                     .execute(&mut *tx)
@@ -197,17 +251,22 @@ impl Pg {
                 } else {
                     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
                 }
-                Ok(tx.commit().await?)
-            }
-            .await;
-            connection.back();
-            prepared
+                Ok(())
+            };
+            let prepared = prepared.await;
+            tx.end(prepared).await
         };
-        prepared.await.map_err(|e| error("prepare the tables", e))
+        let prepared = limited(prepared).await;
+        prepared.map_err(|e| error("prepare the tables", e))
     }
 
     async fn lend(&self) -> Result<Lent, sqlx::Error> {
-        Ok(Lent(Some(self.pool.acquire().await?)))
+        Ok(self.connections.lend(None).await?.0)
+    }
+
+    /// The same, with a transaction for the engine itself.
+    async fn begin_own(&self, begin: &str) -> Result<Lent, sqlx::Error> {
+        Ok(self.connections.lend(Some(begin)).await?.0)
     }
 
     async fn known(&self, connection: &mut PgConnection) -> Result<&Known> {
@@ -225,13 +284,17 @@ impl Pg {
         self.known.get_or_try_init(find_out).await
     }
 
-    /// A connection beside the pool. What the pool does with a new connection is done with this one,
-    /// too.
-    async fn connect(&self) -> Result<PgConnection, sqlx::Error> {
-        let options = self.pool.options().clone();
-        let options = options.min_connections(0).max_connections(1);
-        let pool = options.connect_lazy_with((*self.pool.connect_options()).clone());
-        Ok(pool.acquire().await?.detach())
+    /// Whether this process is still there. A server that only reads cannot tell, because the transactions of the
+    /// engine are on another one.
+    async fn has(&self, process: Process) -> Result<bool, sqlx::Error> {
+        let mut own = self.connections.own(&self.connections.questions).await?;
+        let has = sqlx::query_scalar(HAS)
+            .bind(process.server)
+            .bind(process.number)
+            .fetch_one(&mut *own)
+            .await?;
+        own.back();
+        Ok(has)
     }
 
     async fn beat_on(
@@ -273,10 +336,9 @@ impl Pg {
         statements: impl FnOnce(&str) -> Result<&'static [&'static str]> + Send,
     ) -> Result<(), Error> {
         let changed = async {
-            let mut connection = self.lend().await?;
-            let changed: Result<()> = async {
-                let known = self.known(&mut connection).await?;
-                let mut tx = connection.begin_with(BEGIN_TO_WAIT).await?;
+            let mut tx = self.begin_own(BEGIN_TO_WAIT).await?;
+            let changed = async {
+                let known = self.known(&mut tx).await?;
                 let sql = "select run, state from batchwright_run where job = $1 and key = $2
                     order by round desc limit 1 for no key update";
                 let query = sqlx::query_as(known.sql(sql)).bind(job).bind(key);
@@ -288,22 +350,21 @@ impl Pg {
                     let query = sqlx::query(known.sql(sql)).bind(run);
                     query.execute(&mut *tx).await?;
                 }
-                Ok(tx.commit().await?)
-            }
-            .await;
-            connection.back();
-            changed
+                Ok(())
+            };
+            let changed = changed.await;
+            tx.end(changed).await
         };
-        changed.await.map_err(|e| error(what, e))
+        limited(changed).await.map_err(|e| error(what, e))
     }
 }
 
-fn misuse(what: String) -> batchwright::BoxError {
+fn misuse(what: String) -> BoxError {
     Error::new(ErrorKind::Misuse, what).into()
 }
 
 /// The answer to `again` for a run that is open.
-fn is_open((job, key): (&str, &str)) -> batchwright::BoxError {
+fn is_open((job, key): (&str, &str)) -> BoxError {
     misuse(format!(
         "the run `{key}` of `{job}` is open, and its next start goes on with it. To begin it anew all the same, give it \
          up with `abandon` first"
@@ -359,6 +420,14 @@ fn json(text: Option<String>) -> Result<Option<Value>> {
     Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
+/// The answer to [`DONE`].
+fn done(row: &PgRow) -> Result<Done> {
+    Ok(Done {
+        output: json(row.try_get(0)?)?.unwrap_or_default(),
+        counts: counts(row, 1)?,
+    })
+}
+
 fn counts(row: &PgRow, first: usize) -> Result<Counts> {
     let mut counts = Counts::default();
     let all = [
@@ -373,7 +442,7 @@ fn counts(row: &PgRow, first: usize) -> Result<Counts> {
     Ok(counts)
 }
 
-/// The calls on a connection of the pool, without giving it back.
+/// The calls on a connection, without giving it back.
 impl Pg {
     async fn open_on(
         &self,
@@ -428,16 +497,16 @@ impl Pg {
         })
     }
 
-    async fn finish_on(
+    /// In a transaction.
+    async fn finish_in(
         &self,
-        connection: &mut PgConnection,
+        tx: &mut PgConnection,
         run: i64,
         start: i64,
         ending: &Ending,
         begun: &[String],
     ) -> Result<Vec<String>> {
-        let known = self.known(connection).await?;
-        let mut tx = connection.begin_with(BEGIN).await?;
+        let known = self.known(tx).await?;
         // From here on nobody can split a step, so what is done stays all there is.
         let sql = "select r.state from batchwright_run r join batchwright_start b using (run)
             where r.run = $1 and b.start = $2 for no key update of r";
@@ -455,7 +524,7 @@ impl Pg {
             }
             (Ending::Completed(value), Some(state)) => {
                 if state == "open" {
-                    let undone = undone(&mut tx, known, run, "", begun).await?;
+                    let undone = undone(tx, known, run, "", begun).await?;
                     if !undone.is_empty() {
                         return Ok(undone);
                     }
@@ -479,7 +548,6 @@ impl Pg {
             .bind(ending)
             .bind(failure);
         query.execute(&mut *tx).await?;
-        tx.commit().await?;
         Ok(vec![])
     }
 
@@ -562,11 +630,7 @@ impl Pg {
         Ok(match left {
             Some((_, true, 0, ..)) => {
                 let query = sqlx::query(known.sql(DONE)).bind(run).bind(step);
-                let row = query.fetch_one(connection).await?;
-                Take::Done(Done {
-                    output: json(row.try_get(0)?)?.unwrap_or_default(),
-                    counts: counts(&row, 1)?,
-                })
+                Take::Done(done(&query.fetch_one(connection).await?)?)
             }
             None | Some((false, ..)) => Take::Closed,
             Some((_, false, ..)) => Take::NotSplit,
@@ -627,22 +691,16 @@ impl Pg {
         Ok(())
     }
 
-    async fn settle_on(
-        &self,
-        connection: &mut PgConnection,
-        claim: &Claim,
-        seq: i64,
-    ) -> Result<Settled> {
-        let known = self.known(connection).await?;
-        let mut tx = connection.begin_with(BEGIN_TO_WAIT).await?;
+    /// In a transaction that waits.
+    async fn settle_in(&self, tx: &mut PgConnection, claim: &Claim, seq: i64) -> Result<Settled> {
+        let known = self.known(tx).await?;
         // The lock is there as long as the lost transaction is.
         let sql = "select owner, seq from batchwright_part where run = $1 and step = $2 and part = $3 for update";
         let query = sqlx::query_as(known.sql(sql))
             .bind(claim.at.run)
             .bind(&*claim.at.step)
             .bind(claim.part);
-        let found: Option<(i64, i64)> = query.fetch_optional(&mut *tx).await?;
-        tx.commit().await?;
+        let found: Option<(i64, i64)> = query.fetch_optional(tx).await?;
         Ok(match found {
             Some((owner, saved)) if owner == claim.owner => match saved >= seq {
                 true => Settled::Saved,
@@ -680,11 +738,10 @@ impl Store for Pg {
         begun: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let mut connection = self.lend().await?;
-            let undone = self.finish_on(&mut connection, run, start, ending, begun);
+            let mut tx = self.begin_own(BEGIN).await?;
+            let undone = self.finish_in(&mut tx, run, start, ending, begun);
             let undone = undone.await;
-            connection.back();
-            undone
+            tx.end(undone).await
         })
     }
 
@@ -763,15 +820,27 @@ impl Store for Pg {
         })
     }
 
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
+        Box::pin(async move {
+            let mut connection = self.lend().await?;
+            let done = async {
+                let known = self.known(&mut connection).await?;
+                let query = sqlx::query(known.sql(&statements::done_only()));
+                let query = query.bind(at.run).bind(&*at.step);
+                let row = query.fetch_optional(&mut *connection).await?;
+                row.as_ref().map(done).transpose()
+            };
+            let done = done.await;
+            connection.back();
+            done
+        })
+    }
+
     fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
         Box::pin(async move {
-            let mut own = self.own.lock().await;
-            let mut connection = match own.take() {
-                Some(connection) => connection,
-                None => self.connect().await?,
-            };
-            let lost = self.beat_on(&mut connection, start, owners).await?;
-            *own = Some(connection);
+            let mut own = self.connections.own(&self.connections.beats).await?;
+            let lost = self.beat_on(&mut own, start, owners).await?;
+            own.back();
             Ok(lost)
         })
     }
@@ -798,29 +867,57 @@ impl Store for Pg {
             // If this process is frozen or killed in the transaction, the database ends it, so that
             // its locks are gone when the part has the next owner.
             let limit = claim.lease.as_millis().min(i32::MAX as u128);
+            let mark = format!("{}/{}", claim.owner, TRANSACTIONS.fetch_add(1, Relaxed));
             let mut sql = format!(
-                "begin; set local batchwright.tx = 'open'; set local idle_in_transaction_session_timeout = {limit}"
+                "{PROCESS}; begin; set local batchwright.tx = 'open'; set batchwright.mark = '{mark}';
+                set local idle_in_transaction_session_timeout = {limit}"
             );
             if self.known.get().is_some_and(|known| known.watches) {
                 sql += &format!("; set local client_connection_check_interval = {limit}");
             }
-            // sqlx does not give a connection out of its transaction again, so this one cannot be
-            // thrown away if the function is cut off. The options of the pool have to see to it.
-            Ok(PgTx(self.pool.begin_with(AssertSqlSafe(sql)).await?))
+            let (connection, row) = self.connections.lend(Some(&sql)).await?;
+            let row = row.ok_or(sqlx::Error::RowNotFound)?;
+            Ok(PgTx {
+                connection,
+                process: Process {
+                    number: row.try_get(0)?,
+                    server: row.try_get(1)?,
+                },
+                mark,
+                lease: claim.lease,
+            })
         })
     }
 
-    fn check<'a>(&'a self, tx: &'a mut PgTx) -> Fut<'a, Result<(), CommitError>> {
+    fn gone<'a>(&'a self, tx: &PgTx) -> Fut<'a, BoxError> {
+        let (process, pause) = (tx.process, tx.lease / 3);
         Box::pin(async move {
-            let sql =
-                "set constraints all immediate; select current_setting('batchwright.tx', true)";
-            let row = sqlx::raw_sql(sql).fetch_one(&mut **tx).await;
-            let open = row.and_then(|row| row.try_get::<Option<String>, _>(0));
-            match open {
-                Ok(open) if open.as_deref() == Some("open") => Ok(()),
-                Ok(_) => Err(CommitError::Ended),
-                Err(e) => Err(CommitError::Refused(e.into())),
+            loop {
+                sleep(pause).await;
+                if let Ok(Ok(false)) = timeout(pause, self.has(process)).await {
+                    let what = "the server has ended the transaction, or another server has taken its place. A function can \
+                                wait for no longer than the `lease` between two statements";
+                    return what.into();
+                }
             }
+        })
+    }
+
+    fn check<'a>(&'a self, tx: &'a mut PgTx, claim: &'a Claim) -> Fut<'a, Result<(), CommitError>> {
+        Box::pin(async move {
+            let known = self.known(&mut *tx).await.map_err(CommitError::Unknown)?;
+            let all = "set constraints all immediate";
+            let refused = match tx.ask(known, all, "tx", claim).await {
+                Ok((open, _)) if open.as_deref() != Some("open") => return Err(CommitError::Ended),
+                Ok((_, true)) => return Ok(()),
+                Ok((_, false)) => return Err(CommitError::NotOwner),
+                Err(e) => e,
+            };
+            Err(match tx.why(known, claim).await {
+                Ok(Some(why)) => why,
+                Ok(None) => CommitError::Refused(refused.into()),
+                Err(e) => CommitError::Unknown(e.into()),
+            })
         })
     }
 
@@ -831,32 +928,38 @@ impl Store for Pg {
         save: &'a Save,
     ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
-            if let Err(e) = self.save_in(&mut tx, claim, save).await {
+            if let Err(mut e) = self.save_in(&mut tx, claim, save).await {
+                if matches!(e, CommitError::Refused(_))
+                    && let Some(known) = self.known.get()
+                    && let Ok(Some(why)) = tx.why(known, claim).await
+                {
+                    e = why;
+                }
                 self.rollback(tx).await;
                 return Err(e);
             }
-            tx.0.commit().await.map_err(|e| match severity(&e) {
-                // The transaction has ended with this error. Anything worse only ends the
-                // connection, and the server may have committed before that.
-                Some(PgSeverity::Error) => CommitError::Refused(e.into()),
-                _ => CommitError::Unknown(e.into()),
-            })
+            let committed = tx.connection.commit().await;
+            match committed.as_ref().map_err(severity) {
+                // The transaction has ended, also with an error.
+                Ok(()) | Err(Some(PgSeverity::Error)) => {
+                    tx.connection.back();
+                    committed.map_err(|e| CommitError::Refused(e.into()))
+                }
+                // Anything worse only ends the connection, and the server may have committed before that.
+                Err(_) => committed.map_err(|e| CommitError::Unknown(e.into())),
+            }
         })
     }
 
     fn rollback<'a>(&'a self, tx: PgTx) -> Fut<'a, ()> {
-        Box::pin(async move {
-            // If this fails, the connection is broken, and the transaction ends with it.
-            let _ = tx.0.rollback().await;
-        })
+        Box::pin(tx.connection.rollback())
     }
 
     fn settle<'a>(&'a self, claim: &'a Claim, seq: i64) -> Fut<'a, Result<Settled>> {
         Box::pin(async move {
-            let mut connection = self.lend().await?;
-            let settled = self.settle_on(&mut connection, claim, seq).await;
-            connection.back();
-            settled
+            let mut tx = self.begin_own(BEGIN_TO_WAIT).await?;
+            let settled = self.settle_in(&mut tx, claim, seq).await;
+            tx.end(settled).await
         })
     }
 

@@ -2,8 +2,8 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    BoxError, Counts, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, Step,
-    pages, passing,
+    BoxError, Counts, Cx, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source,
+    Step, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -846,6 +846,41 @@ async fn r19_any_other_error_ends_the_step_at_once() {
     }
 }
 
+/// The same while a bad item is looked for. The writer has no error there, but the database does not say whether that
+/// would have worked.
+#[tokio::test(start_paused = true)]
+async fn r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once() {
+    for (cause, goes_on) in [(Cause::Passing, true), (Cause::Other, false)] {
+        let sim = Sim::new(1);
+        // The first two questions are about the whole chunk, whose writer has failed.
+        let a = sim.process("a").on("check", 3, Fault::FailBefore(cause));
+        let end = start(a, async |step| {
+            let items = step.read(records(1..=2)).max_rejects(1);
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                if items.contains(&2) {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            };
+            items.write(write).await
+        });
+        let end = end.await;
+        assert!(sim.elapsed() < Duration::from_secs(2));
+        if goes_on {
+            end.completed();
+            assert_eq!(sim.keys("rows"), [1]);
+            continue;
+        }
+        let error = end.error();
+        let text = format!("{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Database, "{text}");
+        assert!(
+            text.contains("cannot check a transaction: the call failed"),
+            "{text}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn r19_an_error_says_whether_the_database_or_a_function_failed() {
     for (point, kind) in PLACES {
@@ -998,8 +1033,123 @@ async fn r20_a_writer_that_ends_the_transaction_is_refused() {
     }
 }
 
+/// It goes on for longer than it would with a transaction that is gone. If it was called again, its rows would be
+/// written twice.
+#[tokio::test(start_paused = true)]
+async fn r20_a_function_that_ends_its_transaction_is_not_called_again() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |cx: Cx<SimTx>| {
+        let work = async |tx: &mut SimTx| {
+            calls.set(calls.get() + 1);
+            tx.commit().await?;
+            sleep(Duration::from_secs(60)).await;
+            Ok(())
+        };
+        Ok(cx.step("step").tx(work).await?)
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    let error = sim.process("a").start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+    assert_eq!(calls.get(), 1);
+}
+
 /// The database refuses 3. To find it the engine calls the writer with fewer items, and this time
 /// they all fit, so the writer comes to its commit.
+/// What it has written is there, whatever its error says about trying again or about the data.
+#[tokio::test(start_paused = true)]
+async fn r20_a_function_that_ends_its_transaction_and_fails_is_not_called_again() {
+    for cause in [Cause::Passing, Cause::Data, Cause::Other] {
+        for is_writer in [true, false] {
+            let sim = Sim::new(1);
+            let calls = Cell::new(0);
+            let work = async |tx: &mut SimTx, items: &[i64]| {
+                calls.set(calls.get() + 1);
+                insert(tx, items).await?;
+                tx.commit().await?;
+                Err(SimError::new(cause, "no more today").into())
+            };
+            let end = start(sim.process("a"), async |step| match is_writer {
+                true => {
+                    let items = step.read(records(1..=7)).chunks(3).max_rejects(7);
+                    items.write(work).await
+                }
+                false => {
+                    let done = step.tx(async |tx| work(tx, &[1, 2, 3]).await).await;
+                    done.map(|()| Counts::default())
+                }
+            });
+            let error = end.await.error();
+            let text = format!("{error:?}");
+            assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
+            assert!(text.contains("ended the transaction"), "{text}");
+            assert!(text.contains("no more today"), "{text}");
+            assert_eq!(calls.get(), 1, "{text}");
+            assert_eq!(sim.keys("rows"), [1, 2, 3]);
+            assert!(sim.rejects().is_empty());
+        }
+    }
+}
+
+/// The database does not say what became of the transaction. If that is because the connection is lost, nobody can find
+/// out, and the function is called again. Any other error ends the step like everywhere else.
+#[tokio::test(start_paused = true)]
+async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost() {
+    for (cause, again) in [(Cause::Passing, true), (Cause::Other, false)] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("check", 1, Fault::FailBefore(cause));
+        let calls = Cell::new(0);
+        let work = async |tx: &mut SimTx| {
+            calls.set(calls.get() + 1);
+            if calls.get() > 1 {
+                return Ok(());
+            }
+            tx.insert("rows", 1, "").await?;
+            tx.commit().await?;
+            Err(passing("busy"))
+        };
+        let end = start(a, async |step| {
+            step.tx(work).await.map(|()| Counts::default())
+        });
+        let end = end.await;
+        if again {
+            end.completed();
+            assert_eq!(calls.get(), 2);
+            continue;
+        }
+        let error = end.error();
+        let text = format!("{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Database, "{text}");
+        assert!(text.contains("the call failed"), "{text}");
+        assert!(text.contains("busy"), "{text}");
+        assert_eq!(calls.get(), 1, "{text}");
+    }
+}
+
+/// The same while the engine looks for the bad item. The writer only does this to a piece of the chunk.
+#[tokio::test(start_paused = true)]
+async fn r20_a_writer_that_ends_its_transaction_and_fails_is_not_tried_again() {
+    let sim = Sim::new(1);
+    let pieces = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=4)).max_rejects(4);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            pieces.borrow_mut().push(items.len());
+            insert(tx, items).await?;
+            if items.len() == 4 {
+                return Err(SimError::new(Cause::Data, "4 is bad").into());
+            }
+            tx.commit().await?;
+            Err(passing("busy"))
+        };
+        items.write(write).await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+    assert_eq!(*pieces.borrow(), [4, 4, 2]);
+    assert_eq!(sim.keys("rows"), [1, 2]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn r20_such_a_writer_is_refused_also_when_an_item_is_bad() {
     let end = start(Sim::new(1).process("a"), async |step| {

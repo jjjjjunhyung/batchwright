@@ -105,9 +105,10 @@
 
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Ending, Fut, Opened, Save, Settled, StepId, Store, Take, Unfinished,
+    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Save, Settled, StepId, Store, Take,
+    Unfinished,
 };
-use batchwright::{Cx, Error, Job, Report, Result, Source, pages};
+use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -648,6 +649,11 @@ impl Store for Process {
         Box::pin(self.call("take", take))
     }
 
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
+        let done = move |sim: Sim| async move { sim.done(at).await };
+        Box::pin(self.call("done", done))
+    }
+
     fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
         let beat = move |sim: Sim| async move { sim.beat(start, owners).await };
         Box::pin(self.call("beat", beat))
@@ -663,17 +669,25 @@ impl Store for Process {
         Box::pin(self.call("begin", begin))
     }
 
-    fn check<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+    fn gone<'a>(&'a self, tx: &SimTx) -> Fut<'a, BoxError> {
+        self.sim.gone(tx)
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
             let (sim, fault) = self.arrive("check", Kind::Store).await;
             let mut checked = self.before(&sim, &fault).await;
             if checked.is_ok() {
-                sim.check(tx).await?;
+                sim.check(tx, claim).await?;
                 checked = self.after(&fault).await;
             }
             checked.map_err(|e| {
                 tx.spoil();
-                CommitError::Refused(e.into())
+                CommitError::Unknown(e.into())
             })
         })
     }

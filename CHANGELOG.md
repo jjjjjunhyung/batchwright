@@ -11,3 +11,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The engine: runs, steps, chunks, parts and sending, by the rules in `docs/rules.md`.
 - `batchwright-sqlx` keeps runs in PostgreSQL, `batchwright-mongodb` in MongoDB.
+- If the server of the database vanishes in the middle of a transaction, the function that works in it is cut
+  off and called again as soon as a server answers.

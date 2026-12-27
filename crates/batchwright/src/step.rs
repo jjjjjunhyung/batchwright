@@ -2,7 +2,7 @@
 
 use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, Result};
-use crate::held::{Held, Tried, Use, lost};
+use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
 use crate::shared::{Shared, list, lock, names, pause, stopped};
 use crate::source::Source;
@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// Between the name of a part and that of a step inside of it: `files[3] > load`.
 pub(crate) const INSIDE: &str = " > ";
@@ -154,7 +154,8 @@ impl<Tx: Send + 'static> Step<Tx> {
     ///
     /// The function is called again if the transaction lost against another one, so it must
     /// not change anything outside of it. It must not end it, either, and never let it wait for
-    /// longer than the [`lease`](crate::Job::lease) between two statements.
+    /// longer than the [`lease`](crate::Job::lease) between two statements. What a function
+    /// commits itself stays, whatever becomes of the step.
     pub async fn tx<T, W>(self, work: W) -> Result<T, Error>
     where
         T: Serialize + DeserializeOwned,
@@ -295,7 +296,9 @@ impl<Tx: Send + 'static> Begun<Tx> {
         split: impl Future<Output = Result<Vec<Value>, Error>>,
     ) -> Result<Taken<Tx>, Error> {
         let shared = &self.shared;
-        let mut left: Option<(Instant, String)> = None;
+        // Since when another step has been left like that, and which one once this has been for too long.
+        let mut left: Option<Instant> = None;
+        let mut too_long: Option<String> = None;
         loop {
             // Asked every time, because a process that is ahead of this one may do the step
             // meanwhile. Then it is not new, and what is open now is the step after it.
@@ -303,28 +306,32 @@ impl<Tx: Send + 'static> Begun<Tx> {
             if !matches!(taken, Taken::NotSplit) {
                 return Ok(taken);
             }
-            match &left {
-                Some((since, other)) if since.elapsed() >= PATIENCE_FOR_OTHERS => {
-                    return Err(self.may_be_renamed(other));
-                }
-                _ => {}
+            let renamed = too_long.take();
+            if let Some(other) = renamed.filter(|other| !shared.steps.reached(other)) {
+                return Err(self.may_be_renamed(&other));
             }
             // An earlier start may have left another step open that this program has not come to.
             // It could be this one under its old name (R8).
+            let looked = Instant::now();
             let mut open = shared.unfinished(&self.within, &[]).await?;
             open.retain(|other| {
                 !shared.steps.reached(&other.step) && !self.before.contains(&other.step)
             });
             // Somebody who works on it is about to finish it.
             let owned = open.iter().any(|other| other.owned);
-            left = match open.into_iter().next() {
+            match open.into_iter().next() {
                 None => break,
-                Some(_) if owned => None,
+                Some(_) if owned => left = None,
                 Some(other) => {
-                    let since = left.map_or_else(Instant::now, |(since, _)| since);
-                    Some((since, other.step))
+                    // From the first such answer to the last question. Somebody may have had the step while the first one
+                    // was on its way, and the last answer can be an old one when it comes.
+                    let since = *left.get_or_insert_with(Instant::now);
+                    if looked.saturating_duration_since(since) >= PATIENCE_FOR_OTHERS {
+                        too_long = Some(other.step);
+                        continue;
+                    }
                 }
-            };
+            }
             if !pause(Duration::from_millis(200), Some(&shared.stop)).await {
                 return Err(stopped());
             }
@@ -605,7 +612,8 @@ where
                         return Err(stopped());
                     }
                     Ok(mut tx) => {
-                        let worked = work(&mut tx).await.and_then(|value| {
+                        let worked = held.work_in(&mut tx, async |tx| work(tx).await).await;
+                        let worked = worked.and_then(|value| {
                             save.output = Some(stored(&value).map_err(|e| held.unusable(e))?);
                             Ok(())
                         });
@@ -780,7 +788,12 @@ impl<Tx: Send + 'static> Begun<Tx> {
             let taken = lock(first).take();
             let taken = match taken {
                 Some(taken) => taken,
-                None => self.take(|| lock(here).taken()).await?,
+                None => match self.take(|| lock(here).taken()).await {
+                    Err(e) if e.kind() == ErrorKind::Stopped && lock(here).taken().is_empty() => {
+                        return self.done_anyway().await.ok_or(e);
+                    }
+                    taken => taken?,
+                },
             };
             let held = match taken {
                 Taken::Part(held) => held,
@@ -797,6 +810,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
                 continue;
             }
             lock(here).busy.insert(part);
+            let _at_work = AtWork(&held);
             let worked = held.watch(self.one_part(&held, work)).await;
             let worked = match worked {
                 Err(e) if e.kind() == ErrorKind::Lost => self.lost(&held.claim),
@@ -824,6 +838,21 @@ impl<Tx: Send + 'static> Begun<Tx> {
                 return Err(e);
             }
         }
+    }
+
+    /// The end of the step, if there is nothing left of it. A start that was asked to stop takes no part any more,
+    /// but the last one can have been done all the same (R29).
+    async fn done_anyway(&self) -> Option<Taken<Tx>> {
+        let (shared, lease) = (&self.shared, self.shared.settings.lease);
+        // The steps that run beside this one have as long to come to the end of their chunks. The last part can have
+        // taken longer than that, because nobody interrupts a function.
+        let until = shared.stop.since()? + lease / 2;
+        let until = until.max(Instant::now() + lease / 10);
+        let done = shared.call("find out whether a step is done", || {
+            shared.store.done(&self.at)
+        });
+        let done = timeout_at(until, done).await.ok()?.ok()??;
+        Some(Taken::Done(done))
     }
 
     async fn one_part<I: DeserializeOwned>(

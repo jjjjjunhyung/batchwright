@@ -114,6 +114,30 @@ impl fmt::Display for NoAnswer {
 
 impl std::error::Error for NoAnswer {}
 
+/// The database does not know the transaction of a function any more.
+#[derive(Debug)]
+pub(crate) struct Gone(pub BoxError);
+
+impl fmt::Display for Gone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Gone {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// The beginning of a text that is about to be stored. No database stores the character 0.
+pub(crate) fn short(text: &str) -> String {
+    let start = text.chars().take(4_000);
+    start
+        .map(|c| if c == '\0' { '\u{fffd}' } else { c })
+        .collect()
+}
+
 impl<Tx: Send + 'static> Shared<Tx> {
     pub fn new(store: Arc<dyn Store<Tx = Tx>>, settings: Settings) -> Self {
         Shared {
@@ -146,7 +170,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
 
     /// The same, but only if the error is one of the database.
     fn cause_in_database(&self, error: &BoxError) -> Cause {
-        if error.is::<NoAnswer>() {
+        if error.is::<NoAnswer>() || error.is::<Gone>() {
             Cause::Passing
         } else {
             self.store.cause(&**error)
@@ -158,13 +182,9 @@ impl<Tx: Send + 'static> Shared<Tx> {
         chain(error, |error| self.store.words(error))
     }
 
-    /// The same, short enough to be stored. No database stores the character 0.
+    /// The same, short enough to be stored.
     pub fn reason(&self, error: &(dyn std::error::Error + 'static)) -> String {
-        self.text(error)
-            .chars()
-            .take(4_000)
-            .map(|c| if c == '\0' { '\u{fffd}' } else { c })
-            .collect()
+        short(&self.text(error))
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen
@@ -299,7 +319,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 let store = &shared.store;
                 store.take(&at, shared.start, owner, lease, &except, &seen)
             };
-            let taken = Some(shared.call("take a part", take).await);
+            let taken = shared.call("take a part", take).await;
+            if taken.is_err() {
+                // An answer that was lost can have said that there is one, and nobody would know of it.
+                shared.release_later(owner);
+            }
+            let taken = Some(taken);
             // Dropped if nobody waits for it any more, here or in the channel.
             let _ = send.send(Answer {
                 shared,
@@ -414,8 +439,7 @@ struct Answer<Tx: Send + 'static> {
 
 impl<Tx: Send + 'static> Drop for Answer<Tx> {
     fn drop(&mut self) {
-        // After an error it can have been taken all the same.
-        if let Some(Ok(Take::Part(_)) | Err(_)) = self.taken {
+        if let Some(Ok(Take::Part(_))) = self.taken {
             self.shared.release_later(self.owner);
         }
     }
@@ -632,5 +656,20 @@ impl<Tx: Send + 'static> Shared<Tx> {
             *lock(&part.renewed) = Some(since);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause() {
+        let why = Error::new(ErrorKind::Database, "it is gone").because("there is another server");
+        let gone = Gone(why.into());
+        assert_eq!(
+            chain(&gone, |_| None),
+            "it is gone: there is another server"
+        );
     }
 }

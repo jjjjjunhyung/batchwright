@@ -99,16 +99,21 @@ names of the keys, and the fields that are only there:
 ## What to ask
 
 These are for PostgreSQL. Runs that are open although nobody works on them, and how their last start ended.
-Without an `ending` its process vanished. A start that was refused, for example because of other parameters,
-is here as well, although nothing is wrong with the run:
+Without an `ending` its process vanished, and without a `host` nobody has started the run since `again`. A
+start that was refused, for example because of other parameters, is here as well, although nothing is wrong
+with the run. A process counts as gone if it was not seen for a minute. For jobs with a longer `lease` than
+that, write the lease there:
 
 ```sql
 select r.job, r.key, s.ending, s.failure, s.host, s.seen_at
 from batchwright_run r
-join lateral (
+left join lateral (
     select * from batchwright_start s where s.run = r.run order by s.began_at desc limit 1
 ) s on true
-where r.state = 'open' and (s.ending is not null or s.seen_at < now() - interval '1 minute')
+where r.state = 'open' and not exists (
+    select from batchwright_start a
+    where a.run = r.run and a.ending is null and a.seen_at > now() - interval '1 minute'
+)
 order by s.seen_at desc;
 ```
 
@@ -157,11 +162,13 @@ db.batchwright_run.aggregate([
         from: "batchwright_start", localField: "_id", foreignField: "run", as: "last",
         pipeline: [{ $sort: { began_at: -1 } }, { $limit: 1 }],
     } },
-    { $unwind: "$last" },
-    { $match: { $or: [
-        { "last.ending": { $exists: true } },
-        { $expr: { $lt: ["$last.seen_at", { $subtract: ["$$NOW", 60000] }] } },
-    ] } },
+    { $lookup: {
+        from: "batchwright_start", localField: "_id", foreignField: "run", as: "alive",
+        pipeline: [{ $match: {
+            ending: null, $expr: { $gt: ["$seen_at", { $subtract: ["$$NOW", 60000] }] },
+        } }],
+    } },
+    { $match: { alive: [] } },
     { $project: { job: 1, key: 1, "last.ending": 1, "last.failure": 1, "last.host": 1, "last.seen_at": 1 } },
 ])
 ```
@@ -174,7 +181,7 @@ Do not change the tables by hand while a run is open. There are three calls for 
 |---|---|
 | `unblock(job, key)` | parts were given up, because the processes that worked on them vanished (R13), and the reason is gone |
 | `abandon(job, key)` | the run is not wanted any more, or its steps, its parameters or its input have changed (R5). If the call fails, make it again: only then can no process go on with the run |
-| `again(job, key)` | a run that is completed or was given up shall be done once more (R5). The next start does everything again, and what the earlier round wrote is still there. Make the first step of the job delete it, if that matters |
+| `again(job, key)` | a run that is completed or was given up shall be done once more (R5). The next start does everything again, and what the earlier round wrote is still there. Make the first step of the job delete it, if that matters. If the call fails, look at the run before you repeat it: the new round can be there all the same, and once it is completed this would begin one more |
 
 [operate_postgres.rs](../crates/batchwright-sqlx/examples/operate_postgres.rs) is a small program for them.
 

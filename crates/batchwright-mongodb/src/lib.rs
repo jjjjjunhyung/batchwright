@@ -29,7 +29,7 @@ mod errors;
 
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
-    Store, Take, Unfinished, VANISHED_LIMIT, host,
+    Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result};
 use errors::{error, there_already};
@@ -204,7 +204,7 @@ impl Mongo {
 
     /// Creates the collections and their indexes. Does nothing for those that are there.
     pub async fn prepare(&self) -> Result<(), Error> {
-        self.prepare_all()
+        limited(self.prepare_all())
             .await
             .map_err(|e| error("prepare the collections", e))
     }
@@ -891,20 +891,18 @@ impl Mongo {
                 let _ = self.kill(vec![session.clone()]).await;
             }
             // Waits for a chunk that the old owner is just committing, and then sees it. If this line
-            // comes so late that our lease has run out, it takes nothing from the next owner.
+            // comes so late that our lease has run out, it takes nothing from the next owner. A part that is
+            // done by now stays with its last owner, who may still have to find that out (R18).
             let part = parts
                 .find_one_and_update(
-                    doc! { "_id": id, "owner": last },
+                    doc! { "_id": id, "owner": last, "done": false },
                     doc! { "$set": { "owner": owner } },
                 )
                 .return_document(ReturnDocument::After);
             let Some(part) = part.await? else {
+                // If it is done, the next look at our lease deletes it.
                 continue;
             };
-            if part.get_bool("done")? {
-                leases.delete_one(doc! { "_id": id }).await?;
-                continue;
-            }
             // Whoever gives a run up says so first, and then takes the parts from their owners. The same
             // goes for the end of a start. So either this part is seen there, or that is seen here.
             let (known, open) = join(self.knows(at.run, start), self.is_open(at.run)).await;
@@ -1032,6 +1030,11 @@ fn step_id(at: &StepId) -> String {
 
 fn id(at: &StepId, part: i32) -> String {
     format!("{}/{}/{part}", at.run, at.step)
+}
+
+/// Finds a part, or its lease, as long as it still belongs to this owner.
+fn mine(claim: &Claim) -> Document {
+    doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner }
 }
 
 fn json(row: &Document, name: &str) -> Result<Option<Value>> {
@@ -1284,6 +1287,20 @@ impl Store for Mongo {
         Box::pin(self.take_part(at, start, owner, lease, except, seen))
     }
 
+    fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
+        Box::pin(async move {
+            let steps = self.of("step");
+            let Some(step) = steps.find_one(doc! { "_id": step_id(at) }).await? else {
+                return Ok(None);
+            };
+            // In a run that is not open any more nothing else is of interest.
+            Ok(match self.left(&step, at, &[], false).await? {
+                Take::Done(done) => Some(done),
+                _ => None,
+            })
+        })
+    }
+
     fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
         Box::pin(async move {
             let (starts, leases) = (self.with(&self.own, "start"), self.with(&self.own, "lease"));
@@ -1331,7 +1348,7 @@ impl Store for Mongo {
             self.end_unsure().await?;
             let mut tx = self.transaction(claim.owner).await?;
             let (leases, parts) = (self.of("lease"), self.of("part"));
-            let mine = doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner };
+            let mine = mine(claim);
             // Leaves its number, so that the next owner can end this transaction. If this process
             // dies in it, its locks would stay for a minute.
             let known = doc! { "$set": { "session": tx.id().clone() } };
@@ -1347,17 +1364,30 @@ impl Store for Mongo {
         })
     }
 
-    fn check<'a>(&'a self, tx: &'a mut MongoTx) -> Fut<'a, Result<(), CommitError>> {
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut MongoTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
             // The driver only allows this if there is no transaction any more (R20).
             if tx.start_transaction().await.is_ok() {
                 return Err(CommitError::Ended);
             }
             // MongoDB checks everything at once. But it ends the transaction if a statement fails, and
-            // says so to the next one only.
+            // says so to the next one only. As long as it answers, all that the function can see is from before
+            // the next owner.
             let next = self.of("version");
             let next = next.find_one(doc! {}).session(&mut **tx).await;
-            next.map(|_| ()).map_err(|e| CommitError::Refused(e.into()))
+            let Err(refused) = next else {
+                return Ok(());
+            };
+            // No failover takes back what another owner has committed, so this can go over any connection.
+            Err(match self.of("lease").find_one(mine(claim)).await {
+                Ok(Some(_)) => CommitError::Refused(refused.into()),
+                Ok(None) => CommitError::NotOwner,
+                Err(e) => CommitError::Unknown(e.into()),
+            })
         })
     }
 
@@ -1385,8 +1415,7 @@ impl Store for Mongo {
             }
             if save.done {
                 // If this gets lost, whoever finds the lease of a part that is done deletes it.
-                let mine = doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner };
-                let gone = self.of("lease").delete_one(mine).await;
+                let gone = self.of("lease").delete_one(mine(claim)).await;
                 if gone.is_ok_and(|gone| gone.deleted_count == 1) {
                     self.sessions.free(claim.owner);
                 }
@@ -1409,8 +1438,7 @@ impl Store for Mongo {
             // If the commit never arrived, the transaction is still open.
             self.end_unsure().await?;
             // It can also be one of another process, and then its number is in the lease.
-            let mine = doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner };
-            let lease = self.of("lease").find_one(mine).await?;
+            let lease = self.of("lease").find_one(mine(claim)).await?;
             if let Some(Ok(session)) = lease.as_ref().map(|lease| lease.get_document("session")) {
                 let _ = self.kill(vec![session.clone()]).await;
             }
@@ -1453,7 +1481,9 @@ impl Store for Mongo {
                 }
                 self.dispossess(run).await
             };
-            abandoned.await.map_err(|e| error("give up the run", e))
+            limited(abandoned)
+                .await
+                .map_err(|e| error("give up the run", e))
         })
     }
 
@@ -1477,7 +1507,9 @@ impl Store for Mongo {
                     begun => Ok(begun.map(|_| ())?),
                 }
             };
-            begun.await.map_err(|e| error("begin the run anew", e))
+            limited(begun)
+                .await
+                .map_err(|e| error("begin the run anew", e))
         })
     }
 
@@ -1490,7 +1522,9 @@ impl Store for Mongo {
                 self.of("lease").update_many(free, anew).await?;
                 Ok(())
             };
-            unblocked.await.map_err(|e| error("unblock the run", e))
+            limited(unblocked)
+                .await
+                .map_err(|e| error("unblock the run", e))
         })
     }
 }

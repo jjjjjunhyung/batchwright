@@ -4,7 +4,7 @@
 //! own. The server keeps the files of a removed database for some minutes, about 2,000 for one run of
 //! all tests. So leave pauses if you run them many times, or its memory runs out.
 
-use batchwright::store::{Cause, Claim, Counts, Ending, Save, StepId, Store, Take};
+use batchwright::store::{Cause, Claim, Counts, Ending, Fut, Save, Settled, StepId, Store, Take};
 use batchwright::{Cx, ErrorKind, Job, Part, Result};
 use batchwright_mongodb::{Mongo, MongoTx};
 use batchwright_testkit::conformance;
@@ -24,7 +24,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 /// A database of its own on the server.
 struct MongoDb {
@@ -811,6 +811,82 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     let taken = taken.expect("no answer");
     assert!(matches!(taken, Take::Part(_)), "{taken:?}");
     assert_eq!(db.table("lease").await, leases().await);
+}
+
+/// The old owner commits the end of its part while the next one is taking it, and has not come to deleting its lease.
+/// If the answer to that commit got lost, it has to hear that the part is done.
+#[test]
+fn r18_a_part_that_is_done_keeps_its_last_owner() {
+    run(database(), async |db: &MongoDb| {
+        let (client, its_line) = db.line("delete").await;
+        let old = db.store_of(&client);
+        let (at, start) = one_part(&old).await;
+        let mut claim = own(&old, &at, start, SHORT).await;
+        let (client, line) = db.line("taken").await;
+        let far = db.store_of(&client);
+        let (_, start) = one_part(&far).await;
+        sleep(SHORT * 2).await;
+        line.hold();
+        its_line.hold();
+        let ends = async {
+            // The next owner has seen that the part is not done.
+            sleep(SHORT).await;
+            let goes_on = async {
+                sleep(SHORT).await;
+                line.go();
+                sleep(SHORT).await;
+                its_line.go();
+            };
+            join(save_and(db, &old, &mut claim, 1, true), goes_on)
+                .await
+                .0
+        };
+        let take = far.take(&at, start, number(), LONG, &[], &[]);
+        let (taken, saved) = join(take, ends).await;
+        saved.expect("nobody else had the part yet");
+        assert!(matches!(taken, Ok(Take::Done(_))), "{taken:?}");
+        let settled = old.settle(&claim, claim.seq).await;
+        assert_eq!(settled.expect("no answer"), Settled::Saved);
+    });
+}
+
+/// The driver waits for a server for as long as it was told, and nobody else limits these calls. Nothing happens here
+/// but that time goes by, and it does not take any. So this is not a check with a database, because the driver would
+/// lose its connections to one if the clock runs ahead.
+#[tokio::test(start_paused = true)]
+async fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    let patient = || {
+        let nobody = ServerAddress::Tcp {
+            host: "127.0.0.1".into(),
+            port: Some(1),
+        };
+        let options = ClientOptions::builder().hosts(vec![nobody]);
+        let options = options.server_selection_timeout(minutes(10)).build();
+        Client::with_options(options).expect("no client")
+    };
+    let store = Mongo::with_clients(patient(), patient(), "batchwright");
+    let calls: [Fut<'_, Result<(), batchwright::Error>>; 4] = [
+        Box::pin(store.prepare()),
+        store.abandon("job", "1"),
+        store.again("job", "1"),
+        store.unblock("job", "1"),
+    ];
+    for call in calls {
+        let since = Instant::now();
+        let end = timeout(minutes(3), call).await;
+        let took = since.elapsed();
+        assert!(
+            took < minutes(2) + Duration::from_secs(1),
+            "it took {took:?}"
+        );
+        let error = end
+            .expect("it still waits")
+            .expect_err("there is no server");
+        assert_eq!(error.kind(), ErrorKind::Database);
+        let text = format!("{error:?}");
+        assert!(text.contains("did not answer"), "{text}");
+    }
 }
 
 /// An owner begins a transaction and freezes, and its part gets another owner. When it wakes up, its first

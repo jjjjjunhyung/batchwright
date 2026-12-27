@@ -12,6 +12,17 @@ pub(crate) const BEGIN: &str = "begin isolation level read committed;
 pub(crate) const BEGIN_TO_WAIT: &str = "begin isolation level read committed;
     set local idle_in_transaction_session_timeout = '2s'; set local lock_timeout = 0; set local statement_timeout = 0";
 
+/// Comes before a transaction for a function of the job, in the same message. Says which process of the server works for
+/// the connection, and when that server was started, in microseconds. This is a transaction of its own, because after a
+/// query the function could not choose the isolation level any more.
+pub(crate) const PROCESS: &str = "begin; select pg_backend_pid(), (extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint; commit";
+
+/// Whether the server that was started at $1 still has the process $2 (R15). True as well if nobody can tell.
+pub(crate) const HAS: &str = "select pg_is_in_recovery() or (
+    (extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint = $1
+    and exists (select from pg_stat_activity where pid = $2)
+)";
+
 /// How often something was saved for the steps inside of the part `l`.
 const INSIDE: &str = "(
     select coalesce(sum(i.seq), 0)::bigint from batchwright_part i
@@ -125,10 +136,17 @@ pub(crate) fn lost(seen: &str) -> String {
     LOST.replace("{seen}", seen)
 }
 
+/// What a step came to whose parts are all done.
 pub(crate) const DONE: &str = "
 select case when count(*) = 1 then (array_agg(output::text))[1] end, coalesce(sum(read), 0)::bigint,
     coalesce(sum(written), 0)::bigint, coalesce(sum(rejected), 0)::bigint, coalesce(sum(in_doubt), 0)::bigint
 from batchwright_part where run = $1 and step = $2";
+
+/// The same, but no row if one of them is not.
+pub(crate) fn done_only() -> String {
+    let all = "(select parts from batchwright_step where run = $1 and step = $2)";
+    format!("{DONE} having count(*) filter (where done) = {all}")
+}
 
 /// $5 are steps that have to be done, and $6 is the owner of the part around, or 0. Nobody can take
 /// that part while its lease is locked here, so what is split belongs to the one who has it.
