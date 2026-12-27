@@ -1,0 +1,326 @@
+//! Where the items of a step come from.
+
+use crate::error::{BoxError, Error, ErrorKind, Result};
+use crate::json;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fmt;
+
+/// A record with the position after it. The record can be an error: then it cannot be
+/// read, but the one after it can.
+pub type Record<T, P> = (Result<T>, P);
+
+/// Something that items are read from, and that can be read from again starting at a
+/// position.
+///
+/// Write one for whatever [`pages`] and [`csv`](fn@crate::csv) do not cover. A source must
+/// give the same items in the same order after the same position. Items that were added
+/// or removed since the last start are fine.
+///
+/// An error of its functions ends the step. If the same can work the next time, such as a call
+/// that got no answer, say so with [`passing`](crate::passing). Reading then begins again after
+/// the last record.
+pub trait Source: Send + Sync {
+    /// What it gives.
+    type Item: Send;
+    /// Where to go on after an item. It is stored as JSON, and one that JSON cannot bring back ends the
+    /// step (R26). It has to keep its form while a run is open, or items that may have been sent could
+    /// not be found again (R22).
+    type Position: Serialize + DeserializeOwned + Send;
+    /// What reads it.
+    type Reader: Reader<Item = Self::Item, Position = Self::Position>;
+
+    /// What this reads from, in words that are other words when the input is another one:
+    /// the name of the key, the size of a file. They are compared with those of the first start
+    /// whenever reading begins, and once more at the end. The step fails if they differ (R28).
+    fn describe(&self) -> impl Future<Output = Result<Value>> + Send;
+
+    /// Begins after a position, or at the beginning. It is called again when reading has to
+    /// start over.
+    fn open(
+        &self,
+        after: Option<Self::Position>,
+    ) -> impl Future<Output = Result<Self::Reader>> + Send;
+}
+
+/// Reads the items of a [`Source`] one after another.
+pub trait Reader: Send {
+    /// What it gives.
+    type Item;
+    /// Where to go on after an item.
+    type Position;
+
+    /// The next record, or `None` at the end. An error out here is about the source. An error
+    /// in the record is about this record only (R26).
+    fn next(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
+}
+
+/// Reads anything that has a unique key, page after page.
+///
+/// `fetch` gets the key of the last item, or `None` at the beginning, and returns the
+/// items after it, sorted by the key. An empty page is the end. `key` takes the key out of
+/// an item, and `name` says which one it is, so that a run is not carried on with another.
+/// A key of several fields is a tuple. In a struct their order would get lost, and the engine
+/// could not tell whether the pages are sorted.
+///
+/// The step fails if the pages are not sorted, because it would pass items over. Only numbers and the ids
+/// of MongoDB are compared here. How texts are sorted is up to the database. So if the key is one, the
+/// page behind the first is fetched before the first is used, and no key may be in both. The same is
+/// done for fewer and fewer pages later.
+///
+/// ```no_run
+/// # use batchwright::{Result, pages};
+/// # struct User { id: i64 }
+/// # async fn users_after(id: i64) -> Result<Vec<User>> { Ok(vec![]) }
+/// // select ... from users where id > $1 order by id limit 1000
+/// let users = pages("id", |after: Option<i64>| users_after(after.unwrap_or(0)), |user| user.id);
+/// ```
+pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
+where
+    F: Fn(Option<K>) -> R,
+    R: Future<Output = Result<Vec<T>>>,
+{
+    Pages { name, fetch, key }
+}
+
+/// Made by [`pages`].
+#[derive(Clone)]
+pub struct Pages<T, K, F> {
+    name: &'static str,
+    fetch: F,
+    key: fn(&T) -> K,
+}
+
+impl<T, K, F> fmt::Debug for Pages<T, K, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pages")
+            .field("key", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads [`Pages`].
+pub struct PagesReader<T, K, F> {
+    pages: Pages<T, K, F>,
+    last: Option<K>,
+    page: std::vec::IntoIter<T>,
+    /// How many pages were read.
+    count: u64,
+}
+
+impl<T, K, F> fmt::Debug for PagesReader<T, K, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PagesReader")
+            .field("pages", &self.pages)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, K, F, R> Source for Pages<T, K, F>
+where
+    T: Send,
+    K: Serialize + DeserializeOwned + Clone + Send + Sync,
+    F: Fn(Option<K>) -> R + Clone + Send + Sync,
+    R: Future<Output = Result<Vec<T>>> + Send,
+{
+    type Item = T;
+    type Position = K;
+    type Reader = PagesReader<T, K, F>;
+
+    async fn describe(&self) -> Result<Value> {
+        Ok(json!({ "key": self.name }))
+    }
+
+    async fn open(&self, after: Option<K>) -> Result<Self::Reader> {
+        let pages = Pages {
+            name: self.name,
+            fetch: self.fetch.clone(),
+            key: self.key,
+        };
+        Ok(PagesReader {
+            pages,
+            last: after,
+            page: Vec::new().into_iter(),
+            count: 0,
+        })
+    }
+}
+
+impl<T, K, F, R> PagesReader<T, K, F>
+where
+    T: Send,
+    K: Serialize + Clone + Send + Sync,
+    F: Fn(Option<K>) -> R + Send + Sync,
+    R: Future<Output = Result<Vec<T>>> + Send,
+{
+    /// The page after the last item (R27).
+    async fn turn(&mut self) -> Result<Vec<T>> {
+        let page = (self.pages.fetch)(self.last.clone()).await?;
+        self.count += 1;
+        // Fewer and fewer of them, so that it costs next to nothing.
+        if !self.count.is_power_of_two() {
+            return Ok(page);
+        }
+        let keys = self.pages.keys(&page)?;
+        let is_known = |pair: &[Value]| order(&pair[0], &pair[1]).is_some();
+        if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {
+            // Here they cannot be put in order. But what the database gives after the last of them
+            // cannot have one of the others, no matter what other processes write meanwhile.
+            let behind = (self.pages.fetch)(page.last().map(self.pages.key)).await?;
+            let there: HashSet<_> = keys.iter().map(json::key).collect();
+            let behind = self.pages.keys(&behind)?;
+            if let Some(key) = behind.iter().find(|key| there.contains(&json::key(key))) {
+                return Err(self.pages.unsorted(key, &keys[keys.len() - 1]));
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl<T, K: Serialize, F> Pages<T, K, F> {
+    fn keys(&self, page: &[T]) -> Result<Vec<Value>> {
+        let keys = page.iter().map(self.key).map(serde_json::to_value);
+        Ok(keys.collect::<Result<_, _>>()?)
+    }
+
+    fn unsorted(&self, next: &Value, last: &Value) -> BoxError {
+        let name = self.name;
+        let what = format!(
+            "`{name}` {next} came after {last}: it has to be unique, and every page sorted by it, the smallest first"
+        );
+        Error::new(ErrorKind::Misuse, what).into()
+    }
+}
+
+impl<T, K, F, R> Reader for PagesReader<T, K, F>
+where
+    T: Send,
+    K: Serialize + Clone + Send + Sync,
+    F: Fn(Option<K>) -> R + Send + Sync,
+    R: Future<Output = Result<Vec<T>>> + Send,
+{
+    type Item = T;
+    type Position = K;
+
+    async fn next(&mut self) -> Result<Option<Record<T, K>>> {
+        if self.page.len() == 0 {
+            self.page = self.turn().await?.into_iter();
+        }
+        let Some(item) = self.page.next() else {
+            return Ok(None);
+        };
+        let key = (self.pages.key)(&item);
+        if let Some(last) = &self.last {
+            let (last, next) = (serde_json::to_value(last)?, serde_json::to_value(&key)?);
+            if !can_follow(&last, &next) {
+                return Err(self.pages.unsorted(&next, &last));
+            }
+        }
+        self.last = Some(key.clone());
+        Ok(Some((Ok(item), key)))
+    }
+}
+
+/// Whether a key can come after another one (R27). Only numbers and the ids of MongoDB are put
+/// in order. A database may sort texts differently from Rust, so they only have to differ.
+fn can_follow(last: &Value, next: &Value) -> bool {
+    matches!(order(last, next), None | Some(Ordering::Less))
+}
+
+/// Whether keys like this one are put in order here. A page can be too small to show it.
+fn has_order(key: &Value) -> bool {
+    match key {
+        Value::Number(_) => true,
+        Value::Array(fields) => fields.iter().all(has_order),
+        other => object_id(other).is_some(),
+    }
+}
+
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
+    let whole = |v: &serde_json::Number| v.as_i64().map(i128::from).or(v.as_u64().map(i128::from));
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => match (whole(a), whole(b)) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+        },
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (a, b) in a.iter().zip(b) {
+                match order(a, b)? {
+                    Ordering::Equal => {}
+                    other => return Some(other),
+                }
+            }
+            Some(Ordering::Equal)
+        }
+        _ => match (object_id(a), object_id(b)) {
+            (Some(a), Some(b)) => Some(a.cmp(b)),
+            _ => (a == b).then_some(Ordering::Equal),
+        },
+    }
+}
+
+/// The hex digits of an id. They have the order of its bytes.
+fn object_id(value: &Value) -> Option<&str> {
+    let fields = value.as_object().filter(|fields| fields.len() == 1)?;
+    fields.get("$oid")?.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_have_to_grow_and_texts_to_differ() {
+        let grows = [
+            (json!(1), json!(2)),
+            (json!(-1), json!(0)),
+            (json!(u64::MAX - 1), json!(u64::MAX)),
+            (json!(1.5), json!(2)),
+            (json!([1, 9]), json!([2, 1])),
+            (json!([1, "b"]), json!([1, "a"])),
+            (json!("b"), json!("a")),
+            (json!(["2026-01-01", 7]), json!(["2026-01-01", 8])),
+            (json!({"id": 7}), json!({"id": 3})),
+            (json!({"$oid": "6a0f"}), json!({"$oid": "6a10"})),
+        ];
+        for (last, next) in &grows {
+            assert!(can_follow(last, next), "{last} then {next}");
+        }
+        let stays = [
+            (json!(2), json!(2)),
+            (json!(2), json!(1)),
+            (json!([1, 9]), json!([1, 9])),
+            (json!([2, 1]), json!([1, 9])),
+            (json!("a"), json!("a")),
+            (json!(["2026-01-01", 7]), json!(["2026-01-01", 7])),
+            (json!({"id": 7}), json!({"id": 7})),
+            (json!({"$oid": "6a10"}), json!({"$oid": "6a0f"})),
+        ];
+        for (last, next) in &stays {
+            assert!(!can_follow(last, next), "{last} then {next}");
+        }
+    }
+    #[tokio::test]
+    async fn pages_in_the_wrong_order_are_noticed() {
+        let names: Vec<_> = (0..10).map(|n| format!("name {n}")).collect();
+        let backwards = pages(
+            "name",
+            |after: Option<String>| {
+                let after = after.unwrap_or_default();
+                let page = names.iter().rev().filter(move |name| **name > after);
+                let page: Vec<_> = page.take(3).cloned().collect();
+                async { Ok(page) }
+            },
+            |name| name.clone(),
+        );
+        for after in [None, Some("name 6".to_string())] {
+            let mut reader = backwards.open(after).await.unwrap();
+            let error = reader.next().await.err().unwrap().to_string();
+            assert!(error.contains("the smallest first"), "{error}");
+        }
+    }
+}

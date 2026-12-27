@@ -1,0 +1,2095 @@
+//! Parts and their owners: the rules R10 to R15.
+
+use batchwright::store::{Cause, StepId, Store};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, pages, passing};
+use batchwright_testkit::explore::{Case, Explorer};
+use batchwright_testkit::process::{End, Fault, Process};
+use batchwright_testkit::records::records;
+use batchwright_testkit::sim::{Sim, SimTx};
+use futures_util::FutureExt;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as StdError;
+use std::future::{pending, poll_fn};
+use std::iter::successors;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::time::{sleep, timeout};
+
+/// What it is unless set.
+const LEASE: Duration = Duration::from_secs(30);
+/// Far less than a lease.
+const AT_ONCE: Duration = Duration::from_secs(2);
+
+/// A job made of the steps in `work`.
+async fn job<T>(
+    p: Process,
+    work: impl AsyncFnOnce(&Process, &Cx<SimTx>) -> Result<T>,
+) -> Result<Report<T>, Error>
+where
+    T: Serialize + DeserializeOwned,
+{
+    let work = async |cx| work(&p, &cx).await;
+    p.job(Job::new("job", "1"), work).await
+}
+
+/// Starts such a job in a process.
+async fn start<T>(
+    p: &Process,
+    work: impl AsyncFnOnce(&Process, &Cx<SimTx>) -> Result<T>,
+) -> End<Report<T>>
+where
+    T: Serialize + DeserializeOwned,
+{
+    p.start(async |p| job(p, work).await).await
+}
+
+/// A step with a part for each file. Each part writes one row, which says how often it was written.
+/// The files are worked on one after the other.
+async fn files(
+    p: &Process,
+    cx: &Cx<SimTx>,
+    split: impl AsyncFn() -> Result<Vec<i64>>,
+) -> Result<()> {
+    let each = async |part: Part<SimTx>, file| {
+        let work = async |tx: &mut SimTx| {
+            p.point("writing").await?;
+            tx.upsert("files", file, "").await
+        };
+        Ok(part.tx(work).await?)
+    };
+    cx.step("files").parts(split).each(1, each).await?;
+    Ok(())
+}
+
+/// Work that takes some time.
+async fn takes(time: Duration) -> Result<()> {
+    sleep(time).await;
+    Ok(())
+}
+
+/// How often a process came to this point.
+fn times(p: &Process, point: &str) -> usize {
+    let points = p.points();
+    points.iter().filter(|p| p.name == point).count()
+}
+
+// ----- R10 -----
+
+#[tokio::test(start_paused = true)]
+async fn r10_the_first_split_is_used_by_every_later_start() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![1, 2, 3])).await;
+    let a = sim.process("a").on("writing", 2, Fault::DieBefore);
+    assert!(start(&a, work).await.died());
+    // The day after, there are other files.
+    let split = async || panic!("it was split before");
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    start(&sim.process("b"), work).await.completed();
+    assert_eq!(sim.keys("files"), [1, 3, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r10_a_split_that_failed_is_made_again() {
+    let sim = Sim::new(1);
+    let split = async || Err("no files yet".into());
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    let error = start(&sim.process("a"), work).await.error();
+    assert!(error.to_string().contains("`files`"), "{error}");
+    assert!(sim.steps().is_empty());
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![4, 5])).await;
+    start(&sim.process("b"), work).await.completed();
+    assert_eq!(sim.keys("files"), [4, 5]);
+}
+
+/// Every call of the function makes another split. In the end all parts are there, and all of them
+/// are from the same call.
+#[test]
+fn r10_one_split_is_used_whole_whatever_happens() {
+    let calls = Cell::new(0);
+    let split = async || {
+        calls.set(calls.get() + 1);
+        let tens = 10 * calls.get();
+        Ok(vec![tens + 1, tens + 2, tens + 3])
+    };
+    let program = async |p| job(p, async |p, cx| files(p, cx, split).await).await;
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        let mut rows = sim.rows("files");
+        rows.sort_by_key(|row| row.key);
+        let tens = rows[0].key - 1;
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.key - tens, row.writes))
+            .collect();
+        assert_eq!(rows, [(1, 1), (2, 1), (3, 1)]);
+    });
+    explorer.processes(2).pairs(500).run();
+}
+
+/// The folder with the files cannot be read at first.
+#[tokio::test(start_paused = true)]
+async fn r10_a_split_is_made_again_after_a_passing_error() {
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let split = async || {
+            p.point("folder").await?;
+            Ok(vec![1, 2])
+        };
+        files(p, cx, split).await
+    };
+    let sim = Sim::new(1);
+    let away = || Fault::FailBefore(Cause::Passing);
+    let a = sim.process("a").on("folder", 1, away());
+    let a = a.on("folder", 2, away());
+    start(&a, work).await.completed();
+    assert_eq!((times(&a, "folder"), sim.keys("files")), (3, vec![1, 2]));
+
+    // It is tried again for two minutes, and then it was a function of the job that failed.
+    let sim = Sim::new(1);
+    let split = async || Err(passing("the folder is not there"));
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Function, "{error}");
+    let text = whole(&error);
+    assert!(
+        text.contains("`files`") && text.contains("not there"),
+        "{text}"
+    );
+    let ended = sim.elapsed().as_secs();
+    assert!((115..=125).contains(&ended), "{ended}");
+}
+
+/// The step `files` with one part for each of these, or as one piece of work.
+async fn split_or_whole(p: &Process, cx: &Cx<SimTx>, split: Option<Vec<i64>>) -> Result<()> {
+    match split {
+        Some(split) => files(p, cx, async || Ok(split.clone())).await,
+        None => {
+            let work = async |tx: &mut SimTx| {
+                p.point("writing").await?;
+                tx.upsert("files", 1, "").await
+            };
+            Ok(cx.step("files").tx(work).await?)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r10_a_step_cannot_become_one_that_is_split_and_the_other_way_round() {
+    for (before, now) in [
+        (Some(vec![1, 2]), None),
+        (Some(vec![1]), None),
+        (None, Some(vec![1, 2])),
+    ] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("writing", 1, Fault::DieBefore);
+        let before = async |p: &Process, cx: &Cx<SimTx>| {
+            split_or_whole(p, cx, before.clone()).await //
+        };
+        assert!(start(&a, before).await.died());
+        sleep(LEASE).await;
+        let b = sim.process("b");
+        let now = async |p: &Process, cx: &Cx<SimTx>| split_or_whole(p, cx, now.clone()).await;
+        let error = start(&b, now).await.error();
+        assert_eq!(error.kind(), ErrorKind::Changed, "{error}");
+        assert!(error.to_string().contains("`files`"), "{error}");
+        assert_eq!(times(&b, "writing"), 0);
+        // It has given back what it took, so nobody waits for its lease.
+        let refused = sim.elapsed();
+        start(&sim.process("c"), before).await.completed();
+        assert!(sim.elapsed() - refused < AT_ONCE);
+    }
+}
+
+/// Nobody had an owner number yet, so there is no lease to wait for.
+#[tokio::test(start_paused = true)]
+async fn r10_a_split_that_nobody_began_to_work_on_is_taken_at_once() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![1, 2])).await;
+    let a = sim.process("a").on("split", 1, Fault::DieAfter);
+    assert!(start(&a, work).await.died());
+    start(&sim.process("b"), work).await.completed();
+    assert_eq!(sim.keys("files"), [1, 2]);
+    assert!(sim.elapsed() < AT_ONCE);
+}
+
+/// This is not an error. There was nothing to do on that day.
+#[tokio::test(start_paused = true)]
+async fn r10_a_step_without_parts_is_done() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let split = async || {
+        calls.set(calls.get() + 1);
+        Ok(vec![])
+    };
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    let a = sim.process("a").on("finish", 1, Fault::DieBefore);
+    assert!(start(&a, work).await.died());
+    let report = start(&sim.process("b"), work).await.ok();
+    assert!(report.steps[0].done);
+    assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r10_a_step_can_have_1000_parts() {
+    let sim = Sim::new(1);
+    let split = async || Ok((1..=1000).collect());
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    start(&sim.process("a"), work).await.completed();
+    assert!(sim.keys("files").into_iter().eq(1..=1000));
+}
+
+/// Two files with two sheets each. `a` dies in the second sheet of the first file.
+#[tokio::test(start_paused = true)]
+async fn r10_a_step_inside_of_a_part_is_split_once_too() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>, sheets: [i64; 2]| {
+        let files = cx.step("files").parts(async || Ok(vec![10, 20]));
+        let each = async |file: Part<SimTx>, tens: i64| {
+            let sheets = file.step("sheets").parts(async || Ok(sheets.to_vec()));
+            let each = async |sheet: Part<SimTx>, n: i64| {
+                let work = async |tx: &mut SimTx| {
+                    p.point("writing").await?;
+                    tx.upsert("sheets", tens + n, "").await
+                };
+                Ok(sheet.tx(work).await?)
+            };
+            sheets.each(1, each).await?;
+            Ok(())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a").on("writing", 2, Fault::DieBefore);
+    let end = start(&a, async |p, cx| work(p, cx, [1, 2]).await).await;
+    assert!(end.died());
+    let b = sim.process("b");
+    let end = start(&b, async |p, cx| work(p, cx, [5, 6]).await).await;
+    end.completed();
+    let mut sheets = sim.keys("sheets");
+    sheets.sort();
+    // The second file was split by `b`.
+    assert_eq!(sheets, [11, 12, 25, 26]);
+}
+
+/// Splits a step into parts with these inputs. Returns what each part got in the next start.
+async fn inputs<I>(inputs: Vec<I>) -> (Sim, Result<Vec<(usize, I)>, Error>)
+where
+    I: Serialize + DeserializeOwned + Clone,
+{
+    let sim = Sim::new(1);
+    let got = RefCell::new(vec![]);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let parts = cx.step("parts").parts(async || Ok(inputs.clone()));
+        let each = async |part: Part<SimTx>, input: I| {
+            got.borrow_mut().push((part.number(), input));
+            Ok(part.run(async |_| Ok(())).await?)
+        };
+        parts.each(1, each).await?;
+        Ok(())
+    };
+    // It stops after it has stored the split, if it comes to that.
+    let end = start(&sim.process("a").on("split", 1, Fault::Stop), work).await;
+    let kind = end.error().kind();
+    assert_eq!((kind, got.borrow().len()), (ErrorKind::Stopped, 0));
+    let result = match start(&sim.process("b"), work).await {
+        End::Returned(result) => result.map(|_| got.into_inner()),
+        End::Died => unreachable!("it has no fault"),
+    };
+    (sim, result)
+}
+
+#[tokio::test(start_paused = true)]
+async fn r10_the_input_of_a_part_comes_back_exactly() {
+    let all = vec![
+        (u64::MAX, 0.1 + 0.2, Some("é \u{0} \" \n".to_owned()), ()),
+        (0, -0.0, None, ()),
+        (1, f64::MAX, Some(String::new()), ()),
+    ];
+    let (_, got) = inputs(all.clone()).await;
+    let expected: Vec<_> = all.into_iter().enumerate().collect();
+    assert_eq!(got.unwrap(), expected);
+}
+
+/// JSON has no NaN, and the keys of an object are texts. If such a split was stored, no process
+/// could ever work on its parts.
+#[tokio::test(start_paused = true)]
+async fn r10_inputs_that_cannot_be_kept_are_refused_before_they_are_stored() {
+    async fn refused<I: Serialize + DeserializeOwned + Clone>(input: I) {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let parts = cx.step("parts").parts(async || Ok(vec![input.clone()]));
+            parts
+                .each(1, async |_, _| panic!("there is no part"))
+                .await?;
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.error();
+        assert!(sim.steps().is_empty());
+    }
+    refused(BTreeMap::from([((1, 2), 3)])).await;
+    refused(f64::NAN).await;
+}
+
+// ----- R11 -----
+
+/// Two processes with three workers each, so one of the six always waits for a part. The work takes
+/// longer than a lease.
+#[tokio::test(start_paused = true)]
+async fn r11_a_part_is_worked_on_by_one_worker_at_a_time() {
+    for seed in 1..=10 {
+        let sim = Sim::new(seed);
+        let calls = RefCell::new(vec![]);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok((1..=5).collect()));
+            let each = async |part: Part<SimTx>, file: i64| {
+                calls.borrow_mut().push(file);
+                let work = async |_| takes(Duration::from_secs(100)).await;
+                Ok(part.run(work).await?)
+            };
+            files.each(3, each).await?;
+            Ok(())
+        };
+        let (a, b) = (sim.process("a"), sim.process("b"));
+        let (a, b) = tokio::join!(start(&a, work), start(&b, work));
+        a.completed();
+        b.completed();
+        let mut calls = calls.into_inner();
+        calls.sort();
+        assert_eq!(calls, [1, 2, 3, 4, 5], "seed {seed}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r11_a_part_is_taken_over_when_its_lease_ran_out() {
+    for (lease, secs) in [(None, 30), (Some(90), 90)] {
+        let sim = Sim::new(1);
+        let program = async |p: Process| {
+            let mut job = Job::new("job", "1");
+            if let Some(secs) = lease {
+                job = job.lease(Duration::from_secs(secs));
+            }
+            let work = async |cx| files(&p, &cx, async || Ok(vec![1])).await;
+            p.job(job, work).await
+        };
+        let a = sim.process("a").on("writing", 1, Fault::DieBefore);
+        assert!(a.start(program).await.died());
+        sim.process("b").start(program).await.completed();
+        let took = sim.elapsed();
+        assert!(took >= Duration::from_secs(secs), "{took:?}");
+        assert!(took < Duration::from_secs(secs) + AT_ONCE, "{took:?}");
+    }
+}
+
+/// Two runs that are the same in everything else. Zero means that nobody has the part.
+#[tokio::test(start_paused = true)]
+async fn r11_every_owner_gets_a_random_number_of_its_own() {
+    let owners = RefCell::new(vec![]);
+    for _ in 0..2 {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok(vec![(); 5]));
+            let each = async |part: Part<SimTx>, ()| {
+                owners.borrow_mut().push(sim.parts()[part.number()].owner);
+                Ok(part.run(async |_| Ok(())).await?)
+            };
+            files.each(1, each).await?;
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.completed();
+    }
+    let mut owners = owners.into_inner();
+    owners.sort();
+    owners.dedup();
+    assert_eq!(owners.len(), 10);
+    assert!(!owners.contains(&0));
+}
+
+/// The process has the part, although it did not hear of it. It must not wait for its own lease.
+#[tokio::test(start_paused = true)]
+async fn r11_a_process_that_missed_the_answer_has_its_part() {
+    let sim = Sim::new(1);
+    let lost = Fault::FailAfter(Cause::Passing);
+    let a = sim.process("a").on("take", 2, lost);
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![1])).await;
+    start(&a, work).await.completed();
+    assert!(sim.elapsed() < AT_ONCE);
+}
+
+/// The process lives on, such as a server that has a time limit for a job, or one where the job has
+/// a bug. Nobody works on the part any more, so somebody else has to get it.
+#[tokio::test(start_paused = true)]
+async fn r11_a_start_that_was_dropped_does_not_keep_its_parts() {
+    for panics in [false, true] {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let work = async |again: bool| {
+                takes(Duration::from_secs(5)).await?;
+                assert!(again || !panics, "a bug");
+                takes(Duration::from_secs(5)).await
+            };
+            Ok(cx.step("step").run(work).await?)
+        };
+        let a = sim.process("a");
+        let dropped = timeout(Duration::from_secs(8), start(&a, work));
+        let end = AssertUnwindSafe(dropped).catch_unwind().await;
+        assert_eq!(end.is_err(), panics);
+        assert!(end.is_err() || end.is_ok_and(|end| end.is_err()));
+        start(&sim.process("b"), work).await.completed();
+        assert!(sim.elapsed() < Duration::from_secs(20) + LEASE);
+    }
+}
+
+/// The job does not wait for its step any longer and goes on with something else, while `b` wants to
+/// do the step.
+#[tokio::test(start_paused = true)]
+async fn r11_a_step_that_was_dropped_does_not_keep_its_part() {
+    let sim = Sim::new(1);
+    let step = async |cx: &Cx<SimTx>| {
+        let work = async |_| takes(Duration::from_secs(5)).await;
+        cx.step("step").run(work).await
+    };
+    let hurried = async |_: &Process, cx: &Cx<SimTx>| {
+        let dropped = timeout(Duration::from_secs(1), step(cx)).await;
+        assert!(dropped.is_err());
+        takes(LEASE * 10).await
+    };
+    let (a, b) = (sim.process("a"), sim.process("b"));
+    let later = async {
+        sleep(Duration::from_secs(2)).await;
+        start(&b, async |_, cx| Ok(step(cx).await?))
+            .await
+            .completed();
+        assert!(sim.elapsed() < LEASE * 2);
+    };
+    tokio::join!(start(&a, hurried), later);
+}
+
+/// The same at every moment, also while the step takes its part or gives it back.
+#[tokio::test(start_paused = true)]
+async fn r11_a_step_does_not_keep_its_part_whenever_it_is_dropped() {
+    for millis in (1..40).chain(1000..1040) {
+        let sim = Sim::new(millis);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let fails = cx.step("step").run(async |_| {
+                sleep(Duration::from_secs(1)).await;
+                Err::<(), _>("it broke".into())
+            });
+            let _ = timeout(Duration::from_millis(millis), fails).await;
+            sleep(AT_ONCE).await;
+            assert!(sim.leases().iter().all(|l| l.owner == 0), "{millis} ms");
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.error();
+    }
+}
+
+/// The answer to `take` is there already, but the job looks first at what makes it drop the step.
+#[tokio::test(start_paused = true)]
+async fn r11_a_step_does_not_keep_a_part_whose_owner_was_never_told() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let step = cx.step("step").run(async |_| takes(AT_ONCE).await);
+        // Nothing wakes this up, so the job only looks at it when there is an answer for the step.
+        let is_taken = poll_fn(|_| match sim.leases().iter().any(|l| l.owner != 0) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        });
+        tokio::select! {
+            biased;
+            () = is_taken => {}
+            done = step => done?,
+        }
+        sleep(AT_ONCE).await;
+        assert!(sim.leases().iter().all(|l| l.owner == 0));
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.error();
+}
+
+/// The way the documentation of [`Job::run`] shows it, in real time. The job keeps its thread busy
+/// for longer than its lease and never waits, while another process is after the same part.
+#[tokio::test]
+async fn r11_a_job_on_a_thread_of_its_own_can_keep_it_busy() {
+    let sim = Sim::new(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let running = ["a", "b"].map(|name| {
+        let (p, calls) = (sim.process(name), calls.clone());
+        let runtime = Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let job = Job::new("busy", "1").lease(Duration::from_secs(1));
+            let work = async |cx: Cx<SimTx>| {
+                let step = cx.step("busy");
+                let work = async |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(2500));
+                    Ok(())
+                };
+                Ok(step.run(work).await?)
+            };
+            runtime.block_on(job.run(&p, work))
+        })
+    });
+    // Meanwhile the thread of the test goes on with other work.
+    let mut others = 0;
+    while !running.iter().all(|job| job.is_finished()) {
+        sleep(Duration::from_millis(50)).await;
+        others += 1;
+    }
+    for job in running {
+        assert!(job.await.unwrap().is_ok());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(others >= 25, "only {others}");
+}
+
+// ----- R12 -----
+
+/// A step that writes the numbers 1 to 7 in chunks of 3. A row says how often it was written.
+async fn load(p: &Process, cx: &Cx<SimTx>) -> Result<()> {
+    let numbers = cx.step("load").read(p.numbers(1..=7)).chunks(3);
+    let write = async |tx: &mut SimTx, items: &[i64]| {
+        p.point("writing").await?;
+        for n in items {
+            tx.upsert("rows", *n, "").await?;
+        }
+        Ok(())
+    };
+    numbers.write(write).await?;
+    Ok(())
+}
+
+/// Starts `a`, and `b` a second later. `a` is frozen for so long that `b` takes over and is done
+/// when it wakes up. Then its heartbeat hangs, which is call number `beat`, so that it goes on until
+/// it wants to save. Both have to succeed, and nothing that `b` has saved may change any more.
+async fn frozen<T>(
+    point: &'static str,
+    nth: usize,
+    beat: usize,
+    work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<T>,
+) -> (Sim, [T; 2])
+where
+    T: Serialize + DeserializeOwned,
+{
+    let sim = Sim::new(1);
+    let a = sim.process("a").on(point, nth, Fault::FreezeBefore(50));
+    let a = a.on("beat", beat, Fault::HangBefore);
+    let b = sim.process("b");
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        let report = start(&b, &work).await.ok();
+        assert!(sim.elapsed() < Duration::from_secs(50));
+        (report.value, sim.parts(), sim.rows("rows"))
+    };
+    let (a, (b, parts, rows)) = tokio::join!(start(&a, &work), later);
+    assert_eq!((sim.parts(), sim.rows("rows")), (parts, rows));
+    (sim, [a.ok().value, b])
+}
+
+#[tokio::test(start_paused = true)]
+async fn r12_an_owner_that_was_frozen_in_its_writer_cannot_save() {
+    let (sim, _) = frozen("writing", 2, 2, load).await;
+    let rows = sim.rows("rows");
+    let rows: Vec<_> = rows.iter().map(|row| (row.key, &*row.process)).collect();
+    let by_b = [4, 5, 6, 7].map(|n| (n, "b"));
+    assert_eq!(rows, [&[(1, "a"), (2, "a"), (3, "a")][..], &by_b].concat());
+}
+
+/// Each of them would return its own number.
+#[tokio::test(start_paused = true)]
+async fn r12_an_owner_that_was_frozen_in_a_run_returns_what_its_successor_did() {
+    for in_tx in [false, true] {
+        let calls = Cell::new(0);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            calls.set(calls.get() + 1);
+            let number = calls.get();
+            let step = cx.step("number");
+            let result = match in_tx {
+                false => {
+                    step.run(async |_| p.point("in it").await.map(|()| number))
+                        .await
+                }
+                true => {
+                    step.tx(async |_| p.point("in it").await.map(|()| number))
+                        .await
+                }
+            };
+            Ok(result?)
+        };
+        let (_, values) = frozen("in it", 1, 2, work).await;
+        assert_eq!(values, [2, 2]);
+    }
+}
+
+/// It sends its chunk when it wakes up, which nobody can prevent. But it saves nothing. Before the
+/// first chunk it asks whether the part is still its own, with a `beat`.
+#[tokio::test(start_paused = true)]
+async fn r12_an_owner_that_was_frozen_while_it_was_sending_cannot_save() {
+    for doubt in [Doubt::Resend, Doubt::Record] {
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let numbers = cx.step("send").read(p.numbers(1..=7)).chunks(3);
+            let send = async |items: &[i64], again| p.deliver(items, again).await;
+            numbers.send(doubt, send).await?;
+            Ok(())
+        };
+        let (sim, _) = frozen("deliver", 2, 3, work).await;
+        let sent = sim.sent();
+        let by_a = sent.iter().filter(|sent| sent.process == "a");
+        assert_eq!(by_a.count(), 6);
+    }
+}
+
+/// Two files with two steps each. The first step has a result that the second one writes.
+async fn files_with_steps(p: &Process, cx: &Cx<SimTx>) -> Result<()> {
+    let files = cx.step("files").parts(async || Ok(vec![10, 20]));
+    let each = async |part: Part<SimTx>, file: i64| {
+        let read = async |_| p.point("reading").await.map(|()| file + 1);
+        let sum: i64 = part.step("read").run(read).await?;
+        let write = async |tx: &mut SimTx| {
+            p.point("writing").await?;
+            tx.upsert("rows", sum, "").await
+        };
+        Ok(part.step("write").tx(write).await?)
+    };
+    files.each(2, each).await?;
+    Ok(())
+}
+
+/// The part and the step inside of it were both taken over.
+#[tokio::test(start_paused = true)]
+async fn r12_an_owner_that_was_frozen_in_a_step_of_its_part_cannot_save() {
+    for point in ["reading", "writing"] {
+        let (sim, _) = frozen(point, 1, 2, files_with_steps).await;
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+        assert_eq!(sim.keys("rows").len(), 2);
+    }
+}
+
+#[test]
+fn r12_the_steps_of_a_part_are_done_once_whatever_happens_to_its_owner() {
+    let program = async |p| job(p, files_with_steps).await;
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        let mut rows = sim.rows("rows");
+        rows.sort_by_key(|row| row.key);
+        let rows: Vec<_> = rows.iter().map(|row| (row.key, row.writes)).collect();
+        assert_eq!(rows, [(11, 1), (21, 1)]);
+    });
+    explorer.processes(2).pairs(300).run();
+}
+
+/// Writes a row in the first step. The second one notes for each of its parts whether that row is
+/// there. If it is not `ready`, both are begun side by side, and neither gets anything done.
+async fn looks_back(kind: &str, ready: bool, cx: &Cx<SimTx>) -> Result<()> {
+    let first = async || {
+        let write = async |tx: &mut SimTx| {
+            if !ready {
+                return Err("not yet".into());
+            }
+            tx.insert("rows", 1, "").await
+        };
+        if kind != "fails late" {
+            return cx.step("first").tx(write).await;
+        }
+        let parts = cx.step("first").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, _: i64| {
+            part.tx(write).await?;
+            Err("it failed after its work".into())
+        };
+        // The job goes on, because the work is done.
+        let _ = parts.each(1, each).await;
+        Ok(())
+    };
+    let second = async || {
+        let look = async |tx: &mut SimTx, n: i64| {
+            if !ready {
+                return Err("not yet".into());
+            }
+            let is_there = tx.get("rows", 1).await?.is_some();
+            tx.insert("seen", n, &is_there.to_string()).await
+        };
+        let second = cx.step("second");
+        if ["whole", "fails late"].contains(&kind) {
+            return second.tx(async |tx| look(tx, 1).await).await;
+        }
+        let each = async |part: Part<SimTx>, n: i64| {
+            let work = async |tx: &mut SimTx| look(tx, n).await;
+            match kind {
+                "parts" => part.tx(work).await?,
+                _ => part.step("look").tx(work).await?,
+            }
+            Ok(())
+        };
+        let parts = second.parts(async || Ok(vec![1, 2]));
+        parts.each(1, each).await.map(|_| ())
+    };
+    if ready {
+        first().await?;
+        second().await?;
+    } else {
+        let (first, second) = tokio::join!(first(), second());
+        first?;
+        second?;
+    }
+    Ok(())
+}
+
+/// The first start leaves both steps begun, so that the second one does not have to split them. That
+/// one does the first step, and a failover takes this away again wherever it is by then.
+#[tokio::test(start_paused = true)]
+async fn r12_no_part_is_worked_on_after_a_step_before_it_got_lost() {
+    for kind in ["whole", "parts", "steps", "fails late"] {
+        let left = async || {
+            let sim = Sim::new(1);
+            let work = async |_: &Process, cx: &Cx<SimTx>| looks_back(kind, false, cx).await;
+            start(&sim.process("a"), work).await.error();
+            assert_eq!(sim.steps().len(), if kind == "steps" { 4 } else { 2 });
+            sim
+        };
+        let work = async |_: &Process, cx: &Cx<SimTx>| looks_back(kind, true, cx).await;
+        let whole = left().await.process("b");
+        start(&whole, work).await.completed();
+        let points = whole.points();
+        // After an error the job can only trust in the first step if it has seen it done. It has the part,
+        // hears that the step is done, and then takes the next one.
+        let mut takes = (1..=points.len()).filter(|at| points[at - 1].name == "take");
+        let first = match kind {
+            "fails late" => takes.nth(2).expect("there are three"),
+            _ => 1,
+        };
+        for (at, lost) in (first..=points.len()).flat_map(|at| (1..=5).map(move |lost| (at, lost)))
+        {
+            let sim = left().await;
+            let b = sim.process("b").at(at, Fault::Failover(lost));
+            // It may fail, and then the next one has to carry on.
+            start(&b, work).await;
+            start(&sim.process("c"), work).await.completed();
+            for row in sim.rows("seen") {
+                let point = points[at - 1].name;
+                assert_eq!(
+                    (row.value.as_str(), row.writes),
+                    ("true", 1),
+                    "{kind}, {lost} commits lost at {point}, point {at}: {}",
+                    sim.log()
+                );
+            }
+        }
+    }
+}
+
+/// The second chunk is lost while the third one is made. Without a look at the last one saved, the
+/// items 4 to 6 would be missing in the end.
+#[tokio::test(start_paused = true)]
+async fn r12_a_chunk_that_does_not_follow_the_last_one_saved_is_not_saved() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("writing", 3, Fault::Failover(1));
+    start(&a, load).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+    assert_eq!(sim.parts()[0].counts.written, 7);
+    assert!(sim.elapsed() < AT_ONCE, "it takes the part back at once");
+}
+
+/// Its lease has run out, but the owner number is still the one it has.
+#[tokio::test(start_paused = true)]
+async fn r12_an_owner_that_nobody_replaced_goes_on_after_its_lease() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("writing", 2, Fault::FreezeBefore(50));
+    let owner = async {
+        sleep(LEASE).await;
+        sim.leases()[0].owner
+    };
+    let (end, owner) = tokio::join!(start(&a, load), owner);
+    end.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(sim.parts()[0].owner, owner);
+    assert!(sim.elapsed() < Duration::from_secs(50) + AT_ONCE);
+}
+
+/// Two processes, and everything that makes one of them lose its part or its last chunks.
+#[test]
+fn r12_every_chunk_is_saved_once_whatever_happens_to_its_owner() {
+    let program = async |p| job(p, load).await;
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        let rows = sim.rows("rows");
+        assert!(
+            rows.iter()
+                .map(|row| (row.key, row.writes))
+                .eq((1..=7).map(|n| (n, 1)))
+        );
+        assert_eq!(sim.parts()[0].counts.written, 7);
+    });
+    let faults = [
+        Fault::DieBefore,
+        Fault::DieAfter,
+        Fault::FreezeBefore(50),
+        Fault::FreezeAfter(50),
+        Fault::Failover(1),
+        Fault::Failover(3),
+        Fault::Outage(45),
+    ];
+    explorer.faults(faults).processes(2).run();
+}
+
+// ----- R13 -----
+
+/// What a function of the job does that kills its process, such as one that uses up the memory.
+async fn kill(p: &Process) -> Result<()> {
+    p.kill();
+    pending().await
+}
+
+/// Starts a new process whenever one was killed, until one comes to an end by itself. Returns how
+/// many were killed before.
+async fn insist<T>(
+    sim: &Sim,
+    work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<T>,
+) -> (usize, Result<Report<T>, Error>)
+where
+    T: Serialize + DeserializeOwned,
+{
+    let mut killed = 0;
+    loop {
+        match start(&sim.process("p"), &work).await {
+            End::Died => killed += 1,
+            End::Returned(result) => return (killed, result),
+        }
+    }
+}
+
+/// Three files, one after the other. The second one kills every process that works on it.
+async fn second_file_kills(p: &Process, cx: &Cx<SimTx>) -> Result<()> {
+    let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+    let each = async |part: Part<SimTx>, file: i64| {
+        if file == 2 {
+            kill(p).await?;
+        }
+        Ok(part
+            .tx(async |tx| tx.upsert("files", file, "").await)
+            .await?)
+    };
+    files.each(1, each).await?;
+    Ok(())
+}
+
+/// That the second file was given up and the two others are done.
+#[track_caller]
+fn is_given_up(sim: &Sim, error: &Error) {
+    assert_eq!(error.kind(), ErrorKind::GivenUp, "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("`files`") && message.contains("part 1"),
+        "{message}"
+    );
+    let mut rows = sim.rows("files");
+    rows.sort_by_key(|row| row.key);
+    let rows: Vec<_> = rows.iter().map(|row| (row.key, row.writes)).collect();
+    assert_eq!(rows, [(1, 1), (3, 1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r13_a_part_that_kills_every_process_is_given_up_after_5_and_the_others_are_done() {
+    let sim = Sim::new(1);
+    let (killed, result) = insist(&sim, second_file_kills).await;
+    assert_eq!(killed, 5);
+    is_given_up(&sim, &result.unwrap_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn r13_later_starts_leave_the_part_alone_until_it_is_unblocked() {
+    let sim = Sim::new(1);
+    insist(&sim, second_file_kills).await.1.unwrap_err();
+    let given_up = sim.elapsed();
+    for _ in 0..2 {
+        let (killed, result) = insist(&sim, second_file_kills).await;
+        assert_eq!(killed, 0);
+        is_given_up(&sim, &result.unwrap_err());
+    }
+    assert!(sim.elapsed() - given_up < AT_ONCE);
+
+    // It has 5 more owners then.
+    sim.unblock("job", "1").await.unwrap();
+    let (killed, result) = insist(&sim, second_file_kills).await;
+    assert_eq!(killed, 5);
+    is_given_up(&sim, &result.unwrap_err());
+
+    // This is what `unblock` is for: the program was corrected.
+    sim.unblock("job", "1").await.unwrap();
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![])).await;
+    start(&sim.process("corrected"), work).await.completed();
+    assert_eq!(sim.keys("files"), [1, 3, 2]);
+}
+
+/// Three processes at the same time, each of them started again whenever it was killed.
+#[tokio::test(start_paused = true)]
+async fn r13_several_processes_give_up_the_same_part() {
+    for seed in 1..=10 {
+        let sim = Sim::new(seed);
+        let insist = || insist(&sim, second_file_kills);
+        let (a, b, c) = tokio::join!(insist(), insist(), insist());
+        assert_eq!(a.0 + b.0 + c.0, 5, "seed {seed}");
+        for (_, result) in [a, b, c] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::GivenUp, "seed {seed}: {error}");
+            is_given_up(&sim, &error);
+        }
+    }
+}
+
+/// The other workers of a process die with it. They are done with their parts by then.
+#[tokio::test(start_paused = true)]
+async fn r13_a_process_with_several_workers_gives_up_the_part_that_kills_it() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            if file == 2 {
+                sleep(Duration::from_secs(1)).await;
+                kill(p).await?;
+            }
+            Ok(part
+                .tx(async |tx| tx.upsert("files", file, "").await)
+                .await?)
+        };
+        files.each(3, each).await?;
+        Ok(())
+    };
+    let (killed, result) = insist(&sim, work).await;
+    assert_eq!(killed, 5);
+    is_given_up(&sim, &result.unwrap_err());
+}
+
+/// A step that is not split has one part, and the same happens to it.
+#[tokio::test(start_paused = true)]
+async fn r13_a_step_that_kills_every_process_is_given_up() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let step = cx.step("large");
+        Ok(step.run(async |_| kill(p).await).await?)
+    };
+    let (killed, result) = insist(&sim, work).await;
+    let error = result.unwrap_err();
+    assert_eq!((killed, error.kind()), (5, ErrorKind::GivenUp), "{error}");
+    assert!(error.to_string().contains("`large`"), "{error}");
+}
+
+/// How long the lease of each owner was, in seconds. Each of them works for some time, dies, and
+/// is replaced at once.
+async fn leases(work: Duration) -> Vec<u64> {
+    let sim = Sim::new(1);
+    let died = RefCell::new(vec![]);
+    let next = RefCell::new(vec![]);
+    let kills = async |p: &Process, cx: &Cx<SimTx>| {
+        let kill = async |_| {
+            next.borrow_mut().push(sim.elapsed());
+            sleep(work).await;
+            died.borrow_mut().push(sim.elapsed());
+            kill(p).await
+        };
+        Ok(cx.step("kills").run(kill).await?)
+    };
+    insist(&sim, kills).await.1.unwrap_err();
+    next.borrow_mut().push(sim.elapsed());
+    let (died, next) = (died.into_inner(), next.into_inner());
+    let waited = died.iter().zip(&next[1..]);
+    waited
+        .map(|(died, next)| (*next - *died).as_secs())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn r13_each_lease_is_twice_as_long_as_the_one_before() {
+    assert_eq!(leases(Duration::ZERO).await, [30, 60, 120, 240, 480]);
+}
+
+/// The owners live for ten minutes. How much is left of a lease then depends on when it was renewed
+/// last, but the lease was renewed with its own length.
+#[tokio::test(start_paused = true)]
+async fn r13_a_longer_lease_stays_longer_when_it_is_renewed() {
+    let leases = leases(Duration::from_secs(600)).await;
+    for (secs, length) in leases.iter().zip([30, 60, 120, 240, 480]) {
+        assert!((length / 2..=length + 2).contains(secs), "{leases:?}");
+    }
+}
+
+/// The first owner of the first file vanished, so the others come first in the next start.
+#[tokio::test(start_paused = true)]
+async fn r13_the_part_that_lost_the_fewest_owners_is_taken_first() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![1, 2, 3])).await;
+    let a = sim.process("a").on("writing", 1, Fault::DieBefore);
+    assert!(start(&a, work).await.died());
+    sleep(LEASE).await;
+    start(&sim.process("b"), work).await.completed();
+    assert_eq!(sim.keys("files"), [2, 3, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r13_an_owner_that_ends_with_an_error_did_not_vanish() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, async || Ok(vec![1])).await;
+    for _ in 0..10 {
+        let a = sim
+            .process("a")
+            .on("writing", 1, Fault::FailBefore(Cause::Other));
+        let kind = start(&a, work).await.error().kind();
+        assert_ne!(kind, ErrorKind::GivenUp);
+    }
+    start(&sim.process("b"), work).await.completed();
+    // None of them had to wait for a lease.
+    assert!(sim.elapsed() < AT_ONCE);
+}
+
+/// Every process saves one chunk and dies in the next one.
+#[tokio::test(start_paused = true)]
+async fn r13_a_chunk_that_is_saved_sets_the_count_back() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let numbers = cx.step("load").read(p.numbers(1..=10)).chunks(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            if times(p, "writing") == 1 {
+                kill(p).await?;
+            }
+            p.point("writing").await?;
+            tx.upsert("rows", items[0], "").await
+        };
+        numbers.write(write).await?;
+        Ok(())
+    };
+    let (killed, result) = insist(&sim, work).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(killed, 9);
+    // So the leases do not get longer, either.
+    assert!(sim.elapsed() < 9 * LEASE + 9 * AT_ONCE);
+}
+
+/// The same for a part with steps of its own: every process gets one of them done.
+#[tokio::test(start_paused = true)]
+async fn r13_a_step_inside_of_a_part_that_is_done_sets_the_count_back() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![()]));
+        let each = async |part: Part<SimTx>, ()| {
+            for n in 1..=10 {
+                let work = async |tx: &mut SimTx| {
+                    if times(p, "writing") == 1 {
+                        kill(p).await?;
+                    }
+                    p.point("writing").await?;
+                    tx.upsert("rows", n, "").await
+                };
+                part.step(format!("step {n}")).tx(work).await?;
+            }
+            Ok(())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let (killed, result) = insist(&sim, work).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(killed, 9);
+}
+
+// ----- R14 -----
+
+/// An error with everything that caused it.
+fn whole(error: &Error) -> String {
+    let mut causes = successors(Some(error as &dyn StdError), |e| (*e).source());
+    let first = causes.next().map(ToString::to_string).unwrap_or_default();
+    causes.fold(first, |text, cause| format!("{text}: {cause}"))
+}
+
+/// Three files, of which some are broken in this start. Returns the files the function was called
+/// for as well.
+async fn read(sim: &Sim, at_once: usize, broken: &[i64]) -> (Vec<i64>, Result<Report<()>, Error>) {
+    let calls = RefCell::new(vec![]);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            calls.borrow_mut().push(file);
+            if broken.contains(&file) {
+                return Err(format!("file {file} is broken").into());
+            }
+            Ok(part
+                .tx(async |tx| tx.upsert("files", file, "").await)
+                .await?)
+        };
+        files.each(at_once, each).await?;
+        Ok(())
+    };
+    let result = match start(&sim.process("p"), work).await {
+        End::Returned(result) => result,
+        End::Died => unreachable!("it has no fault"),
+    };
+    (calls.into_inner(), result)
+}
+
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_does_not_stop_the_others() {
+    let sim = Sim::new(1);
+    let (_, result) = read(&sim, 1, &[1]).await;
+    result.unwrap_err();
+    assert_eq!(sim.keys("files"), [2, 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_is_not_taken_again_in_the_same_start() {
+    for at_once in 1..=4 {
+        let sim = Sim::new(1);
+        let (mut calls, result) = read(&sim, at_once, &[1, 3]).await;
+        result.unwrap_err();
+        calls.sort();
+        assert_eq!(calls, [1, 2, 3], "{at_once} at once");
+    }
+}
+
+/// `b` works on the first file for a while. One worker of `a` waits for it, and meanwhile the other
+/// one fails with the second file. `b` does it later.
+#[tokio::test(start_paused = true)]
+async fn r14_a_worker_that_waits_does_not_take_a_part_that_failed_beside_it() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>, breaks: bool| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            p.point("called").await?;
+            if breaks {
+                sleep(Duration::from_secs(5)).await;
+                return Err("it is broken here".into());
+            }
+            sleep(Duration::from_secs(20)).await;
+            let row = async |tx: &mut SimTx| tx.upsert("files", file, "").await;
+            Ok(part.tx(row).await?)
+        };
+        files.each(2 - usize::from(!breaks), each).await?;
+        Ok(())
+    };
+    let (a, b) = (sim.process("a"), sim.process("b"));
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        start(&a, async |p, cx| work(p, cx, true).await).await
+    };
+    let (b, ended) = tokio::join!(start(&b, async |p, cx| work(p, cx, false).await), later);
+    b.completed();
+    // Everything is done in the end, so there is nothing to report.
+    ended.completed();
+    assert_eq!((times(&a, "called"), sim.keys("files")), (1, vec![1, 2]));
+}
+
+/// All workers meet the same error, and it is named once.
+#[tokio::test(start_paused = true)]
+async fn r14_an_error_that_all_workers_met_is_named_once() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok((1..=8).collect()));
+        let each = async |part: Part<SimTx>, file: i64| {
+            sleep(Duration::from_secs(1)).await;
+            let row = async |tx: &mut SimTx| tx.upsert("files", file, "").await;
+            part.tx(row).await?;
+            if file == 4 {
+                p.sim().abandon("job", "1").await?;
+            }
+            Ok(())
+        };
+        files.each(4, each).await?;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Abandoned, "{error}");
+    let text = whole(&error);
+    assert_eq!(text.matches("is not open any more").count(), 1, "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn r14_the_next_start_works_on_the_failed_parts_only() {
+    let sim = Sim::new(1);
+    read(&sim, 1, &[1, 3]).await.1.unwrap_err();
+    let (calls, result) = read(&sim, 1, &[]).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(calls, [1, 3]);
+    assert!(sim.rows("files").iter().all(|row| row.writes == 1));
+}
+
+/// One is an error of the job, and the other one an error of the engine.
+#[tokio::test(start_paused = true)]
+async fn r14_a_step_fails_with_all_the_errors_of_its_parts() {
+    for at_once in [1, 3] {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+            let each = async |part: Part<SimTx>, file: i64| match file {
+                1 => Err("the first file is broken".into()),
+                2 => Ok(part.run(async |_| pending().await).await?),
+                _ => Ok(part
+                    .tx(async |tx| tx.upsert("files", file, "").await)
+                    .await?),
+            };
+            files.each(at_once, each).await?;
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(sim.keys("files"), [3]);
+        let failure = sim.starts()[0].failure.clone().unwrap();
+        for text in [whole(&error), failure] {
+            for part in ["part 0", "file is broken", "part 1", "nothing was saved"] {
+                assert!(text.contains(part), "{part} is not in: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_is_named_next_to_one_that_was_given_up() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |_: Part<SimTx>, file: i64| match file {
+            1 => Err("the first file is broken".into()),
+            _ => kill(p).await,
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let (killed, result) = insist(&sim, work).await;
+    assert_eq!(killed, 5);
+    let text = whole(&result.unwrap_err());
+    for part in ["part 0", "file is broken", "part 1", "vanished"] {
+        assert!(text.contains(part), "{part} is not in: {text}");
+    }
+}
+
+/// `a` still works on the second file when `b` takes the first one.
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_is_given_back_at_once() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            if file == 1 {
+                p.point("first file").await?;
+            } else {
+                sleep(Duration::from_secs(1000)).await;
+            }
+            Ok(part
+                .tx(async |tx| tx.upsert("files", file, "").await)
+                .await?)
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let fault = Fault::FailBefore(Cause::Other);
+    let a = sim.process("a").on("first file", 1, fault);
+    let b = sim.process("b");
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        let look = async {
+            sleep(AT_ONCE).await;
+            assert_eq!(sim.keys("files"), [1]);
+        };
+        tokio::join!(start(&b, work), look).0
+    };
+    let (_, b) = tokio::join!(start(&a, work), later);
+    b.completed();
+}
+
+/// The first call that gives the part back does not get through.
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_is_given_back_at_the_second_try() {
+    let sim = Sim::new(1);
+    let lost = Fault::FailBefore(Cause::Passing);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |_: Part<SimTx>, file: i64| {
+            if file == 1 {
+                return Err("it is broken".into());
+            }
+            assert!(sim.leases().iter().any(|l| l.part == 0 && l.owner == 0));
+            Err("it is broken, too".into())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a").on("release", 1, lost);
+    let text = whole(&start(&a, work).await.error());
+    assert!(text.contains("it is broken, too"), "{text}");
+}
+
+/// The part is done, so no later start would come to it again and find the error.
+#[tokio::test(start_paused = true)]
+async fn r14_an_error_after_the_work_of_a_part_is_not_lost() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            part.tx(async |tx| tx.upsert("files", file, "").await)
+                .await?;
+            Err("the file could not be moved away".into())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert!(whole(&error).contains("could not be moved away"), "{error}");
+}
+
+/// No later start comes to these files again, so this one names all of them. The files that were not
+/// loaded come again.
+#[tokio::test(start_paused = true)]
+async fn r14_every_part_with_an_error_after_its_work_is_named() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok((0..35).collect()));
+        let each = async |part: Part<SimTx>, file: i64| {
+            if file < 12 {
+                return Err(format!("file {file} cannot be read").into());
+            }
+            part.tx(async |tx| tx.insert("files", file, "").await)
+                .await?;
+            Err(format!("file {file} was not moved").into())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    let row = sim.starts()[0].failure.clone().unwrap();
+    for text in [whole(&error), row] {
+        for file in 12..35 {
+            let name = format!("file {file} was not moved");
+            assert!(text.contains(&name), "{name} is not in: {text}");
+        }
+        assert!(text.contains("and 2 more"), "{text}");
+    }
+}
+
+/// `a` is frozen in the last save of its part until `b` has it. When `a` wakes up, its heartbeat can hear of this
+/// before the save does. The function has nothing to do any more, whatever it makes of the error.
+#[tokio::test(start_paused = true)]
+async fn r11_a_function_that_has_lost_its_part_in_the_last_save_does_not_go_on() {
+    for (millis, seed) in [0, 9_900]
+        .into_iter()
+        .flat_map(|m| (0..100).map(move |s| (m, s)))
+    {
+        let sim = Sim::new(seed);
+        let went_on = Cell::new(false);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let each = async |part: Part<SimTx>, file: i64| {
+                let load = async |tx: &mut SimTx| {
+                    sleep(Duration::from_millis(millis)).await;
+                    tx.upsert("files", file, "").await
+                };
+                if let Err(e) = part.tx(load).await {
+                    sleep(AT_ONCE).await;
+                    went_on.set(true);
+                    return Err(e.into());
+                }
+                Ok(())
+            };
+            files.each(1, each).await?;
+            Ok(())
+        };
+        let a = sim.process("a").on("commit", 1, Fault::FreezeBefore(29));
+        let b = sim.process("b");
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await
+        };
+        let (a, b) = tokio::join!(start(&a, work), later);
+        a.completed();
+        b.completed();
+        assert!(!went_on.get(), "seed {seed}, {millis} ms");
+    }
+}
+
+/// `b` gets the part around first, and until it comes to the step inside, `a` still has the part of that. What `a`
+/// saves for it counts, so its function is not cut off before it hears of that.
+#[tokio::test(start_paused = true)]
+async fn r14_a_part_that_got_lost_waits_for_a_save_inside_of_it() {
+    for seed in 0..20 {
+        let sim = Sim::new(seed);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let folders = cx.step("folders").parts(async || Ok(vec![1]));
+            let each = async |folder: Part<SimTx>, _: i64| {
+                p.point("folder").await?;
+                let files = folder.step("files").parts(async || Ok(vec![1]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    let load = async |tx: &mut SimTx| {
+                        p.point("file").await?;
+                        tx.insert("files", file, "").await
+                    };
+                    part.tx(load).await?;
+                    Ok(())
+                };
+                files.each(1, each).await?;
+                Ok(())
+            };
+            folders.each(1, each).await?;
+            Ok(())
+        };
+        let in_flight = Fault::InFlight {
+            secs: 5,
+            lands: true,
+            error: false,
+        };
+        let a = sim.process("a").on("file", 1, Fault::FreezeBefore(40));
+        // The heartbeat only hears of it when the commit is on its way.
+        let a = a.on("beat", 2, Fault::FailBefore(Cause::Passing));
+        let a = a.on("commit", 1, in_flight);
+        let b = sim.process("b").on("folder", 1, Fault::FreezeBefore(20));
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await
+        };
+        let (a, b) = tokio::join!(start(&a, work), later);
+        a.completed();
+        b.completed();
+        assert_eq!(sim.keys("files"), [1]);
+    }
+}
+
+/// The heartbeat can meet the last save of a part on its way. Then the part is not there any more, but
+/// because it is done.
+#[tokio::test(start_paused = true)]
+async fn r14_a_heartbeat_does_not_cut_off_what_comes_after_the_work_of_a_part() {
+    for (millis, seed) in (9_970..10_000).flat_map(|m| (1..=20).map(move |s| (m, s))) {
+        let sim = Sim::new(seed);
+        let moved = Cell::new(false);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let each = async |part: Part<SimTx>, file: i64| {
+                let load = async |tx: &mut SimTx| {
+                    sleep(Duration::from_millis(millis)).await;
+                    tx.insert("files", file, "").await
+                };
+                part.tx(load).await?;
+                sleep(Duration::from_secs(1)).await;
+                moved.set(true);
+                Ok(())
+            };
+            files.each(1, each).await?;
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.completed();
+        assert!(moved.get(), "the file was not moved after {millis} ms");
+    }
+}
+
+/// The part is done, but the database is away so long that this start gives up before it knows. If it
+/// comes back a moment later, the step looks as if nothing was left to do.
+#[tokio::test(start_paused = true)]
+async fn r14_a_start_fails_when_it_cannot_find_out_whether_a_part_is_done() {
+    let mut told = 0;
+    for millis in 119_900..120_100 {
+        let sim = Sim::new(millis);
+        let moved = Cell::new(false);
+        let program = async |p: Process| {
+            let job = Job::new("job", "1").patience(Duration::from_millis(millis));
+            p.job(job, async |cx| {
+                let files = cx.step("files").parts(async || Ok(vec![1]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    part.tx(async |tx| tx.insert("files", file, "").await)
+                        .await?;
+                    moved.set(true);
+                    Ok(())
+                };
+                files.each(1, each).await?;
+                Ok(())
+            })
+            .await
+        };
+        let a = sim.process("a");
+        let a = a.on("commit", 1, Fault::FailAfter(Cause::Passing));
+        let a = a.on("settle", 1, Fault::Outage(120));
+        match a.start(program).await {
+            End::Returned(Ok(_)) => assert!(moved.get(), "nobody hears of it: {}", sim.log()),
+            End::Returned(Err(error)) => {
+                assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+                assert!(!moved.get());
+                told += 1;
+            }
+            End::Died => panic!("nothing kills it"),
+        }
+        assert_eq!(sim.keys("files"), [1]);
+    }
+    assert!((1..200).contains(&told), "{told} of 200 have failed");
+}
+
+/// The file is loaded, but it cannot be moved away. The job tries the step again.
+#[tokio::test(start_paused = true)]
+async fn r14_a_step_can_be_tried_again_after_an_error_that_came_after_the_work() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let load = async || {
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let each = async |part: Part<SimTx>, file: i64| {
+                part.tx(async |tx| tx.insert("files", file, "").await)
+                    .await?;
+                Err("the file could not be moved away".into())
+            };
+            files.each(1, each).await
+        };
+        let error = load().await.unwrap_err();
+        assert!(whole(&error).contains("could not be moved away"));
+        // The part is done, so its function is not called again.
+        load().await?;
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+}
+
+/// A folder with a file in it, both of them parts. `a` loads the file and is then frozen for longer
+/// than a lease. `b` finds the file loaded and finishes the folder. What `a` does after that says
+/// `after`.
+async fn frozen_before_it_moves_a_file(
+    after: impl AsyncFn(&Process) -> Result<()>,
+) -> (Sim, End<Report<()>>) {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let folders = cx.step("folders").parts(async || Ok(vec![1]));
+        let each = async |folder: Part<SimTx>, _: i64| {
+            let files = folder.step("files").parts(async || Ok(vec![1]));
+            let each = async |part: Part<SimTx>, file: i64| {
+                part.tx(async |tx| tx.insert("files", file, "").await)
+                    .await?;
+                p.point("moving").await?;
+                after(p).await
+            };
+            files.each(1, each).await?;
+            Ok(())
+        };
+        folders.each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a").on("moving", 1, Fault::FreezeBefore(100));
+    let b = sim.process("b");
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        start(&b, work).await.completed();
+        assert_eq!(times(&b, "moving"), 0);
+    };
+    let (end, ()) = tokio::join!(start(&a, work), later);
+    (sim, end)
+}
+
+/// Another process has finished the folder meanwhile, but nobody else can say this.
+#[tokio::test(start_paused = true)]
+async fn r14_an_error_after_the_work_of_an_inner_part_is_not_lost() {
+    let work = async |_: &Process| Err("the file could not be moved away".into());
+    let (_, end) = frozen_before_it_moves_a_file(work).await;
+    let text = whole(&end.error());
+    assert!(text.contains("could not be moved away"), "{text}");
+}
+
+/// The folder belongs to another process, so the function of the file in it is dropped.
+#[tokio::test(start_paused = true)]
+async fn r14_a_function_that_is_cut_off_after_the_work_of_its_part_is_named() {
+    let work = async |p: &Process| {
+        sleep(Duration::from_secs(10)).await;
+        p.deliver(&[1], false).await?;
+        Ok(())
+    };
+    let (sim, end) = frozen_before_it_moves_a_file(work).await;
+    let error = end.error();
+    let text = "step `folders[0] > files`, part 0 is done, but its function was cut off after that";
+    assert_eq!(
+        (error.kind(), whole(&error).as_str()),
+        (ErrorKind::Unfinished, text)
+    );
+    assert!(sim.sent().is_empty() && sim.completed());
+}
+
+/// `a` is frozen while it commits the file. When it wakes up, it hears that the folder belongs to
+/// another process, and that the file was committed, one a moment after the other.
+#[tokio::test(start_paused = true)]
+async fn r14_a_function_that_was_cut_off_is_named_although_its_commit_was_on_its_way() {
+    for seed in 1..=40 {
+        let sim = Sim::new(seed);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let folders = cx.step("folders").parts(async || Ok(vec![1]));
+            let each = async |folder: Part<SimTx>, _: i64| {
+                let files = folder.step("files").parts(async || Ok(vec![1]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    part.tx(async |tx| tx.insert("files", file, "").await)
+                        .await?;
+                    p.deliver(&[file], false).await?;
+                    Ok(())
+                };
+                files.each(1, each).await?;
+                Ok(())
+            };
+            folders.each(1, each).await?;
+            Ok(())
+        };
+        let a = sim.process("a").on("commit", 1, Fault::FreezeBefore(35));
+        let b = sim.process("b");
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await
+        };
+        let (a, b) = tokio::join!(start(&a, work), later);
+        assert_eq!(sim.rows("files").len(), 1, "{}", sim.log());
+        let part = "step `folders[0] > files`, part 0";
+        let named = [a, b].iter().any(|end| match end {
+            End::Returned(Err(error)) => ["is", "may be"].iter().any(|how| {
+                let text = format!("{part} {how} done, but its function was cut off after that");
+                whole(error).contains(&text)
+            }),
+            _ => false,
+        });
+        match sim.sent().len() {
+            0 => assert!(named, "{}", sim.log()),
+            sent => assert_eq!(sent, 1, "{}", sim.log()),
+        }
+    }
+}
+
+/// A step with one file, which is written and then sent. The job gives the step up after 5 seconds, and
+/// may try it once more.
+async fn gives_a_file_up(p: &Process, cx: &Cx<SimTx>, tries: usize) -> Result<()> {
+    for _ in 0..tries {
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            part.tx(async |tx| tx.insert("files", file, "").await)
+                .await?;
+            p.deliver(&[file], false).await
+        };
+        if let Ok(done) = timeout(Duration::from_secs(5), files.each(1, each)).await {
+            done?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The commit arrives, and nobody hears of it. The part is done, so no start will ever send the file.
+#[tokio::test(start_paused = true)]
+async fn r14_a_function_that_is_cut_off_before_it_hears_of_its_commit_is_named() {
+    for tries in [1, 2] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("commit", 1, Fault::HangAfter);
+        let work = async |p: &Process, cx: &Cx<SimTx>| gives_a_file_up(p, cx, tries).await;
+        let error = start(&a, work).await.error();
+        let text = "step `files`, part 0 may be done, but its function was cut off after that";
+        assert_eq!(
+            (error.kind(), whole(&error).as_str()),
+            (ErrorKind::Unfinished, text)
+        );
+        assert!(sim.sent().is_empty() && sim.keys("files") == [1]);
+    }
+}
+
+/// The commit does not arrive. The job tries the step once more, and then nothing is missing.
+#[tokio::test(start_paused = true)]
+async fn r14_a_part_that_was_not_done_after_all_is_not_named() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("commit", 1, Fault::HangBefore);
+    let work = async |p: &Process, cx: &Cx<SimTx>| gives_a_file_up(p, cx, 2).await;
+    start(&a, work).await.completed();
+    let sent: Vec<_> = sim.sent().iter().map(|sent| sent.item).collect();
+    assert_eq!((sim.keys("files"), sent), (vec![1], vec![1]));
+}
+
+/// The second file is always broken.
+#[test]
+fn r14_every_other_part_is_done_once_whatever_happens() {
+    let program = async |p: Process| {
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+            let each = async |part: Part<SimTx>, file: i64| {
+                let work = async |tx: &mut SimTx| {
+                    p.point("writing").await?;
+                    if file == 2 {
+                        return Err("it is broken".into());
+                    }
+                    tx.upsert("files", file, "").await
+                };
+                Ok(part.tx(work).await?)
+            };
+            files.each(2, each).await?;
+            Ok(())
+        };
+        job(p, work).await
+    };
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        let mut rows = sim.rows("files");
+        rows.sort_by_key(|row| row.key);
+        let rows: Vec<_> = rows.iter().map(|row| (row.key, row.writes)).collect();
+        assert_eq!(rows, [(1, 1), (3, 1)]);
+    });
+    explorer.fails().pairs(500).run();
+}
+
+// ----- R15 -----
+
+/// What it is unless set.
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// Starts a job with a step that never ends. Returns the error, and how long it took. The part has
+/// to be given back, or the next start would wait for its lease.
+async fn never_ends(work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<()>) -> (Error, Duration) {
+    let sim = Sim::new(1);
+    let error = start(&sim.process("a"), work).await.error();
+    assert!(sim.leases().iter().all(|lease| lease.owner == 0));
+    (error, sim.elapsed())
+}
+
+/// In real time. The function does not let go of its thread, so it cannot be cut off. But after the
+/// time limit its lease is not renewed any more.
+#[test]
+fn r15_a_function_that_keeps_its_thread_does_not_keep_its_part() {
+    let sim = Sim::new(1);
+    let run = |name: &str, blocked: Duration| {
+        let process = sim.process(name);
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            let runtime = runtime.worker_threads(2).enable_time().build().unwrap();
+            let job = Job::new("job", "1").lease(Duration::from_secs(1));
+            let job = job.time_limit(Duration::from_secs(2));
+            let work = async |cx: Cx<SimTx>| {
+                let work = async |_| {
+                    std::thread::sleep(blocked);
+                    Ok(())
+                };
+                Ok(cx.step("step").run(work).await?)
+            };
+            let since = Instant::now();
+            let ended = runtime.block_on(job.run(&process, work));
+            (ended.map(|_| ()), since.elapsed())
+        })
+    };
+    let a = run("a", Duration::from_secs(8));
+    std::thread::sleep(Duration::from_millis(500));
+    let (ended, took) = run("b", Duration::ZERO).join().unwrap();
+    ended.unwrap();
+    assert!(took < Duration::from_secs(6), "it took {took:?}");
+    // Its own error comes too late, and `b` has done the step.
+    let (ended, _) = a.join().unwrap();
+    ended.unwrap();
+}
+
+/// A function that never returns, of every kind there is.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_that_never_returns_ends_after_an_hour() {
+    async fn ends(work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<()>) {
+        let (error, took) = never_ends(work).await;
+        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+        assert!(error.to_string().contains("`step`"), "{error}");
+        assert!(took >= HOUR && took < HOUR + 2 * LEASE, "{took:?}");
+    }
+    ends(async |_, cx| Ok(cx.step("step").run(async |_| pending().await).await?)).await;
+    ends(async |_, cx| Ok(cx.step("step").tx(async |_| pending().await).await?)).await;
+    ends(async |p, cx| {
+        let numbers = cx.step("step").read(p.numbers(1..=3));
+        numbers.write(async |_, _| pending().await).await?;
+        Ok(())
+    })
+    .await;
+    ends(async |p, cx| {
+        let numbers = cx.step("step").read(p.numbers(1..=3));
+        let numbers = numbers.map(async |_| pending::<Result<i64>>().await);
+        numbers.write(async |_, _| Ok(())).await?;
+        Ok(())
+    })
+    .await;
+    ends(async |p, cx| {
+        let numbers = cx.step("step").read(p.numbers(1..=3));
+        numbers
+            .send(Doubt::Resend, async |_, _| pending().await)
+            .await?;
+        Ok(())
+    })
+    .await;
+    ends(async |_, cx| {
+        let page = |_: Option<i64>| pending::<Result<Vec<i64>>>();
+        let numbers = cx.step("step").read(pages("n", page, |n| *n));
+        numbers.write(async |_, _| Ok(())).await?;
+        Ok(())
+    })
+    .await;
+    ends(async |_, cx| {
+        let parts = cx.step("step").parts(async || Ok(vec![()]));
+        parts.each(1, async |_, _| pending().await).await?;
+        Ok(())
+    })
+    .await;
+    ends(async |_, cx| {
+        let parts = cx.step("step").parts(async || Ok(vec![()]));
+        let each = async |part: Part<SimTx>, ()| {
+            let inner = part.step("inner");
+            Ok(inner.run(async |_| pending().await).await?)
+        };
+        parts.each(1, each).await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// There is no part yet, but this waits for ever, too.
+#[tokio::test(start_paused = true)]
+async fn r15_a_split_that_never_returns_ends_after_an_hour() {
+    let split = async || pending::<Result<Vec<i64>>>().await;
+    let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
+    let (error, _) = never_ends(work).await;
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn r15_the_time_limit_can_be_set() {
+    let sim = Sim::new(1);
+    let program = async |p: Process| {
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        let work = async |cx: Cx<SimTx>| {
+            Ok(cx
+                .step("step")
+                .run(async |_| pending::<Result<()>>().await)
+                .await?)
+        };
+        p.job(job, work).await
+    };
+    let error = sim.process("a").start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    let took = sim.elapsed();
+    assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(5) + AT_ONCE);
+}
+
+/// Before `b` works on a step for which `a` has saved nothing, it looks for steps inside of it. This call
+/// never gets an answer.
+#[tokio::test(start_paused = true)]
+async fn r15_the_time_limit_counts_from_the_beginning_of_the_part() {
+    for kind in ["run", "tx", "write", "send"] {
+        let sim = Sim::new(1);
+        let program = async |p: Process| {
+            let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+            let work = async |cx: Cx<SimTx>| {
+                let step = cx.step("step");
+                let numbers = p.numbers(1..=3);
+                match kind {
+                    "run" => step.run(async |_| p.point("work").await).await?,
+                    "tx" => step.tx(async |_| p.point("work").await).await?,
+                    "write" => {
+                        let write = async |_: &mut SimTx, _: &[i64]| p.point("work").await;
+                        step.read(numbers).write(write).await?;
+                    }
+                    _ => {
+                        let send = async |_: &[i64], _| p.point("work").await;
+                        step.read(numbers).send(Doubt::Resend, send).await?;
+                    }
+                }
+                Ok(())
+            };
+            p.job(job, work).await
+        };
+        let a = sim.process("a").on("begin", 1, Fault::DieBefore);
+        assert!(a.start(program).await.died());
+        let b = sim.process("b").on("begun", 1, Fault::HangBefore);
+        let error = b.start(program).await.error();
+        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{kind}: {error}");
+        let took = sim.elapsed();
+        assert!(
+            took < LEASE + Duration::from_secs(5) + AT_ONCE,
+            "{kind}: {took:?}"
+        );
+    }
+}
+
+/// Four chunks that take 40 minutes each, which is much longer than an hour together.
+async fn slow(p: &Process, cx: &Cx<SimTx>) -> Result<()> {
+    let numbers = cx.step("load").read(p.numbers(1..=4)).chunks(1);
+    let numbers = numbers.map(async |n| {
+        sleep(Duration::from_secs(40 * 60)).await;
+        Ok(n)
+    });
+    let write = async |tx: &mut SimTx, items: &[i64]| tx.upsert("rows", items[0], "").await;
+    numbers.write(write).await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn r15_the_time_begins_again_with_every_chunk() {
+    let sim = Sim::new(1);
+    start(&sim.process("a"), slow).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4]);
+}
+
+/// The limit is for the owner of a part, not for a process that waits for it.
+#[tokio::test(start_paused = true)]
+async fn r15_a_process_that_waits_for_another_one_has_no_time_limit() {
+    let sim = Sim::new(1);
+    let (a, b) = (sim.process("a"), sim.process("b"));
+    let (a, b) = tokio::join!(start(&a, slow), start(&b, slow));
+    a.completed();
+    b.completed();
+    assert!(sim.elapsed() > 2 * HOUR);
+}
+
+/// A file with a sheet that has four steps of 40 minutes. They keep the sheet and the file alive.
+#[tokio::test(start_paused = true)]
+async fn r15_what_a_step_saves_counts_for_every_part_it_is_in() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![()]));
+        let each = async |file: Part<SimTx>, ()| {
+            let sheets = file.step("sheets").parts(async || Ok(vec![()]));
+            let each = async |sheet: Part<SimTx>, ()| {
+                for n in 1..=4 {
+                    let step = sheet.step(format!("step {n}"));
+                    let work = async |_| takes(Duration::from_secs(40 * 60)).await;
+                    step.run(work).await?;
+                }
+                Ok(())
+            };
+            sheets.each(1, each).await?;
+            Ok(())
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+}
+
+/// `b` waits for the part. If `a` waited for the answer, its lease would run out.
+#[tokio::test(start_paused = true)]
+async fn r15_a_heartbeat_that_is_never_answered_does_not_cost_the_lease() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let work = async |_| {
+            calls.set(calls.get() + 1);
+            takes(Duration::from_secs(100)).await
+        };
+        Ok(cx.step("step").run(work).await?)
+    };
+    // The first one comes before the job.
+    let a = sim.process("a").on("beat", 2, Fault::HangBefore);
+    let b = sim.process("b");
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        start(&b, work).await
+    };
+    let (a, b) = tokio::join!(start(&a, work), later);
+    a.completed();
+    b.completed();
+    assert_eq!(calls.get(), 1);
+}
+
+/// A call that is never answered is given up after a lease, and made again.
+#[tokio::test(start_paused = true)]
+async fn r15_a_call_to_the_database_has_the_time_limit_of_a_lease() {
+    for (lease, secs) in [(None, 30), (Some(5), 5)] {
+        for point in ["open", "take", "split", "begin", "commit", "finish"] {
+            let sim = Sim::new(1);
+            let program = async |p: Process| {
+                let mut job = Job::new("job", "1");
+                if let Some(secs) = lease {
+                    job = job.lease(Duration::from_secs(secs));
+                }
+                let work = async |cx| files(&p, &cx, async || Ok(vec![1])).await;
+                p.job(job, work).await
+            };
+            let a = sim.process("a").on(point, 1, Fault::HangBefore);
+            a.start(program).await.completed();
+            assert_eq!(sim.rows("files")[0].writes, 1);
+            let took = sim.elapsed();
+            assert!(took >= Duration::from_secs(secs), "{point}: {took:?}");
+            assert!(
+                took < Duration::from_secs(secs) + AT_ONCE,
+                "{point}: {took:?}"
+            );
+        }
+    }
+}
+
+/// Takes the part away from its owner and gives it back at once. Whatever does this, the owner cannot
+/// save anything.
+async fn take_away(sim: &Sim) -> Result<()> {
+    for lease in sim.leases() {
+        let at = StepId {
+            run: lease.run,
+            step: lease.step.into(),
+        };
+        sim.release(lease.owner).await?;
+        sim.take(&at, lease.start, 1, LEASE, &[], &[]).await?;
+        sim.release(1).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_that_is_lost_five_times_in_a_row_ends_its_step() {
+    for is_split in [true, false] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let work = async |_: &mut SimTx| {
+                calls.set(calls.get() + 1);
+                take_away(&sim).await
+            };
+            if !is_split {
+                return Ok(cx.step("files").tx(work).await?);
+            }
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let each = async |part: Part<SimTx>, _: i64| Ok(part.tx(&work).await?);
+            files.each(1, each).await?;
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+        assert!(error.to_string().contains("5 times in a row"), "{error}");
+        assert_eq!(calls.get(), 5);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_that_is_lost_more_often_goes_on_if_something_is_saved_in_between() {
+    let sim = Sim::new(1);
+    let seen = RefCell::new(BTreeSet::new());
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let is_new = seen.borrow_mut().insert(items[0]);
+            if is_new {
+                take_away(&sim).await?;
+            }
+            tx.insert("rows", items[0], "").await
+        };
+        let items = cx.step("load").read(records(1..=12)).chunks(1);
+        items.write(write).await?;
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+    assert_eq!(sim.keys("rows"), (1..=12).collect::<Vec<_>>());
+}
+
+/// From some call on the database never answers again. All that the engine still wants from it shares
+/// two minutes, and a call that was made in this time can take as long as a lease.
+#[tokio::test(start_paused = true)]
+async fn r15_a_start_ends_although_the_database_never_answers_again() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |part: Part<SimTx>, file: i64| {
+            Ok(part
+                .tx(async |tx| tx.upsert("files", file, "").await)
+                .await?)
+        };
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a");
+    start(&a, work).await.completed();
+    for first in 1..=a.points().len() {
+        let sim = Sim::new(1);
+        let hangs = |a: Process, number| a.at(number, Fault::HangBefore);
+        let a = (first..first + 200).fold(sim.process("a"), hangs);
+        // Not all of these are ever reached, which `Process::start` would not accept.
+        let error = job(a, work).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::Database,
+            "from {first} on: {error}"
+        );
+        let took = sim.elapsed();
+        assert!(took < LEASE * 10, "from {first} on: {took:?}");
+    }
+}

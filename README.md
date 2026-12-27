@@ -1,0 +1,126 @@
+# batchwright
+
+Batch jobs in Rust that carry on where they were killed.
+
+A job is an ordinary `async fn` made of steps. What a step has done is saved in your own database, in the
+same transaction as the rows it writes. Kill the process at any moment and start it again: it goes on
+after the last chunk that was committed, and every row is there once.
+
+```rust,no_run
+use batchwright::{Cx, Job, Result, csv};
+use batchwright_sqlx::{Pg, PgTx, pool_options};
+
+#[derive(serde::Deserialize)]
+struct Order {
+    id: i64,
+    amount: i64,
+}
+
+async fn import(cx: Cx<PgTx>, file: &str) -> Result<()> {
+    // 1000 rows in one transaction. Up to 10 broken rows are set aside, into `batchwright_reject`.
+    cx.step("load").read(csv::<Order>(file)).max_rejects(10).write(save).await?;
+
+    // Once, however often the job is started.
+    cx.step("total").tx(async |tx| {
+        let sql = "insert into totals select sum(amount) from orders";
+        sqlx::query(sql).execute(&mut **tx).await?;
+        Ok(())
+    }).await?;
+    Ok(())
+}
+
+async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
+    let (ids, amounts): (Vec<_>, Vec<_>) = orders.iter().map(|o| (o.id, o.amount)).unzip();
+    let sql = "insert into orders (id, amount) select * from unnest($1::bigint[], $2::bigint[])";
+    sqlx::query(sql).bind(ids).bind(amounts).execute(&mut **tx).await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let store = Pg::new(pool_options().connect("postgres://localhost/shop").await?);
+    store.prepare().await?; // creates the tables of batchwright, if they are not there
+
+    // The name of the job, and what this run is for. The same two again carry the run on.
+    let report = Job::new("import-orders", "2026-12-27")
+        .run(&store, async |cx| import(cx, "orders.csv").await)
+        .await?;
+    for step in report.steps {
+        println!("{step:?}"); // how much was read, written and set aside
+    }
+    Ok(())
+}
+```
+
+It writes to two tables of your own:
+
+```sql
+create table orders (id bigint primary key, amount bigint not null);
+create table totals (amount bigint);
+```
+
+The crates are not on crates.io yet:
+
+```toml
+[dependencies]
+batchwright = { git = "https://github.com/jjjjjunhyung/batchwright" }
+batchwright-sqlx = { git = "https://github.com/jjjjjunhyung/batchwright" }
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] } # and `tls-rustls` if the database wants it
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+## What a step can do
+
+| | Where the work goes | How often |
+|---|---|---|
+| `.read(..).write(..)` | items, into the database, in chunks | exactly once |
+| `.tx(..)` | one transaction | exactly once |
+| `.read(..).send(..)` | items, to somewhere else, in chunks | once. Each crash leaves at most one chunk per part in doubt, and you say beforehand whether it is sent again or left out and recorded |
+| `.run(..)` | anything | at least once |
+| `.parts(..).each(..)` | any of these, for many parts at the same time | as above |
+
+To use more processes, start the same job with the same key more than once. Each part belongs to one of
+them at a time, and if one dies, the others take over.
+
+## What it does not do
+
+- **Exactly once** only holds for the database that also keeps the history. Nothing can promise it for a
+  mail or a call to another service, so `.send` does not either.
+- It does not start jobs at a certain time. Use cron, a Kubernetes CronJob or your own code.
+- It has no language for flows and no registry. `if`, `match` and `tokio::join!` do that.
+
+## Databases
+
+| Crate | Database |
+|---|---|
+| `batchwright-sqlx` | PostgreSQL, through [sqlx](https://crates.io/crates/sqlx) |
+| `batchwright-mongodb` | MongoDB with transactions, through the [official driver](https://crates.io/crates/mongodb) |
+
+## Why you can rely on it
+
+[docs/rules.md](docs/rules.md) says in 31 rules what the engine does, and what it cannot do. The tests are
+written from the rules, not from the code:
+
+- Small jobs are run with a fault at every single call to the database, and with pairs of faults: the
+  process dies, freezes, loses the answer or loses its connection, or the database loses its last commits.
+- Real processes are killed, frozen and cut off in the middle of a COMMIT, on real databases.
+- [tools/sabotage.py](tools/sabotage.py) breaks each rule in the code and checks that a test notices.
+
+## More
+
+- [The tables, what to ask them, and what to do when a run is stuck](docs/tables.md)
+- [Coming from Spring Batch](docs/spring-batch.md)
+
+## Status
+
+Under development and not released yet. The tables and the functions can still change.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at
+your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work
+by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional
+terms or conditions.

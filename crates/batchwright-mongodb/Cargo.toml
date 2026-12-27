@@ -1,0 +1,36 @@
+[package]
+name = "batchwright-mongodb"
+description = "Keeps the runs of batchwright jobs in MongoDB"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+# The tests need the test kit, which is not published.
+exclude = ["tests"]
+rust-version = "1.94.1"
+keywords = ["batch", "etl", "mongodb", "job", "checkpoint"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["dns-resolver", "rustls-tls"]
+# The driver cannot be built without one of the two.
+rustls-tls = ["mongodb/rustls-tls"]
+openssl-tls = ["mongodb/openssl-tls"]
+# For addresses that begin with `mongodb+srv`.
+dns-resolver = ["mongodb/dns-resolver"]
+
+[dependencies]
+batchwright = { workspace = true }
+futures-util.workspace = true
+mongodb = { version = "3.11", default-features = false, features = ["compat-3-0-0"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+anyhow = "1"
+batchwright-testkit.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,280 @@
+//! Small jobs of the real engine, each with every fault at every point.
+
+use batchwright::store::Cause;
+use batchwright::{Doubt, Error, Job, Report, Result};
+use batchwright_testkit::explore::{Case, Explorer};
+use batchwright_testkit::process::{Fault, Process};
+use batchwright_testkit::sim::{Sim, SimTx};
+
+/// Writes the numbers 1 to 7 in chunks of 3.
+async fn import(p: Process) -> Result<Report<()>, Error> {
+    p.job(Job::new("import", "1"), async |cx| {
+        let orders = cx.step("load").read(p.numbers(1..=7)).chunks(3);
+        orders
+            .write(async |tx, items| {
+                for n in items {
+                    tx.insert("orders", *n, "new").await?;
+                }
+                p.point("written").await
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+fn is_imported_once(sim: &Sim, _: &Case) {
+    assert_eq!(sim.keys("orders"), [1, 2, 3, 4, 5, 6, 7]);
+    let counts = sim.parts()[0].counts;
+    assert_eq!((counts.read, counts.written, counts.rejected), (7, 7, 0));
+    assert!(sim.rejects().is_empty());
+}
+
+#[test]
+fn a_chunked_write() {
+    Explorer::new(import, is_imported_once).run();
+}
+
+#[test]
+fn a_chunked_write_by_two_processes() {
+    Explorer::new(import, is_imported_once).processes(2).run();
+}
+
+/// Sends the numbers 1 to 7 in chunks of 3.
+async fn mail(p: Process, doubt: Doubt) -> Result<Report<()>, Error> {
+    p.job(Job::new("mail", "1"), async |cx| {
+        let mails = cx.step("send").read(p.numbers(1..=7)).chunks(3);
+        let send = async |items: &[i64], again| p.deliver(items, again).await;
+        mails.send(doubt, send).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A failover can lose the note about a chunk that went out. No rule promises anything then.
+fn without_failover() -> impl Iterator<Item = Fault> {
+    let all = Fault::all().into_iter();
+    all.filter(|fault| !matches!(fault, Fault::Failover(_)))
+}
+
+fn is_sent_at_least_once(sim: &Sim, _: &Case) {
+    for n in 1..=7 {
+        let sent: Vec<_> = sim.sent().into_iter().filter(|s| s.item == n).collect();
+        assert!(!sent.is_empty(), "{n} was never sent");
+        let first = sent.iter().filter(|s| !s.again).count();
+        assert!(first <= 1, "{n} was sent twice as if for the first time");
+    }
+    let counts = sim.parts()[0].counts;
+    assert_eq!((counts.read, counts.written, counts.in_doubt), (7, 7, 0));
+}
+
+fn is_sent_at_most_once(sim: &Sim, case: &Case) {
+    let in_doubt: Vec<_> = sim.rejects().iter().map(|r| r.position.as_i64()).collect();
+    for n in 1..=7 {
+        let sent = sim.sent().iter().filter(|s| s.item == n).count();
+        assert!(sent <= 1, "{n} was sent twice");
+        let recorded = in_doubt.contains(&Some(n));
+        assert!(sent == 1 || recorded, "{n} has disappeared");
+    }
+    assert!(
+        in_doubt.len() <= 3 * case.faults.len(),
+        "one chunk for each crash"
+    );
+    let counts = sim.parts()[0].counts;
+    assert_eq!(counts.in_doubt as usize, in_doubt.len());
+    assert_eq!((counts.read, counts.written + counts.in_doubt), (7, 7));
+}
+
+fn explore_repeated(processes: usize) {
+    let mail = async |p| mail(p, Doubt::Resend).await;
+    let explorer = Explorer::new(mail, is_sent_at_least_once).faults(without_failover());
+    explorer.processes(processes).run();
+}
+
+#[test]
+fn a_send_that_is_repeated() {
+    explore_repeated(1);
+}
+
+#[test]
+fn a_send_that_is_repeated_by_two_processes() {
+    explore_repeated(2);
+}
+
+fn explore_recorded(processes: usize) {
+    let mail = async |p| mail(p, Doubt::Record).await;
+    let explorer = Explorer::new(mail, is_sent_at_most_once).faults(without_failover());
+    explorer.processes(processes).run();
+}
+
+#[test]
+fn a_send_that_is_recorded() {
+    explore_recorded(1);
+}
+
+#[test]
+fn a_send_that_is_recorded_by_two_processes() {
+    explore_recorded(2);
+}
+
+/// Writes three files of 4 rows, two files at the same time.
+async fn files(p: Process) -> Result<Report<()>, Error> {
+    p.job(Job::new("files", "1"), async |cx| {
+        let files = cx.step("files").parts(async || Ok(vec![10, 20, 30]));
+        files
+            .each(2, async |part, file: i64| {
+                let rows = part.read(p.numbers(file..file + 4)).chunks(2);
+                rows.write(async |tx, items| {
+                    for n in items {
+                        tx.insert("rows", *n, file).await?;
+                    }
+                    p.point("written").await
+                })
+                .await?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn parts_worked_on_by_two_processes() {
+    let explorer = Explorer::new(files, |sim, _| {
+        let mut rows = sim.keys("rows");
+        rows.sort();
+        assert_eq!(rows, [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]);
+        let parts = sim.parts();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|part| part.counts.written == 4));
+    });
+    explorer.processes(2).run();
+}
+
+/// Writes two files at the same time, each with a step for its rows and one for the sum of them.
+async fn steps_in_parts(p: Process) -> Result<Report<()>, Error> {
+    p.job(Job::new("nested", "1"), async |cx| {
+        let files = cx.step("files").parts(async || Ok(vec![10, 20]));
+        files
+            .each(2, async |part, file: i64| {
+                let load = part.step("load").read(p.numbers(file..file + 3));
+                load.chunks(2)
+                    .write(async |tx, items| {
+                        for n in items {
+                            tx.insert("rows", *n, file).await?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                let sum = part.step("sum");
+                sum.tx(async |tx| tx.insert("sums", file, 3).await).await?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+fn is_each_part_done_once(sim: &Sim, _: &Case) {
+    let [mut rows, mut sums] = ["rows", "sums"].map(|table| sim.keys(table));
+    rows.sort();
+    sums.sort();
+    assert_eq!(rows, [10, 11, 12, 20, 21, 22]);
+    assert_eq!(sums, [10, 20]);
+}
+
+#[test]
+fn steps_in_parts_of_another_step() {
+    Explorer::new(steps_in_parts, is_each_part_done_once).run();
+}
+
+#[test]
+fn steps_in_parts_of_another_step_by_two_processes() {
+    let explorer = Explorer::new(steps_in_parts, is_each_part_done_once);
+    explorer.processes(2).run();
+}
+
+/// A step that works outside of the database, and two that write into it.
+async fn steps(p: Process) -> Result<Report<i64>, Error> {
+    p.job(Job::new("steps", "1"), async |cx| {
+        let work = async |_again| {
+            p.point("work").await?;
+            Ok(5)
+        };
+        let day: i64 = cx.step("day").run(work).await?;
+        let insert = async |tx: &mut SimTx| {
+            tx.insert("rows", day, "").await?;
+            Ok(day + 1)
+        };
+        let next: i64 = cx.step("sum").tx(insert).await?;
+        let last = cx.step("last");
+        last.tx(async |tx| tx.insert("rows", next, "").await)
+            .await?;
+        Ok(next)
+    })
+    .await
+}
+
+fn is_each_step_done_once(sim: &Sim, _: &Case) {
+    let mut rows = sim.keys("rows");
+    rows.sort();
+    assert_eq!(rows, [5, 6]);
+    assert_eq!(sim.runs()[0].value, Some(6.into()));
+}
+
+#[test]
+fn steps_one_after_the_other() {
+    Explorer::new(steps, is_each_step_done_once).run();
+}
+
+#[test]
+fn steps_one_after_the_other_by_two_processes() {
+    let explorer = Explorer::new(steps, is_each_step_done_once);
+    explorer.processes(2).run();
+}
+
+/// Sets aside the number 2, whose own function fails, and the number 5, which the database refuses.
+async fn rejects(p: Process) -> Result<Report<()>, Error> {
+    p.job(Job::new("rejects", "1"), async |cx| {
+        let items = cx.step("load").read(p.numbers(1..=7)).chunks(3);
+        let items = items.max_rejects(2).map(async |n| match n {
+            2 => Err("not this one")?,
+            n => Ok(n),
+        });
+        items
+            .write(async |tx, items| {
+                for n in items {
+                    if *n == 5 {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    tx.insert("orders", *n, "new").await?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+fn are_two_set_aside(sim: &Sim, _: &Case) {
+    assert_eq!(sim.keys("orders"), [1, 3, 4, 6, 7]);
+    let rejects = sim.rejects().into_iter();
+    let rejects: Vec<_> = rejects.map(|r| (r.position, r.kind)).collect();
+    assert_eq!(rejects, [(2.into(), "work"), (5.into(), "write")]);
+    let counts = sim.parts()[0].counts;
+    assert_eq!((counts.read, counts.written, counts.rejected), (7, 5, 2));
+}
+
+#[test]
+fn items_that_are_set_aside() {
+    Explorer::new(rejects, are_two_set_aside).run();
+}
+
+#[test]
+fn items_that_are_set_aside_by_two_processes() {
+    let explorer = Explorer::new(rejects, are_two_set_aside);
+    explorer.processes(2).run();
+}

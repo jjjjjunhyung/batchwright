@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: fmt, clippy, docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Without the reader for files.
+      - run: cargo clippy -p batchwright --all-targets --no-default-features -- -D warnings
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # The changes themselves are tried by the workflow for it.
+      - run: python3 tools/sabotage.py --fits
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
+      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: tools/databases.sh
+      - run: cargo test --workspace
+
+  msrv:
+    name: ${{ matrix.crate }} on Rust ${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep in step with rust-version in each Cargo.toml.
+        include:
+          - { crate: batchwright, rust: "1.85" }
+          - { crate: batchwright-sqlx, rust: "1.94" }
+          - { crate: batchwright-mongodb, rust: "1.94.1" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check -p ${{ matrix.crate }}
+
+  minimal-versions:
+    name: minimum dependency versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # Resolves each direct dependency to the lowest version Cargo.toml allows.
+      - run: cargo +nightly generate-lockfile -Z direct-minimal-versions
+      - run: cargo +stable test -p batchwright -p batchwright-testkit --locked
+      - run: cargo +stable check -p batchwright-sqlx -p batchwright-mongodb --locked

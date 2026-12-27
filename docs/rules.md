@@ -1,0 +1,331 @@
+# Rules
+
+What batchwright does and does not do, as rules that can be checked. The code and the tests are both
+written from this document. When they disagree, this document is right, or it is changed first.
+
+Every rule has a number that stays. A test names the rule it checks (`r12_...`), and
+`tools/sabotage.toml` lists changes to the code that break each rule, with the test that has to notice.
+
+## The two promises
+
+1. **Kill it at any moment, start it again, and it carries on by itself.** For work that writes to the
+   database that also keeps the history (`.write`, `.tx`), every item takes effect exactly once. For
+   work that goes elsewhere (`.send`), each crash leaves at most one chunk per part in doubt. The job says
+   beforehand whether such a chunk is sent again or left out and recorded.
+2. **A job is about as long as the loop you would have written by hand.** A job is an ordinary
+   `async fn`. There is no registry, no configuration format and no language for flows.
+
+Speed and the number of features are not promised.
+
+## Words
+
+| Word | Meaning |
+|---|---|
+| job | an `async fn` that gets a `Cx`, and a name |
+| run | one job name together with one key, such as `import-orders` and `2026-12-27` |
+| start | one process that works on a run, from `Job::run` to its end |
+| step | a named piece of a run. It is done once, and its result is kept |
+| part | what one process owns at a time. A step has one part, unless it is split into more |
+| chunk | some items of a part that are written in one transaction |
+| position | where reading goes on after an item. The source says what it is |
+| owner number | a random number a process gets when it takes a part |
+| lease | how long an owner counts as alive after it was last heard of |
+| passing error | one that says nothing against the job or its data: the same can work the next time |
+| JSON | what parameters, results, the inputs of parts and positions are kept as. It cannot bring back an infinite number, or more than 100 levels of lists and objects |
+
+## Runs
+
+**R1. A run is a job name and a key, and both are given.** The engine never guesses a key and never
+picks up "the unfinished one". Names and keys are 1 to 200 bytes without control characters.
+
+**R2. A start begins the run, carries it on, or joins the processes that work on it.** The caller does
+not say which. A start of a completed run does nothing and returns the value the run ended with. If
+several processes come to the end, the value of the first one is kept, and each returns its own.
+
+**R3. A run remembers its parameters.** They are stored by the first start. A later start with other
+parameters ends with an error that shows both, before any step runs, also if the run is completed.
+Parameters that JSON cannot bring back are refused, also if it is only one of their fields. A value that
+changes the result and is not among the parameters cannot be noticed.
+
+**R4. Completed means that everything the run ever began is done.** If the job function returns `Ok`
+while a step of the run is not done, the start fails and names the step. It does not matter why:
+an error the job swallowed, a step that was renamed, another branch taken. The same holds for a part and the
+steps inside of it. No step begins in a run that is completed.
+
+A step counts for the whole run once it is split (R10). Before that nothing was done for it, and only the
+start that came to it knows of it. In this start it counts as well, also inside of a part that is tried once
+more and does not come to it again.
+
+The split of a step inside of a part can be stored so late that the part has another owner by then. Once that
+one has saved something without the step, nobody works on the step any more. Whoever has the part next goes on
+after what was saved, and when the part is done the step does not count.
+
+**R5. A start ends as completed, stopped or failed, or it vanished.** A run is open until it is
+completed or abandoned. A failed or stopped run is carried on by the next start.
+- *Abandon* gives an open run up. Its owners cannot save anything from then on, and every later start is
+  refused. If one of them is just saving, abandon waits for that, at most for as long as its lease. If the
+  call itself fails half way, it can be made again.
+- *Again* begins a completed or abandoned run anew under the same key, as its next round. What the
+  earlier round wrote stays where it is. A run that is open is not begun anew.
+
+**R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
+A start refuses tables that are missing, older or newer than it knows.
+
+## Steps
+
+**R7. A step is done once and its result is kept.** When a run is carried on, a step that is done
+returns what it returned before, without calling anything. All processes and all starts get the same
+result. It is kept as JSON, and one that JSON cannot bring back is an error. Within one start two steps
+cannot have the same name, except that a step which failed may be tried again, and goes on after what was
+saved. The names of steps inside of a part have to differ only there. Code outside of steps runs again
+at every start and in every process, so it must not change anything.
+
+**R8. A new step does not begin over an unfinished one.** If an earlier start left a step unfinished
+that this program has not come to, a step the run has never seen waits up to 10 seconds for the
+program to come to it, and then fails and names both. The 10 seconds only count while nobody owns the
+unfinished step, because another process may be about to finish it. So a renamed step or another branch
+stops before it writes. A step that was put in on purpose says so: `.before("load")`.
+
+**R9. `.tx` happens exactly once, `.run` at least once.** `.tx` works in the transaction that marks the
+step as done. `.run` can do anything, and a process can die after the work and before the mark. It is
+told when an earlier owner, or an earlier try, may have done the work already (`again`).
+
+## Parts and owners
+
+**R10. A step is split once.** The first split is stored whole or not at all, and every later start and
+every other process uses it. The function that makes the split is not called again, except after a passing
+error (R19). Two processes that come to a new step at the same moment can both call it, and the split that
+is stored first counts. A step that was split cannot become one that is not, and the other way round. Once
+it is done, only its result is looked at (R7).
+
+**R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and
+gets a new random owner number. It renews its leases while it lives, over a connection that the job
+cannot use up. Only the clock of the database counts. A lease is 30 seconds unless set. A start gives its
+parts back when it ends, and gets none after that. It also gives them back if the job drops a step half way.
+
+**R12. Only the owner saves, and only the next chunk.** The transaction of a chunk also checks the owner
+number and that the chunk follows the last one saved. If either is wrong, nothing of the chunk stays. A
+process that was frozen and wakes up finds out here, and so does one whose database lost its last
+commits in a failover. This is no error: the start waits until the new owner is done, and goes on with the
+result, or takes the part back.
+
+A chunk can still be on its way when its part is given back or its start ends. It counts if it is there
+before the next owner is, who then goes on after it.
+
+If the database has lost a step that this start has seen done, nobody may work on what is missing. So before the
+start splits a step or takes a part of one, it asks for the steps it has seen done beside this one, and beside
+the parts that this one is inside of. If one of them is not done any more the start fails, and it does so at
+the latest at the end of the run. The next start does the step again.
+
+**R13. A part that keeps losing its owners is given up.** An owner vanishes when its lease runs out
+without being given back. The part whose owners vanished least often is taken first, and each time the
+next lease is twice as long. After 5 in a row without anything saved, the part is left alone. The other
+parts are finished, the start fails and names it, and later starts do the same until somebody calls
+`unblock`. An ordinary error is not counted, and anything that is saved sets the count back, also for a step
+inside of the part.
+
+**R14. One failed part does not stop the others.** A part that ends with an error is given back at
+once. This start does not take it again, unless the job comes to the step once more (R7), and goes on with
+the others. When none is left it fails with the errors of the first ten and the number of the others. If
+other processes have finished the whole step meanwhile, there is nothing to report.
+
+An error can also come after the work of a part. The part is done then, and no later start comes to it
+again. So the step returns such an error also if others have finished the rest, and names all of them before
+the other errors. If the job drops the step, a function can be cut off there, perhaps before it has heard
+that the work of its part is saved. Then the start fails at its end and names the part, as one that is done or
+one that may be, unless it has done this part once more after that. If the process dies there, nobody hears of
+it. So what must not get lost is a step of its own.
+
+**R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the
+length of the lease. One that takes longer is given up and made again. A part for which nothing was saved for an
+hour, unless set, is given back, and its step fails with an error that says so. A function that does not let
+go of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have
+the part. What is saved for a step inside of the part counts for the part. The function that splits a step
+has the same hour. A part that is taken from this start five times in a row, without anybody saving
+anything, ends the step with an error. What a dead process has left open holds nobody up for longer than
+its lease.
+
+## Chunks
+
+**R16. Data, position, counts and rejects are saved in one transaction.** The position is the one of the
+last item in the chunk, never of an item that was only read ahead. If reading ends with an error, what was
+read before it is saved first.
+
+**R17. Items are written in the order they were read**, also when they were worked on at the same time.
+All functions of a chunk have ended before it is written, and none begins with the next one until it is
+saved. The writer is never called without items.
+
+**R18. A commit without an answer is looked up.** The engine locks the row of the part, which waits for
+the lost transaction to end, and reads whether the chunk is there. Then it goes on or writes the chunk
+again. It never assumes either.
+
+**R19. A passing error is tried again**, with growing pauses, for two minutes unless set. The last try is
+at the end of this time. Passing are deadlocks, serialization failures and the like in the database, a call
+without an answer, a connection that was refused or lost, whatever it goes to, and what the job marks with
+`passing`. It does not matter which function returns it.
+- The writer and `.tx` are called again in a new transaction, so they must not change anything else.
+- `.run` and the function that splits a step are called again. For sending see R23.
+- If it comes from reading or from the function of an item, reading begins again after the items of the
+  chunk that are ready. The functions of the others are called again. The two minutes begin anew with every
+  item that got further, so a source that fails now and then is still read to its end.
+
+If the database stays away, the calls that only ask or begin something share the two minutes. So the start
+ends after about this time, however many steps are around the one that noticed it. What was sent or done and
+has to be saved has two minutes of its own.
+
+Any other error ends the step. The engine looks for the reason in the `source()` of an error. An error type
+of the job has to give it there, as `#[from]` and `#[source]` of `thiserror` do. `#[error(transparent)]` can
+hide it. An answer that ends too early counts as a lost connection. If a stored file was cut off, trying
+again does not help, and its function has to return another error: `.map_err(|e| e.to_string())`.
+
+**R20. The writer leaves the transaction open.** If it commits or rolls back the transaction it was
+given, the chunk is refused with an error that says so.
+
+**R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
+(`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were
+read. To blame are: a record that cannot be read, an item whose own function returned an error, and an item
+the database refuses because of its data. For the last kind the engine finds the item by trying smaller
+pieces in transactions it rolls back, also if the limit is 0, so that the error can name it. An item is only
+blamed if the ones before it can be written without it and not with it, twice in a row, because other
+processes write as well. One that needs a later item is to blame too, because the chunk could have ended
+between the two.
+
+An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
+step inside of the function of an item fails or does not begin any more, this ends the step around it. Each
+item set aside is recorded with its position, the kind and the reason, in one transaction with the items
+before it. What comes after it is written next.
+
+## Sending
+
+**R22. A chunk is noted before it goes out.** The note has the positions of all its items. If the process
+dies, exactly these are in doubt. The job chose what then happens: `Doubt::Resend` sends them again and
+tells the function so (`again`), `Doubt::Record` leaves them out and records them. An item in doubt never
+just disappears: if its own function leaves it out now, it is recorded as well. If its function fails now,
+it is recorded with `Doubt::Record`, and with `Doubt::Resend` it is a bad item like any other (R21), whose
+record says that it may have been sent. Items that are recorded as in doubt do not count towards the limit
+for rejects. A chunk that goes out has only items that are in doubt, or none.
+
+A process that was not heard of for half a lease asks the database whether the part is still its own before
+it sends anything. The items in doubt are found by their positions, so these keep their form while a run is
+open. Only the order of the fields in an object does not matter. If a new version of the program gives them
+another form, the step fails before it sends.
+
+**R23. An error from sending leaves the chunk in doubt**, unless the function says that nothing went out:
+`not_sent(error)`. A passing error (R19) is tried again in the same start if nothing went out, or if
+everything may be sent again (`Doubt::Resend`). With `Doubt::Record` nothing goes out twice, so the step ends
+with the error, and the next start records the chunk.
+
+**R24. `send_then` keeps the job's own record of what was sent.** Its second function works in the
+transaction that marks the chunk as sent, and gets what the first one returned. It is also called for a
+chunk that is recorded instead of sent, and then it gets `None`. If the database refuses what it writes,
+the chunk stays in doubt.
+
+**R25. The source may change between two starts.** An item in doubt that the source no longer has is
+recorded at the end of the part, and it changes nothing for the other items.
+
+## Sources
+
+**R26. A reader gives every record with the position after it**, also a record it cannot read. An error
+without a position ends the step, and so does a position that JSON cannot bring back. What was read before it
+is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
+after it is inside of it. A file that was written without quotes is read with `quotes(false)`.
+
+**R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
+across two pages. A number that does not grow, or a text that is the same as the last one, ends the step
+with an error. A key of several fields is a tuple, and is compared field by field. Texts are not put in order
+here, because a database may sort them differently. Instead the page behind the first one is fetched before
+an item of the first one is used, also if there is only one, and a key that is in both ends the step. The
+same is done for the pages 2, 4, 8 and so on, and for every other key that is no number and no id of MongoDB.
+
+**R28. A part remembers what it reads from.** The source describes itself: the name of the key, or the
+size and a fingerprint of the file. The description is saved with the first chunk. If it is another one
+when the part is carried on, the step fails and shows both, before it reads or writes. It is compared once
+more at the end of the source and whenever reading begins again. For a file its size and time are enough,
+unless they have changed or are only seconds old.
+
+A step also fails if it does something else now, and so does a part. One that has written or sent items
+cannot become a `.tx` or `.run`. One that has items on their way out cannot write them. And one that has begun
+with steps inside of it cannot do the work itself: what those have done would be done once more, and nobody
+would do the rest.
+
+## Stopping
+
+**R29. A start that is asked to stop finishes its chunk, gives its parts back and ends as stopped.** After
+the wish to stop no new step begins, and no part. A function that is under way is not interrupted, and can
+ask `cx.stopping()`. Once it was told to stop, no item is blamed for an error any more. The chunks of all
+steps that run beside each other are finished: the first step that stops waits for the others, also for what
+a function does after the work of its part, because its error may make the job drop them. All steps
+together wait for half a lease at most.
+
+A passing error (R19) is not tried again after the wish to stop. There are three exceptions. What was sent or
+done is saved, however long it takes within the two minutes. The parts are given back, and the end of the
+start is noted. Each of these takes half a lease at most, also if the database does not answer.
+
+The start returns an error of the kind `Stopped`, even if the job swallows the one of the step, so that the
+process does not look as if it were done. If something else failed as well, the error and the row of the
+start show it. The next start goes on at once, without waiting for a lease. If the job was done anyway, it is
+completed, and if its last chunk fails, it has failed.
+
+## No silent settings
+
+**R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no
+function works on the items, a lease of less than a second or more than a hundred years, and a time limit of
+zero. A part that comes back without having done anything is an error, and so is one that is used twice, or
+after its function has returned. The job cannot hide this: if it goes on, the start fails all the same.
+Every setting of a step works the same before `.write` and before `.send`.
+
+## Errors
+
+**R31. An error names its step and says who failed.** Its kind is `Function` if a function of the job
+returned it, and `Database` if the database refused a call of the engine, stayed away or lost something. A
+part is named with its step, and if a step runs another job, both steps are named. The whole chain of
+reasons is kept, down to the words of the database. The error of the start has all of it, and the row of the
+start its first 4,000 characters.
+
+## What the engine cannot see
+
+- A writer that uses another connection than the transaction it was given. Its rows are not protected.
+- A value that changes the result but is neither among the parameters nor part of the source's own
+  description, such as a changed `where` clause.
+- Rows that appear behind the position while the job runs, such as an id that was drawn early and
+  committed late. Give the query an upper limit below which nothing can appear any more.
+- A query for pages that sorts texts by other rules than it compares them, such as another collation. The
+  rows in between are passed over.
+- Whether the outside acted on a request whose answer was lost. That is what `Doubt` is for.
+- That a step was renamed after it was done. Its new name is a new step, and its work is done again.
+- That a process was frozen in the middle of sending, or just before the function of a `.run`. When it
+  wakes up, it goes on, although others may have done the same meanwhile.
+- What the database has lost in a failover. The note about a chunk that went out can be among it, and then
+  the chunk goes out again as if for the first time. A result that a process has seen can be another one
+  afterwards.
+- What a function takes out of its part in a variable of the job, such as the result of a step inside of the
+  part. If a failover takes that step away, the next step outside of the part begins all the same, because it is
+  only asked for the steps beside it (R12). It can read what it needs from the database.
+- Which part kills a process that works on several at the same time. They can all be given up (R13).
+- Which row breaks a rule that the database only checks at the end of a transaction. The one that is set
+  aside for it can be another one.
+- The difference between values that are the same in JSON, such as `Some(None)` and `None`.
+- Whether a step was split if it has one part and the input of that is `null`, such as `()` or `None`. It
+  looks the same as a step that was not split, and can become one.
+- In MongoDB, that a writer ended the transaction and began another one in the same session.
+
+## The defects of Spring Batch 6 as a checklist
+
+Between 6.0.1 and 6.1.1 the new chunk engine of Spring Batch had 13 defects that lost, repeated or hid
+work. Each of them is a case here.
+
+| Spring Batch | What happened there | Rule |
+|---|---|---|
+| 2de325d1b | the position moved although the chunk failed | R16 |
+| #5120 | a stop ended in a version conflict | R29 |
+| #5199 | the state of the step was saved outside of the chunk's transaction | R16 |
+| #5210, #5247 | items were written twice while the bad one was looked for | R21 |
+| #5361, #5377 | a rejected item spoiled the ones after it | R21 |
+| #5509 | a write that was tried again returned on a dead transaction, and the chunk was lost | R19, R20 |
+| #5558 | a failure while looking for the bad item lost the rest of the chunk, and the step completed | R4, R21 |
+| #5594 | a failed commit made the next start skip the chunk | R16, R18 |
+| #5599 | an item that was set aside was worked on again after a restart | R16, R21 |
+| #1145 | the state was not restored when the first chunk had failed | R16, R28 |
+| #5639 | an interrupted process left the step completed with input unread | R4, R29 |
+| #5665 | a transaction that could only be rolled back counted as written | R20 |
+| #5686 | after tries on a dead transaction nobody asked whether the item could be set aside, and the step failed | R19, R21 |

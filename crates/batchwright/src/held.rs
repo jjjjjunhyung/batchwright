@@ -1,0 +1,459 @@
+//! A part that belongs to this start.
+
+use crate::error::{BoxError, Error, ErrorKind, Result};
+use crate::shared::{Counted, Flag, NoAnswer, Ownership, Patience, Shared, lock, names, refused};
+use crate::step::INSIDE;
+use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout};
+
+pub(crate) struct Held<Tx: Send + 'static> {
+    pub shared: Arc<Shared<Tx>>,
+    pub claim: Claim,
+    /// Whether the step has only this part.
+    whole: bool,
+    /// The part this one is inside of.
+    around: Option<Arc<Held<Tx>>>,
+    ownership: Arc<Ownership>,
+    use_: Mutex<Use>,
+    /// Whether the function that was given the part has returned.
+    closed: AtomicBool,
+    /// For as long as this function goes on after the work of the part.
+    rest: Mutex<Option<Counted>>,
+    /// How many commits are on their way, for this part or one inside of it.
+    saving: watch::Sender<usize>,
+    done: AtomicBool,
+    /// Whether a commit that ends the work is on its way, or nobody could find out what became of it.
+    unknown: AtomicBool,
+    given_back: AtomicBool,
+}
+
+/// What a part is used for. It is one piece of work, or has steps of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Use {
+    Nothing,
+    Work,
+    Steps,
+}
+
+/// What a try to save came to.
+pub(crate) enum Tried {
+    Saved,
+    /// Another process works on the part now.
+    Lost,
+    /// Nothing was saved, and the same can work the next time.
+    Again(BoxError),
+    /// Nothing was saved, because the database refuses the data.
+    Data(BoxError),
+    /// Nothing was saved, and trying again is no use.
+    Failed(BoxError),
+}
+
+impl<Tx: Send + 'static> Held<Tx> {
+    pub fn new(
+        shared: &Arc<Shared<Tx>>,
+        around: Option<Arc<Held<Tx>>>,
+        whole: bool,
+        claim: Claim,
+    ) -> Self {
+        let ownership = Arc::new(Ownership {
+            lease: claim.lease,
+            lost: Flag::default(),
+            moved: Mutex::new(Instant::now()),
+            renewed: Mutex::default(),
+        });
+        lock(&shared.owned).insert(claim.owner, Arc::clone(&ownership));
+        // It was not done after all.
+        let which = (Arc::clone(&claim.at.step), claim.part);
+        lock(&shared.failures).remove(&which);
+        lock(&shared.cut_off).remove(&which);
+        Held {
+            shared: Arc::clone(shared),
+            claim,
+            whole,
+            around,
+            ownership,
+            use_: Mutex::new(Use::Nothing),
+            closed: AtomicBool::new(false),
+            rest: Mutex::default(),
+            saving: watch::Sender::new(0),
+            done: AtomicBool::new(false),
+            unknown: AtomicBool::new(false),
+            given_back: AtomicBool::new(false),
+        }
+    }
+
+    /// For the errors about this part.
+    pub fn name(&self) -> String {
+        match self.whole {
+            true => format!("step `{}`", self.claim.at.step),
+            false => format!("step `{}`, part {}", self.claim.at.step, self.claim.part),
+        }
+    }
+
+    /// What the names of the steps inside of this part begin with.
+    pub fn within(&self) -> String {
+        format!("{}[{}]{INSIDE}", self.claim.at.step, self.claim.part)
+    }
+
+    /// This part and the ones around it.
+    fn and_around(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |held| held.around.as_deref())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Relaxed)
+    }
+
+    /// The same, and also if nobody knows.
+    pub fn may_be_done(&self) -> bool {
+        self.is_done() || self.unknown.load(Relaxed)
+    }
+
+    pub fn used(&self) -> Use {
+        *lock(&self.use_)
+    }
+
+    /// Its function has returned. From now on the part cannot be used for anything else.
+    pub fn close(&self) {
+        self.closed.store(true, Relaxed);
+        lock(&self.rest).take();
+    }
+
+    /// Says what the part is used for (R30).
+    pub fn use_for(&self, new: Use) -> Result<(), Error> {
+        if self.closed.load(Relaxed) {
+            let what = "is used after the function that was given the part has returned";
+            return Err(self.shared.misuse(format!("{} {what}", self.name())));
+        }
+        if new == Use::Steps {
+            self.has_no_items()?;
+        }
+        let mut now = lock(&self.use_);
+        if *now == Use::Nothing || (*now, new) == (Use::Steps, Use::Steps) {
+            *now = new;
+            return Ok(());
+        }
+        let what = format!(
+            "{} is worked on twice: give it steps of its own with `part.step`",
+            self.name()
+        );
+        Err(self.shared.misuse(what))
+    }
+
+    /// For something its function returned that cannot be stored.
+    pub fn unusable(&self, error: serde_json::Error) -> Error {
+        let what = format!("{}: what it returned cannot be kept as JSON", self.name());
+        Error::new(ErrorKind::Misuse, what).because(error).placed()
+    }
+
+    /// Refuses to do something else where an earlier start has written or sent items (R28).
+    pub fn has_no_items(&self) -> Result<(), Error> {
+        if self.claim.seq == 0 {
+            return Ok(());
+        }
+        let what = format!(
+            "{}: an earlier start wrote or sent some of its items, and now it is no step for items any more",
+            self.name()
+        );
+        Err(Error::new(ErrorKind::Changed, what).placed())
+    }
+
+    /// Refuses to do the work of the part itself where it has begun with steps inside of it. What they
+    /// have done would be done once more, and nobody would do the rest (R4, R28).
+    pub async fn has_no_steps(&self) -> Result<(), Error> {
+        if self.claim.seq > 0 {
+            // Whoever saved the first items has asked this. A step that is there now was stored after that,
+            // and nobody will work on it (R4).
+            return Ok(());
+        }
+        let (shared, within) = (&self.shared, self.within());
+        let mut begun = shared.steps.begun(&within);
+        // One that an earlier owner has begun is there since before the part was taken from it.
+        if begun.is_empty() && self.claim.again {
+            let look = || shared.store.begun(shared.run, &within);
+            begun = shared.call("look for steps inside of it", look).await?;
+        }
+        if begun.is_empty() {
+            return Ok(());
+        }
+        let what = format!(
+            "{}: it was begun with steps inside of it ({}), and now it is worked on without them",
+            self.name(),
+            names(&begun)
+        );
+        Err(Error::new(ErrorKind::Changed, what).placed())
+    }
+
+    /// Does the work, unless the part gets lost or nothing is saved for too long.
+    pub async fn watch<T>(&self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        let worked = tokio::select! {
+            biased;
+            worked = work => worked,
+            () = self.taken_away() => Err(lost()),
+            () = self.stuck() => {
+                let limit = self.shared.settings.time_limit;
+                let what = format!("{}: nothing was saved for {limit:?}, which is the `time_limit`", self.name());
+                Err(Error::new(ErrorKind::TimeLimit, what).placed())
+            }
+        };
+        match worked {
+            Err(e) if [ErrorKind::Lost, ErrorKind::Stopped].contains(&e.kind()) => Err(e),
+            Err(e) => {
+                // Those that stop wait for this one, or its error could get lost (R29).
+                let _busy = self.shared.busy();
+                // If another process has the part, that is why this one failed. What it wrote was
+                // there already. A late error is about something that no other process does.
+                if !e.is_late() && self.is_lost(e.kind()).await {
+                    return Err(lost());
+                }
+                let which = (Arc::clone(&self.claim.at.step), self.claim.part);
+                lock(&self.shared.failures).insert(which, self.shared.text(&e));
+                Err(e)
+            }
+            worked => worked,
+        }
+    }
+
+    /// Ends when another process has the part, but not in the middle of a save. The heartbeat can meet
+    /// the last save of this part on its way, and then the part may be gone because it is done. And one for a
+    /// part inside of it can count all the same, so the function there has to hear of it (R14).
+    async fn taken_away(&self) {
+        self.ownership.lost.wait().await;
+        let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
+        if self.may_be_done() {
+            std::future::pending().await
+        }
+    }
+
+    /// Whether another process has the part by now, for an error of this kind. If that cannot be
+    /// found out, no.
+    async fn is_lost(&self, kind: ErrorKind) -> bool {
+        if self.may_be_done() || self.ownership.lost.is_set() {
+            return !self.may_be_done();
+        }
+        let patience = match kind {
+            // It has been away for long already.
+            ErrorKind::Database => self
+                .shared
+                .patience()
+                .counted_from(self.shared.away())
+                .at_most(self.shared.settings.lease),
+            _ => self.shared.patience(),
+        };
+        matches!(self.ask(patience).await, Err(e) if e.kind() == ErrorKind::Lost)
+    }
+
+    async fn stuck(&self) {
+        let limit = self.shared.settings.time_limit;
+        loop {
+            let still = lock(&self.ownership.moved).elapsed();
+            if still >= limit {
+                return;
+            }
+            sleep(limit - still).await;
+        }
+    }
+
+    /// Asks the database whether the part is still ours, and renews the lease. This process may
+    /// have been frozen, and no clock of its own tells it so for certain.
+    pub async fn confirm(&self) -> Result<(), Error> {
+        self.ask(self.shared.patience()).await
+    }
+
+    /// The same, but asks only if the lease was not renewed for half its length.
+    pub async fn secure(&self) -> Result<(), Error> {
+        let renewed = *lock(&self.ownership.renewed);
+        match renewed.is_some_and(|at| at.elapsed() < self.shared.settings.lease / 2) {
+            true => Ok(()),
+            false => self.confirm().await,
+        }
+    }
+
+    async fn ask(&self, patience: Patience<'_>) -> Result<(), Error> {
+        let renew = || -> Fut<'_, _> { Box::pin(self.shared.renew(Some(self.claim.owner))) };
+        self.shared.insist(patience, "renew a lease", renew).await?;
+        if self.ownership.lost.is_set() {
+            Err(lost())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn begin(&self) -> Result<Tx, Tried> {
+        self.shared
+            .limited(self.shared.store.begin(&self.claim))
+            .await
+            .map_err(|e| self.refused("begin a transaction", e))
+    }
+
+    /// What an error of the function that works in a transaction means for it.
+    pub fn judge(&self, error: BoxError) -> Tried {
+        match self.shared.cause(&error) {
+            Cause::Passing => Tried::Again(error),
+            Cause::Data => Tried::Data(error),
+            Cause::Other => Tried::Failed(error),
+        }
+    }
+
+    /// The same for an error of the transaction itself. If it ends the step, it is not one of the
+    /// function.
+    fn refused(&self, what: &str, error: BoxError) -> Tried {
+        match self.judge(error) {
+            Tried::Failed(e) => Tried::Failed(refused(what, e).into()),
+            tried => tried,
+        }
+    }
+
+    /// What it means that a transaction cannot be committed.
+    fn not_committed(&self, error: CommitError) -> Tried {
+        match error {
+            CommitError::NotOwner => {
+                self.ownership.lost.set();
+                Tried::Lost
+            }
+            CommitError::Ended => Tried::Failed(ended().into()),
+            CommitError::Undone(steps) => {
+                let what = || {
+                    let steps = names(&steps);
+                    format!("{} is not done, because of step {steps}", self.name())
+                };
+                Tried::Failed(self.shared.undone(&steps, what).into())
+            }
+            CommitError::Refused(e) => self.refused("commit a transaction", e),
+            CommitError::Unknown(e) => Tried::Again(e),
+        }
+    }
+
+    /// Whether what was done in a transaction could be committed. For one that will be undone.
+    pub async fn check(&self, tx: &mut Tx) -> Result<(), Tried> {
+        let limit = self.shared.settings.lease;
+        let answer = timeout(limit, self.shared.store.check(tx)).await;
+        let answer = answer.unwrap_or_else(|_| Err(CommitError::Refused(NoAnswer(limit).into())));
+        answer.map_err(|e| self.not_committed(e))
+    }
+
+    pub async fn undo(&self, tx: Tx) {
+        let _ = timeout(self.shared.settings.lease, self.shared.store.rollback(tx)).await;
+    }
+
+    /// Ends a transaction in which something was done. Undoes it if that failed, else saves,
+    /// commits, and finds out what became of it (R12, R16, R18).
+    pub async fn conclude(&self, tx: Tx, worked: Result<()>, save: &Save) -> Tried {
+        if let Err(e) = worked {
+            self.undo(tx).await;
+            return self.judge(e);
+        }
+        let around = self.and_around();
+        let _saving: Vec<_> = around.map(|held| Counted::new(&held.saving)).collect();
+        self.commit(tx, save).await
+    }
+
+    async fn commit(&self, tx: Tx, save: &Save) -> Tried {
+        let (shared, claim) = (&self.shared, &self.claim);
+        let limit = shared.settings.lease;
+        // The job can drop this before the answer comes.
+        self.unknown.store(save.done, Relaxed);
+        let answer = timeout(limit, shared.store.commit(tx, claim, save)).await;
+        let tried =
+            match answer.unwrap_or_else(|_| Err(CommitError::Unknown(NoAnswer(limit).into()))) {
+                Ok(()) => self.saved(save),
+                Err(CommitError::Unknown(e)) => {
+                    let settle = || shared.store.settle(claim, save.seq);
+                    match shared
+                        .insist(
+                            shared.stubborn(),
+                            "find out what became of a commit",
+                            settle,
+                        )
+                        .await
+                    {
+                        Ok(Settled::Saved) => self.saved(save),
+                        Ok(Settled::NotSaved) => Tried::Again(e),
+                        Ok(Settled::NotOwner) => self.not_committed(CommitError::NotOwner),
+                        Err(e) => return Tried::Failed(e.into()),
+                    }
+                }
+                Err(e) => self.not_committed(e),
+            };
+        self.unknown.store(false, Relaxed);
+        tried
+    }
+
+    fn saved(&self, save: &Save) -> Tried {
+        for held in self.and_around() {
+            *lock(&held.ownership.moved) = Instant::now();
+        }
+        self.shared.steps.saved(&self.claim.at.step, save.counts);
+        if save.done {
+            self.done.store(true, Relaxed);
+            self.forget();
+            self.given_back.store(true, Relaxed);
+            if !self.whole && !self.closed.load(Relaxed) {
+                *lock(&self.rest) = Some(self.shared.busy());
+            }
+        }
+        Tried::Saved
+    }
+
+    /// Saves in a transaction that holds nothing else.
+    pub async fn save(&self, save: &Save) -> Result<(), Error> {
+        let mut patience = self.shared.stubborn();
+        let failed = |e| refused("save its state", e).or_at(self.name());
+        loop {
+            let tried = match self.begin().await {
+                Ok(tx) => self.conclude(tx, Ok(()), save).await,
+                Err(tried) => tried,
+            };
+            match tried {
+                Tried::Saved => return Ok(()),
+                Tried::Lost => return Err(lost()),
+                Tried::Again(e) => patience.wait(|| failed(e)).await?,
+                Tried::Data(e) | Tried::Failed(e) => return Err(failed(e)),
+            }
+        }
+    }
+
+    /// The heartbeat does not renew its lease any more.
+    fn forget(&self) {
+        lock(&self.shared.owned).remove(&self.claim.owner);
+    }
+
+    /// Lets others take the part at once.
+    pub async fn give_back(&self) {
+        self.forget();
+        self.shared.release(self.claim.owner).await;
+        // The job can drop the step before this.
+        self.given_back.store(true, Relaxed);
+    }
+}
+
+/// Gives the part back if the job was dropped while it worked on it.
+impl<Tx: Send + 'static> Drop for Held<Tx> {
+    fn drop(&mut self) {
+        if !self.whole && !self.closed.load(Relaxed) && self.may_be_done() {
+            let which = (Arc::clone(&self.claim.at.step), self.claim.part);
+            let how = if self.is_done() { "is" } else { "may be" };
+            let what = format!("{} {how} done", self.name());
+            lock(&self.shared.cut_off).insert(which, what);
+        }
+        if self.given_back.load(Relaxed) {
+            return;
+        }
+        self.forget();
+        self.shared.release_later(self.claim.owner);
+    }
+}
+
+pub(crate) fn lost() -> Error {
+    Error::new(ErrorKind::Lost, "another process works on this part now")
+}
+
+fn ended() -> Error {
+    Error::new(
+        ErrorKind::Misuse,
+        "the function has ended the transaction it was given",
+    )
+}

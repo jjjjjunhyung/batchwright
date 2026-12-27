@@ -1,0 +1,129 @@
+//! What the errors of sqlx and PostgreSQL mean, and how to say it.
+
+use batchwright::store::{Cause, causes};
+use batchwright::{BoxError, Error, ErrorKind};
+use sqlx::error::DatabaseError;
+use sqlx::postgres::{PgDatabaseError, PgSeverity};
+use std::error::Error as StdError;
+
+/// An error of a call that is not made by the engine.
+pub(crate) fn error(what: &str, error: BoxError) -> Error {
+    match error.downcast::<Error>() {
+        Ok(own) => *own,
+        Err(other) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(other),
+    }
+}
+
+pub(crate) fn code(error: &sqlx::Error) -> Option<String> {
+    error.as_database_error()?.code().map(Into::into)
+}
+
+pub(crate) fn severity(error: &sqlx::Error) -> Option<PgSeverity> {
+    let error = error.as_database_error()?;
+    Some(error.try_downcast_ref::<PgDatabaseError>()?.severity())
+}
+
+/// The first error of the database among all the causes counts.
+pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Cause {
+    causes(error).find_map(of_one).unwrap_or(Cause::Other)
+}
+
+fn of_one(error: &(dyn StdError + 'static)) -> Option<Cause> {
+    let Some(error) = error.downcast_ref::<sqlx::Error>() else {
+        // Some error types leave out the error of sqlx itself and only show what is in it.
+        let error = error.downcast_ref::<Box<dyn DatabaseError>>()?;
+        return Some(of_code(error.code().as_deref()));
+    };
+    Some(match error {
+        sqlx::Error::Database(error) => of_code(error.code().as_deref()),
+        // A statement can have 65,535 values, and one with more never works.
+        sqlx::Error::Protocol(what) if what.contains("too many arguments") => Cause::Other,
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::PoolTimedOut => Cause::Passing,
+        sqlx::Error::Encode(_) => Cause::Data,
+        _ => Cause::Other,
+    })
+}
+
+/// By the classes of <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+fn of_code(code: Option<&str>) -> Cause {
+    let Some(code) = code else {
+        return Cause::Other;
+    };
+    match code {
+        // A failover can leave us with a server that only reads.
+        "25006" | "25P03" | "25P04" | "55P03" | "57P01" | "57P02" | "57P03" | "57P05" => {
+            Cause::Passing
+        }
+        // A value that is too long for an index.
+        "54000" => Cause::Data,
+        _ => match code.get(..2) {
+            Some("08" | "40" | "53") => Cause::Passing,
+            // Also a key that comes twice in one upsert, what a view does not let through, and what a
+            // trigger raises.
+            Some("21" | "22" | "23" | "44" | "P0") => Cause::Data,
+            _ => Cause::Other,
+        },
+    }
+}
+
+/// The message with the detail, which is where the refused value is. sqlx leaves it out, and shows
+/// a line of the server's own source code instead.
+pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
+    let error = match error.downcast_ref::<sqlx::Error>() {
+        Some(error) => error.as_database_error()?,
+        None => &**error.downcast_ref::<Box<dyn DatabaseError>>()?,
+    };
+    let error = error.try_downcast_ref::<PgDatabaseError>()?;
+    let mut text = error.message().to_owned();
+    if let Some(detail) = error.detail() {
+        text = format!("{text}: {detail}");
+    }
+    if error.code() == "25P03" {
+        text +=
+            ". A function waited longer than the `lease` between two statements of its transaction";
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn only_errors_of_the_database_are_judged() {
+        let lost = || io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(cause(&sqlx::Error::Io(lost())), Cause::Passing);
+        assert_eq!(cause(&lost()), Cause::Other);
+        let around = Error::new(ErrorKind::Function, "no rows").because(sqlx::Error::PoolTimedOut);
+        assert_eq!(cause(&around), Cause::Passing);
+    }
+
+    #[test]
+    fn a_statement_with_too_many_values_is_not_tried_again() {
+        let text = "PgConnection::run(): too many arguments for query: 70000";
+        assert_eq!(cause(&sqlx::Error::Protocol(text.into())), Cause::Other);
+        assert_eq!(
+            cause(&sqlx::Error::Protocol("unexpected message".into())),
+            Cause::Passing
+        );
+    }
+
+    #[test]
+    fn codes_tell_whose_fault_it_is() {
+        for (code, cause) in [
+            ("40001", Cause::Passing),
+            ("57P01", Cause::Passing),
+            ("23505", Cause::Data),
+            ("P0001", Cause::Data),
+            ("54000", Cause::Data),
+            ("54001", Cause::Other),
+            ("42P01", Cause::Other),
+        ] {
+            assert_eq!(of_code(Some(code)), cause, "{code}");
+        }
+    }
+}

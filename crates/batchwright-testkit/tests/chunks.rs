@@ -1,0 +1,1649 @@
+//! Chunks: R16 to R21 of docs/rules.md.
+
+use batchwright::store::Cause;
+use batchwright::{
+    BoxError, Counts, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, Step,
+    pages, passing,
+};
+use batchwright_testkit::explore::{Case, Explorer};
+use batchwright_testkit::process::{End, Fault, Process};
+use batchwright_testkit::records::{Records, RecordsReader, records};
+use batchwright_testkit::sim::{Sim, SimError, SimTx};
+use serde_json::Value;
+use std::cell::{Cell, RefCell};
+use std::error::Error as StdError;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::time::Duration;
+use std::{fmt, io};
+use tokio::time::sleep;
+
+/// Runs a job with the one step `load`.
+async fn one_step(
+    p: &Process,
+    work: impl AsyncFnOnce(Step<SimTx>) -> Result<Counts, Error>,
+) -> Result<Report<()>, Error> {
+    p.job(Job::new("job", "1"), async |cx| {
+        work(cx.step("load")).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The same as the only thing a process does.
+async fn start(
+    p: Process,
+    work: impl AsyncFnOnce(Step<SimTx>) -> Result<Counts, Error>,
+) -> End<Report<()>> {
+    p.start(async |p| one_step(&p, work).await).await
+}
+
+async fn insert(tx: &mut SimTx, items: &[i64]) -> Result<()> {
+    for n in items {
+        tx.insert("rows", *n, "").await?;
+    }
+    Ok(())
+}
+
+/// Writes 1 to 7 in chunks of 3.
+async fn import(p: Process) -> Result<Report<()>, Error> {
+    one_step(&p, async |step| {
+        let items = step.read(p.numbers(1..=7)).chunks(3);
+        items
+            .write(async |tx, items| {
+                insert(tx, items).await?;
+                p.point("written").await
+            })
+            .await
+    })
+    .await
+}
+
+/// The positions of the items that were set aside.
+fn rejected(sim: &Sim) -> Vec<i64> {
+    let rejects = sim.rejects().into_iter();
+    rejects.map(|r| r.position.as_i64().unwrap()).collect()
+}
+
+fn read_written_rejected(sim: &Sim) -> (u64, u64, u64) {
+    let counts = sim.parts()[0].counts;
+    (counts.read, counts.written, counts.rejected)
+}
+
+// ----- R16 -----
+
+/// Reads 1 to 14 in chunks of 3. The function of an item leaves out 3 and fails for 6, the database
+/// refuses 8 at the end of the transaction, and 10 cannot be read. The later an item was read, the
+/// sooner its function is done.
+async fn mixed(p: Process) -> Result<Report<()>, Error> {
+    one_step(&p, async |step| {
+        let items = step.read(records(1..=14).broken([10]));
+        let items = items.chunks(3).at_once(5).max_rejects(3);
+        let items = items.filter_map(async |n| {
+            sleep(Duration::from_millis(20 - n as u64)).await;
+            match n {
+                3 => Ok(None),
+                6 => Err("6 is not wanted")?,
+                n => Ok(Some(n)),
+            }
+        });
+        items
+            .write(async |tx, items| {
+                if items.contains(&8) {
+                    tx.insert_deferred("taken", 8, "").await?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    })
+    .await
+}
+
+fn take_8(sim: &Sim) {
+    sim.put("taken", 8, "");
+}
+
+/// Checks that the rows, the rejects and the counts belong to the position, and returns it.
+fn agreed_position(sim: &Sim) -> i64 {
+    let position = sim.parts()[0].position.clone();
+    let last = position.map_or(0, |position| position.as_i64().unwrap());
+    let until = |all: &[i64]| all.iter().copied().filter(|n| *n <= last).collect();
+    let rows: Vec<i64> = until(&[1, 2, 4, 5, 7, 9, 11, 12, 13, 14]);
+    let rejects: Vec<i64> = until(&[6, 8, 10]);
+    assert_eq!(sim.keys("rows"), rows);
+    assert_eq!(rejected(sim), rejects);
+    let counts = (last as u64, rows.len() as u64, rejects.len() as u64);
+    assert_eq!(read_written_rejected(sim), counts);
+    last
+}
+
+/// Takes one commit back after another, to see what each of them had left.
+#[tokio::test(start_paused = true)]
+async fn r16_data_position_counts_and_rejects_are_saved_in_one_transaction() {
+    let sim = Sim::new(1);
+    take_8(&sim);
+    sim.process("a").start(mixed).await.completed();
+    let mut positions = vec![];
+    while !sim.parts().is_empty() {
+        positions.push(agreed_position(&sim));
+        sim.failover(1);
+    }
+    positions.dedup();
+    // What is before a bad item is saved with it, so the chunk of 7 to 9 has two saves.
+    assert_eq!(positions, [14, 12, 9, 8, 6, 3, 0]);
+}
+
+/// The item 5 cannot be used, wherever this turns out, or the source breaks off before it. The
+/// functions of 1 to 4 are not called again, and the next start begins with 5.
+#[tokio::test(start_paused = true)]
+async fn r16_what_was_read_before_a_failure_is_saved_first() {
+    for place in ["read", "work", "write", "next"] {
+        let load = async |p: Process, works: bool| {
+            one_step(&p, async |step| {
+                let is_bad = |n: i64, here: &str| n == 5 && place == here && !works;
+                let broken = (1..=7).filter(|n| is_bad(*n, "read"));
+                let source = Listed(p.clone(), records(1..=7).broken(broken));
+                let items = step.read(source).chunks(6).map(async |n| {
+                    p.point("work").await?;
+                    match is_bad(n, "work") {
+                        true => Err(format!("{n} is not wanted"))?,
+                        false => Ok(n),
+                    }
+                });
+                let write = async |tx: &mut SimTx, items: &[i64]| {
+                    if items.iter().any(|n| is_bad(*n, "write")) {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    insert(tx, items).await
+                };
+                items.write(write).await
+            })
+            .await
+        };
+        let sim = Sim::new(1);
+        let mut a = sim.process("a");
+        if place == "next" {
+            a = a.on("next", 5, Fault::FailBefore(Cause::Other));
+        }
+        let error = a.start(async |p| load(p, false).await).await.error();
+        assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4], "{place}");
+        assert_eq!(sim.parts()[0].position, Some(4.into()));
+        assert_eq!(read_written_rejected(&sim), (4, 4, 0));
+
+        let b = sim.process("b");
+        b.start(async |p| load(p, true).await).await.completed();
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+        let worked = b.points().iter().filter(|p| p.name == "work").count();
+        assert_eq!(worked, 3, "{place}");
+    }
+}
+
+#[test]
+fn r16_every_item_has_its_effect_once_whatever_happens() {
+    let explorer = Explorer::new(mixed, |sim: &Sim, _: &Case| {
+        assert_eq!(agreed_position(sim), 14);
+    });
+    explorer.setup(take_8).run();
+}
+
+/// The page has all seven of them, and as many may be worked on at the same time. But a function
+/// that was begun for the next chunk would stand still while this one is written, and could hold
+/// what the writer waits for.
+#[tokio::test(start_paused = true)]
+async fn r16_the_position_is_never_the_one_of_an_item_that_was_only_read_ahead() {
+    let sim = Sim::new(1);
+    let begun = Cell::new(0);
+    let a = sim.process("a").on("commit", 1, Fault::DieAfter);
+    let end = start(a.clone(), async |step| {
+        let items = step.read(a.numbers(1..=7)).chunks(3).at_once(7);
+        let items = items.map(async |n| {
+            begun.set(begun.get() + 1);
+            sleep(Duration::from_secs(1)).await;
+            Ok(n)
+        });
+        items.write(insert).await
+    });
+    assert!(end.await.died());
+    assert_eq!(begun.get(), 3, "the others wait until these are written");
+    assert_eq!(sim.parts()[0].position, Some(3.into()));
+    assert_eq!(read_written_rejected(&sim), (3, 3, 0));
+
+    sim.process("b").start(import).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+}
+
+/// Two parts at the same time. Each reads 4 items in chunks of 2, on its own or in a step inside of
+/// it. The first item is not wanted, and the database refuses the third one.
+async fn parts(p: Process, inside: bool) -> Result<Report<()>, Error> {
+    p.job(Job::new("job", "1"), async |cx| {
+        let files = cx.step("files").parts(async || Ok(vec![10, 20]));
+        files
+            .each(2, async |part, file: i64| {
+                let source = p.numbers(file..file + 4);
+                let items = match inside {
+                    true => part.step("load").read(source),
+                    false => part.read(source),
+                };
+                let items = items.chunks(2).max_rejects(2).map(async |n| {
+                    if n == file {
+                        Err("it is not wanted")?;
+                    }
+                    Ok(n)
+                });
+                items
+                    .write(async |tx, items| {
+                        if items.contains(&(file + 2)) {
+                            tx.fail(Cause::Data).await?;
+                        }
+                        insert(tx, items).await
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+fn is_every_part_there_once(sim: &Sim, _: &Case) {
+    let (mut rows, mut rejects) = (sim.keys("rows"), rejected(sim));
+    rows.sort();
+    rejects.sort();
+    assert_eq!(rows, [11, 13, 21, 23]);
+    assert_eq!(rejects, [10, 12, 20, 22]);
+}
+
+#[test]
+fn r16_the_items_of_parts_have_their_effect_once_whatever_happens() {
+    let program = async |p| parts(p, false).await;
+    let explorer = Explorer::new(program, is_every_part_there_once);
+    explorer.processes(2).pairs(300).run();
+}
+
+#[test]
+fn r16_the_items_of_steps_in_parts_have_their_effect_once_whatever_happens() {
+    let program = async |p| parts(p, true).await;
+    let explorer = Explorer::new(program, is_every_part_there_once);
+    explorer.pairs(300).run();
+}
+
+// ----- R17 -----
+
+#[tokio::test(start_paused = true)]
+async fn r17_items_are_written_in_the_order_they_were_read() {
+    let sim = Sim::new(1);
+    let (busy, most) = (Cell::new(0), Cell::new(0));
+    let calls = RefCell::new(vec![]);
+    let a = sim.process("a");
+    let end = start(a.clone(), async |step| {
+        let items = step.read(a.numbers(1..=10)).chunks(8).at_once(5);
+        let items = items.map(async |n| {
+            busy.set(busy.get() + 1);
+            most.set(most.get().max(busy.get()));
+            sleep(Duration::from_secs(20 - n as u64)).await;
+            busy.set(busy.get() - 1);
+            Ok(n)
+        });
+        items
+            .write(async |tx, items| {
+                calls.borrow_mut().push(items.to_vec());
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!(most.get(), 5, "so many were worked on at the same time");
+    let chunks = [vec![1, 2, 3, 4, 5, 6, 7, 8], vec![9, 10]];
+    assert_eq!(*calls.borrow(), chunks);
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+}
+
+/// Every chunk but the last one is without items for another reason: 1 to 3 are left out, 4 to 6
+/// fail in their function, 7 to 9 are refused by the database, and 10 to 12 cannot be read. The
+/// source ends with a full chunk, and after that nothing is left to write, either.
+#[tokio::test(start_paused = true)]
+async fn r17_the_writer_is_never_called_without_items() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=15).broken(10..=12));
+        let items = items.chunks(3).max_rejects(9);
+        let items = items.filter_map(async |n| match n {
+            1..=3 => Ok(None),
+            4..=6 => Err("not wanted")?,
+            n => Ok(Some(n)),
+        });
+        items
+            .write(async |tx, items| {
+                calls.borrow_mut().push(items.to_vec());
+                if items.iter().any(|n| *n < 10) {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert!(calls.borrow().iter().all(|items| !items.is_empty()));
+    assert_eq!(calls.borrow().last(), Some(&vec![13, 14, 15]));
+    assert_eq!(sim.keys("rows"), [13, 14, 15]);
+    assert_eq!(rejected(&sim), [4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(read_written_rejected(&sim), (15, 3, 9));
+}
+
+#[tokio::test(start_paused = true)]
+async fn r17_the_writer_is_not_called_for_an_empty_source() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records([]));
+        items.write(async |_, _| panic!("there is nothing")).await
+    });
+    end.await.completed();
+    assert!(sim.parts()[0].done);
+    assert_eq!(read_written_rejected(&sim), (0, 0, 0));
+}
+
+// ----- R18 -----
+
+/// The ways in which a commit gets no answer.
+fn unanswered(lands: bool) -> [Fault; 4] {
+    // 40 s are longer than the time limit for a call, so the engine has to ask more than once.
+    [(3, true), (3, false), (40, true), (40, false)].map(|(secs, error)| Fault::InFlight {
+        secs,
+        lands,
+        error,
+    })
+}
+
+/// The calls of the writer when this happens at the second commit.
+async fn calls_with(fault: Fault) -> Vec<Vec<i64>> {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let a = sim.process("a").on("commit", 2, fault);
+    let end = start(a.clone(), async |step| {
+        let items = step.read(a.numbers(1..=7)).chunks(3);
+        items
+            .write(async |tx, items| {
+                calls.borrow_mut().push(items.to_vec());
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    calls.into_inner()
+}
+
+#[tokio::test(start_paused = true)]
+async fn r18_a_chunk_that_is_there_after_all_is_not_written_again() {
+    for fault in unanswered(true) {
+        let calls = calls_with(fault.clone()).await;
+        assert_eq!(calls, [vec![1, 2, 3], vec![4, 5, 6], vec![7]], "{fault}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r18_a_chunk_that_is_not_there_is_written_again() {
+    for fault in unanswered(false) {
+        let calls = calls_with(fault.clone()).await;
+        let chunks = [vec![1, 2, 3], vec![4, 5, 6], vec![4, 5, 6], vec![7]];
+        assert_eq!(calls, chunks, "{fault}");
+    }
+}
+
+/// Another fault at the moment the engine asks what became of the commit. The process can come to
+/// its end or not, but the next one finds everything as it has to be.
+#[tokio::test(start_paused = true)]
+async fn r18_a_second_fault_while_a_commit_is_looked_up_does_no_harm() {
+    let only_at_a_commit = |fault: &Fault| matches!(fault, Fault::InFlight { .. });
+    for first in [unanswered(true), unanswered(false)].concat() {
+        for second in Fault::all() {
+            if only_at_a_commit(&second) {
+                continue;
+            }
+            let sim = Sim::new(1);
+            let a = sim.process("a").on("commit", 2, first.clone());
+            let a = a.on("settle", 1, second.clone());
+            a.start(import).await;
+            sim.process("b").start(import).await.completed();
+            assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7], "{first}, {second}");
+            assert_eq!(read_written_rejected(&sim), (7, 7, 0), "{first}, {second}");
+        }
+    }
+}
+
+// ----- R19 -----
+
+/// The second call of the writer loses against another transaction, and the last chunk does so when
+/// it is committed.
+#[tokio::test(start_paused = true)]
+async fn r19_the_writer_is_called_again_with_the_same_items_in_a_new_transaction() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let lost = Fault::FailBefore(Cause::Passing);
+    let a = sim.process("a").on("commit", 3, lost);
+    let end = start(a.clone(), async |step| {
+        let items = step.read(a.numbers(1..=7)).chunks(3);
+        items
+            .write(async |tx, items| {
+                calls.borrow_mut().push(items.to_vec());
+                insert(tx, items).await?;
+                if calls.borrow().len() == 2 {
+                    tx.fail(Cause::Passing).await?;
+                }
+                Ok(())
+            })
+            .await
+    });
+    end.await.completed();
+    let (first, second, third) = (vec![1, 2, 3], vec![4, 5, 6], vec![7]);
+    let expected = [first, second.clone(), second, third.clone(), third];
+    assert_eq!(*calls.borrow(), expected);
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(read_written_rejected(&sim), (7, 7, 0));
+}
+
+/// Each part changes the row that the other one has, so one of them has to give way.
+#[tokio::test(start_paused = true)]
+async fn r19_the_part_that_lost_in_a_deadlock_is_written_after_the_other() {
+    let sim = Sim::new(1);
+    let crossed = async |p: Process| {
+        p.job(Job::new("job", "1"), async |cx| {
+            let both = cx.step("both").parts(async || Ok(vec![[1, 2], [2, 1]]));
+            both.each(2, async |part, order: [i64; 2]| {
+                let items = part.read(records(order));
+                items
+                    .write(async |tx, items| {
+                        for n in items {
+                            tx.upsert("totals", *n, part.number()).await?;
+                            sleep(Duration::from_secs(1)).await;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+    };
+    sim.process("a").start(crossed).await.completed();
+    assert!(sim.log().contains("a deadlock"));
+    let rows = sim.rows("totals");
+    assert!(rows.len() == 2 && rows.iter().all(|row| row.writes == 2));
+    assert_eq!(rows[0].value, rows[1].value, "the later one wrote both");
+}
+
+/// Checks whether a start survives an outage of so many seconds.
+async fn survives(patience: Option<u64>, outage: u64, expected: bool) {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("begin", 2, Fault::Outage(outage));
+    let end = a.start(async |p: Process| {
+        let mut job = Job::new("job", "1");
+        if let Some(secs) = patience {
+            job = job.patience(Duration::from_secs(secs));
+        }
+        p.job(job, async |cx| {
+            let items = cx.step("load").read(p.numbers(1..=7)).chunks(3);
+            items.write(insert).await?;
+            Ok(())
+        })
+        .await
+    });
+    let end = end.await;
+    if expected {
+        end.completed();
+    } else {
+        let error = end.error();
+        assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+        sleep(Duration::from_secs(outage)).await;
+        sim.process("b").start(import).await.completed();
+    }
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r19_an_outage_is_waited_for_two_minutes() {
+    survives(None, 110, true).await;
+    survives(None, 130, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn r19_the_time_for_an_outage_can_be_set() {
+    survives(Some(10), 15, false).await;
+    survives(Some(300), 280, true).await;
+}
+
+/// The pauses grow, and the last one could be longer than the time that is left.
+#[tokio::test(start_paused = true)]
+async fn r19_a_start_does_not_give_up_before_the_time_is_over() {
+    survives(Some(10), 8, true).await;
+    survives(Some(30), 28, true).await;
+}
+
+/// Every step around the one that fails needs the database, too. They do not wait for it one after the
+/// other.
+#[tokio::test(start_paused = true)]
+async fn r19_a_start_that_has_lost_its_database_ends_after_two_minutes() {
+    let sim = Sim::new(1);
+    let work = async |p: Process| {
+        let p = &p;
+        p.job(Job::new("job", "1"), async |cx| {
+            let years = cx.step("years").parts(async || Ok(vec![2026, 2027]));
+            let year = async |part: Part<SimTx>, year: i64| {
+                let months = part.step("months").parts(async || Ok(vec![1, 2]));
+                let month = async |part: Part<SimTx>, month: i64| {
+                    let days = p.numbers(year * month * 100 + 1..=year * month * 100 + 7);
+                    part.step("days").read(days).write(insert).await?;
+                    Ok(())
+                };
+                months.each(1, month).await?;
+                Ok(())
+            };
+            years.each(1, year).await?;
+            Ok(())
+        })
+        .await
+    };
+    let a = sim.process("a").on("commit", 1, Fault::Outage(10_000));
+    let error = a.start(work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    let took = sim.elapsed().as_secs();
+    assert!((120..150).contains(&took), "it took {took} seconds");
+}
+
+/// While the database was away, the function of a step has found out what its parts are. This took
+/// longer than two minutes, and is not lost.
+#[tokio::test(start_paused = true)]
+async fn r19_what_took_long_to_find_is_saved_for_two_minutes_more() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |p: Process| {
+        p.job(Job::new("job", "1"), async |cx| {
+            let slow = async || {
+                calls.set(calls.get() + 1);
+                sim.outage(300);
+                sleep(Duration::from_secs(200)).await;
+                Ok(vec![1, 2])
+            };
+            let each = async |part: Part<SimTx>, n: i64| {
+                part.tx(async |tx| insert(tx, &[n]).await).await?;
+                Ok(())
+            };
+            cx.step("files").parts(slow).each(1, each).await?;
+            Ok(())
+        })
+        .await
+    };
+    sim.process("a").start(work).await.completed();
+    assert_eq!((calls.get(), sim.keys("rows")), (1, vec![1, 2]));
+}
+
+/// Three outages that are longer than two minutes together, with a chunk between them.
+#[tokio::test(start_paused = true)]
+async fn r19_the_two_minutes_count_for_each_error() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("written", 1, Fault::Outage(100));
+    let a = a.on("written", 3, Fault::Outage(100));
+    let a = a.on("written", 5, Fault::Outage(100));
+    a.start(import).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+}
+
+/// The first chunk cannot be read for 100 seconds, and the second one for 100 more.
+#[tokio::test(start_paused = true)]
+async fn r19_the_two_minutes_for_reading_begin_anew_after_a_chunk() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).chunks(3);
+        let items = items.map(async |n| {
+            let chunk = (n as u64).div_ceil(3);
+            if chunk < 3 && sim.elapsed().as_secs() < 100 * chunk {
+                Err(SimError::new(Cause::Passing, "no connection"))?;
+            }
+            Ok(n)
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r19_the_pauses_between_two_tries_grow() {
+    let sim = Sim::new(1);
+    let tries = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7));
+        items
+            .write(async |tx, _| {
+                tries.borrow_mut().push(sim.elapsed().as_secs_f64());
+                tx.fail(Cause::Passing).await
+            })
+            .await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    let tries = tries.into_inner();
+    let ended = sim.elapsed().as_secs_f64() - tries[0];
+    assert!((115.0..=125.0).contains(&ended), "{ended}");
+
+    let pauses: Vec<f64> = tries.windows(2).map(|t| t[1] - t[0]).collect();
+    let (first, last) = (pauses[0], pauses[pauses.len() - 1]);
+    assert!(first < 1.0, "a deadlock is over at once: {pauses:?}");
+    assert!(last > 4.0 * first, "{pauses:?}");
+    assert!(pauses.len() < 100, "{pauses:?}");
+}
+
+/// A source that is hard to reach: each call of the engine to it is a point.
+struct Remote(Process);
+
+impl Source for Remote {
+    type Item = i64;
+    type Position = i64;
+    type Reader = RemoteReader;
+
+    async fn describe(&self) -> Result<Value> {
+        self.0.point("describe").await?;
+        Ok("remote".into())
+    }
+
+    async fn open(&self, after: Option<i64>) -> Result<RemoteReader> {
+        self.0.point("open source").await?;
+        let reader = records(1..=7).open(after).await?;
+        Ok(RemoteReader(self.0.clone(), reader))
+    }
+}
+
+struct RemoteReader(Process, RecordsReader);
+
+impl Reader for RemoteReader {
+    type Item = i64;
+    type Position = i64;
+
+    async fn next(&mut self) -> Result<Option<Record<i64, i64>>> {
+        self.0.point("next").await?;
+        self.1.next().await
+    }
+}
+
+/// The same for another list of numbers.
+struct Listed(Process, Records);
+
+impl Source for Listed {
+    type Item = i64;
+    type Position = i64;
+    type Reader = RemoteReader;
+
+    async fn describe(&self) -> Result<Value> {
+        self.1.describe().await
+    }
+
+    async fn open(&self, after: Option<i64>) -> Result<RemoteReader> {
+        Ok(RemoteReader(self.0.clone(), self.1.open(after).await?))
+    }
+}
+
+/// The error comes before anything is read, or in the second chunk: when 4 or 5 is read, or from the
+/// function of one of them. What was read before it is not worked on again.
+#[tokio::test(start_paused = true)]
+async fn r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done() {
+    let cases = [
+        ("describe", 1, vec![1, 2, 3, 4, 5, 6, 7]),
+        ("open source", 1, vec![1, 2, 3, 4, 5, 6, 7]),
+        ("next", 4, vec![1, 2, 3, 4, 5, 6, 7]),
+        ("next", 5, vec![1, 2, 3, 4, 5, 6, 7]),
+        ("work", 4, vec![1, 2, 3, 4, 4, 5, 6, 7]),
+        ("work", 5, vec![1, 2, 3, 4, 5, 5, 6, 7]),
+    ];
+    for (point, nth, expected) in cases {
+        let sim = Sim::new(1);
+        let worked_on = RefCell::new(vec![]);
+        let lost = Fault::FailBefore(Cause::Passing);
+        let a = sim.process("a").on(point, nth, lost);
+        let end = start(a.clone(), async |step| {
+            let items = step.read(Remote(a.clone())).chunks(3).max_rejects(7);
+            let items = items.map(async |n| {
+                worked_on.borrow_mut().push(n);
+                a.point("work").await?;
+                Ok(n)
+            });
+            items.write(insert).await
+        });
+        end.await.completed();
+        assert_eq!(*worked_on.borrow(), expected, "{point}");
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(read_written_rejected(&sim), (7, 7, 0));
+    }
+}
+
+/// The end was read already, and then the function of the last item fails. When reading begins again,
+/// there are more items.
+#[tokio::test(start_paused = true)]
+async fn r19_a_source_that_has_grown_meanwhile_is_read_to_its_end() {
+    let sim = Sim::new(1);
+    let last = AtomicI64::new(3);
+    start(sim.process("a"), async |step| {
+        let fetch = async |after: Option<i64>| {
+            let all = after.unwrap_or(0) + 1..=last.load(Relaxed);
+            Ok(all.collect::<Vec<_>>())
+        };
+        let items = step.read(pages("id", fetch, |n| *n)).chunks(10);
+        let items = items.map(async |n| match n == 3 && last.swap(5, Relaxed) == 3 {
+            true => Err(passing("the service is busy")),
+            false => Ok(n),
+        });
+        items.write(async |tx, items| insert(tx, items).await).await
+    })
+    .await
+    .completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5]);
+}
+
+/// More than two minutes are between any two of its failures, and two of them are in the first chunk.
+#[tokio::test(start_paused = true)]
+async fn r19_a_source_that_fails_before_any_chunk_is_full_comes_to_its_end() {
+    let sim = Sim::new(1);
+    let a = [3, 6, 9].into_iter().fold(sim.process("a"), |a, nth| {
+        a.on("next", nth, Fault::FailBefore(Cause::Passing))
+    });
+    let end = start(a.clone(), async |step| {
+        let items = step.read(Remote(a.clone())).chunks(5);
+        let items = items.map(async |n| {
+            sleep(Duration::from_secs(70)).await;
+            Ok(n)
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(read_written_rejected(&sim), (7, 7, 0));
+    assert!(sim.elapsed() < Duration::from_secs(7 * 70 + 1));
+}
+
+/// Two deadlocks, and more than two minutes between them in which 5 is found to be bad.
+#[tokio::test(start_paused = true)]
+async fn r19_the_two_minutes_begin_anew_after_a_bad_item_was_found() {
+    let sim = Sim::new(1);
+    let (calls, before) = (Cell::new(0), Cell::new(0));
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).max_rejects(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            sleep(Duration::from_secs(20)).await;
+            calls.set(calls.get() + 1);
+            if items.contains(&5) {
+                let cause = if calls.get() == 1 {
+                    Cause::Passing
+                } else {
+                    Cause::Data
+                };
+                tx.fail(cause).await?;
+            }
+            // Twice to be sure that 5 is to blame, and then for good.
+            before.set(before.get() + usize::from(items == [1, 2, 3, 4]));
+            if items == [1, 2, 3, 4] && before.get() == 3 {
+                assert!(sim.elapsed() > Duration::from_secs(20 + 120));
+                tx.fail(Cause::Passing).await?;
+            }
+            insert(tx, items).await
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(before.get(), 4);
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 6, 7]);
+    assert_eq!(rejected(&sim), [5]);
+}
+
+/// The first items of the chunk can be read each time. This must not begin the two minutes anew.
+#[tokio::test(start_paused = true)]
+async fn r19_a_function_that_always_fails_is_tried_for_two_minutes() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).max_rejects(7);
+        let items = items.map(async |n| match n {
+            6 => Err(SimError::new(Cause::Passing, "no connection"))?,
+            n => Ok(n),
+        });
+        items.write(insert).await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    let ended = sim.elapsed().as_secs();
+    assert!((115..=125).contains(&ended), "{ended}");
+    assert!(sim.rejects().is_empty());
+}
+
+/// The places where a chunk can fail, and what kind of error this is.
+const PLACES: [(&str, ErrorKind); 4] = [
+    ("page", ErrorKind::Function),
+    ("begin", ErrorKind::Database),
+    ("written", ErrorKind::Function),
+    ("commit", ErrorKind::Database),
+];
+
+#[tokio::test(start_paused = true)]
+async fn r19_any_other_error_ends_the_step_at_once() {
+    for (point, _) in PLACES {
+        let sim = Sim::new(1);
+        let failed = Fault::FailBefore(Cause::Other);
+        let a = sim.process("a").on(point, 2, failed);
+        let error = a.start(import).await.error();
+        let text = format!("{error:?}");
+        assert!(text.contains("load"), "{text}");
+        assert!(text.contains("the call failed"), "{text}");
+        let calls = a.points().iter().filter(|p| p.name == "written").count();
+        assert!(calls <= 2, "{point} was tried again");
+        assert!(sim.elapsed() < Duration::from_secs(1));
+        // The first page has the items 1 to 4.
+        let there = if point == "page" { 4 } else { 3 };
+        assert_eq!(sim.keys("rows"), (1..=there).collect::<Vec<_>>());
+        let counts = (there as u64, there as u64, 0);
+        assert_eq!(read_written_rejected(&sim), counts);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r19_an_error_says_whether_the_database_or_a_function_failed() {
+    for (point, kind) in PLACES {
+        let failed = Fault::FailBefore(Cause::Other);
+        let a = Sim::new(1).process("a").on(point, 2, failed);
+        let error = a.start(import).await.error();
+        assert_eq!(error.kind(), kind, "{point}: {error:?}");
+    }
+}
+
+/// The same for an error that does not pass in two minutes. The shop is not the database.
+#[tokio::test(start_paused = true)]
+async fn r31_an_error_says_who_stayed_away() {
+    for (point, _) in PLACES {
+        let away = Fault::Outage(1000);
+        let a = Sim::new(1).process("a").on(point, 2, away);
+        let error = a.start(import).await.error();
+        assert_eq!(error.kind(), ErrorKind::Database, "{point}: {error:?}");
+    }
+    let end = start(Sim::new(1).process("a"), async |step| {
+        let orders = step.read(records(1..=7));
+        orders
+            .write(async |_, _| Err(passing("the shop is closed")))
+            .await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+}
+
+/// An error type of the job itself. What happened is in its `source`.
+#[derive(Debug)]
+struct ShopError(BoxError);
+
+impl fmt::Display for ShopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the shop cannot take this order")
+    }
+}
+
+impl StdError for ShopError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// A deadlock in the first call of the writer. In the first one for 5 a lost connection, and in the
+/// second one what the job has marked itself.
+#[tokio::test(start_paused = true)]
+async fn r19_a_passing_error_is_found_inside_of_an_error_of_the_job() {
+    let sim = Sim::new(1);
+    let (writes, works) = (Cell::new(0), Cell::new(0));
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).chunks(3).max_rejects(7);
+        let items = items.map(async |n| {
+            works.set(works.get() + usize::from(n == 5));
+            match works.get() {
+                1 if n == 5 => {
+                    let lost = SimError::new(Cause::Passing, "no connection");
+                    Err(ShopError(lost.into()))?
+                }
+                2 if n == 5 => Err(ShopError(passing("the shop is closed")))?,
+                _ => Ok(n),
+            }
+        });
+        items
+            .write(async |tx, items| {
+                writes.set(writes.get() + 1);
+                if writes.get() == 1 {
+                    tx.fail(Cause::Passing).await.map_err(ShopError)?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert!(sim.rejects().is_empty());
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!((writes.get(), works.get()), (4, 3));
+}
+
+/// A service of the job is being started anew. The first error says itself that it passes. The
+/// other one is a refused connection, which passes whatever it goes to.
+#[tokio::test(start_paused = true)]
+async fn r19_a_service_that_is_away_is_tried_again() {
+    let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
+    for says_so in [true, false] {
+        let away = || match says_so {
+            true => passing("the service is busy"),
+            false => ShopError(refused().into()).into(),
+        };
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).chunks(3).max_rejects(7);
+            let items = items.map(async |n| {
+                calls.set(calls.get() + 1);
+                if calls.get() < 4 { Err(away()) } else { Ok(n) }
+            });
+            items.write(insert).await
+        });
+        end.await.completed();
+        assert_eq!((calls.get(), sim.keys("rows").len()), (10, 7));
+        assert!(sim.rejects().is_empty());
+
+        // If it stays away, a function of the job has failed, and not the database.
+        let sim = Sim::new(1);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).max_rejects(7);
+            let items = items.map(async |_| Err::<i64, _>(away()));
+            items.write(insert).await
+        });
+        let error = end.await.error();
+        assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+        let ended = sim.elapsed().as_secs();
+        assert!((115..=125).contains(&ended), "{ended}");
+        assert!(sim.rejects().is_empty());
+    }
+}
+
+// ----- R20 -----
+
+#[tokio::test(start_paused = true)]
+async fn r20_a_writer_that_ends_the_transaction_is_refused() {
+    for commits in [true, false] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).chunks(3);
+            items
+                .write(async |tx, items| {
+                    calls.set(calls.get() + 1);
+                    insert(tx, items).await?;
+                    match commits {
+                        true => tx.commit().await,
+                        false => tx.rollback().await,
+                    }
+                })
+                .await
+        });
+        let error = end.await.error();
+        let text = format!("{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
+        assert!(text.contains("transaction"), "{text}");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(sim.parts()[0].position, None);
+        assert_eq!(read_written_rejected(&sim), (0, 0, 0));
+        // The engine cannot take back what the writer has committed.
+        let rows: &[i64] = if commits { &[1, 2, 3] } else { &[] };
+        assert_eq!(sim.keys("rows"), rows);
+    }
+}
+
+/// The database refuses 3. To find it the engine calls the writer with fewer items, and this time
+/// they all fit, so the writer comes to its commit.
+#[tokio::test(start_paused = true)]
+async fn r20_such_a_writer_is_refused_also_when_an_item_is_bad() {
+    let end = start(Sim::new(1).process("a"), async |step| {
+        let items = step.read(records(1..=7)).chunks(4);
+        items
+            .write(async |tx, items| {
+                if items.contains(&3) {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await?;
+                tx.commit().await
+            })
+            .await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+}
+
+/// A job can have many steps that write.
+#[tokio::test(start_paused = true)]
+async fn r20_the_error_about_the_transaction_names_the_step() {
+    let end = start(Sim::new(1).process("a"), async |step| {
+        let items = step.read(records([1]));
+        items.write(async |tx, _| tx.commit().await).await
+    });
+    let error = end.await.error();
+    assert!(format!("{error:?}").contains("load"), "{error:?}");
+}
+
+/// After an error the database refuses the whole transaction, also if the writer says nothing.
+#[tokio::test(start_paused = true)]
+async fn r20_a_chunk_does_not_count_as_written_after_a_swallowed_error() {
+    for cause in [Cause::Passing, Cause::Data, Cause::Other] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).chunks(3).max_rejects(7);
+            items
+                .write(async |tx, items| {
+                    calls.set(calls.get() + 1);
+                    assert!(calls.get() < 100, "it goes round in circles");
+                    insert(tx, items).await?;
+                    if items.contains(&5) {
+                        let _ = tx.fail(cause).await;
+                    }
+                    Ok(())
+                })
+                .await
+        });
+        end.await.error();
+        assert_eq!(calls.get(), 2, "the second chunk is refused at once");
+        assert!(!sim.completed());
+        assert!(sim.rejects().is_empty());
+        assert_eq!(sim.parts()[0].position, Some(3.into()));
+        assert_eq!(read_written_rejected(&sim), (3, 3, 0));
+        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+    }
+}
+
+// ----- R21 -----
+
+/// Where a bad item turns out to be bad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bad {
+    Read,
+    Work,
+    Write,
+}
+
+const EACH: [Bad; 3] = [Bad::Read, Bad::Work, Bad::Write];
+
+impl Bad {
+    fn reason(self, n: i64) -> String {
+        match self {
+            Bad::Read => format!("the record {n} is broken"),
+            Bad::Work => format!("{n} is not wanted"),
+            Bad::Write => format!("the key {n} of taken is there already (Data)"),
+        }
+    }
+}
+
+/// Writes 1 to 9. The items 2, 5 and 8 are bad.
+async fn with_bad_items(
+    p: Process,
+    bad: Bad,
+    chunks: usize,
+    limit: Option<u64>,
+) -> Result<Report<()>, Error> {
+    let is_bad = |n: i64, here: Bad| bad == here && [2, 5, 8].contains(&n);
+    one_step(&p, async |step| {
+        let broken = (1..=9).filter(|n| is_bad(*n, Bad::Read));
+        let mut items = step.read(records(1..=9).broken(broken)).chunks(chunks);
+        if let Some(limit) = limit {
+            items = items.max_rejects(limit);
+        }
+        let items = items.map(async |n| match is_bad(n, Bad::Work) {
+            true => Err(bad.reason(n))?,
+            false => Ok(n),
+        });
+        items
+            .write(async |tx, items| {
+                for n in items {
+                    if is_bad(*n, Bad::Write) {
+                        tx.insert("taken", *n, "").await?;
+                    }
+                    tx.insert("rows", *n, "").await?;
+                }
+                Ok(())
+            })
+            .await
+    })
+    .await
+}
+
+fn take_bad_items(sim: &Sim) {
+    for n in [2, 5, 8] {
+        sim.put("taken", n, "");
+    }
+}
+
+/// Checks that a start failed because of one bad item too many, and that it says which one. The
+/// reason has the number, too, so this looks for it in the rest.
+fn is_one_too_many(error: &Error, bad: Bad, n: i64) {
+    let text = format!("{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Function, "{text}");
+    let (rest, _) = text.split_once(&bad.reason(n)).expect(&text);
+    assert!(rest.contains("load"), "{text}");
+    assert!(rest.contains(&n.to_string()), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named() {
+    for bad in EACH {
+        let sim = Sim::new(1);
+        take_bad_items(&sim);
+        let load = async |p| with_bad_items(p, bad, 3, None).await;
+        let error = sim.process("a").start(load).await.error();
+        is_one_too_many(&error, bad, 2);
+        assert_eq!(sim.keys("rows"), [1]);
+        assert!(sim.rejects().is_empty());
+        assert_eq!(sim.parts()[0].position, Some(1.into()));
+        assert_eq!(read_written_rejected(&sim), (1, 1, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_each_item_set_aside_is_recorded_with_its_position_the_kind_and_the_reason() {
+    for bad in EACH {
+        let sim = Sim::new(1);
+        take_bad_items(&sim);
+        let load = async |p| with_bad_items(p, bad, 3, Some(3)).await;
+        sim.process("a").start(load).await.completed();
+        assert_eq!(sim.keys("rows"), [1, 3, 4, 6, 7, 9]);
+        let rejects = sim.rejects().into_iter();
+        let rejects: Vec<_> = rejects.map(|r| (r.position, r.kind, r.reason)).collect();
+        let kind = match bad {
+            Bad::Read => "read",
+            Bad::Work => "work",
+            Bad::Write => "write",
+        };
+        let expected = [2, 5, 8].map(|n| (n.into(), kind, bad.reason(n)));
+        assert_eq!(rejects, expected);
+        assert_eq!(read_written_rejected(&sim), (9, 6, 3));
+    }
+}
+
+/// The start is killed at a commit, before or after it took effect. The next ones have to count
+/// what was set aside before, and only once.
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_counts_over_all_starts() {
+    let crashes = [1, 2].map(|nth| [(nth, Fault::DieBefore), (nth, Fault::DieAfter)]);
+    for bad in EACH {
+        for (nth, fault) in crashes.concat() {
+            let sim = Sim::new(1);
+            take_bad_items(&sim);
+            let two = async |p| with_bad_items(p, bad, 3, Some(2)).await;
+            let first = sim.process("a").on("commit", nth, fault);
+            assert!(first.start(two).await.died());
+            for name in ["b", "c"] {
+                let error = sim.process(name).start(two).await.error();
+                is_one_too_many(&error, bad, 8);
+                assert_eq!(sim.keys("rows"), [1, 3, 4, 6, 7]);
+                assert_eq!(rejected(&sim), [2, 5]);
+                assert_eq!(read_written_rejected(&sim), (7, 5, 2));
+            }
+            let three = async |p| with_bad_items(p, bad, 3, Some(3)).await;
+            sim.process("d").start(three).await.completed();
+            assert_eq!(sim.keys("rows"), [1, 3, 4, 6, 7, 9]);
+            assert_eq!(rejected(&sim), [2, 5, 8]);
+            assert_eq!(read_written_rejected(&sim), (9, 6, 3));
+        }
+    }
+}
+
+/// 2 and 5 are in the same chunk. What is before 5 is saved, and with it that 2 was set aside.
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_counts_within_a_chunk() {
+    for bad in EACH {
+        let sim = Sim::new(1);
+        take_bad_items(&sim);
+        let load = async |p| with_bad_items(p, bad, 9, Some(1)).await;
+        for name in ["a", "b"] {
+            let error = sim.process(name).start(load).await.error();
+            is_one_too_many(&error, bad, 5);
+            assert_eq!(sim.keys("rows"), [1, 3, 4]);
+            assert_eq!(rejected(&sim), [2]);
+            assert_eq!(read_written_rejected(&sim), (4, 3, 1));
+        }
+    }
+}
+
+/// The function of 4 fails before anything of the chunk is written, and only then the database
+/// refuses 2. In the order of reading 4 is the second one, so it is one too many.
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_counts_what_was_found_later_but_read_before() {
+    for limit in [1, 2] {
+        let sim = Sim::new(1);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).max_rejects(limit);
+            let items = items.map(async |n| match n {
+                4 => Err(Bad::Work.reason(n))?,
+                n => Ok(n),
+            });
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                if items.contains(&2) {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            };
+            items.write(write).await
+        });
+        let end = end.await;
+        if limit == 2 {
+            end.completed();
+            assert_eq!(sim.keys("rows"), [1, 3, 5, 6, 7]);
+            assert_eq!(rejected(&sim), [2, 4]);
+        } else {
+            is_one_too_many(&end.error(), Bad::Work, 4);
+            assert_eq!(sim.keys("rows"), [1, 3]);
+            assert_eq!(rejected(&sim), [2]);
+            assert_eq!(read_written_rejected(&sim), (3, 2, 1));
+        }
+    }
+}
+
+/// Every mix of good and bad items in one chunk, with every limit. What happens is what the order in
+/// which they were read says: each item is written or set aside until one is too many.
+#[tokio::test(start_paused = true)]
+async fn r21_the_order_of_reading_counts_for_every_mix_of_bad_items() {
+    const KINDS: [Option<Bad>; 4] = [None, Some(Bad::Read), Some(Bad::Work), Some(Bad::Write)];
+    for mix in 0..1024_usize {
+        let kind = |n: i64| KINDS[mix >> (2 * (n - 1)) & 3];
+        for limit in 0..4 {
+            let sim = Sim::new(1);
+            let end = start(sim.process("a"), async |step| {
+                let broken = (1..=5).filter(|n| kind(*n) == Some(Bad::Read));
+                let items = step.read(records(1..=5).broken(broken));
+                let items = items.max_rejects(limit).map(async |n| match kind(n) {
+                    Some(Bad::Work) => Err(Bad::Work.reason(n))?,
+                    _ => Ok(n),
+                });
+                let write = async |tx: &mut SimTx, items: &[i64]| {
+                    if items.iter().any(|n| kind(*n) == Some(Bad::Write)) {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    insert(tx, items).await
+                };
+                items.write(write).await
+            });
+            let end = end.await;
+            let bad: Vec<i64> = (1..=5).filter(|n| kind(*n).is_some()).collect();
+            let one_too_many = bad.get(limit as usize).copied();
+            let before = |n: &i64| one_too_many.is_none_or(|last| *n < last);
+            let good = (1..=5).filter(|n| kind(*n).is_none()).filter(before);
+            let kinds: Vec<_> = (1..=5).map(kind).collect();
+            let what = format!("{kinds:?}, at most {limit}");
+            assert_eq!(sim.keys("rows"), good.collect::<Vec<_>>(), "{what}");
+            let aside: Vec<_> = bad.iter().copied().filter(before).collect();
+            assert_eq!(rejected(&sim), aside, "{what}");
+            match one_too_many {
+                None => end.completed(),
+                Some(n) => {
+                    let text = format!("{:?}", end.error());
+                    assert!(
+                        text.contains(&format!("the item at {n} ")),
+                        "{what}: {text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every third row is refused, and each takes 3 ms, as in a database that is far away. To look for
+/// all bad ones of the chunk before anything is saved would take longer than an hour.
+#[tokio::test(start_paused = true)]
+async fn r21_many_bad_items_in_a_chunk_do_not_take_forever() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=1000)).max_rejects(1000);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let bad = items.iter().position(|n| n % 3 == 0);
+            let rows = bad.map_or(items.len(), |at| at + 1);
+            sleep(Duration::from_millis(3 * rows as u64)).await;
+            match bad {
+                Some(_) => tx.fail(Cause::Data).await,
+                None => Ok(()),
+            }
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(read_written_rejected(&sim), (1000, 667, 333));
+    assert!(
+        sim.elapsed() < Duration::from_secs(300),
+        "{:?}",
+        sim.elapsed()
+    );
+}
+
+#[test]
+fn r21_the_limit_is_not_passed_whatever_happens() {
+    for bad in EACH {
+        let load = async move |p| with_bad_items(p, bad, 3, Some(1)).await;
+        let explorer = Explorer::new(load, |sim: &Sim, _: &Case| {
+            assert_eq!(sim.keys("rows"), [1, 3, 4]);
+            assert_eq!(rejected(sim), [2]);
+            assert_eq!(read_written_rejected(sim), (4, 3, 1));
+        });
+        explorer.setup(take_bad_items).pairs(300).fails().run();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_counts_for_each_part() {
+    let sim = Sim::new(1);
+    let load = async |p: Process| {
+        p.job(Job::new("job", "1"), async |cx| {
+            let files = cx.step("files").parts(async || Ok(vec![0, 10]));
+            files
+                .each(1, async |part, first: i64| {
+                    let source = records(first..first + 5).broken([first + 2]);
+                    part.read(source).max_rejects(1).write(insert).await?;
+                    Ok(())
+                })
+                .await?;
+            Ok(())
+        })
+        .await
+    };
+    sim.process("a").start(load).await.completed();
+    assert_eq!(sim.keys("rows"), [0, 1, 3, 4, 10, 11, 13, 14]);
+    assert_eq!(rejected(&sim), [2, 12]);
+}
+
+/// All items are worked on at the same time, and the later ones are done first. The one that passes
+/// the limit is still the second one in the order of reading.
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_is_counted_in_the_order_of_reading() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=9)).chunks(3).at_once(9);
+        let items = items.max_rejects(1).map(async |n| {
+            sleep(Duration::from_secs(10 - n as u64)).await;
+            match n {
+                2 | 5 | 8 => Err(Bad::Work.reason(n))?,
+                n => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    is_one_too_many(&end.await.error(), Bad::Work, 5);
+    assert_eq!(rejected(&sim), [2]);
+    assert_eq!(sim.keys("rows"), [1, 3, 4]);
+}
+
+/// Every combination of bad items in a chunk of 6. `writes` would show an item that stayed there
+/// from one of the smaller pieces.
+#[tokio::test(start_paused = true)]
+async fn r21_exactly_the_items_to_blame_are_set_aside() {
+    for bad in 0..1_i64 << 6 {
+        let sim = Sim::new(1);
+        let is_bad = |n: &i64| bad >> (n - 1) & 1 == 1;
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=8)).chunks(6).max_rejects(6);
+            items
+                .write(async |tx, items| {
+                    for n in items {
+                        if is_bad(n) {
+                            tx.fail(Cause::Data).await?;
+                        }
+                        tx.upsert("rows", *n, "").await?;
+                    }
+                    Ok(())
+                })
+                .await
+        });
+        end.await.completed();
+        let (bad, good): (Vec<i64>, Vec<i64>) = (1..=8).partition(is_bad);
+        assert_eq!(sim.keys("rows"), good);
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+        assert_eq!(rejected(&sim), bad);
+        let counts = (8, good.len() as u64, bad.len() as u64);
+        assert_eq!(read_written_rejected(&sim), counts);
+    }
+}
+
+/// The database takes a sum of at most 10 in one transaction, so no item is bad on its own. What
+/// comes after 7 is written in the next one.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_is_blamed_if_the_ones_before_it_can_be_written_without_it() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records([6, 7, 1, 3, 2])).max_rejects(1);
+        items
+            .write(async |tx, items| {
+                if items.iter().sum::<i64>() > 10 {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [6, 1, 3, 2]);
+    assert_eq!(rejected(&sim), [7]);
+}
+
+/// 4 is a line of the order 2. The database refuses the order, and then the line has no order.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_that_needs_one_that_was_set_aside_is_set_aside_as_well() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=5)).max_rejects(2);
+        items
+            .write(async |tx, items| {
+                for n in items {
+                    let order = tx.get("rows", 2).await?;
+                    if *n == 2 || (*n == 4 && order.is_none()) {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    tx.insert("rows", *n, "").await?;
+                }
+                Ok(())
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [1, 3, 5]);
+    assert_eq!(rejected(&sim), [2, 4]);
+}
+
+/// The keys are 1, 2, 3, 0, 1 and 2, and the database only looks at them when the transaction ends.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_that_is_only_refused_at_the_end_is_found() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=6)).max_rejects(2);
+        items
+            .write(async |tx, items| {
+                for n in items {
+                    tx.insert_deferred("rows", n % 4, n).await?;
+                }
+                Ok(())
+            })
+            .await
+    });
+    end.await.completed();
+    let rows = sim.rows("rows").into_iter().map(|row| (row.key, row.value));
+    let expected = [(1, "1"), (2, "2"), (3, "3"), (0, "4")];
+    assert!(rows.eq(expected.map(|(key, value)| (key, value.to_string()))));
+    assert_eq!(rejected(&sim), [5, 6]);
+    let first = &sim.rejects()[0];
+    assert_eq!(first.kind, "write");
+    assert_eq!(first.reason, "the key 1 of rows is there already (Data)");
+}
+
+/// Writes 4 to 6 as the second chunk. The database refuses 5 so many times. Returns the calls of
+/// the writer for this chunk.
+async fn calls_when_refused(sim: &Sim, times: usize, limit: u64) -> Vec<Vec<i64>> {
+    let calls = RefCell::new(vec![]);
+    let left = Cell::new(times);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).chunks(3).max_rejects(limit);
+        items
+            .write(async |tx, items| {
+                calls.borrow_mut().push(items.to_vec());
+                if items.contains(&5) && left.get() > 0 {
+                    left.set(left.get() - 1);
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    let mut calls = calls.into_inner();
+    calls.retain(|items| (4..=6).contains(&items[0]));
+    calls
+}
+
+/// The row that was in the way is gone when the engine begins to look for the bad item, or when it
+/// looks a second time.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_whose_rival_goes_away_in_time_is_written() {
+    for (times, limit) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let sim = Sim::new(1);
+        calls_when_refused(&sim, times, limit).await;
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+        assert!(sim.rejects().is_empty());
+        assert!(sim.elapsed() < Duration::from_secs(1), "at once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_is_tried_twice_with_and_without_before_it_is_blamed() {
+    let sim = Sim::new(1);
+    let calls = calls_when_refused(&sim, usize::MAX, 1).await;
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 6, 7]);
+    assert_eq!(rejected(&sim), [5]);
+    let times = |items: &[i64]| calls.iter().filter(|call| *call == items).count();
+    assert_eq!(times(&[4]), 3, "without it, and then for good: {calls:?}");
+    assert_eq!(times(&[4, 5]), 2, "with it: {calls:?}");
+}
+
+/// The row in the way of 5 goes away while the bad item is looked for, and one in the way of 4 comes.
+#[tokio::test(start_paused = true)]
+async fn r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile() {
+    let sim = Sim::new(1);
+    let (bad, refused) = (Cell::new(5), Cell::new(0));
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(4..=6)).max_rejects(1);
+        items
+            .write(async |tx, items| {
+                if items.contains(&bad.get()) {
+                    refused.set(refused.get() + 1);
+                    // The whole chunk twice, and then the items up to 5.
+                    if refused.get() == 3 {
+                        bad.set(4);
+                    }
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![5, 6], vec![4]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_an_item() {
+    for of_the_database in [true, false] {
+        let sim = Sim::new(1);
+        let calls = RefCell::new(vec![]);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).chunks(3).max_rejects(7);
+            items
+                .write(async |tx, items| {
+                    calls.borrow_mut().push(items.to_vec());
+                    if items.contains(&5) {
+                        match of_the_database {
+                            true => tx.fail(Cause::Other).await?,
+                            false => Err("the shop is closed")?,
+                        }
+                    }
+                    insert(tx, items).await
+                })
+                .await
+        });
+        let error = end.await.error();
+        assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+        assert!(sim.rejects().is_empty());
+        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+        assert_eq!(*calls.borrow(), [[1, 2, 3], [4, 5, 6]]);
+    }
+}
+
+/// The function of an item has a step of its own. If 5 were set aside when that failed, nobody would
+/// ever come to this step again, and the run could not end without it.
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_of_a_step_is_not_blamed_on_an_item() {
+    let resize = async |p: Process, broken: bool| {
+        p.job(Job::new("resize", "1"), async |cx| {
+            let items = cx
+                .step("load")
+                .read(records(1..=7))
+                .chunks(3)
+                .max_rejects(7);
+            let items = items.map(async |n| {
+                let step = cx.step(format!("resize {n}")).before("load");
+                let resized = step.run(async |_| match n {
+                    5 if broken => Err("the picture has no size")?,
+                    n => Ok(n),
+                });
+                Ok(resized.await.map_err(|e| ShopError(e.into()))?)
+            });
+            items.write(insert).await?;
+            Ok(())
+        })
+        .await
+    };
+    let sim = Sim::new(1);
+    let a = sim.process("a");
+    let error = a.start(async |p| resize(p, true).await).await.error();
+    assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+    assert!(format!("{error:?}").contains("the picture has no size"));
+    assert!(sim.rejects().is_empty());
+
+    let b = sim.process("b");
+    b.start(async |p| resize(p, false).await).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_a_refused_row_is_found_inside_of_an_error_of_the_job() {
+    let sim = Sim::new(1);
+    sim.put("rows", 5, "old");
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=7)).chunks(3).max_rejects(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            insert(tx, items).await.map_err(ShopError)?;
+            Ok(())
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [5, 1, 2, 3, 4, 6, 7]);
+    assert_eq!(sim.rows("rows")[0].value, "old");
+    assert_eq!(rejected(&sim), [5]);
+    let reason = &sim.rejects()[0].reason;
+    assert!(reason.contains("the shop cannot take this order"));
+    assert!(reason.contains("the key 5 of rows is there already"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn r21_a_reason_has_at_most_4000_characters() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records([1])).max_rejects(1);
+        let items = items.map(async |_| Err("\u{e9}".repeat(5000).into()));
+        items.write(insert).await
+    });
+    end.await.completed();
+    let reason = &sim.rejects()[0].reason;
+    assert!((3900..=4000).contains(&reason.chars().count()));
+}

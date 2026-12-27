@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jjjjjunhyung/batchwright"
+
+[workspace.dependencies]
+batchwright = { path = "crates/batchwright", version = "0.0.1" }
+batchwright-mongodb = { path = "crates/batchwright-mongodb", version = "0.0.1" }
+batchwright-sqlx = { path = "crates/batchwright-sqlx", version = "0.0.1" }
+batchwright-testkit = { path = "crates/batchwright-testkit" }
+futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
+serde = { version = "1.0.221", features = ["derive"] }
+# A position with a fraction has to come back exactly the way it was saved.
+serde_json = { version = "1.0.142", features = ["float_roundtrip"] }
+tokio = { version = "1.47", default-features = false }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+# Line numbers are enough to follow a failing test, and the builds are smaller.
+[profile.dev]
+debug = "line-tables-only"

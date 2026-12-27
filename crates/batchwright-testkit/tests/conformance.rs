@@ -1,0 +1,88 @@
+//! The checks of `batchwright_testkit::conformance` on the database in memory. What it does in
+//! other ways than the real ones would not be found by the tests that use it.
+
+use batchwright::Result;
+use batchwright_testkit::conformance;
+use batchwright_testkit::conformance::Database;
+use batchwright_testkit::process::Process;
+use batchwright_testkit::sim::{Sim, SimTx};
+use serde_json::{Value, json};
+
+struct Memory(Sim);
+
+async fn database() -> Option<Memory> {
+    tokio::time::pause();
+    Some(Memory(Sim::new(1)))
+}
+
+impl Database for Memory {
+    type Store = Process;
+
+    async fn process(&self) -> Process {
+        self.0.process("p")
+    }
+
+    async fn put(&self, tx: &mut SimTx, row: i64) -> Result<()> {
+        tx.insert("rows", row, "").await
+    }
+
+    async fn put_late(&self, tx: &mut SimTx) -> Result<bool> {
+        tx.insert_deferred("late", 1, "").await?;
+        tx.insert_deferred("late", 1, "").await?;
+        Ok(true)
+    }
+
+    async fn end(&self, tx: &mut SimTx, commit: bool) {
+        let ended = if commit {
+            tx.commit().await
+        } else {
+            tx.rollback().await
+        };
+        ended.expect("the transaction cannot be ended");
+    }
+
+    async fn rows(&self) -> Vec<i64> {
+        let mut rows = self.0.keys("rows");
+        rows.sort_unstable();
+        rows
+    }
+
+    async fn table(&self, name: &str) -> Vec<Value> {
+        let sim = &self.0;
+        match name {
+            "run" => sim.runs().iter().map(|r| json!({ "run": r.run, "key": r.key })).collect(),
+            "start" => sim
+                .starts()
+                .iter()
+                .map(|s| {
+                    json!({
+                        "start": s.start, "seen_at": s.seen_at.as_secs_f64(), "ending": s.ending, "failure": s.failure,
+                    })
+                })
+                .collect(),
+            "part" => sim
+                .parts()
+                .iter()
+                .map(|p| json!({ "run": p.run, "part": p.part, "input": p.input, "done": p.done }))
+                .collect(),
+            "reject" => sim
+                .rejects()
+                .iter()
+                .map(|r| {
+                    json!({
+                        "step": r.step, "part": r.part, "position": r.position, "kind": r.kind, "reason": r.reason,
+                    })
+                })
+                .collect(),
+            _ => panic!("no check asks for the table {name}"),
+        }
+    }
+
+    async fn set_version(&self, version: Option<i32>) {
+        self.0.set_version(version);
+    }
+
+    async fn remove(self) {}
+}
+
+conformance!(database, without a network);

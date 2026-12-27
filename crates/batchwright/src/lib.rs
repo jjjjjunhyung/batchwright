@@ -1,0 +1,76 @@
+//! Batch jobs that carry on where they were killed.
+//!
+//! A job is an ordinary `async fn`. It is made of steps, and what a step has done is kept in
+//! your database, in the same transaction as the rows it writes. Kill the process at any moment
+//! and start it again: it goes on after the last chunk that was committed, and every row is
+//! there once.
+//!
+//! ```no_run
+//! # mod batchwright_sqlx { pub type PgTx = (); }
+//! use batchwright::{Cx, Job, Result, csv};
+//! use batchwright_sqlx::PgTx;
+//!
+//! #[derive(serde::Deserialize)]
+//! struct Order { id: i64, amount: i64 }
+//!
+//! async fn import(cx: Cx<PgTx>, file: &str) -> Result<()> {
+//!     cx.step("load").read(csv::<Order>(file)).chunks(1000).write(save).await?;
+//!     cx.step("total").tx(async |tx| {
+//!         // insert into totals select sum(amount) from orders
+//!         # let _ = tx;
+//!         Ok(())
+//!     }).await?;
+//!     Ok(())
+//! }
+//!
+//! async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
+//!     // insert into orders ...
+//!     # let _ = (tx, orders);
+//!     Ok(())
+//! }
+//!
+//! # async fn start<S: batchwright::store::Store<Tx = PgTx> + Clone>(store: S) -> Result<()> {
+//! // The name of the job and the key of the run. The same key goes on with the same run.
+//! let report = Job::new("import-orders", "2026-12-27")
+//!     .run(&store, async |cx| import(cx, "orders.csv").await)
+//!     .await?;
+//! # drop(report); Ok(()) }
+//! ```
+//!
+//! # What a step can do
+//!
+//! | | Where the work goes | How often |
+//! |---|---|---|
+//! | [`read`](Step::read)`(..)`[`.write`](Reading::write) | items, into the database, in chunks | exactly once |
+//! | [`tx`](Step::tx) | one transaction | exactly once |
+//! | [`read`](Step::read)`(..)`[`.send`](Reading::send) | items, to somewhere else, in chunks | once, and after a crash the chunk that is in doubt is sent again or recorded |
+//! | [`run`](Step::run) | anything | at least once |
+//! | [`parts`](Step::parts)`(..)`[`.each`](Parts::each) | any of these, for many parts at the same time | as above |
+//!
+//! Several processes can work on the same run: start the same job with the same key more than
+//! once. Each part belongs to one of them at a time, and if one dies, the others take over.
+//!
+//! The rules behind this are in `docs/rules.md` of the repository, each with a number.
+
+mod chunk;
+#[cfg(feature = "csv")]
+mod csv;
+mod error;
+mod held;
+mod job;
+mod json;
+mod shared;
+mod source;
+mod step;
+mod steps;
+pub mod store;
+
+pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
+#[cfg(feature = "csv")]
+pub use csv::{Csv, CsvPosition, CsvReader, csv};
+pub use error::{BoxError, Error, ErrorKind, Result, not_sent, passing};
+pub use job::{Job, Report};
+pub use source::{Pages, PagesReader, Reader, Record, Source, pages};
+pub use step::{Cx, Part, Parts, Step};
+pub use steps::StepReport;
+pub use store::Counts;

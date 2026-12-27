@@ -1,0 +1,24 @@
+[package]
+name = "batchwright-testkit"
+description = "What the tests of batchwright need"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+batchwright.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+
+[dev-dependencies]
+# The driver of MongoDB turns this on for the whole program, and objects with the same fields can be
+# different texts then.
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

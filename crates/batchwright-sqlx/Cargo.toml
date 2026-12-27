@@ -1,0 +1,29 @@
+[package]
+name = "batchwright-sqlx"
+description = "Keeps the runs of batchwright jobs in PostgreSQL, through sqlx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+# The tests need the test kit, which is not published.
+exclude = ["tests"]
+rust-version = "1.94"
+keywords = ["batch", "etl", "sqlx", "postgres", "job"]
+categories = ["database", "asynchronous"]
+
+[dependencies]
+batchwright = { workspace = true }
+serde_json.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+anyhow = "1"
+batchwright-testkit.workspace = true
+serde = { workspace = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }

@@ -1,0 +1,75 @@
+//! Loads a file of orders and sums them up. Kill it at any moment and start it again.
+//!
+//! ```sh
+//! MONGODB_URI='mongodb://localhost/?replicaSet=rs' cargo run --example import_mongodb -- orders.csv 2026-12-27
+//! ```
+
+use batchwright::{Cx, Job, Result, csv};
+use batchwright_mongodb::{Mongo, MongoTx};
+use futures_util::TryStreamExt;
+use mongodb::bson::{Document, doc};
+use mongodb::{Collection, Database};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Order {
+    #[serde(rename(serialize = "_id"))]
+    id: i64,
+    amount: i64,
+}
+
+async fn import(cx: Cx<MongoTx>, shop: Database, file: &str) -> Result<()> {
+    let (orders, totals): (Collection<Order>, Collection<Document>) =
+        (shop.collection("orders"), shop.collection("totals"));
+    let load = cx
+        .step("load")
+        .read(csv::<Order>(file))
+        .chunks(1000)
+        .max_rejects(10);
+    let save = async |tx: &mut MongoTx, some: &[Order]| {
+        orders.insert_many(some).session(&mut **tx).await?;
+        Ok(())
+    };
+    load.write(save).await?;
+
+    let total = cx.step("total").tx(async |tx| {
+        let sum = [doc! { "$group": { "_id": null, "amount": { "$sum": "$amount" } } }];
+        let mut sums = orders.aggregate(sum).session(&mut **tx).await?;
+        let sums: Vec<_> = sums.stream(tx).try_collect().await?;
+        let total = sums
+            .first()
+            .and_then(|sum| sum.get_i64("amount").ok())
+            .unwrap_or(0);
+        totals
+            .insert_one(doc! { "amount": total })
+            .session(&mut **tx)
+            .await?;
+        Ok(total)
+    });
+    println!("total {}", total.await?);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    let [_, file, day] = &args[..] else {
+        return Err("usage: import <file> <day>")?;
+    };
+    let store = Mongo::connect(&std::env::var("MONGODB_URI")?, "batchwright").await?;
+    store.prepare().await?;
+
+    let shop = store.client().database("shop");
+    // A transaction cannot read a collection that is made while it runs.
+    let _ = shop.create_collection("orders").await;
+    let _ = shop.create_collection("totals").await;
+
+    let job = Job::new("import-orders", day).params(file);
+    let report = job
+        .run(&store, async |cx| import(cx, shop, file).await)
+        .await?;
+    for step in report.steps {
+        println!("{step:?}");
+    }
+    Ok(())
+}
