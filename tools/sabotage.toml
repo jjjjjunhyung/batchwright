@@ -1960,7 +1960,7 @@ test = 'batchwright-testkit::chunks::r20_a_chunk_does_not_count_as_written_after
 rule = 'R20'
 what = 'a writer that ends the transaction is called again and again'
 file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Ended => Tried::Failed(ended().into()),'
+find = 'CommitError::Ended => self.never_again(ended()),'
 replace = 'CommitError::Ended => Tried::Again(ended().into()),'
 test = 'batchwright-testkit::chunks::r20_a_writer_that_ends_the_transaction_is_refused'
 
@@ -2011,6 +2011,54 @@ file = 'crates/batchwright/src/held.rs'
 find = 'Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {'
 replace = 'Err(CommitError::Unknown(e)) => {'
 test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
+
+[[change]]
+rule = 'R20'
+what = 'the function around a step is called again after one in it has ended its transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if own.any(|e| e.kind() == ErrorKind::Misuse) {'
+replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Passing>(&**error) {'
+test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'a start that comes to a step again calls a function there that has ended its transaction'
+file = 'crates/batchwright/src/step.rs'
+find = 'false => held.may_be_called(),'
+replace = 'false => Ok(()),'
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_with_a_part_that_was_lost_in_between'
+
+[[change]]
+rule = 'R20'
+what = 'a start only remembers a function that has ended its transaction if it failed as well'
+file = 'crates/batchwright/src/held.rs'
+find = 'CommitError::Ended => self.never_again(ended()),'
+replace = 'CommitError::Ended => Tried::Failed(ended().into()),'
+test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'a start only remembers a function that has ended its transaction if it did not fail'
+file = 'crates/batchwright/src/held.rs'
+find = 'Err(CommitError::Ended) => self.never_again(ended().because(error)),'
+replace = 'Err(CommitError::Ended) => Tried::Failed(ended().because(error).into()),'
+test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'a start does not remember a function if the database refuses to say whether it has committed'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.never_again(refused(&what, e))'
+replace = 'Tried::Failed(refused(&what, e).into())'
+test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
+
+[[change]]
+rule = 'R20'
+what = 'the other parts are not worked on either after a function has ended its transaction'
+file = 'crates/batchwright/src/held.rs'
+find = '.get(&which).cloned() else {'
+replace = '.values().find(|_| which.1 >= 0).cloned() else {'
+test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
 
 [[change]]
 rule = 'R20'
@@ -3011,12 +3059,8 @@ test = 'batchwright-testkit::runs::r29_a_function_that_stops_after_the_work_of_i
 rule = 'R29'
 what = 'a part that was taken while the wish to stop came is worked on'
 file = 'crates/batchwright/src/step.rs'
-find = '''
-if stop.is_set() {
-                        held.give_back().await;'''
-replace = '''
-if false {
-                        held.give_back().await;'''
+find = 'let may_begin = match stop.is_set() {'
+replace = 'let may_begin = match false {'
 test = 'batchwright-testkit::runs::r29_no_function_is_called_after_the_wish_to_stop'
 
 [[change]]
@@ -3188,6 +3232,14 @@ test = 'batchwright-testkit::runs::r30_chunks_and_at_once_of_zero_are_refused_be
 
 [[change]]
 rule = 'R30'
+what = 'MongoDB: a load balancer is accepted'
+file = 'crates/batchwright-mongodb/src/lib.rs'
+find = 'if options.load_balanced == Some(true) {'
+replace = 'if options.load_balanced == Some(false) {'
+test = 'batchwright-mongodb::conformance::r30_an_address_with_a_load_balancer_is_refused'
+
+[[change]]
+rule = 'R30'
 what = '`at_once` is accepted where no function works on the items'
 file = 'crates/batchwright/src/chunk.rs'
 find = 'Sizes { at_once: 2.., .. } if !works => {'
@@ -3225,11 +3277,3 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'self.0.source()'
 replace = 'None'
 test = 'batchwright::lib::shared::tests::what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause'
-[[change]]
-rule = 'R30'
-what = 'MongoDB: a load balancer is accepted'
-file = 'crates/batchwright-mongodb/src/lib.rs'
-find = 'if options.load_balanced == Some(true) {'
-replace = 'if options.load_balanced == Some(false) {'
-test = 'batchwright-mongodb::conformance::r30_an_address_with_a_load_balancer_is_refused'
-

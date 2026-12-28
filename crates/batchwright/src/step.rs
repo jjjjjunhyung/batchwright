@@ -269,9 +269,13 @@ impl<Tx: Send + 'static> Begun<Tx> {
                 Take::Part(claim) => {
                     let held = Held::new(&self.shared, self.around.clone(), !self.split, claim);
                     // The wish to stop can come while the database answers.
-                    if stop.is_set() {
+                    let may_begin = match stop.is_set() {
+                        true => Err(stopped()),
+                        false => held.may_be_called(),
+                    };
+                    if let Err(error) = may_begin {
                         held.give_back().await;
-                        return Err(stopped());
+                        return Err(error);
                     }
                     return Ok(Taken::Part(Arc::new(held)));
                 }

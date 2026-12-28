@@ -39,6 +39,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub failures: Mutex<BTreeMap<(Arc<str>, i32), String>>,
     /// The parts that are done, or may be, and whose functions were cut off after that.
     pub cut_off: Mutex<BTreeMap<(Arc<str>, i32), String>>,
+    /// The parts whose function this start does not call again, and why.
+    pub never_again: Mutex<BTreeMap<(Arc<str>, i32), String>>,
     /// Since when no call has come through, if the last one did not.
     away: Mutex<Option<Instant>>,
     /// The first thing the program asked for that cannot be done.
@@ -150,6 +152,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             told: AtomicBool::new(false),
             failures: Mutex::default(),
             cut_off: Mutex::default(),
+            never_again: Mutex::default(),
             away: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
@@ -159,6 +162,11 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     pub fn cause(&self, error: &BoxError) -> Cause {
+        // What the program does wrong does not pass, also if such an error has a passing one in it or is marked as one.
+        let mut own = causes(&**error).filter_map(|e| e.downcast_ref::<Error>());
+        if own.any(|e| e.kind() == ErrorKind::Misuse) {
+            return Cause::Other;
+        }
         if has::<Passing>(&**error) {
             return Cause::Passing;
         }

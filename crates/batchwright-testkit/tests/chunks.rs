@@ -2,8 +2,8 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    BoxError, Counts, Cx, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source,
-    Step, pages, passing,
+    BoxError, Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result,
+    Source, Step, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -1091,8 +1091,178 @@ async fn r20_a_function_that_ends_its_transaction_and_fails_is_not_called_again(
     }
 }
 
+/// The step of such a function is inside of another one, and that fails with a passing error. When it is called again, it
+/// comes to the step once more, and what the function has written would be there twice.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_does_a_function_around_its_step_get_it_called_again() {
+    type Make = fn(Error) -> BoxError;
+    let made: [(_, _, Make); 4] = [
+        ("as it is", true, |e| e.into()),
+        ("marked", true, |e| passing(e)),
+        ("in an error of the job", false, |e| Behind(e).into()),
+        ("a new one", false, |e| passing(e.to_string())),
+    ];
+    for around in ["map", "write", "run", "tx", "send", "parts"] {
+        for (what, is_known, make) in made {
+            let sim = Sim::new(1);
+            let calls = Cell::new(0);
+            let work = async |cx: Cx<SimTx>| {
+                let inner = async || {
+                    let work = async |tx: &mut SimTx| {
+                        calls.set(calls.get() + 1);
+                        tx.insert("rows", calls.get(), "").await?;
+                        tx.commit().await?;
+                        Err(passing("busy"))
+                    };
+                    let done: Result<(), _> = cx.step("inner").before("outer").tx(work).await;
+                    done.map_err(make)
+                };
+                let outer = cx.step("outer");
+                let items = async || Ok(vec![1]);
+                match around {
+                    "map" => {
+                        let items = outer.read(records(1..=1)).map(async |_| inner().await);
+                        items.write(async |_: &mut SimTx, _: &[()]| Ok(())).await?;
+                    }
+                    "write" => {
+                        let items = outer.read(records(1..=1));
+                        items.write(async |_: &mut SimTx, _| inner().await).await?;
+                    }
+                    "run" => outer.run(async |_| inner().await).await?,
+                    "tx" => outer.tx(async |_| inner().await).await?,
+                    "send" => {
+                        let items = outer.read(records(1..=1));
+                        let send = async |_: &[i64], _| inner().await;
+                        items.send(Doubt::Resend, send).await?;
+                    }
+                    _ => {
+                        let split = async || {
+                            inner().await?;
+                            items().await
+                        };
+                        outer.parts(split).each(1, async |_, _: i64| Ok(())).await?;
+                    }
+                }
+                Ok(())
+            };
+            let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+            let error = sim.process("a").start(program).await.error();
+            let text = format!("{around}, {what}: {error:?}");
+            assert_eq!(calls.get(), 1, "{text}");
+            assert!(text.contains("the function has ended"), "{text}");
+            assert_eq!(sim.keys("rows"), [1], "{text}");
+            // The engine still sees what it is about, and does not try for two minutes what cannot work.
+            assert!(
+                !is_known || sim.elapsed() < Duration::from_secs(1),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// An error of the job that only shows what is behind the one in it, like `#[error(transparent)]` of `thiserror`.
+#[derive(Debug)]
+struct Behind(Error);
+
+impl fmt::Display for Behind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl StdError for Behind {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source()
+    }
+}
+
+/// The job comes to the step once more by itself, for whatever reason. What the function has written would be there twice.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_does_the_job_get_it_called_again() {
+    for how in ["a loop", "another item", "fewer items", "parts"] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let work = async |cx: Cx<SimTx>| {
+            let own = async |tx: &mut SimTx| {
+                calls.set(calls.get() + 1);
+                tx.insert("rows", calls.get(), "").await?;
+                tx.commit().await
+            };
+            let inner = async || cx.step("inner").before("outer").tx(own).await;
+            let outer = cx.step("outer").read(records(1..=4)).max_rejects(4);
+            match how {
+                "a loop" => {
+                    for _ in 0..3 {
+                        let _ = inner().await;
+                    }
+                }
+                // Each of them is set aside for a text that does not say what it is about.
+                "another item" => {
+                    let items =
+                        outer.map(async |_| inner().await.map_err(|e| e.to_string().into()));
+                    items.write(async |_: &mut SimTx, _: &[()]| Ok(())).await?;
+                }
+                "fewer items" => {
+                    let write = async |_: &mut SimTx, items: &[i64]| {
+                        let _ = inner().await;
+                        match items.contains(&3) {
+                            true => Err(SimError::new(Cause::Data, "3 is bad").into()),
+                            false => Ok(()),
+                        }
+                    };
+                    outer.write(write).await?;
+                }
+                _ => {
+                    for _ in 0..3 {
+                        let parts = cx.step("split").parts(async || Ok(vec![1, 2, 3]));
+                        let _ = parts.each(1, async |part, _| Ok(part.tx(own).await?)).await;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+        let error = sim.process("a").start(program).await.error();
+        let expected: &[i64] = if how == "parts" { &[1, 2, 3] } else { &[1] };
+        assert_eq!(sim.keys("rows"), expected, "{how}: {error:?}");
+        assert!(!sim.completed(), "{how}");
+    }
+}
+
+/// When `a` hears what became of its transaction, the part belongs to `b`. But `b` dies, and `a` gets it back.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_called_again_with_a_part_that_was_lost_in_between() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("written", 1, Fault::FreezeBefore(50));
+    let a = a.on("beat", 2, Fault::HangBefore);
+    let b = sim.process("b").on("begun", 1, Fault::DieBefore);
+    let program = async |p: Process| {
+        let calls = Cell::new(0);
+        let work = async |tx: &mut SimTx| {
+            p.point("begun").await?;
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await?;
+            p.point("written").await
+        };
+        let step = async |step: Step<SimTx>| step.tx(work).await.map(|()| Counts::default());
+        one_step(&p, step).await
+    };
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        assert!(b.start(program).await.died());
+    };
+    let (end, ()) = tokio::join!(a.start(program), later);
+    let error = end.error();
+    let text = format!("{error:?}\n{}", sim.log());
+    assert_eq!(sim.keys("rows"), [1], "{text}");
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
+    assert!(sim.elapsed() > Duration::from_secs(60), "{text}");
+}
+
 /// The database does not say what became of the transaction. If that is because the connection is lost, nobody can find
-/// out, and the function is called again. Any other error ends the step like everywhere else.
+/// out, and the function is called again. Any other error ends the step like everywhere else, and the job cannot get the
+/// function called again either.
 #[tokio::test(start_paused = true)]
 async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost() {
     for (cause, again) in [(Cause::Passing, true), (Cause::Other, false)] {
@@ -1108,21 +1278,33 @@ async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection
             tx.commit().await?;
             Err(passing("busy"))
         };
-        let end = start(a, async |step| {
-            step.tx(work).await.map(|()| Counts::default())
-        });
-        let end = end.await;
+        let errors = RefCell::new(vec![]);
+        let program = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                for _ in 0..2 {
+                    match cx.step("step").tx(work).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => errors.borrow_mut().push((e.kind(), format!("{e:?}"))),
+                    }
+                }
+                Err("twice".into())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let end = a.start(program).await;
+        let errors = errors.into_inner();
         if again {
             end.completed();
-            assert_eq!(calls.get(), 2);
+            assert_eq!((calls.get(), errors), (2, vec![]));
             continue;
         }
-        let error = end.error();
-        let text = format!("{error:?}");
-        assert_eq!(error.kind(), ErrorKind::Database, "{text}");
-        assert!(text.contains("the call failed"), "{text}");
-        assert!(text.contains("busy"), "{text}");
-        assert_eq!(calls.get(), 1, "{text}");
+        assert_eq!(calls.get(), 1, "{errors:?}");
+        let kinds: Vec<_> = errors.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [ErrorKind::Database, ErrorKind::Misuse]);
+        for (_, text) in errors {
+            assert!(text.contains("the call failed"), "{text}");
+            assert!(text.contains("busy"), "{text}");
+        }
     }
 }
 

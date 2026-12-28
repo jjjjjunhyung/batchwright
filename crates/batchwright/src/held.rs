@@ -326,6 +326,27 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
     }
 
+    /// For a function that has ended its transaction, or may have. What it has committed itself is still there, and it would
+    /// do that once more. So this start does not call it again, whatever the job makes of the error (R20).
+    fn never_again(&self, error: Error) -> Tried {
+        let which = (Arc::clone(&self.claim.at.step), self.claim.part);
+        lock(&self.shared.never_again).insert(which, self.shared.text(&error));
+        Tried::Failed(error.into())
+    }
+
+    /// Refuses a part whose function this start does not call again.
+    pub fn may_be_called(&self) -> Result<(), Error> {
+        let which = (Arc::clone(&self.claim.at.step), self.claim.part);
+        let Some(why) = lock(&self.shared.never_again).get(&which).cloned() else {
+            return Ok(());
+        };
+        let what = format!(
+            "{}: this start does not call its function again: {why}",
+            self.name()
+        );
+        Err(Error::new(ErrorKind::Misuse, what).placed())
+    }
+
     /// What it means that a transaction cannot be committed.
     fn not_committed(&self, error: CommitError) -> Tried {
         match error {
@@ -333,7 +354,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                 self.ownership.lost.set();
                 Tried::Lost
             }
-            CommitError::Ended => Tried::Failed(ended().into()),
+            CommitError::Ended => self.never_again(ended()),
             CommitError::Undone(steps) => {
                 let what = || {
                     let steps = names(&steps);
@@ -379,8 +400,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             return self.judge(error);
         }
         match self.check_and_undo(tx).await {
-            // What the function has committed itself is still there, and it would do that once more (R20).
-            Err(CommitError::Ended) => Tried::Failed(ended().because(error).into()),
+            Err(CommitError::Ended) => self.never_again(ended().because(error)),
             // Nobody will ever know if the connection is lost, and then it was hardly the function that ended the
             // transaction. With any other error there is no reason to believe that.
             Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {
@@ -388,7 +408,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                     "{CHECK} after its function has failed: {}",
                     self.shared.text(&*error)
                 );
-                Tried::Failed(refused(&what, e).into())
+                self.never_again(refused(&what, e))
             }
             Err(CommitError::NotOwner) => self.not_committed(CommitError::NotOwner),
             // Another owner may have written the same, and nobody knows whether there was one. Then the data is not

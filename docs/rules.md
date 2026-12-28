@@ -193,10 +193,11 @@ again does not help, and its function has to return another error: `.map_err(|e|
 
 **R20. The writer leaves the transaction open.** If it commits or rolls back the transaction it was
 given, the chunk is refused with an error that says so. The engine asks the database about this after the
-function, and what the function has committed stays. If the process dies or loses its connection before the
-answer, nobody can tell any more, and the function is called again. In MongoDB that also happens if the
-function has committed and begun another transaction, and that fails with a passing error: the driver does not
-tell the two transactions apart. PostgreSQL does.
+function, and what the function has committed stays. So this start does not call the function again for the
+same part, whatever its error says, and also not if the job comes to the step once more. If the function is cut
+off before that, or the process dies or loses its connection, nobody can tell any more, and the function is
+called again. In MongoDB that also happens if the function has committed and begun another transaction, and
+that fails with a passing error: the driver does not tell the two transactions apart. PostgreSQL does.
 
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
 (`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were
