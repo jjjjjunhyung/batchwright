@@ -4,7 +4,9 @@
 //! own. The server keeps the files of a removed database for some minutes, about 2,000 for one run of
 //! all tests. So leave pauses if you run them many times, or its memory runs out.
 
-use batchwright::store::{Cause, Claim, Counts, Ending, Fut, Save, Settled, StepId, Store, Take};
+use batchwright::store::{
+    Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take,
+};
 use batchwright::{Cx, ErrorKind, Job, Part, Result};
 use batchwright_mongodb::{Mongo, MongoTx};
 use batchwright_testkit::conformance;
@@ -16,7 +18,9 @@ use futures_util::TryStreamExt;
 use futures_util::future::join;
 use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::error::{CommandError, Error};
-use mongodb::options::{ClientOptions, ServerAddress, ServerMonitoringMode};
+use mongodb::options::{
+    Acknowledgment, ClientOptions, ServerAddress, ServerMonitoringMode, WriteConcern,
+};
 use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -717,6 +721,37 @@ fn r11_a_session_is_kept_if_its_owner_gives_another_part_back() {
         let (_, mut other) = join(next, goes_on).await;
         let committed = other.commit_transaction().await;
         committed.expect("the next owner has ended a transaction of the program");
+    });
+}
+
+/// The driver refuses to begin a transaction for a client that does not want to hear what became of its writes. That does
+/// not mean that there is one already.
+#[test]
+fn r20_a_transaction_that_has_ended_is_noticed_whatever_the_client_is_set_to() {
+    run(database(), async |db: &MongoDb| {
+        let mut options = ClientOptions::parse(&db.address).await.expect("no address");
+        let nobody = WriteConcern::builder().w(Acknowledgment::Nodes(0)).build();
+        options.write_concern = Some(nobody);
+        let store = db.store_of(&Client::with_options(options).expect("no client"));
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        for call in ["check", "commit"] {
+            let mut tx = store.begin(&claim).await.expect("no transaction");
+            let ended = tx.commit_transaction().await;
+            ended.expect("the function cannot commit");
+            let save = Save {
+                seq: 1,
+                ..Save::default()
+            };
+            let answer = match call {
+                "check" => store.check(&mut tx, &claim).await,
+                _ => store.commit(tx, &claim, &save).await,
+            };
+            assert!(
+                matches!(answer, Err(CommitError::Ended)),
+                "`{call}` says {answer:?}"
+            );
+        }
     });
 }
 

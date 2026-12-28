@@ -27,7 +27,7 @@ pub(crate) struct Held<Tx: Send + 'static> {
     closed: AtomicBool,
     /// For as long as this function goes on after the work of the part.
     rest: Mutex<Option<Counted>>,
-    /// How many commits are on their way, for this part or one inside of it.
+    /// How many commits and questions about a transaction are on their way, for this part or one inside of it.
     saving: watch::Sender<usize>,
     done: AtomicBool,
     /// Whether a commit that ends the work is on its way, or nobody could find out what became of it.
@@ -224,7 +224,9 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Ends when another process has the part, but not in the middle of a save. The heartbeat can meet
     /// the last save of this part on its way, and then the part may be gone because it is done. And one for a
-    /// part inside of it can count all the same, so the function there has to hear of it (R14).
+    /// part inside of it can count all the same, so the function there has to hear of it (R14). Nor in the middle of a
+    /// question about a transaction: this start can get the part back, and has to know by then what its function has done
+    /// (R20).
     async fn taken_away(&self) {
         self.ownership.lost.wait().await;
         let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
@@ -369,23 +371,48 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Undoes what was done in a transaction. Says whether it could have been committed.
     pub async fn try_out(&self, tx: Tx) -> Result<(), Tried> {
-        let checked = self.check_and_undo(tx).await;
-        checked.map_err(|e| match e {
-            CommitError::Unknown(e) => self.refused(CHECK, e),
-            e => self.not_committed(e),
-        })
+        let judged = self.check_and_undo(tx, |checked| {
+            checked.map_err(|e| match e {
+                CommitError::Unknown(e) => self.no_answer(CHECK, e),
+                e => self.not_committed(e),
+            })
+        });
+        judged.await
     }
 
-    async fn check_and_undo(&self, mut tx: Tx) -> Result<(), CommitError> {
+    /// For a question whether a function has ended its transaction. Nobody will ever know if the connection is lost, and
+    /// then it was hardly the function. With any other error there is no reason to believe that (R20).
+    fn no_answer(&self, question: &str, error: BoxError) -> Tried {
+        match self.shared.cause(&error) {
+            Cause::Passing => Tried::Again(error),
+            _ => self.never_again(refused(question, error)),
+        }
+    }
+
+    /// As long as this lives, the work is not cut off because the part is lost.
+    fn saving(&self) -> Vec<Counted> {
+        let around = self.and_around();
+        around.map(|held| Counted::new(&held.saving)).collect()
+    }
+
+    /// `judge` gets the answer as soon as it is there. The step can be cut off before the transaction is undone, and
+    /// by then this start has to know what its function has done (R20).
+    async fn check_and_undo<T>(
+        &self,
+        mut tx: Tx,
+        judge: impl FnOnce(Result<(), CommitError>) -> T,
+    ) -> T {
+        let _asking = self.saving();
         let limit = self.shared.settings.lease;
         let checked = self.shared.store.check(&mut tx, &self.claim);
         match timeout(limit, checked).await {
             Ok(checked) => {
+                let judged = judge(checked);
                 self.undo(tx).await;
-                checked
+                judged
             }
             // There would be no answer to a rollback either. The transaction ends with its connection.
-            Err(_) => Err(CommitError::Unknown(NoAnswer(limit).into())),
+            Err(_) => judge(Err(CommitError::Unknown(NoAnswer(limit).into()))),
         }
     }
 
@@ -399,26 +426,25 @@ impl<Tx: Send + 'static> Held<Tx> {
         if error.is::<Gone>() {
             return self.judge(error);
         }
-        match self.check_and_undo(tx).await {
+        let judged = self.check_and_undo(tx, |checked| match checked {
             Err(CommitError::Ended) => self.never_again(ended().because(error)),
-            // Nobody will ever know if the connection is lost, and then it was hardly the function that ended the
-            // transaction. With any other error there is no reason to believe that.
-            Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {
-                let what = format!(
-                    "{CHECK} after its function has failed: {}",
-                    self.shared.text(&*error)
-                );
-                self.never_again(refused(&what, e))
-            }
             Err(CommitError::NotOwner) => self.not_committed(CommitError::NotOwner),
-            // Another owner may have written the same, and nobody knows whether there was one. Then the data is not
-            // to blame (R21).
-            Err(CommitError::Unknown(_)) => match self.judge(error) {
-                Tried::Data(e) => Tried::Again(e),
-                tried => tried,
-            },
+            Err(CommitError::Unknown(e)) => {
+                let failed = self.shared.text(&*error);
+                let question = format!("{CHECK} after its function has failed: {failed}");
+                match self.no_answer(&question, e) {
+                    Tried::Again(_) => match self.judge(error) {
+                        // Another owner may have written the same, and nobody knows whether there was one. Then the
+                        // data is not to blame (R21).
+                        Tried::Data(e) => Tried::Again(e),
+                        tried => tried,
+                    },
+                    tried => tried,
+                }
+            }
             Ok(()) | Err(_) => self.judge(error),
-        }
+        });
+        judged.await
     }
 
     /// Ends a transaction in which something was done. Undoes it if that failed, else saves,
@@ -427,8 +453,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         if let Err(e) = worked {
             return self.fail(tx, e).await;
         }
-        let around = self.and_around();
-        let _saving: Vec<_> = around.map(|held| Counted::new(&held.saving)).collect();
+        let _saving = self.saving();
         self.commit(tx, save).await
     }
 

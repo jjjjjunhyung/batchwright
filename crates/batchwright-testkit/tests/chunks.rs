@@ -6,7 +6,7 @@ use batchwright::{
     Source, Step, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
-use batchwright_testkit::process::{End, Fault, Process};
+use batchwright_testkit::process::{End, Fault, Point, Process};
 use batchwright_testkit::records::{Records, RecordsReader, records};
 use batchwright_testkit::sim::{Sim, SimError, SimTx};
 use serde_json::Value;
@@ -15,7 +15,7 @@ use std::error::Error as StdError;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 use std::{fmt, io};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 /// Runs a job with the one step `load`.
 async fn one_step(
@@ -1304,6 +1304,182 @@ async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection
         for (_, text) in errors {
             assert!(text.contains("the call failed"), "{text}");
             assert!(text.contains("busy"), "{text}");
+        }
+    }
+}
+
+/// The same for a piece of a chunk that could be written. The first two questions are about the whole chunk, whose writer
+/// has failed.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_a_writer_called_again_if_the_database_refuses_to_judge_a_try() {
+    let sim = Sim::new(1);
+    let refused = Fault::FailBefore(Cause::Other);
+    let a = sim.process("a").on("check", 3, refused);
+    let calls = Cell::new(0);
+    let work = async |cx: Cx<SimTx>| {
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            if items.contains(&2) {
+                tx.fail(Cause::Data).await?;
+            }
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await
+        };
+        for _ in 0..2 {
+            let items = cx.step("load").read(records(1..=2)).max_rejects(1);
+            let _ = items.write(write).await;
+        }
+        Ok(())
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    let error = a.start(program).await.error();
+    assert_eq!(sim.keys("rows"), [1], "{error:?}");
+}
+
+/// The heart of `a` stands still for a while. So its lease is over, and it hears that the part belongs to `b` while it still
+/// waits for the answer about the transaction. Then `b` dies, and `a` gets the part back.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("check", 1, Fault::Late(20));
+    let a = a.on("beat", 2, Fault::HangBefore);
+    let a = a.on("beat", 3, Fault::HangBefore);
+    let b = sim.process("b").on("begun", 1, Fault::DieBefore);
+    let program = async |p: Process| {
+        let calls = Cell::new(0);
+        let work = async |tx: &mut SimTx| {
+            p.point("begun").await?;
+            sleep(Duration::from_secs(20)).await;
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await?;
+            Err(passing("busy"))
+        };
+        let step = async |step: Step<SimTx>| step.tx(work).await.map(|()| Counts::default());
+        one_step(&p, step).await
+    };
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        assert!(b.start(program).await.died());
+    };
+    let (end, ()) = tokio::join!(a.start(program), later);
+    let text = format!("{:?}\n{}", end.error(), sim.log());
+    assert_eq!(sim.keys("rows"), [1], "{text}");
+}
+
+/// What cuts a step off that takes too long.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CutBy {
+    Nothing,
+    TimeLimit,
+    Job,
+}
+
+impl CutBy {
+    const AFTER: Duration = Duration::from_secs(5);
+
+    fn job(self) -> Job {
+        match self {
+            CutBy::TimeLimit => Job::new("job", "1").time_limit(Self::AFTER),
+            _ => Job::new("job", "1"),
+        }
+    }
+
+    async fn wait_for(self, step: impl Future) {
+        match self {
+            CutBy::Job => drop(timeout(Self::AFTER, step).await),
+            _ => drop(step.await),
+        }
+    }
+}
+
+/// The engine knows by then what the function has done, and still waits for the end of the rollback.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_if_the_step_is_cut_off_after_the_answer() {
+    for cut_by in [CutBy::TimeLimit, CutBy::Job] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("rollback", 1, Fault::Late(20));
+        let calls = Cell::new(0);
+        let work = async |tx: &mut SimTx| {
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await?;
+            Result::<()>::Err(passing("busy"))
+        };
+        let work = async |cx: Cx<SimTx>| {
+            for _ in 0..2 {
+                cut_by.wait_for(cx.step("own").tx(work)).await;
+            }
+            Ok(())
+        };
+        let end = a.start(async |p| p.job(cut_by.job(), work).await).await;
+        let text = format!("cut by {cut_by:?}: {:?}\n{}", end.error(), sim.log());
+        assert_eq!(sim.keys("rows"), [1], "{text}");
+    }
+}
+
+/// Whatever else happens, and whatever the function returns, also if the job comes to the step twice.
+#[test]
+fn r20_no_fault_gets_it_called_again_after_an_answer() {
+    // After these the database has forgotten the commit, or cannot be asked.
+    let is_known = |fault: &Fault| !matches!(fault, Fault::Failover(_) | Fault::Outage(_));
+    let faults: Vec<_> = Fault::all().into_iter().filter(is_known).collect();
+    let asks = |point: &&Point| ["check", "commit"].contains(&point.name);
+    let is_answered = |question: &Point| match &question.fault {
+        Some(Fault::FailBefore(Cause::Passing) | Fault::FailAfter(Cause::Passing)) => false,
+        // The simulator does not look at the transaction if it refuses a commit.
+        Some(Fault::FailBefore(_) | Fault::FailAfter(_)) if question.name == "commit" => false,
+        _ => question.answered,
+    };
+    let own = async |p: &Process, ended: &Cell<Option<usize>>, tx: &mut SimTx, returns| {
+        if let Some(ended) = ended.take() {
+            let points = p.points();
+            let question = points[ended..].iter().find(asks);
+            let answered = question.is_some_and(is_answered);
+            assert!(!answered, "called again after {question:?}");
+        }
+        tx.commit().await?;
+        // It was not cut off, so the next question is about its transaction.
+        ended.set(Some(p.points().len()));
+        match returns {
+            None => Ok(()),
+            Some(cause) => Err(SimError::new(cause, "no more today").into()),
+        }
+    };
+    let explore = |returns: Option<Cause>, is_writer: bool, cut_by: CutBy| {
+        let program = async |p: Process| {
+            let ended = Cell::new(None);
+            let work = async |cx: Cx<SimTx>| {
+                for _ in 0..2 {
+                    let step = cx.step("own");
+                    if !is_writer {
+                        let work = async |tx: &mut SimTx| own(&p, &ended, tx, returns).await;
+                        cut_by.wait_for(step.tx(work)).await;
+                        continue;
+                    }
+                    // It comes to its commit when the engine looks for the bad item.
+                    let write = async |tx: &mut SimTx, items: &[i64]| {
+                        if items.contains(&2) {
+                            tx.fail(Cause::Data).await?;
+                        }
+                        own(&p, &ended, tx, returns).await
+                    };
+                    let items = step.read(records(1..=2)).max_rejects(1);
+                    cut_by.wait_for(items.write(write)).await;
+                }
+                Ok(())
+            };
+            p.job(cut_by.job(), work).await
+        };
+        let explorer = Explorer::new(program, |_: &Sim, _: &Case| {});
+        let explorer = explorer.faults(faults.clone()).processes(2);
+        explorer.fails().pairs(100).run();
+    };
+    for returns in [None, Some(Cause::Passing), Some(Cause::Data)] {
+        for is_writer in [true, false] {
+            for cut_by in [CutBy::Nothing, CutBy::TimeLimit, CutBy::Job] {
+                explore(returns, is_writer, cut_by);
+            }
         }
     }
 }

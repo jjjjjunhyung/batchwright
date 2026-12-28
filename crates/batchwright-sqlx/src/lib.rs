@@ -159,16 +159,15 @@ pub struct PgTx {
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
 
 impl PgTx {
-    /// Sends something, and asks for a setting and whether the part still belongs to the owner.
+    /// Sends something, and asks for the mark of an open transaction and whether the part still belongs to the owner.
     async fn ask(
         &mut self,
         known: &Known,
         first: &str,
-        setting: &str,
         claim: &Claim,
     ) -> Result<(Option<String>, bool), sqlx::Error> {
         let sql = format!(
-            "{first}; select current_setting('batchwright.{setting}', true),
+            "{first}; select current_setting('batchwright.tx', true),
                 exists (select from batchwright_lease where owner = {} and owner <> 0)",
             claim.owner
         );
@@ -177,24 +176,42 @@ impl PgTx {
         Ok((row.try_get(0)?, row.try_get(1)?))
     }
 
-    /// Why the database can have refused something in the transaction, if there is more to it: the function has
-    /// committed it before that (R20), or the part has another owner by now (R21).
+    /// Sends something, and asks for a setting. The session knows that by itself, so no lock on a table keeps the answer
+    /// back.
+    async fn setting(&mut self, first: &str, name: &str) -> Result<Option<String>, sqlx::Error> {
+        let sql = format!("{first} select current_setting('batchwright.{name}', true)");
+        let row = sqlx::raw_sql(AssertSqlSafe(sql));
+        row.fetch_one(&mut **self).await?.try_get(0)
+    }
+
+    /// Whether the function has ended the transaction (R20).
     ///
-    /// In a transaction in which a statement has failed PostgreSQL does not answer any more, and it could be another
-    /// one that the function has begun since. So this ends it, whatever it is. What a transaction has set for the whole
-    /// session only stays if it was committed.
+    /// After a statement has failed PostgreSQL answers nothing more in a transaction, and that could be another one that
+    /// the function has begun since. So this ends it, whatever it is. What a transaction has set for the whole session
+    /// only stays if it was committed.
+    async fn has_ended(&mut self) -> Result<bool, sqlx::Error> {
+        match self.setting("", "tx").await {
+            // The new one is there to be rolled back like any other.
+            Err(sqlx::Error::Database(_)) => {
+                let mark = self.setting("rollback; begin;", "mark").await?;
+                Ok(mark.as_ref() == Some(&self.mark))
+            }
+            open => Ok(open?.as_deref() != Some("open")),
+        }
+    }
+
+    /// Why the database can have refused something in the transaction, if there is more to it: the function has ended it
+    /// before that, or the part has another owner by now (R21).
     async fn why(
         &mut self,
         known: &Known,
         claim: &Claim,
     ) -> Result<Option<CommitError>, sqlx::Error> {
-        // The new one is there to be rolled back like any other.
-        let (mark, owned) = self.ask(known, "rollback; begin", "mark", claim).await?;
-        Ok(match mark {
-            Some(mark) if mark == self.mark => Some(CommitError::Ended),
-            _ if !owned => Some(CommitError::NotOwner),
-            _ => None,
-        })
+        if self.has_ended().await? {
+            return Ok(Some(CommitError::Ended));
+        }
+        let (_, owned) = self.ask(known, "rollback; begin", claim).await?;
+        Ok((!owned).then_some(CommitError::NotOwner))
     }
 }
 
@@ -907,7 +924,7 @@ impl Store for Pg {
         Box::pin(async move {
             let known = self.known(&mut *tx).await.map_err(CommitError::Unknown)?;
             let all = "set constraints all immediate";
-            let refused = match tx.ask(known, all, "tx", claim).await {
+            let refused = match tx.ask(known, all, claim).await {
                 Ok((open, _)) if open.as_deref() != Some("open") => return Err(CommitError::Ended),
                 Ok((_, true)) => return Ok(()),
                 Ok((_, false)) => return Err(CommitError::NotOwner),
@@ -935,7 +952,11 @@ impl Store for Pg {
                 {
                     e = why;
                 }
-                self.rollback(tx).await;
+                // What the function has done must not get lost because the step is cut off while this waits (R20).
+                // The connection is closed instead.
+                if !matches!(e, CommitError::Ended) {
+                    self.rollback(tx).await;
+                }
                 return Err(e);
             }
             let committed = tx.connection.commit().await;

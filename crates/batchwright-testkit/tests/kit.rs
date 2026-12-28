@@ -399,6 +399,29 @@ async fn a_call_can_have_an_effect_without_an_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_answer_holds_nothing_else_up() {
+    let sim = Sim::new(1);
+    let claim = part(&sim).await;
+    let p = sim.process("p").on("release", 1, Fault::Late(20));
+    let end = p.start(async |p| {
+        let release = async {
+            p.release(claim.owner).await?;
+            Ok::<_, batchwright::BoxError>(sim.elapsed())
+        };
+        let meanwhile = async {
+            sleep(Duration::from_secs(1)).await;
+            p.point("meanwhile").await?;
+            Ok((sim.elapsed(), sim.leases()[0].owner))
+        };
+        tokio::try_join!(release, meanwhile)
+    });
+    let (answered, (looked, owner)) = end.await.ok();
+    assert!(answered > Duration::from_secs(20), "{answered:?}");
+    assert!(looked < Duration::from_secs(2), "{looked:?}");
+    assert_eq!(owner, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_outage_ends_transactions_and_then_the_database_is_back() {
     let sim = Sim::new(1);
     let claim = part(&sim).await;

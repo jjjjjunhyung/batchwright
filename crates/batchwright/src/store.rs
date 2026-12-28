@@ -439,7 +439,8 @@ pub trait Store: Send + Sync + 'static {
 
     /// Puts `save` into the transaction as the last thing and commits it. Nothing stays if
     /// the owner number or the number of the save is not the right one (R12), or if a step
-    /// [inside](Save::inside) of the part is not done.
+    /// [inside](Save::inside) of the part is not done. If the function has ended the transaction, the answer says so,
+    /// as for [`check`](Store::check).
     fn commit<'a>(
         &'a self,
         tx: Self::Tx,

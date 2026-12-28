@@ -1300,8 +1300,8 @@ what = 'a save inside of a part that got lost is cut off'
 file = 'crates/batchwright/src/held.rs'
 find = '''
 let around = self.and_around();
-        let _saving: Vec<_> = around.map(|held| Counted::new(&held.saving)).collect();'''
-replace = 'let _saving = Counted::new(&self.saving);'
+        around.map(|held| Counted::new(&held.saving)).collect()'''
+replace = 'vec![Counted::new(&self.saving)]'
 test = 'batchwright-testkit::parts::r14_a_part_that_got_lost_waits_for_a_save_inside_of_it'
 
 [[change]]
@@ -1731,12 +1731,12 @@ rule = 'R18'
 what = 'a commit without an answer counts as saved'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            Err(CommitError::Unknown(e)) => {
-'''
+Err(CommitError::Unknown(e)) => {
+                    let settle = '''
 replace = '''
-            Err(CommitError::Unknown(_)) if save.seq > 0 => self.saved(save),
-            Err(CommitError::Unknown(e)) => {
-'''
+Err(CommitError::Unknown(_)) if save.seq > 0 => self.saved(save),
+                Err(CommitError::Unknown(e)) => {
+                    let settle = '''
 test = 'batchwright-testkit::chunks::r18_a_chunk_that_is_not_there_is_written_again'
 
 [[change]]
@@ -1744,12 +1744,12 @@ rule = 'R18'
 what = 'a commit without an answer counts as lost'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            Err(CommitError::Unknown(e)) => {
-'''
+Err(CommitError::Unknown(e)) => {
+                    let settle = '''
 replace = '''
-            Err(CommitError::Unknown(e)) if save.seq > 0 => Tried::Again(e),
-            Err(CommitError::Unknown(e)) => {
-'''
+Err(CommitError::Unknown(e)) if save.seq > 0 => Tried::Again(e),
+                Err(CommitError::Unknown(e)) => {
+                    let settle = '''
 test = 'batchwright-testkit::chunks::r18_a_chunk_that_is_there_after_all_is_not_written_again'
 
 [[change]]
@@ -1822,8 +1822,12 @@ test = 'batchwright-mongodb::conformance::r18_a_part_that_is_done_keeps_its_last
 rule = 'R19'
 what = 'a passing error of the writer or the commit ends the step'
 file = 'crates/batchwright/src/held.rs'
-find = '            Cause::Passing => Tried::Again(error),'
-replace = '            Cause::Passing => Tried::Failed(error),'
+find = '''
+Cause::Passing => Tried::Again(error),
+            Cause::Data => '''
+replace = '''
+Cause::Passing => Tried::Failed(error),
+            Cause::Data => '''
 test = 'batchwright-testkit::chunks::r19_the_writer_is_called_again_with_the_same_items_in_a_new_transaction'
 
 [[change]]
@@ -1979,20 +1983,28 @@ rule = 'R20'
 what = 'MongoDB: nobody notices that the user ended the transaction'
 file = 'crates/batchwright-mongodb/src/lib.rs'
 find = '''
-if tx.start_transaction().await.is_ok() {
+if tx.is_over().await {
                 return Err(CommitError::Ended);
             }
             if let Err(e) = self.save_in('''
 replace = '''
-let _ = tx.start_transaction().await;
+let _ = tx.is_over().await;
             if let Err(e) = self.save_in('''
 test = 'batchwright-mongodb::conformance::r20_a_transaction_that_the_user_ended_is_noticed'
+
+[[change]]
+rule = 'R20'
+what = 'MongoDB: a client that does not wait for its writes hides that the user ended the transaction'
+file = 'crates/batchwright-mongodb/src/lib.rs'
+find = 'self.begin().await.is_ok()'
+replace = 'self.start_transaction().await.is_ok()'
+test = 'batchwright-mongodb::conformance::r20_a_transaction_that_has_ended_is_noticed_whatever_the_client_is_set_to'
 
 [[change]]
 rule = 'R19'
 what = 'a try that the database cannot judge is made again and again'
 file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Unknown(e) => self.refused(CHECK, e),'
+find = 'CommitError::Unknown(e) => self.no_answer(CHECK, e),'
 replace = 'CommitError::Unknown(e) => Tried::Again(e),'
 test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once'
 
@@ -2000,16 +2012,22 @@ test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_en
 rule = 'R20'
 what = 'a function is called again although the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {'
-replace = 'Err(CommitError::Unknown(e)) if self.shared.cause(&e) == Cause::Data => {'
+find = '''
+Cause::Passing => Tried::Again(error),
+            _ => self.never_again('''
+replace = '''
+Cause::Passing | Cause::Other => Tried::Again(error),
+            _ => self.never_again('''
 test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
 
 [[change]]
 rule = 'R20'
 what = 'a function whose connection is lost is not called again'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(CommitError::Unknown(e)) if self.shared.cause(&e) != Cause::Passing => {'
-replace = 'Err(CommitError::Unknown(e)) => {'
+find = '''
+Cause::Passing => Tried::Again(error),
+            _ => self.never_again('''
+replace = '_ => self.never_again('
 test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
 
 [[change]]
@@ -2048,9 +2066,40 @@ test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get
 rule = 'R20'
 what = 'a start does not remember a function if the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
-find = 'self.never_again(refused(&what, e))'
-replace = 'Tried::Failed(refused(&what, e).into())'
+find = 'self.never_again(refused(question, error))'
+replace = 'Tried::Failed(refused(question, error).into())'
 test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
+
+[[change]]
+rule = 'R20'
+what = 'a start does not remember a writer if the database refuses to judge a try with fewer items'
+file = 'crates/batchwright/src/held.rs'
+find = 'CommitError::Unknown(e) => self.no_answer(CHECK, e),'
+replace = 'CommitError::Unknown(e) => self.refused(CHECK, e),'
+test = 'batchwright-testkit::chunks::r20_nor_is_a_writer_called_again_if_the_database_refuses_to_judge_a_try'
+
+[[change]]
+rule = 'R20'
+what = 'a question about a transaction is cut off because the part is lost'
+file = 'crates/batchwright/src/held.rs'
+find = 'let _asking = self.saving();'
+replace = ''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks'
+
+[[change]]
+rule = 'R20'
+what = 'what a function has done is only remembered when its transaction is undone'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+                let judged = judge(checked);
+                self.undo(tx).await;
+                judged
+'''
+replace = '''
+                self.undo(tx).await;
+                judge(checked)
+'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_the_step_is_cut_off_after_the_answer'
 
 [[change]]
 rule = 'R20'
@@ -2064,9 +2113,33 @@ test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
 rule = 'R20'
 what = 'PostgreSQL: a commit is not noticed if something has failed after it'
 file = 'crates/batchwright-sqlx/src/lib.rs'
-find = 'Some(mark) if mark == self.mark => Some(CommitError::Ended),'
-replace = ''
+find = 'Ok(mark.as_ref() == Some(&self.mark))'
+replace = 'Ok(mark.is_none())'
 test = 'batchwright-sqlx::conformance::r20_a_function_that_commits_and_then_fails_in_a_transaction_of_its_own_is_not_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a locked table hides that no transaction is open any more'
+file = 'crates/batchwright-sqlx/src/lib.rs'
+find = 'self.setting("", "tx")'
+replace = 'self.setting("select from batchwright_lease;", "tx")'
+test = 'batchwright-sqlx::conformance::r20_a_transaction_that_the_user_ended_is_noticed_without_a_table'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a locked table hides a commit if something has failed after it'
+file = 'crates/batchwright-sqlx/src/lib.rs'
+find = 'self.setting("rollback; begin;", "mark")'
+replace = 'self.setting("rollback; begin; select from batchwright_lease;", "mark")'
+test = 'batchwright-sqlx::conformance::r20_a_transaction_that_the_user_ended_is_noticed_without_a_table'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: the answer that a transaction has ended waits for a rollback'
+file = 'crates/batchwright-sqlx/src/lib.rs'
+find = 'if !matches!(e, CommitError::Ended) {'
+replace = '{'
+test = 'batchwright-sqlx::conformance::r20_the_answer_that_a_transaction_has_ended_comes_at_once'
 
 [[change]]
 rule = 'R20'
@@ -2148,8 +2221,8 @@ test = 'batchwright-testkit::found::r21_no_item_is_to_blame_for_a_row_that_a_fai
 rule = 'R21'
 what = 'PostgreSQL: nobody hears after an error that the part has another owner'
 file = 'crates/batchwright-sqlx/src/lib.rs'
-find = '_ if !owned => Some(CommitError::NotOwner),'
-replace = ''
+find = 'Ok((!owned).then_some(CommitError::NotOwner))'
+replace = 'Ok((!owned).then_some(CommitError::NotOwner).filter(|_| false))'
 test = 'batchwright-sqlx::conformance::r21_check_notices_that_the_part_has_another_owner'
 
 [[change]]

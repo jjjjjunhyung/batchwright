@@ -149,6 +149,21 @@ pub struct MongoTx {
 }
 
 impl MongoTx {
+    /// Begins a transaction, whatever the client is set to. The driver refuses that as long as there is one.
+    async fn begin(&mut self) -> Result<(), mongodb::error::Error> {
+        let options = TransactionOptions::builder()
+            .read_concern(ReadConcern::snapshot())
+            .write_concern(WriteConcern::majority())
+            .selection_criteria(primary())
+            .build();
+        self.start_transaction().with_options(options).await
+    }
+
+    /// Whether the function has ended the transaction (R20). If so, there is an empty one now.
+    async fn is_over(&mut self) -> bool {
+        self.begin().await.is_ok()
+    }
+
     /// It is sure that the transaction has ended.
     fn has_ended(mut self) {
         if let Some(session) = self.session.take() {
@@ -336,12 +351,7 @@ impl Mongo {
             owned,
             sessions: Arc::clone(&self.sessions),
         };
-        let options = TransactionOptions::builder()
-            .read_concern(ReadConcern::snapshot())
-            .write_concern(WriteConcern::majority())
-            .selection_criteria(primary())
-            .build();
-        tx.start_transaction().with_options(options).await?;
+        tx.begin().await?;
         Ok(tx)
     }
 
@@ -1416,8 +1426,7 @@ impl Store for Mongo {
         claim: &'a Claim,
     ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
-            // The driver only allows this if there is no transaction any more (R20).
-            if tx.start_transaction().await.is_ok() {
+            if tx.is_over().await {
                 return Err(CommitError::Ended);
             }
             // MongoDB checks everything at once. But it ends the transaction if a statement fails, and
@@ -1444,8 +1453,7 @@ impl Store for Mongo {
         save: &'a Save,
     ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
-            // The driver only allows this if there is no transaction any more (R20).
-            if tx.start_transaction().await.is_ok() {
+            if tx.is_over().await {
                 return Err(CommitError::Ended);
             }
             if let Err(e) = self.save_in(&mut tx, claim, save).await {

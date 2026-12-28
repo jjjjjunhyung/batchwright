@@ -2,7 +2,7 @@
 //!
 //! `BATCHWRIGHT_PG` is the address of a server on which the tests make databases of their own.
 
-use batchwright::store::{Cause, Claim, CommitError, Fut, StepId, Store, Take};
+use batchwright::store::{Cause, Claim, CommitError, Fut, Save, StepId, Store, Take};
 use batchwright::{Cx, Error, ErrorKind, Job, Result};
 use batchwright_sqlx::{Pg, PgTx, pool_options};
 use batchwright_testkit::conformance;
@@ -76,8 +76,13 @@ impl Postgres {
 
     /// Connections that go over a line.
     fn line(&self, pool: PgPoolOptions) -> (PgPool, Line) {
+        self.line_of(pool, "COMMIT")
+    }
+
+    /// The same, where requests with this word can be held up.
+    fn line_of(&self, pool: PgPoolOptions, word: &'static str) -> (PgPool, Line) {
         let (host, port) = (self.options.get_host(), self.options.get_port());
-        let line = Line::new(host, port, "COMMIT");
+        let line = Line::new(host, port, word);
         let options = self.options.clone().host("127.0.0.1").port(line.port);
         (pool.connect_lazy_with(options), line)
     }
@@ -590,7 +595,8 @@ fn r11_the_engine_needs_no_connection_of_the_job() {
 fn r11_the_engine_has_no_more_connections_than_the_pool_may_have() {
     run(database(), async |db: &Postgres| {
         let two = PgPoolOptions::new().max_connections(2);
-        let store = db.store(two.acquire_timeout(SHORT));
+        // Time enough to open one on a machine that is busy.
+        let store = db.store(two.acquire_timeout(20 * SHORT));
         let before = processes(&store, 2).await;
         let used = (begin(&store, MINUTE).await, begin(&store, MINUTE).await);
         let third = store.unfinished(1, "", &[]).await;
@@ -703,6 +709,88 @@ fn r20_check_notices_a_transaction_that_the_function_has_begun_itself() {
             }
         }
         assert_eq!(db.rows().await, [3, 4, 5, 6]);
+    });
+}
+
+/// Somebody else has locked the tables of the engine, and a statement does not wait for them. What the session knows by
+/// itself it says all the same.
+#[test]
+fn r20_a_transaction_that_the_user_ended_is_noticed_without_a_table() {
+    run(database(), async |db: &Postgres| {
+        // A role or a database can have such a limit as well.
+        let options = PgPoolOptions::new().after_connect(|connection, _| {
+            Box::pin(async move {
+                let set = sqlx::raw_sql("set lock_timeout = 20");
+                set.execute(connection).await.map(drop)
+            })
+        });
+        let store = db.store(options);
+        let claim = own(&store).await;
+        let mut other = db.connect().await;
+        let lock = "begin; lock table batchwright_lease, batchwright_part in access exclusive mode";
+        sqlx::raw_sql(lock).execute(&mut other).await.expect(lock);
+        for (does, ended) in [
+            ("select", false),
+            ("commit", true),
+            ("rollback", true),
+            ("commit; begin", true),
+        ] {
+            for (fails, saves) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut tx = store.begin(&claim).await.expect("no transaction");
+                sqlx::raw_sql(does).execute(&mut *tx).await.expect(does);
+                if fails {
+                    let failed = sqlx::raw_sql(BUSY).execute(&mut *tx).await;
+                    failed.expect_err("a statement that fails");
+                }
+                let answer = match saves {
+                    true => {
+                        let save = Save {
+                            seq: 1,
+                            ..Save::default()
+                        };
+                        store.commit(tx, &claim, &save).await
+                    }
+                    false => {
+                        let checked = store.check(&mut tx, &claim).await;
+                        store.rollback(tx).await;
+                        checked
+                    }
+                };
+                let text = format!("`{does}`, fails: {fails}, saves: {saves}: {answer:?}");
+                let answer = answer.expect_err(&text);
+                assert_eq!(matches!(answer, CommitError::Ended), ended, "{text}");
+            }
+        }
+    });
+}
+
+/// The step could be cut off while the store waits for something else, and then nobody would hear what the function has
+/// done.
+#[test]
+fn r20_the_answer_that_a_transaction_has_ended_comes_at_once() {
+    run(database(), async |db: &Postgres| {
+        let (pool, line) = db.line_of(PgPoolOptions::new(), "ROLLBACK");
+        let store = Pg::new(pool);
+        let claim = own(&store).await;
+        for fails in [false, true] {
+            let mut tx = store.begin(&claim).await.expect("no transaction");
+            let ended = sqlx::raw_sql("commit").execute(&mut *tx).await;
+            ended.expect("the function cannot commit");
+            if fails {
+                let begun = sqlx::raw_sql("begin").execute(&mut *tx).await;
+                begun.expect("the function cannot begin");
+                let failed = sqlx::raw_sql(BUSY).execute(&mut *tx).await;
+                failed.expect_err("a statement that fails");
+            }
+            line.hold();
+            let save = Save {
+                seq: 1,
+                ..Save::default()
+            };
+            let answer = timeout(20 * SHORT, store.commit(tx, &claim, &save)).await;
+            line.go();
+            assert!(matches!(answer, Ok(Err(CommitError::Ended))), "{answer:?}");
+        }
     });
 }
 

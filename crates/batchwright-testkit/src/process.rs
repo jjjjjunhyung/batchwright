@@ -140,6 +140,8 @@ pub enum Fault {
     HangBefore,
     /// The call has its effect and never returns.
     HangAfter,
+    /// The call has its effect, and the answer comes so much later. Everything else goes on meanwhile.
+    Late(u64),
     /// The process is frozen before the call, with everything it does, and goes on later as if
     /// nothing had happened.
     FreezeBefore(u64),
@@ -175,6 +177,8 @@ impl Fault {
             Fault::FailAfter(Cause::Other),
             Fault::HangBefore,
             Fault::HangAfter,
+            // Shorter than the time limit for a call.
+            Fault::Late(20),
             Fault::FreezeBefore(50),
             Fault::FreezeAfter(50),
             in_flight(3, true, true),
@@ -199,7 +203,9 @@ impl Fault {
         match self {
             Fault::InFlight { .. } => point.name == "commit",
             // Nothing takes place at a named point, so before and after are the same.
-            Fault::DieAfter | Fault::HangAfter | Fault::FreezeAfter(_) => point.kind != Kind::Named,
+            Fault::DieAfter | Fault::HangAfter | Fault::Late(_) | Fault::FreezeAfter(_) => {
+                point.kind != Kind::Named
+            }
             Fault::FailAfter(_) => point.kind != Kind::Named && point.name != "rollback",
             Fault::FailBefore(_) => point.name != "rollback",
             _ => true,
@@ -230,6 +236,8 @@ pub struct Point {
     /// Whether nothing came of it: it failed, it has to wait, or it is a heartbeat. The engine
     /// repeats such calls for as long as it takes.
     pub idle: bool,
+    /// Whether the engine has got an answer from the store, also if it was an error.
+    pub answered: bool,
     /// What happened here.
     pub fault: Option<Fault>,
 }
@@ -499,6 +507,7 @@ impl Process {
             kind,
             order: self.sim.next_order(),
             idle: name == "beat",
+            answered: false,
             fault: fault.clone(),
         });
         let sim = self.sim.at(number);
@@ -508,9 +517,19 @@ impl Process {
         (sim, fault)
     }
 
-    fn idle(&self, sim: &Sim) {
+    fn note(&self, sim: &Sim, what: impl FnOnce(&mut Point)) {
         let number = sim.point().expect("it is a call of this process");
-        self.plan().points[number - 1].idle = true;
+        what(&mut self.plan().points[number - 1]);
+    }
+
+    fn idle(&self, sim: &Sim) {
+        self.note(sim, |point| point.idle = true);
+    }
+
+    /// Nothing is awaited after this.
+    fn answered<T>(&self, sim: &Sim, answer: T) -> T {
+        self.note(sim, |point| point.answered = true);
+        answer
     }
 
     async fn before(&self, sim: &Sim, fault: &Option<Fault>) -> Result<(), SimError> {
@@ -538,6 +557,7 @@ impl Process {
                 return Err(SimError::new(*cause, "the answer was lost"));
             }
             Some(Fault::HangAfter) => pending().await,
+            Some(Fault::Late(secs)) => sleep(Duration::from_secs(*secs)).await,
             Some(Fault::FreezeAfter(secs)) => self.sim.freeze(*secs),
             _ => {}
         }
@@ -555,13 +575,17 @@ impl Process {
         F: Future<Output = Result<T>>,
     {
         let (sim, fault) = self.arrive(name, Kind::Store).await;
-        self.before(&sim, &fault).await?;
-        let result = call(sim.clone()).await;
-        if result.is_err() {
-            self.idle(&sim);
-        }
-        self.after(&fault).await?;
-        result
+        let answer = async {
+            self.before(&sim, &fault).await?;
+            let result = call(sim.clone()).await;
+            if result.is_err() {
+                self.idle(&sim);
+            }
+            self.after(&fault).await?;
+            result
+        };
+        let answer = answer.await;
+        self.answered(&sim, answer)
     }
 
     /// The same for what an operator does, which has an error type of its own.
@@ -680,15 +704,20 @@ impl Store for Process {
     ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
             let (sim, fault) = self.arrive("check", Kind::Store).await;
-            let mut checked = self.before(&sim, &fault).await;
-            if checked.is_ok() {
-                sim.check(tx, claim).await?;
-                checked = self.after(&fault).await;
+            let mut called = self.before(&sim, &fault).await;
+            let mut checked = Ok(());
+            if called.is_ok() {
+                checked = sim.check(tx, claim).await;
+                called = self.after(&fault).await;
             }
-            checked.map_err(|e| {
-                tx.spoil();
-                CommitError::Unknown(e.into())
-            })
+            let answer = match called {
+                Ok(()) => checked,
+                Err(e) => {
+                    tx.spoil();
+                    Err(CommitError::Unknown(e.into()))
+                }
+            };
+            self.answered(&sim, answer)
         })
     }
 
@@ -700,16 +729,22 @@ impl Store for Process {
     ) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(async move {
             let (sim, fault) = self.arrive("commit", Kind::Store).await;
-            let before = self.before(&sim, &fault).await;
-            before.map_err(|e| CommitError::Refused(e.into()))?;
-            let flight = match fault {
-                Some(Fault::InFlight { secs, lands, error }) => Some(Flight { secs, lands, error }),
-                _ => None,
+            let answer = async {
+                let before = self.before(&sim, &fault).await;
+                before.map_err(|e| CommitError::Refused(e.into()))?;
+                let flight = match fault {
+                    Some(Fault::InFlight { secs, lands, error }) => {
+                        Some(Flight { secs, lands, error })
+                    }
+                    _ => None,
+                };
+                let result = sim.commit_in(tx, claim, save, flight).await;
+                let after = self.after(&fault).await;
+                after.map_err(|e| CommitError::Unknown(e.into()))?;
+                result
             };
-            let result = sim.commit_in(tx, claim, save, flight).await;
-            let after = self.after(&fault).await;
-            after.map_err(|e| CommitError::Unknown(e.into()))?;
-            result
+            let answer = answer.await;
+            self.answered(&sim, answer)
         })
     }
 
