@@ -724,6 +724,80 @@ fn r11_a_session_is_kept_if_its_owner_gives_another_part_back() {
     });
 }
 
+/// The call that makes the lease of a part and the first one that takes it are cut off. The next call takes the part for
+/// the same owner, and somebody else finishes it, so that its lease is gone. Only now the two calls arrive. The old owner
+/// gives back what they have made, and this says nothing about the session that it has used before.
+#[test]
+fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
+    run(database(), async |db: &MongoDb| {
+        let (old, last) = (db.store_of(&db.client), db.process().await);
+        let (client, making) = db.line("vanished").await;
+        let maker = db.store_of(&client);
+        let (client, taking) = db.line("findAndModify").await;
+        let slow = db.store_of(&client);
+        let (client, line) = db.line("killSessions").await;
+        let far = db.store_of(&client);
+        let lease = async || {
+            let leases = db.of("batchwright_lease");
+            leases.find_one(doc! {}).await.expect("no answer")
+        };
+
+        let (start, owner) = (number(), number());
+        let opened = maker.open("job", "key", &Value::Null, start).await;
+        let run = opened.expect("no run").run;
+        let step = "step".into();
+        let at = StepId { run, step };
+        making.hold();
+        let split = maker.split(&at, start, &[Value::Null], None, &[]);
+        let split = timeout(SHORT * 5, split).await;
+        assert!(split.is_err(), "the lease was not held up: {split:?}");
+        taking.hold();
+        let late = slow.take(&at, start, owner, LONG, &[], &[]);
+        let late = timeout(SHORT * 5, late).await;
+        assert!(late.is_err(), "the first call was not held up: {late:?}");
+        let taken = old.take(&at, start, owner, SHORT, &[], &[]).await;
+        let Ok(Take::Part(mut claim)) = taken else {
+            panic!("the part is free, but `take` says {taken:?}");
+        };
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        sleep(SHORT * 2).await;
+
+        line.hold();
+        let goes_on = async {
+            while lease()
+                .await
+                .is_some_and(|its| its.get_i64("owner") == Ok(owner))
+            {
+                sleep(SHORT / 10).await;
+            }
+            sleep(SHORT * 2).await;
+            let mut done = own(&last, &at, start, LONG).await;
+            let saved = save_and(db, &last, &mut done, 2, true).await;
+            saved.expect("the last owner cannot save");
+            making.go();
+            while lease().await.is_none() {
+                sleep(SHORT / 10).await;
+            }
+            taking.go();
+            sleep(SHORT * 5).await;
+            let released = old.release(owner).await;
+            released.expect("the part cannot be given back");
+            // The driver takes a session back in a task of its own.
+            sleep(SHORT / 10).await;
+            let (mut other, rows) = (db.begin().await, db.of("rows"));
+            let insert = rows.insert_one(doc! { "_id": 3 });
+            insert.session(&mut other).await.expect("no row");
+            line.go();
+            other
+        };
+        let next = far.take(&at, start, number(), SHORT, &[], &[]);
+        let (_, mut other) = join(next, goes_on).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("an owner in between has ended a transaction of the program");
+    });
+}
+
 /// The driver refuses to begin a transaction for a client that does not want to hear what became of its writes. That does
 /// not mean that there is one already.
 #[test]

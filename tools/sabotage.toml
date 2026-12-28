@@ -836,6 +836,14 @@ replace = 'if gone.is_ok_and(|gone| gone.deleted_count > 1) {'
 test = 'batchwright-mongodb::conformance::r11_a_session_is_not_kept_for_longer_than_its_part'
 
 [[change]]
+rule = 'R11'
+what = 'MongoDB: a lease that is made again cannot be told from the one before'
+file = 'crates/batchwright-mongodb/src/lib.rs'
+find = '"seq": 0_i64, "turn": random(),'
+replace = '"seq": 0_i64, "turn": 0_i64,'
+test = 'batchwright-mongodb::conformance::r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again'
+
+[[change]]
 rule = 'R12'
 what = 'an owner gives up when its lease ran out, although nobody took the part'
 file = 'crates/batchwright/src/shared.rs'

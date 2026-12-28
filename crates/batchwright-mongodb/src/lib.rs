@@ -98,8 +98,8 @@ struct Sessions {
 }
 
 /// An owner, and the `_id` of its lease. An owner that has lost its part can get another one, if a call that takes
-/// one was cut off and arrives late. The same one it cannot get, because such a call only takes a lease that
-/// nobody has taken since.
+/// one was cut off and arrives late. The same one it cannot get, because such a call only takes the very lease that
+/// it has seen, and only if nobody has taken it since. A lease that is made again has another `turn`.
 type Owned = (i64, String);
 
 impl Sessions {
@@ -477,7 +477,7 @@ impl Mongo {
         let leases = (0..inputs.len()).map(|part| {
             doc! {
                 "_id": format!("{id}/{part}"), "run": run, "step": name, "part": part as i32, "owner": 0_i64,
-                "until": DateTime::from_millis(0), "taken": 0, "vanished": 0, "seq": 0_i64, "turn": 0_i64,
+                "until": DateTime::from_millis(0), "taken": 0, "vanished": 0, "seq": 0_i64, "turn": random(),
             }
         });
         for (name, rows) in [
@@ -921,7 +921,7 @@ impl Mongo {
             let factor = 2_u32.pow(vanished.try_into()?);
             let new = vec![
                 doc! { "$set": {
-                    "owner": owner, "start": start, "vanished": vanished, "seq": saves, "taken": taken, "turn": turn + 1,
+                    "owner": owner, "start": start, "vanished": vanished, "seq": saves, "taken": taken, "turn": random(),
                     "until": { "$add": ["$$NOW", i64::try_from((lease * factor).as_millis())?] },
                 } },
                 doc! { "$unset": "marks" },
