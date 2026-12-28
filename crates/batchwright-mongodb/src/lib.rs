@@ -1,7 +1,8 @@
 //! Keeps the runs of [`batchwright`] jobs in MongoDB.
 //!
-//! It needs transactions, so a replica set or a sharded cluster. The values that a split returns
-//! are stored in one document, so all of them together can have up to 16 MB.
+//! It needs transactions, so a replica set or a sharded cluster, but [not one behind a load
+//! balancer](Mongo::connect). The values that a split returns are stored in one document, so all of them
+//! together can have up to 16 MB.
 //!
 //! ```no_run
 //! use batchwright::{Cx, Job, Result};
@@ -45,6 +46,7 @@ use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
+use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -64,9 +66,11 @@ const LARGEST: usize = (16 << 20) - 100_000;
 /// Runs in MongoDB.
 ///
 /// If another process takes a part from this one, that process ends what runs in the session of its last
-/// transaction, and may do so late. The driver would use the session for something else by then, so `Mongo` keeps
-/// it, which takes about a kilobyte for each such part. So have one `Mongo` for as long as the program uses its
-/// client. [`Client::shutdown`] waits for all sessions, so drop the `Mongo` and its clones before you call it.
+/// transaction, and may do so late. This process does the same when it does not know whether a transaction of its
+/// own has ended, and such a call can arrive late as well if it got no answer. The driver would use the session for
+/// something else by then, so `Mongo` keeps it, which takes about a kilobyte for each such part. So have one `Mongo`
+/// for as long as the program uses its client. [`Client::shutdown`] waits for all sessions, so drop the `Mongo` and
+/// its clones before you call it.
 #[derive(Debug, Clone)]
 pub struct Mongo {
     client: Client,
@@ -76,33 +80,48 @@ pub struct Mongo {
     sessions: Arc<Sessions>,
 }
 
-/// The sessions that our transactions were in, each with the owner whose lease may name it. Whoever takes
-/// the part of that lease, or gives its run up, ends what runs in the session. So until it is sure that the
-/// lease does not name it any more, only its owner can use it. The driver would use it for something else,
-/// and that is why it does not get it back before.
+/// The sessions that our transactions were in, each with the lease that may name it. Whoever takes the part of
+/// that lease, or gives its run up, ends what runs in the session. So until it is sure that the lease does not
+/// name it any more, only the same owner can use it, and only for the same part. The driver would use it for
+/// something else, and that is why it does not get it back before. This process does the same to its own
+/// sessions if it is unsure of them, and then every such call has to be over as well.
 #[derive(Debug, Default)]
 struct Sessions {
     /// Nobody knows whether the end of their transactions arrived, so these may still be open.
-    unsure: Mutex<Vec<(i64, ClientSession)>>,
+    unsure: Mutex<Vec<(Owned, ClientSession)>>,
     /// For the next transactions of their owners. Those of a part that another process has taken stay,
     /// because nobody knows when that process has ended what runs in them.
-    ended: Mutex<HashMap<i64, Vec<ClientSession>>>,
+    ended: Mutex<HashMap<Owned, Vec<ClientSession>>>,
+    /// Our own calls that end what runs in sessions, with the numbers of these. One that was cut off stays,
+    /// because it can still arrive at any time.
+    calls: Mutex<HashMap<i64, Vec<Document>>>,
 }
 
+/// An owner, and the `_id` of its lease. An owner that has lost its part can get another one, if a call that takes
+/// one was cut off and arrives late. The same one it cannot get, because such a call only takes a lease that
+/// nobody has taken since.
+type Owned = (i64, String);
+
 impl Sessions {
-    /// The one that this owner had last.
-    fn next(&self, owner: i64) -> Option<ClientSession> {
-        lock(&self.ended).get_mut(&owner)?.pop()
+    /// The one that was used last.
+    fn next(&self, owned: &Owned) -> Option<ClientSession> {
+        lock(&self.ended).get_mut(owned)?.pop()
     }
 
-    fn has_ended(&self, owner: i64, session: ClientSession) {
+    fn has_ended(&self, owned: Owned, session: ClientSession) {
         let mut ended = lock(&self.ended);
-        ended.entry(owner).or_default().push(session);
+        ended.entry(owned).or_default().push(session);
     }
 
-    /// The lease of this owner is gone, or does not name a session any more.
-    fn free(&self, owner: i64) {
-        lock(&self.ended).remove(&owner);
+    /// Its owner still had this lease, and now it is gone or does not name a session any more.
+    fn free(&self, owned: Owned) {
+        let calls = lock(&self.calls);
+        let mut ended = lock(&self.ended);
+        let mut its = ended.remove(&owned).unwrap_or_default();
+        its.retain(|session| calls.values().flatten().any(|id| id == session.id()));
+        if !its.is_empty() {
+            ended.insert(owned, its);
+        }
     }
 }
 
@@ -124,8 +143,8 @@ fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct MongoTx {
     /// Taken out as soon as it is sure that the transaction has ended.
     session: Option<ClientSession>,
-    /// The one whose lease has the number of the session.
-    owner: i64,
+    /// The lease that has the number of the session.
+    owned: Owned,
     sessions: Arc<Sessions>,
 }
 
@@ -133,7 +152,7 @@ impl MongoTx {
     /// It is sure that the transaction has ended.
     fn has_ended(mut self) {
         if let Some(session) = self.session.take() {
-            self.sessions.has_ended(self.owner, session);
+            self.sessions.has_ended(mem::take(&mut self.owned), session);
         }
     }
 }
@@ -152,8 +171,9 @@ struct Free {
 
 impl Drop for MongoTx {
     fn drop(&mut self) {
-        let session = self.session.take().map(|session| (self.owner, session));
-        lock(&self.sessions.unsure).extend(session);
+        if let Some(session) = self.session.take() {
+            lock(&self.sessions.unsure).push((mem::take(&mut self.owned), session));
+        }
     }
 }
 
@@ -172,8 +192,17 @@ impl DerefMut for MongoTx {
 
 impl Mongo {
     /// Connects, and keeps the runs in this database.
+    ///
+    /// Fails if the address has `loadBalanced=true`. With it a transaction stays on one connection, and if one of
+    /// its calls is cut off, the driver (3.11) takes the late answer for that of the next call, the answer to
+    /// that one for the next again, and so on, also after the transaction. But every call of the engine has a
+    /// time limit.
     pub async fn connect(uri: &str, database: &str) -> Result<Self> {
         let mut options = ClientOptions::parse(uri).await?;
+        if options.load_balanced == Some(true) {
+            let what = "`loadBalanced=true` does not work, because the driver mixes up answers after a time limit";
+            return Err(misuse(what.into()));
+        }
         // The driver waits without an end for a new connection that never gets an answer. With two
         // of them, which is what it allows unless set, it would make no others.
         options.max_connecting.get_or_insert(10);
@@ -188,6 +217,9 @@ impl Mongo {
 
     /// Keeps the runs in this database. The second client is for the heartbeat only, so that
     /// a job that uses all connections of the first one does not lose its parts.
+    ///
+    /// Neither may have `loadBalanced=true`, which [`connect`](Self::connect) refuses. A client does not tell, so
+    /// nobody notices it here.
     pub fn with_clients(client: Client, own: Client, database: &str) -> Self {
         Mongo {
             client,
@@ -292,35 +324,38 @@ impl Mongo {
             .collection_with_options(&format!("batchwright_{name}"), options)
     }
 
-    async fn transaction(&self, owner: i64) -> Result<MongoTx> {
-        let mut session = match self.sessions.next(owner) {
+    async fn transaction(&self, claim: &Claim) -> Result<MongoTx> {
+        let owned = owned(claim);
+        let session = match self.sessions.next(&owned) {
             Some(session) => session,
             None => self.client.start_session().await?,
+        };
+        // Goes back to the others, and not to the driver, if this is cut off or fails.
+        let mut tx = MongoTx {
+            session: Some(session),
+            owned,
+            sessions: Arc::clone(&self.sessions),
         };
         let options = TransactionOptions::builder()
             .read_concern(ReadConcern::snapshot())
             .write_concern(WriteConcern::majority())
             .selection_criteria(primary())
             .build();
-        session.start_transaction().with_options(options).await?;
-        Ok(MongoTx {
-            session: Some(session),
-            owner,
-            sessions: Arc::clone(&self.sessions),
-        })
+        tx.start_transaction().with_options(options).await?;
+        Ok(tx)
     }
 
     /// Ends the transactions of this process that may still be open.
     async fn end_unsure(&self) -> Result<()> {
         loop {
             let next = lock(&self.sessions.unsure).pop();
-            let Some((owner, session)) = next else {
+            let Some((owned, session)) = next else {
                 return Ok(());
             };
             // Goes back to the others if this call is cut off or fails.
             let mut tx = MongoTx {
                 session: Some(session),
-                owner,
+                owned,
                 sessions: Arc::clone(&self.sessions),
             };
             let ended = self.kill(vec![tx.id().clone()]).await;
@@ -336,10 +371,17 @@ impl Mongo {
         }
     }
 
+    /// Ends what runs in these sessions.
     async fn kill(&self, sessions: Vec<Document>) -> Result<(), mongodb::error::Error> {
+        let call = random();
+        lock(&self.sessions.calls).insert(call, sessions.clone());
         let kill = doc! { "killSessions": sessions };
         let admin = self.client.database("admin");
-        admin.run_command(kill).await.map(|_| ())
+        let killed = admin.run_command(kill).await;
+        if killed.as_ref().err().is_none_or(errors::is_refusal) {
+            lock(&self.sessions.calls).remove(&call);
+        }
+        killed.map(|_| ())
     }
 
     /// The highest round of a run.
@@ -1037,6 +1079,10 @@ fn mine(claim: &Claim) -> Document {
     doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner }
 }
 
+fn owned(claim: &Claim) -> Owned {
+    (claim.owner, id(&claim.at, claim.part))
+}
+
 fn json(row: &Document, name: &str) -> Result<Option<Value>> {
     match row.get_str(name) {
         Ok(text) => Ok(Some(serde_json::from_str(text)?)),
@@ -1333,9 +1379,9 @@ impl Store for Mongo {
             let free = self.freed().await;
             let names_none = free.contains_key("$unset");
             let mine = doc! { "owner": owner };
-            let given_back = self.of("lease").update_one(mine, free).await?;
-            if names_none && given_back.matched_count == 1 {
-                self.sessions.free(owner);
+            let lease = self.of("lease").find_one_and_update(mine, free).await?;
+            if let Some(lease) = lease.filter(|_| names_none) {
+                self.sessions.free((owner, lease.get_str("_id")?.into()));
             }
             Ok(())
         })
@@ -1346,7 +1392,7 @@ impl Store for Mongo {
             // The number of the last transaction is about to be written over, and then nobody else
             // could end it.
             self.end_unsure().await?;
-            let mut tx = self.transaction(claim.owner).await?;
+            let mut tx = self.transaction(claim).await?;
             let (leases, parts) = (self.of("lease"), self.of("part"));
             let mine = mine(claim);
             // Leaves its number, so that the next owner can end this transaction. If this process
@@ -1417,7 +1463,7 @@ impl Store for Mongo {
                 // If this gets lost, whoever finds the lease of a part that is done deletes it.
                 let gone = self.of("lease").delete_one(mine(claim)).await;
                 if gone.is_ok_and(|gone| gone.deleted_count == 1) {
-                    self.sessions.free(claim.owner);
+                    self.sessions.free(owned(claim));
                 }
             }
             Ok(())

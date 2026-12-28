@@ -296,9 +296,17 @@ async fn passing_errors(db: &MongoDb) -> Errors {
         .await
         .expect("no row");
     let meanwhile = async {
-        sleep(Duration::from_millis(100)).await;
-        let mut late = db.begin().await;
-        let lock = other.insert_one(doc! {}).session(&mut late).await;
+        let lock = loop {
+            let mut late = db.begin().await;
+            let lock = other.insert_one(doc! {}).session(&mut late).await;
+            // The removal has not come to its lock yet.
+            let ended = late.abort_transaction().await;
+            match lock {
+                Ok(_) => ended.expect("the transaction cannot be ended"),
+                Err(lock) => break lock,
+            }
+            sleep(SHORT / 10).await;
+        };
         let ended = doc! { "killSessions": [one.id()] };
         let ended = db.client.database("admin").run_command(ended).await;
         ended.expect("the transaction cannot be ended");
@@ -318,7 +326,7 @@ async fn passing_errors(db: &MongoDb) -> Errors {
     let other: CommandError = serde_json::from_value(other).expect("no such error");
     vec![
         ("two transactions that met", met.unwrap_err()),
-        ("a lock that takes too long", lock.unwrap_err()),
+        ("a lock that takes too long", lock),
         ("a transaction that was ended", gone.unwrap_err()),
         ("a connection that broke", lost.unwrap_err()),
         ("no server", nobody.unwrap_err()),
@@ -497,12 +505,17 @@ fn number() -> i64 {
 
 /// Another start of a run with a step of one part.
 async fn one_part(store: &Mongo) -> (StepId, i64) {
+    parts(store, 1).await
+}
+
+async fn parts(store: &Mongo, count: usize) -> (StepId, i64) {
     let start = number();
     let opened = store.open("job", "key", &Value::Null, start).await;
     let run = opened.expect("no run").run;
     let step = "step".into();
     let at = StepId { run, step };
-    let split = store.split(&at, start, &[Value::Null], None, &[]).await;
+    let inputs = vec![Value::Null; count];
+    let split = store.split(&at, start, &inputs, None, &[]).await;
     split.expect("no part");
     (at, start)
 }
@@ -605,6 +618,103 @@ fn r11_a_session_is_kept_while_somebody_may_end_it() {
             other
         };
         let (_, mut other) = join(own(&far, &at, start, LONG), goes_on).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("the next owner has ended a transaction of the program");
+    });
+}
+
+/// The network fails while this process ends what runs in a session of its own. The request is still on its way
+/// when the part has long been given back, and arrives while the program does something else.
+#[test]
+fn r11_a_session_is_kept_while_a_call_of_our_own_may_end_it() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let saved = save(db, &store, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        drop(store.begin(&claim).await.expect("no transaction"));
+        line.silence();
+        // Every call that is cut off takes one of the silent connections with it.
+        let released = loop {
+            if let Ok(released) = timeout(SHORT * 2, store.release(claim.owner)).await {
+                break released;
+            }
+        };
+        released.expect("the part cannot be given back");
+        // The driver takes a session back in a task of its own.
+        sleep(SHORT / 10).await;
+        let mut other = client.start_session().await.expect("no session");
+        let begun = other.start_transaction().await;
+        begun.expect("no transaction");
+        let rows = client.database(&db.name).collection("rows");
+        let insert = rows.insert_one(doc! { "_id": 2 });
+        insert.session(&mut other).await.expect("no row");
+        line.go();
+        sleep(SHORT).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("a late call has ended a transaction of the program");
+    });
+}
+
+/// The call that takes part 1 is cut off, and the next one takes part 0 for the same owner. Somebody else gets that
+/// in time, and only now the first call arrives. So the old owner gives a part back in which it never worked, and
+/// this says nothing about the session that it has used in the other one.
+#[test]
+fn r11_a_session_is_kept_if_its_owner_gives_another_part_back() {
+    run(database(), async |db: &MongoDb| {
+        let old = db.store_of(&db.client);
+        let (client, first) = db.line("findAndModify").await;
+        let slow = db.store_of(&client);
+        let (client, line) = db.line("killSessions").await;
+        let far = db.store_of(&client);
+        let ((at, start), owner) = (parts(&old, 2).await, number());
+        let (_, next) = parts(&far, 2).await;
+        let owner_of = async |part: i32| {
+            let leases = db.of("batchwright_lease");
+            let lease = leases.find_one(doc! { "part": part }).await;
+            let lease = lease.expect("no answer").expect("no lease");
+            lease.get_i64("owner").expect("no owner")
+        };
+
+        let busy = own(&old, &at, start, LONG).await;
+        first.hold();
+        let late = slow.take(&at, start, owner, LONG, &[], &[]);
+        let late = timeout(SHORT * 5, late).await;
+        assert!(late.is_err(), "the first call was not held up: {late:?}");
+        let released = old.release(busy.owner).await;
+        released.expect("the part cannot be given back");
+        let taken = old.take(&at, start, owner, SHORT, &[], &[]).await;
+        let Ok(Take::Part(mut claim)) = taken else {
+            panic!("the part is free, but `take` says {taken:?}");
+        };
+        assert_eq!(claim.part, 0);
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        sleep(SHORT * 2).await;
+
+        line.hold();
+        let goes_on = async {
+            while owner_of(0).await == owner {
+                sleep(SHORT / 10).await;
+            }
+            first.go();
+            while owner_of(1).await != owner {
+                sleep(SHORT / 10).await;
+            }
+            let released = old.release(owner).await;
+            released.expect("the part cannot be given back");
+            // The driver takes a session back in a task of its own.
+            sleep(SHORT / 10).await;
+            let (mut other, rows) = (db.begin().await, db.of("rows"));
+            let insert = rows.insert_one(doc! { "_id": 2 });
+            insert.session(&mut other).await.expect("no row");
+            line.go();
+            other
+        };
+        let next = far.take(&at, next, number(), LONG, &[1], &[]);
+        let (_, mut other) = join(next, goes_on).await;
         let committed = other.commit_transaction().await;
         committed.expect("the next owner has ended a transaction of the program");
     });
@@ -887,6 +997,14 @@ async fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
         let text = format!("{error:?}");
         assert!(text.contains("did not answer"), "{text}");
     }
+}
+
+/// No server is needed to see that.
+#[tokio::test]
+async fn r30_an_address_with_a_load_balancer_is_refused() {
+    let refused = Mongo::connect("mongodb://localhost/?loadBalanced=true", "shop").await;
+    let refused = refused.expect_err("nobody said a word").to_string();
+    assert!(refused.contains("loadBalanced"), "{refused}");
 }
 
 /// An owner begins a transaction and freezes, and its part gets another owner. When it wakes up, its first

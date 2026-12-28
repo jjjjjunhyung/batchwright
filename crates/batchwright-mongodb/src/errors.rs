@@ -108,6 +108,11 @@ fn of_one(error: &mongodb::error::Error) -> Cause {
     }
 }
 
+/// Whether the server has said that it will not do what it was told to. After any other error it may still do it.
+pub(crate) fn is_refusal(error: &mongodb::error::Error) -> bool {
+    matches!(*error.kind, Kind::Command(_)) && of_one(error) != Cause::Passing
+}
+
 /// What the server said, without the names of the driver's own types around it.
 pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
     let said = said(error.downcast_ref()?);
@@ -123,6 +128,8 @@ pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mongodb::error::CommandError;
+    use serde_json::json;
     use std::io;
 
     #[test]
@@ -133,5 +140,20 @@ mod tests {
         let around =
             Error::new(ErrorKind::Function, "no rows").because(mongodb::error::Error::from(lost()));
         assert_eq!(cause(&around), Cause::Passing);
+    }
+
+    /// A router that cannot reach one of its servers has told it all the same.
+    #[test]
+    fn r11_only_a_refusal_says_that_a_call_is_over() {
+        let said = |code: i32| {
+            let error = json!({ "code": code, "codeName": "", "errmsg": "" });
+            let error: CommandError = serde_json::from_value(error).expect("no such error");
+            mongodb::error::Error::from(Kind::Command(error))
+        };
+        let lost = io::Error::from(io::ErrorKind::ConnectionReset);
+        let [unauthorized, unreachable] = [13, 6].map(said);
+        assert!(is_refusal(&unauthorized));
+        assert!(!is_refusal(&unreachable));
+        assert!(!is_refusal(&lost.into()));
     }
 }

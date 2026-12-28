@@ -3662,9 +3662,10 @@ impl Line {
         self.wire.lock().held = true;
     }
 
-    /// Commits go on.
+    /// Commits go on, and so does what waits in connections that went silent.
     pub fn go(&self) {
-        self.wire.lock().held = false;
+        let mut state = self.wire.lock();
+        (state.held, state.silent) = (false, 0);
         self.wire.changed.notify_all();
     }
 

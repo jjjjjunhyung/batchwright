@@ -294,9 +294,11 @@ run.
 
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no
 function works on the items, a lease of less than a second or more than a hundred years, and a time limit of
-zero. A part that comes back without having done anything is an error, and so is one that is used twice, or
-after its function has returned. The job cannot hide this: if it goes on, the start fails all the same.
-Every setting of a step works the same before `.write` and before `.send`.
+zero. In MongoDB an address with `loadBalanced=true` is refused as well: once a call was cut off there, the
+driver mixes up the answers to all later ones. A part that comes back without having done anything is an
+error, and so is one that is used twice, or after its function has returned. The job cannot hide this: if it
+goes on, the start fails all the same. Every setting of a step works the same before `.write` and before
+`.send`.
 
 ## Errors
 
@@ -335,7 +337,8 @@ start its first 4,000 characters.
 - The difference between values that are the same in JSON, such as `Some(None)` and `None`.
 - Whether a step was split if it has one part and the input of that is `null`, such as `()` or `None`. It
   looks the same as a step that was not split, and can become one.
-- In MongoDB, that a writer ended the transaction and began another one in the same session.
+- In MongoDB, that a writer ended the transaction and began another one in the same session, and that a client
+  the program has made itself goes through a load balancer (R30).
 
 ## The defects of Spring Batch 6 as a checklist
 
