@@ -2717,6 +2717,14 @@ test = 'batchwright-testkit::sources::r26_a_position_that_comes_back_as_another_
 
 [[change]]
 rule = 'R26'
+what = 'the positions of all sources are taken for exact'
+file = 'crates/batchwright/src/source.rs'
+find = 'const EXACT: bool = false;'
+replace = 'const EXACT: bool = true;'
+test = 'batchwright-testkit::sources::r26_a_position_that_comes_back_as_another_one_ends_the_step_wherever_it_is'
+
+[[change]]
+rule = 'R26'
 what = 'a position is read back from its text, which the next start does not have'
 file = 'crates/batchwright/src/json.rs'
 find = '''

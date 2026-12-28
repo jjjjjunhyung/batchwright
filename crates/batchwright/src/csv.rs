@@ -235,6 +235,8 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
     type Item = T;
     type Position = CsvPosition;
     type Reader = CsvReader<T>;
+    // It has nothing but whole numbers.
+    const EXACT: bool = true;
 
     /// The size of the file and a fingerprint of all of it.
     async fn describe(&self) -> Result<Value> {
@@ -410,6 +412,19 @@ mod tests {
     impl AsRef<Path> for Temporary {
         fn as_ref(&self) -> &Path {
             &self.0
+        }
+    }
+
+    /// The engine does not try this with every row of a file.
+    #[test]
+    fn every_position_comes_back_from_json() {
+        for n in [0, 1, u64::from(u32::MAX), (1 << 53) + 1, u64::MAX] {
+            let next = Place {
+                byte: n,
+                line: n,
+                record: n,
+            };
+            crate::json::kept(&CsvPosition { line: n, next }).unwrap();
         }
     }
 

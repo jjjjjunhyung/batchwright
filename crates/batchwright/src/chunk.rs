@@ -602,8 +602,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 }
             };
             // Also one in the middle of a chunk, where an item may have to be set aside.
-            let again = match self.kept(&record.1) {
-                Ok(place) => self.is_in_doubt(&place),
+            let again = match S::EXACT && self.maybe.is_empty() {
+                true => Ok(false),
+                false => self.kept(&record.1).map(|place| self.is_in_doubt(&place)),
+            };
+            let again = match again {
+                Ok(again) => again,
                 Err(error) => {
                     halted = Some(Halt::End(error));
                     break;

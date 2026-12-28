@@ -31,6 +31,10 @@ pub trait Source: Send + Sync {
     type Position: Serialize + DeserializeOwned + PartialEq + Send;
     /// What reads it.
     type Reader: Reader<Item = Self::Item, Position = Self::Position>;
+    /// Whether JSON is sure to bring back every position as it was. If not, the engine tries that with each of them,
+    /// which can take longer than all the rest.
+    #[doc(hidden)]
+    const EXACT: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
