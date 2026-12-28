@@ -798,6 +798,30 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
     });
 }
 
+/// Two calls with the same number, as after one that did not answer in time. The slow one gets the part when its owner is at
+/// work on it already, and there is nobody before that whose transaction has to be ended.
+#[test]
+fn r11_a_slow_take_does_not_end_the_transaction_of_its_own_owner() {
+    run(database(), async |db: &MongoDb| {
+        let (quick, slow) = (db.process().await, db.process().await);
+        let (at, start) = one_part(&quick).await;
+        let claim = own(&quick, &at, start, LONG).await;
+        let mut tx = quick.begin(&claim).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        let take = slow.take(&at, start, claim.owner, LONG, &[], &[]).await;
+        let Ok(Take::Part(late)) = take else {
+            panic!("the owner has the part, but `take` says {take:?}");
+        };
+        assert_eq!((late.part, late.owner), (claim.part, claim.owner));
+        let save = Save {
+            seq: 1,
+            ..Save::default()
+        };
+        let committed = quick.commit(tx, &claim, &save).await;
+        committed.expect("the slow call has ended the transaction");
+    });
+}
+
 /// The driver refuses to begin a transaction for a client that does not want to hear what became of its writes. That does
 /// not mean that there is one already.
 #[test]
@@ -826,6 +850,41 @@ fn r20_a_transaction_that_has_ended_is_noticed_whatever_the_client_is_set_to() {
                 "`{call}` says {answer:?}"
             );
         }
+    });
+}
+
+/// The driver only passes such a command on, so it believes that the transaction is still there. And the answer does not wait
+/// for the end of what runs in the session, or the step could be cut off before anybody hears of it.
+#[test]
+fn r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        for (row, call) in [(1, "check"), (2, "commit")] {
+            let mut tx = store.begin(&claim).await.expect("no transaction");
+            db.put(&mut tx, row).await.expect("no row");
+            let admin = tx.client().database("admin");
+            let commit = admin.run_command(doc! { "commitTransaction": 1 });
+            let ended = commit.session(&mut *tx).await;
+            ended.expect("the function cannot commit");
+            line.hold();
+            let save = Save {
+                seq: 1,
+                ..Save::default()
+            };
+            let answer = match call {
+                "check" => timeout(20 * SHORT, store.check(&mut tx, &claim)).await,
+                _ => timeout(20 * SHORT, store.commit(tx, &claim, &save)).await,
+            };
+            line.go();
+            assert!(
+                matches!(answer, Ok(Err(CommitError::Ended))),
+                "`{call}` says {answer:?}"
+            );
+        }
+        assert_eq!(db.rows().await, [1, 2]);
     });
 }
 

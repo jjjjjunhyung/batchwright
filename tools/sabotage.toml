@@ -2018,6 +2018,22 @@ test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_en
 
 [[change]]
 rule = 'R20'
+what = 'MongoDB: a commit that the driver does not know of is an error of the database'
+file = 'crates/batchwright-mongodb/src/errors.rs'
+find = 'any(|(code, _)| *code == 256)'
+replace = 'any(|(code, _)| *code == 0)'
+test = 'batchwright-mongodb::conformance::r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once'
+
+[[change]]
+rule = 'R20'
+what = 'MongoDB: the answer that a transaction has ended waits for the end of what runs in its session'
+file = 'crates/batchwright-mongodb/src/lib.rs'
+find = 'if !matches!(e, CommitError::Ended) {'
+replace = '{'
+test = 'batchwright-mongodb::conformance::r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once'
+
+[[change]]
+rule = 'R20'
 what = 'a function is called again although the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
 find = '''
@@ -2053,6 +2069,14 @@ file = 'crates/batchwright/src/step.rs'
 find = 'false => held.may_be_called(),'
 replace = 'false => Ok(()),'
 test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_with_a_part_that_was_lost_in_between'
+
+[[change]]
+rule = 'R11'
+what = 'MongoDB: a second call with the same number ends the transaction of its own owner'
+file = 'crates/batchwright-mongodb/src/lib.rs'
+find = 'let is_ours = before.get_i64("by") == Ok(owner);'
+replace = 'let is_ours = false;'
+test = 'batchwright-mongodb::conformance::r11_a_slow_take_does_not_end_the_transaction_of_its_own_owner'
 
 [[change]]
 rule = 'R20'
@@ -2246,7 +2270,7 @@ rule = 'R21'
 what = 'MongoDB: nobody hears after an error that the part has another owner'
 file = 'crates/batchwright-mongodb/src/lib.rs'
 find = 'Ok(None) => CommitError::NotOwner,'
-replace = 'Ok(None) => CommitError::Refused(refused.into()),'
+replace = 'Ok(None) => refused,'
 test = 'batchwright-mongodb::conformance::r21_check_notices_that_the_part_has_another_owner'
 
 [[change]]

@@ -138,7 +138,8 @@ fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
 /// transaction, and everything it does after that fails.
 ///
 /// The function that gets it must not end the transaction. One that commits it and begins
-/// another is not noticed.
+/// another is not noticed. One that sends `abortTransaction` itself, and does not ask the driver for it, looks as if the
+/// server had ended the transaction, so it is called again. Nothing of it is there then.
 #[derive(Debug)]
 pub struct MongoTx {
     /// Taken out as soon as it is sure that the transaction has ended.
@@ -937,7 +938,9 @@ impl Mongo {
                 among *= 2;
                 continue;
             };
-            if let Ok(session) = before.get_document("session") {
+            // One of ours is in use: another call with this number was quicker.
+            let is_ours = before.get_i64("by") == Ok(owner);
+            if let Some(session) = before.get_document("session").ok().filter(|_| !is_ours) {
                 // The transaction that the last owner may have left open, perhaps since we looked for a
                 // part. If this is not allowed, the next line waits until the server ends it.
                 let _ = self.kill(vec![session.clone()]).await;
@@ -985,7 +988,6 @@ impl Mongo {
         claim: &Claim,
         save: &Save,
     ) -> Result<(), CommitError> {
-        let refused = |e: mongodb::error::Error| CommitError::Refused(e.into());
         let (parts, rejects) = (self.of("part"), self.of("reject"));
         let mine =
             doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner, "seq": save.seq - 1 };
@@ -1042,6 +1044,15 @@ fn changes(save: &Save) -> Result<Document> {
             "rejected": count(save.counts.rejected)?, "in_doubt": count(save.counts.in_doubt)?,
         },
     })
+}
+
+/// What it means that the server refuses something in a transaction. If that was committed before, it was the function, also
+/// if the driver does not know of it (R20).
+fn refused(error: mongodb::error::Error) -> CommitError {
+    match errors::is_committed(&error) {
+        true => CommitError::Ended,
+        false => CommitError::Refused(error.into()),
+    }
 }
 
 /// The `_id`s of the parts that a step is inside of. The one directly around it comes last.
@@ -1407,7 +1418,7 @@ impl Store for Mongo {
             let mine = mine(claim);
             // Leaves its number, so that the next owner can end this transaction. If this process
             // dies in it, its locks would stay for a minute.
-            let known = doc! { "$set": { "session": tx.id().clone() } };
+            let known = doc! { "$set": { "session": tx.id().clone(), "by": claim.owner } };
             let known = leases.update_one(mine.clone(), known).into_future();
             // A transaction begins with its first statement. If that was one of the job, it could
             // arrive after the next owner has ended this transaction, and would begin it anew.
@@ -1434,12 +1445,16 @@ impl Store for Mongo {
             // the next owner.
             let next = self.of("version");
             let next = next.find_one(doc! {}).session(&mut **tx).await;
-            let Err(refused) = next else {
-                return Ok(());
+            let refused = match next {
+                Ok(_) => return Ok(()),
+                Err(e) => match refused(e) {
+                    CommitError::Ended => return Err(CommitError::Ended),
+                    refused => refused,
+                },
             };
             // No failover takes back what another owner has committed, so this can go over any connection.
             Err(match self.of("lease").find_one(mine(claim)).await {
-                Ok(Some(_)) => CommitError::Refused(refused.into()),
+                Ok(Some(_)) => refused,
                 Ok(None) => CommitError::NotOwner,
                 Err(e) => CommitError::Unknown(e.into()),
             })
@@ -1457,7 +1472,11 @@ impl Store for Mongo {
                 return Err(CommitError::Ended);
             }
             if let Err(e) = self.save_in(&mut tx, claim, save).await {
-                self.rollback(tx).await;
+                // What the function has done must not get lost because the step is cut off while this waits (R20).
+                // Whoever begins the next transaction ends this one.
+                if !matches!(e, CommitError::Ended) {
+                    self.rollback(tx).await;
+                }
                 return Err(e);
             }
             match tx.commit_transaction().await {

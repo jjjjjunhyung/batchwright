@@ -108,6 +108,11 @@ fn of_one(error: &mongodb::error::Error) -> Cause {
     }
 }
 
+/// Whether the server refuses something in a transaction because that was committed before.
+pub(crate) fn is_committed(error: &mongodb::error::Error) -> bool {
+    said(error).iter().any(|(code, _)| *code == 256)
+}
+
 /// Whether the server has said that it will not do what it was told to. After any other error it may still do it.
 pub(crate) fn is_refusal(error: &mongodb::error::Error) -> bool {
     matches!(*error.kind, Kind::Command(_)) && of_one(error) != Cause::Passing

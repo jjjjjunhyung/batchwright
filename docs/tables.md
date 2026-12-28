@@ -93,7 +93,7 @@ names of the keys, and the fields that are only there:
 | `batchwright_start` | number of the start. There is no field `start` | |
 | `batchwright_step` | `run/step` | `ready`: whether the parts are made. Until then the split is in `inputs` |
 | `batchwright_part` | `run/step/part` | `settled`: how often somebody looked up what became of a commit (R18) |
-| `batchwright_lease` | `run/step/part` | `session`: the owner's transaction, so that the next one can end it. `turn`: another number whenever the lease is made or the part changes hands. `marks`: one number for each process that is about to take the part. A failover that takes a step away takes them away as well, and then the part is not taken (R12) |
+| `batchwright_lease` | `run/step/part` | `session`: the owner's transaction, so that the next one can end it. `by`: the owner number that began it. `turn`: another number whenever the lease is made or the part changes hands. `marks`: one number for each process that is about to take the part. A failover that takes a step away takes them away as well, and then the part is not taken (R12) |
 | `batchwright_reject` | made by the driver | |
 
 ## What to ask
