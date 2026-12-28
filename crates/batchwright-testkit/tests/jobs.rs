@@ -1,10 +1,15 @@
 //! Small jobs of the real engine, each with every fault at every point.
 
 use batchwright::store::Cause;
-use batchwright::{Doubt, Error, Job, Report, Result};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result};
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::task::{JoinHandle, LocalSet, spawn_local};
+use tokio::time::sleep;
 
 /// Writes the numbers 1 to 7 in chunks of 3.
 async fn import(p: Process) -> Result<Report<()>, Error> {
@@ -277,4 +282,97 @@ fn items_that_are_set_aside() {
 fn items_that_are_set_aside_by_two_processes() {
     let explorer = Explorer::new(rejects, are_two_set_aside);
     explorer.processes(2).run();
+}
+
+async fn ended<T>(task: JoinHandle<Result<T, Error>>) -> Result<T> {
+    Ok(task.await??)
+}
+
+/// Each part has two steps, which run in tasks of their own as `tokio::spawn` makes them. If one of them fails, the job does
+/// not wait for the other one: that is left behind, and the program starts the job once more at once. What is called after
+/// the end of its own start is noted.
+async fn tasks(p: Process) -> Result<Report<()>, Error> {
+    let start = async || {
+        let over = Rc::new(Cell::new(false));
+        let work = async |cx: Cx<SimTx>| {
+            let lists = cx.step("lists").parts(async || Ok(vec![10, 20]));
+            let each = async |part: Part<SimTx>, list: i64| {
+                let (rows, mails) = (part.step("rows"), part.step("mails"));
+                let (all, again) = (list..list + 4, list..list + 4);
+                let (all, again) = (p.numbers(all), p.numbers(again));
+                let (own, is_over) = (p.clone(), Rc::clone(&over));
+                let rows = spawn_local(async move {
+                    let write = async |tx: &mut SimTx, items: &[i64]| {
+                        if is_over.get() {
+                            own.sim().put("late", list, "written");
+                        }
+                        for n in items {
+                            tx.insert("rows", *n, list).await?;
+                        }
+                        own.point("written").await
+                    };
+                    rows.read(all).chunks(2).write(write).await
+                });
+                let (own, is_over) = (p.clone(), Rc::clone(&over));
+                let mails = spawn_local(async move {
+                    let send = async |items: &[i64], again| {
+                        if is_over.get() {
+                            own.sim().put("late", list, "sent");
+                        }
+                        own.deliver(items, again).await
+                    };
+                    mails.read(again).chunks(2).send(Doubt::Resend, send).await
+                });
+                tokio::try_join!(ended(rows), ended(mails))?;
+                Ok(())
+            };
+            lists.each(2, each).await?;
+            Ok(())
+        };
+        let report = p.job(Job::new("tasks", "1"), work).await;
+        over.set(true);
+        report
+    };
+    let both = async {
+        let is_stopped = |e: &Error| e.kind() == ErrorKind::Stopped;
+        let mut report = start().await;
+        if report.as_ref().is_err_and(|e| !is_stopped(e)) {
+            report = start().await;
+        }
+        // So that what was left behind has the time to go on. A process that was asked to stop ends at once.
+        if !report.as_ref().is_err_and(is_stopped) {
+            sleep(Duration::from_secs(100)).await;
+        }
+        report
+    };
+    LocalSet::new().run_until(both).await
+}
+
+fn is_nothing_called_late(sim: &Sim, _: &Case) {
+    assert_eq!(sim.rows("late"), [], "called after the end of its start");
+    let all = [10, 11, 12, 13, 20, 21, 22, 23];
+    let mut rows = sim.keys("rows");
+    rows.sort();
+    assert_eq!(rows, all);
+    for n in all {
+        let sent: Vec<_> = sim.sent().into_iter().filter(|s| s.item == n).collect();
+        assert!(!sent.is_empty(), "{n} was never sent");
+        let first = sent.iter().filter(|s| !s.again).count();
+        assert!(first <= 1, "{n} was sent twice as if for the first time");
+    }
+}
+
+fn explore_tasks(processes: usize) {
+    let explorer = Explorer::new(tasks, is_nothing_called_late).faults(without_failover());
+    explorer.processes(processes).run();
+}
+
+#[test]
+fn steps_in_tasks_that_are_left_behind() {
+    explore_tasks(1);
+}
+
+#[test]
+fn steps_in_tasks_that_are_left_behind_by_two_processes() {
+    explore_tasks(2);
 }

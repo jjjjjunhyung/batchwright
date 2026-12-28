@@ -1,7 +1,7 @@
 //! Parts and their owners: the rules R10 to R15.
 
 use batchwright::store::{Cause, StepId, Store};
-use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, pages, passing};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, pages, passing};
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
 use batchwright_testkit::records::records;
@@ -15,11 +15,13 @@ use std::error::Error as StdError;
 use std::future::{pending, poll_fn};
 use std::iter::successors;
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+use tokio::task::{LocalSet, spawn_local};
 use tokio::time::{sleep, timeout};
 
 /// What it is unless set.
@@ -1135,6 +1137,31 @@ async fn r14_a_failed_part_does_not_stop_the_others() {
     assert_eq!(sim.keys("files"), [2, 3]);
 }
 
+/// The part fails while a step inside of another one is at work.
+#[tokio::test(start_paused = true)]
+async fn r14_a_failed_part_does_not_stop_a_step_in_another_one() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let each = async |part: Part<SimTx>, secs: u64| {
+            let work = async |_| {
+                calls.set(calls.get() + 1);
+                takes(Duration::from_secs(secs)).await
+            };
+            part.step("inside").run(work).await?;
+            match secs {
+                1 => Err("it broke".into()),
+                _ => Ok(()),
+            }
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1, 5]));
+        files.each(2, each).await?;
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.error();
+    assert_eq!(calls.get(), 2, "{}", sim.log());
+}
+
 #[tokio::test(start_paused = true)]
 async fn r14_a_failed_part_is_not_taken_again_in_the_same_start() {
     for at_once in 1..=4 {
@@ -1143,6 +1170,53 @@ async fn r14_a_failed_part_is_not_taken_again_in_the_same_start() {
         result.unwrap_err();
         calls.sort();
         assert_eq!(calls, [1, 2, 3], "{at_once} at once");
+    }
+}
+
+/// The job comes to the step once more. The function for the first file has ended its transaction, so it is not called
+/// again (R20). But the others can be done now.
+#[tokio::test(start_paused = true)]
+async fn r14_a_part_that_is_not_called_again_does_not_stop_the_others() {
+    for at_once in 1..=4 {
+        let sim = Sim::new(1);
+        let calls = RefCell::new(vec![]);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let each = async |part: Part<SimTx>, file: i64| {
+                calls.borrow_mut().push(file);
+                let is_first = calls.borrow().iter().filter(|f| **f == file).count() == 1;
+                let row = async |tx: &mut SimTx| {
+                    tx.upsert("files", file, "").await?;
+                    match (file, is_first) {
+                        (1, _) => tx.commit().await,
+                        (_, true) => Err("it is broken here".into()),
+                        (_, false) => Ok(()),
+                    }
+                };
+                Ok(part.tx(row).await?)
+            };
+            let files = async || {
+                let files = cx.step("files").parts(async || Ok(vec![1, 2, 3]));
+                files.each(at_once, each).await
+            };
+            files().await.unwrap_err();
+            files().await?;
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        let text = whole(&error);
+        let mut calls = calls.take();
+        calls.sort();
+        assert_eq!(calls, [1, 2, 2, 3, 3], "{at_once} at once: {text}");
+        let mut files = sim.keys("files");
+        files.sort();
+        assert_eq!(files, [1, 2, 3], "{at_once} at once: {text}");
+        for part in [
+            "part 0",
+            "does not call its function again",
+            "ended the transaction",
+        ] {
+            assert!(text.contains(part), "{part} is not in: {text}");
+        }
     }
 }
 
@@ -1449,6 +1523,117 @@ async fn r14_a_part_that_got_lost_waits_for_a_save_inside_of_it() {
     }
 }
 
+/// The same when another step inside of the part begins in the meantime. It does not get in the way of the save, whether
+/// it finds out itself that the part is lost or the heartbeat was quicker.
+#[tokio::test(start_paused = true)]
+async fn r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it() {
+    for (seed, millis) in (0..5).flat_map(|s| (40_500..45_000).step_by(500).map(move |m| (s, m))) {
+        let sim = Sim::new(seed);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let folders = cx.step("folders").parts(async || Ok(vec![1]));
+            let each = async |folder: Part<SimTx>, _: i64| {
+                p.point("folder").await?;
+                let files = folder.step("files").parts(async || Ok(vec![1]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    let load = async |tx: &mut SimTx| {
+                        p.point("file").await?;
+                        tx.insert("files", file, "").await
+                    };
+                    part.tx(load).await?;
+                    Ok(())
+                };
+                let beside = async {
+                    sleep(Duration::from_millis(millis)).await;
+                    folder.step("beside").run(async |_| Ok(())).await
+                };
+                tokio::try_join!(files.each(1, each), beside)?;
+                Ok(())
+            };
+            folders.each(1, each).await?;
+            Ok(())
+        };
+        let in_flight = Fault::InFlight {
+            secs: 5,
+            lands: true,
+            error: false,
+        };
+        let a = sim.process("a").on("file", 1, Fault::FreezeBefore(40));
+        let a = a.on("beat", 2, Fault::FailBefore(Cause::Passing));
+        let a = a.on("commit", 1, in_flight);
+        let b = sim.process("b").on("folder", 1, Fault::FreezeBefore(20));
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await
+        };
+        let (a, b) = tokio::join!(start(&a, work), later);
+        for end in [a, b] {
+            let End::Returned(Ok(_)) = end else {
+                panic!("{millis} ms: {end:?}\n{}", sim.log());
+            };
+        }
+        assert_eq!(sim.keys("files"), [1]);
+    }
+}
+
+/// Another step inside of the part has a file left when the heartbeat hears at 43 seconds that the part is lost. The answer
+/// to `take` is on its way then, or it is asked for later. The new owner of the part does the file, and does not have to wait
+/// for the save.
+#[tokio::test(start_paused = true)]
+async fn r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost() {
+    for secs in [42, 44] {
+        let sim = Sim::new(1);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let folders = cx.step("folders").parts(async || Ok(vec![1]));
+            let each = async |folder: Part<SimTx>, _: i64| {
+                p.point("folder").await?;
+                let save = async |tx: &mut SimTx| {
+                    p.point("saving").await?;
+                    tx.insert("rows", 1, "").await
+                };
+                let save = folder.step("save").tx(save);
+                let files = folder.step("files").parts(async || Ok(vec![1, 2]));
+                let each = async |part: Part<SimTx>, file: i64| {
+                    p.point(["first", "second"][file as usize - 1]).await?;
+                    let secs = if file == 1 { secs } else { 0 };
+                    let work = async |_| {
+                        sleep(Duration::from_secs(secs)).await;
+                        Ok(())
+                    };
+                    Ok(part.run(work).await?)
+                };
+                tokio::try_join!(save, files.each(1, each))?;
+                Ok(())
+            };
+            folders.each(1, each).await?;
+            Ok(())
+        };
+        let in_flight = Fault::InFlight {
+            secs: 5,
+            lands: true,
+            error: false,
+        };
+        let a = sim.process("a").on("saving", 1, Fault::FreezeBefore(40));
+        let a = a.on("beat", 2, Fault::FailBefore(Cause::Passing));
+        let a = a.on("commit", 1, in_flight).on("take", 7, Fault::Late(2));
+        let b = sim.process("b").on("folder", 1, Fault::FreezeBefore(20));
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await
+        };
+        let (first, second) = tokio::join!(start(&a, work), later);
+        for end in [first, second] {
+            let End::Returned(Ok(_)) = end else {
+                panic!("{secs} s: {end:?}\n{}", sim.log());
+            };
+        }
+        let count = |p: &Process, name| p.points().iter().filter(|p| p.name == name).count();
+        let (takes, text) = (count(&a, "take"), format!("{secs} s\n{}", sim.log()));
+        assert_eq!((count(&a, "second"), count(&b, "second")), (0, 1), "{text}");
+        assert!(takes < 10, "{takes} times, {text}");
+        assert_eq!(sim.keys("rows"), [1]);
+    }
+}
+
 /// The heartbeat can meet the last save of a part on its way. Then the part is not there any more, but
 /// because it is done.
 #[tokio::test(start_paused = true)]
@@ -1750,6 +1935,364 @@ async fn r14_a_part_that_lives_on_is_given_back_with_its_step() {
     );
     assert_eq!(sim.keys("files"), [1]);
     assert!(sim.elapsed() < Duration::from_secs(5) + AT_ONCE);
+}
+
+/// The function of a part returns before the work on it is over, or the job drops it. A task of its own goes on with
+/// that work, or the job does so later. Nothing of it happens any more once the part is given back.
+#[tokio::test(start_paused = true)]
+async fn r11_what_was_left_behind_ends_when_its_part_is_given_back() {
+    let hows = ["write", "send", "tx", "run", "a step inside of it"];
+    let ways = ["a task", "a task of a dropped step", "later"];
+    let cases = hows.iter().flat_map(|how| ways.map(|way| (*how, way)));
+    // The work is in the function at some of these moments, and between two calls at others.
+    for ((how, way), millis) in
+        cases.flat_map(|case| (4000..6000).step_by(100).map(move |at| (case, at)))
+    {
+        let end = Duration::from_millis(millis);
+        let sim = Sim::new(1);
+        let last = Rc::new(Cell::new(Duration::ZERO));
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let left_behind = RefCell::new(None);
+            let each = async |part: Part<SimTx>, _: i64| {
+                let (sim, last) = (sim.clone(), Rc::clone(&last));
+                let fails = async move || {
+                    last.set(sim.elapsed());
+                    sleep(Duration::from_millis(600)).await;
+                    last.set(sim.elapsed());
+                    Err::<(), _>(passing("busy"))
+                };
+                let mut own = Box::pin(async move {
+                    let (items, inside) = (part.read(records(1..=1)), part.step("inside"));
+                    match how {
+                        "write" => drop(items.write(async |_, _| fails().await).await),
+                        "send" => {
+                            let send = async |_: &[i64], _| fails().await;
+                            drop(items.send(Doubt::Resend, send).await);
+                        }
+                        "tx" => drop(part.tx(async |_| fails().await).await),
+                        "run" => drop(part.run(async |_| fails().await).await),
+                        _ => drop(inside.run(async |_| fails().await).await),
+                    }
+                });
+                if way == "later" {
+                    let _ = timeout(end, &mut own).await;
+                    *left_behind.borrow_mut() = Some(own);
+                } else {
+                    spawn_local(own);
+                    sleep(end).await;
+                }
+                match way {
+                    "a task of a dropped step" => pending().await,
+                    _ => Err("it takes too long".into()),
+                }
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let _ = timeout(end + AT_ONCE, files.each(1, each)).await;
+            sleep(LEASE * 2).await;
+            if let Some(own) = left_behind.take() {
+                own.await;
+            }
+            Ok(())
+        };
+        let a = sim.process("a");
+        LocalSet::new().run_until(start(&a, work)).await.error();
+        let last = last.get();
+        let text = format!("{how}, {way}, {end:?}: {last:?}\n{}", sim.log());
+        assert!(last > end / 2 && last < end + AT_ONCE * 2, "{text}");
+    }
+}
+
+/// A save is on its way when a step is left behind, or a question whether a function has ended its transaction. That comes
+/// to its end, but nothing comes after it, also if it could be done without waiting for anything.
+#[tokio::test(start_paused = true)]
+async fn r11_nothing_comes_after_the_last_save_of_what_was_left_behind() {
+    let end = Duration::from_secs(5);
+    let cases = [
+        ("write", "commit", 1),
+        ("write", "check", 1),
+        ("send", "commit", 1),
+        ("send", "commit", 2),
+    ];
+    for ((how, name, nth), seed) in cases
+        .into_iter()
+        .flat_map(|case| (0..100).map(move |seed| (case, seed)))
+    {
+        let sim = Sim::new(seed);
+        let last = Rc::new(Cell::new(Duration::ZERO));
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let (sim, last) = (sim.clone(), Rc::clone(&last));
+                spawn_local(async move {
+                    let is_called = || last.set(sim.elapsed());
+                    let items = part.step("items").read(records(1..=4)).chunks(2);
+                    let items = items.max_rejects(1).map(async |n| {
+                        is_called();
+                        Ok(n)
+                    });
+                    let write = async |tx: &mut SimTx, _: &[i64]| {
+                        is_called();
+                        match name {
+                            "check" => tx.fail(Cause::Data).await,
+                            _ => Ok(()),
+                        }
+                    };
+                    let send = async |_: &[i64], _| {
+                        is_called();
+                        Ok(())
+                    };
+                    match how {
+                        "write" => items.write(write).await,
+                        _ => items.send(Doubt::Resend, send).await,
+                    }
+                });
+                sleep(end).await;
+                Err("it takes too long".into())
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let _ = files.each(1, each).await;
+            sleep(LEASE).await;
+            Ok(())
+        };
+        let a = sim.process("a").on(name, nth, Fault::Late(10));
+        LocalSet::new().run_until(start(&a, work)).await.error();
+        let last = last.get();
+        let text = format!("{how}, {name} {nth}, seed {seed}: {last:?}\n{}", sim.log());
+        assert!(last < end, "{text}");
+    }
+}
+
+/// The job has put a step inside of its part aside, and comes to it once more. It does not wait for itself.
+#[tokio::test(start_paused = true)]
+async fn r11_a_step_that_was_left_behind_is_given_back_with_the_part_around_it() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let left_behind = RefCell::new(None);
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let mut own = Box::pin(async move {
+                    let step = part.step("a").parts(async || Ok(vec![1]));
+                    let each = async |part: Part<SimTx>, _: i64| {
+                        let work = async |_| {
+                            sleep(Duration::from_secs(if is_first { 100 } else { 1 })).await;
+                            Ok(())
+                        };
+                        Ok(part.step("b").run(work).await?)
+                    };
+                    step.each(1, each).await
+                });
+                if is_first {
+                    let done = timeout(Duration::from_secs(5), &mut own).await;
+                    *left_behind.borrow_mut() = Some(own);
+                    done?
+                } else {
+                    own.await
+                }?;
+                Ok(())
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            assert_eq!(files.each(1, each).await.is_err(), is_first);
+        }
+        let own = left_behind.take().expect("the function was not called");
+        assert_eq!(own.await.unwrap_err().kind(), ErrorKind::Lost);
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+    assert!(
+        sim.elapsed() < Duration::from_secs(6) + AT_ONCE,
+        "{}",
+        sim.log()
+    );
+}
+
+/// A task of the job still works on a step, or on a part of one, when the job returns or is dropped. That ends with the
+/// job, and somebody else can do the step at once.
+#[tokio::test(start_paused = true)]
+async fn r11_what_was_left_behind_ends_with_the_start() {
+    let end = Duration::from_secs(5);
+    for (is_dropped, is_part) in [(false, false), (false, true), (true, false), (true, true)] {
+        let sim = Sim::new(1);
+        let last = Rc::new(Cell::new(Duration::ZERO));
+        let ticks = |last: &Rc<Cell<Duration>>| {
+            let (sim, last) = (sim.clone(), Rc::clone(last));
+            async move |_| loop {
+                last.set(sim.elapsed());
+                sleep(Duration::from_millis(600)).await;
+            }
+        };
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let (cx, ticks) = (cx.clone(), ticks(&last));
+            spawn_local(async move {
+                let step = cx.step("step");
+                let done: Result<(), _> = match is_part {
+                    true => {
+                        let each = async |part: Part<SimTx>, _: i64| Ok(part.run(&ticks).await?);
+                        step.parts(async || Ok(vec![1]))
+                            .each(1, each)
+                            .await
+                            .map(drop)
+                    }
+                    false => step.run(&ticks).await,
+                };
+                assert_eq!(done.unwrap_err().kind(), ErrorKind::Lost);
+            });
+            sleep(end).await;
+            match is_dropped {
+                true => pending().await,
+                false => Ok(()),
+            }
+        };
+        let (a, b) = (sim.process("a"), sim.process("b"));
+        let both = async {
+            let _ = timeout(end + AT_ONCE, start(&a, work)).await;
+            let since = sim.elapsed();
+            let work = async |_: &Process, cx: &Cx<SimTx>| {
+                let step = cx.step("step");
+                match is_part {
+                    true => {
+                        let each = async |part: Part<SimTx>, _: i64| {
+                            Ok(part.run(async |_| Ok(())).await?)
+                        };
+                        step.parts(async || Ok(vec![1])).each(1, each).await?;
+                    }
+                    false => step.run(async |_| Ok(())).await?,
+                }
+                Ok(())
+            };
+            start(&b, work).await.completed();
+            assert!(sim.elapsed() < since + AT_ONCE, "{}", sim.log());
+            sleep(LEASE * 2).await;
+        };
+        LocalSet::new().run_until(both).await;
+        let last = last.get();
+        let text = format!("{is_dropped}, {is_part}: {last:?}\n{}", sim.log());
+        assert!(last > end / 2 && last < end + AT_ONCE * 2, "{text}");
+    }
+}
+
+/// What a step waits for before it has a part comes when nobody waits for the step any more: the part around it was given
+/// back, or the job has returned. This is the answer to one of its calls, or the function that splits it.
+#[tokio::test(start_paused = true)]
+async fn r11_a_step_that_was_left_behind_is_not_begun() {
+    // What comes late, and how many functions of the step were called before that.
+    let cases = [
+        (true, "unfinished", 1, 0),
+        (true, "take", 2, 0),
+        (false, "unfinished", 1, 0),
+        (false, "function", 1, 0),
+        (false, "split", 1, 1),
+        (false, "take", 2, 1),
+        (false, "take", 3, 2),
+    ];
+    let (end, late_by) = (Duration::from_secs(5), 10);
+    for (is_whole, late, nth, before) in cases {
+        for is_inside in [false, true] {
+            let sim = Sim::new(1);
+            // The step around it makes the same calls first.
+            let around = match late {
+                _ if !is_inside => 0,
+                "take" => 2,
+                _ => 1,
+            };
+            let mut a = sim.process("a");
+            if late != "function" {
+                a = a.on(late, nth + around, Fault::Late(late_by));
+            }
+            let (calls, left) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
+            let work = async |_: &Process, cx: &Cx<SimTx>| {
+                let leave = async |step: Step<SimTx>| {
+                    let (sim, calls, left) = (sim.clone(), Rc::clone(&calls), Rc::clone(&left));
+                    spawn_local(async move {
+                        let work = async |_| {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        };
+                        let split = async || {
+                            if late == "function" {
+                                sleep(Duration::from_secs(late_by)).await;
+                            }
+                            calls.set(calls.get() + 1);
+                            Ok(vec![1, 2])
+                        };
+                        let each = async |part: Part<SimTx>, _: i64| Ok(part.run(work).await?);
+                        let done = match is_whole {
+                            true => step.run(work).await,
+                            false => step.parts(split).each(1, each).await.map(drop),
+                        };
+                        left.set(Some((done.unwrap_err().kind(), sim.elapsed())));
+                    });
+                    sleep(end).await;
+                };
+                if is_inside {
+                    let each = async |part: Part<SimTx>, _: i64| {
+                        leave(part.step("step")).await;
+                        Err("it takes too long".into())
+                    };
+                    let files = cx.step("files").parts(async || Ok(vec![1]));
+                    files.each(1, each).await.unwrap_err();
+                    sleep(Duration::from_secs(late_by)).await;
+                } else {
+                    leave(cx.step("step")).await;
+                }
+                Ok(())
+            };
+            let both = async {
+                start(&a, work).await.error();
+                sleep(Duration::from_secs(late_by)).await;
+            };
+            LocalSet::new().run_until(both).await;
+            let text = format!("{is_whole}, {late} {nth}, {is_inside}\n{}", sim.log());
+            assert_eq!(calls.get(), before, "{text}");
+            assert!(sim.leases().iter().all(|lease| lease.owner == 0), "{text}");
+            let (kind, at) = left.get().expect("it has ended");
+            assert!(
+                kind == ErrorKind::Lost && at < end + AT_ONCE,
+                "{at:?}, {text}"
+            );
+        }
+    }
+}
+
+/// The work of the part is done. What its function does after that is not cut off, because nobody else would do it.
+#[tokio::test(start_paused = true)]
+async fn r11_a_function_that_has_done_its_work_goes_on() {
+    for is_inside in [false, true] {
+        let sim = Sim::new(1);
+        let a = sim.process("a");
+        let rest = Rc::new(Cell::new(0));
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let leave = async |step: Step<SimTx>| {
+                let rest = Rc::clone(&rest);
+                spawn_local(async move {
+                    let each = async |part: Part<SimTx>, _: i64| {
+                        part.run(async |_| Ok(())).await?;
+                        sleep(Duration::from_secs(10)).await;
+                        rest.set(rest.get() + 1);
+                        Ok(())
+                    };
+                    step.parts(async || Ok(vec![1])).each(1, each).await
+                });
+                sleep(Duration::from_secs(5)).await;
+            };
+            if is_inside {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    leave(part.step("step")).await;
+                    Ok(())
+                };
+                let files = cx.step("files").parts(async || Ok(vec![1]));
+                files.each(1, each).await?;
+            } else {
+                leave(cx.step("step")).await;
+            }
+            Ok(())
+        };
+        let both = async {
+            start(&a, work).await.completed();
+            assert!(sim.elapsed() < Duration::from_secs(5) + AT_ONCE && rest.get() == 0);
+            sleep(Duration::from_secs(10)).await;
+        };
+        LocalSet::new().run_until(both).await;
+        assert_eq!(rest.get(), 1, "{is_inside}\n{}", sim.log());
+    }
 }
 
 /// The second file is always broken.

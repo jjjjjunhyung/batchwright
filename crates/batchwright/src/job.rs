@@ -2,7 +2,7 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
-use crate::shared::{Settings, Shared, beat, names, refused, stopped};
+use crate::shared::{JobAtWork, Settings, Shared, beat, names, refused, stopped};
 use crate::step::Cx;
 use crate::steps::StepReport;
 use crate::store::{Cause, Ending, Fut, RunState, Store};
@@ -158,7 +158,8 @@ impl Job {
     /// Begins the run, carries it on, or joins the processes that work on it.
     ///
     /// The job function is called in every start that finds the run not completed. Code in
-    /// it that is outside of steps runs every time.
+    /// it that is outside of steps runs every time. When it returns, the work on the run ends here:
+    /// a step that it has left to a task of its own is cut off, and is not done.
     ///
     /// # In a program that does other things
     ///
@@ -288,7 +289,10 @@ impl Job {
         }
         let _beat =
             Task(tokio::spawn(beat(Arc::downgrade(&shared), settings.lease)).abort_handle());
-        let ended = work(Cx(Arc::clone(&shared))).await;
+        let ended = {
+            let _at_work = JobAtWork(&shared);
+            work(Cx(Arc::clone(&shared))).await
+        };
         let ended = ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e));
         shared.end(ended).await
     }

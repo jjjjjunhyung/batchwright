@@ -2,7 +2,7 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    BoxError, Counts, Doubt, Error, ErrorKind, Job, Report, Result, Step, not_sent, pages,
+    BoxError, Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, not_sent, pages,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::error::Error as StdError;
 use std::fmt;
+use std::rc::Rc;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 const BOTH: [Doubt; 2] = [Doubt::Resend, Doubt::Record];
 
@@ -651,6 +652,49 @@ async fn r22_a_process_that_lost_its_part_after_the_note_sends_nothing() {
     }
 }
 
+/// The answer about the note comes so late that the part belongs to the other process by then. The first one has heard
+/// this from its heartbeat in the meantime, so it does not even call the function.
+#[tokio::test(start_paused = true)]
+async fn r22_a_process_that_hears_during_the_note_that_it_lost_its_part_sends_nothing() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("commit", 3, Fault::Late(25));
+    let a = [3, 4]
+        .into_iter()
+        .fold(a, |a, nth| a.on("beat", nth, Fault::HangBefore));
+    let calls = RefCell::new(vec![]);
+    let program = async |p: Process, is_slow: bool| {
+        one_step(&p, async |step| {
+            let items = step.read(records(1..=7)).chunks(3).map(async |n| {
+                if is_slow && n == 4 {
+                    sleep(Duration::from_secs(14)).await;
+                }
+                Ok(n)
+            });
+            let send = async |items: &[i64], again| {
+                calls.borrow_mut().push((is_slow, items.to_vec(), again));
+                Ok(())
+            };
+            items.send(Doubt::Resend, send).await
+        })
+        .await
+    };
+    let b = async {
+        sleep(Duration::from_secs(1)).await;
+        sim.process("b")
+            .start(async |p| program(p, false).await)
+            .await
+    };
+    let (a, b) = tokio::join!(a.start(async |p| program(p, true).await), b);
+    a.completed();
+    b.completed();
+    let expected = [
+        (true, vec![1, 2, 3], false),
+        (false, vec![4, 5, 6], true),
+        (false, vec![7], false),
+    ];
+    assert_eq!(*calls.borrow(), expected, "{}", sim.log());
+}
+
 /// A failover can lose the note about a chunk that went out. No rule promises anything then.
 fn without_failover() -> impl Iterator<Item = Fault> {
     let all = Fault::all().into_iter();
@@ -710,6 +754,49 @@ fn r22_record_sends_no_item_of_a_part_twice_whatever_happens() {
     });
     let explorer = explorer.faults(without_failover());
     explorer.processes(2).pairs(300).run();
+}
+
+/// The function of a part returns while the note about its first chunk is on its way, and the job goes on with the rest
+/// later. It has come to the step once more by then, and has sent the chunk that was in doubt.
+#[tokio::test(start_paused = true)]
+async fn r22_a_chunk_is_not_sent_for_a_part_that_was_given_back() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("commit", 1, Fault::Late(3));
+    let calls = Rc::new(RefCell::new(vec![]));
+    let program = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let left_behind = RefCell::new(None);
+            for is_first in [true, false] {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let calls = Rc::clone(&calls);
+                    let mut own = Box::pin(async move {
+                        let send = async |_: &[i64], again| {
+                            calls.borrow_mut().push(again);
+                            Ok(())
+                        };
+                        part.read(records(1..=1)).send(Doubt::Resend, send).await
+                    });
+                    if is_first {
+                        let done = timeout(Duration::from_secs(1), &mut own).await;
+                        *left_behind.borrow_mut() = Some(own);
+                        done??;
+                    } else {
+                        own.await?;
+                    }
+                    Ok(())
+                };
+                let parts = cx.step("send").parts(async || Ok(vec![1]));
+                let _ = parts.each(1, each).await;
+            }
+            sleep(Duration::from_secs(5)).await;
+            let own = left_behind.take().expect("the function was not called");
+            own.await.unwrap_err();
+            Ok(())
+        };
+        p.job(Job::new("mail", "1"), work).await
+    };
+    a.start(program).await.completed();
+    assert_eq!(*calls.borrow(), [true], "{}", sim.log());
 }
 
 // ----- R23 -----
@@ -1030,6 +1117,28 @@ async fn r24_the_second_function_must_not_end_the_transaction() {
     mail.start(sim.process("b")).await.completed();
     let again = [(1, true), (2, true), (3, true)];
     assert_eq!(sent_by(&sim, "b")[..3], again);
+}
+
+/// The job comes to the step once more. The chunk is in doubt, but this start could not note it as sent the next time
+/// either, so it does not send it again.
+#[tokio::test(start_paused = true)]
+async fn r24_nothing_is_sent_again_if_the_second_function_is_not_called_again() {
+    let sim = Sim::new(1);
+    let program = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            for _ in 0..3 {
+                let send = async |items: &[i64], again| p.deliver(items, again).await;
+                let then = async |tx: &mut SimTx, _: &[i64], _: Option<&()>| tx.commit().await;
+                let items = cx.step("send").read(records(1..=7)).chunks(3);
+                let sent = items.send_then(Doubt::Resend, send, then).await;
+                sent.unwrap_err();
+            }
+            Ok(())
+        };
+        p.job(Job::new("mail", "1"), work).await
+    };
+    sim.process("a").start(program).await.error();
+    assert_eq!(sent_by(&sim, "a"), [(1, false), (2, false), (3, false)]);
 }
 
 // ----- R25 -----

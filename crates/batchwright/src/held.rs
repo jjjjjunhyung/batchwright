@@ -45,8 +45,9 @@ pub(crate) enum Use {
 
 /// What a try to save came to.
 pub(crate) enum Tried {
+    /// Or it could have been, if it was only tried out.
     Saved,
-    /// Another process works on the part now.
+    /// Another process works on the part now, or it was given back.
     Lost,
     /// Nothing was saved, and the same can work the next time.
     Again(BoxError),
@@ -63,8 +64,10 @@ impl<Tx: Send + 'static> Held<Tx> {
         whole: bool,
         claim: Claim,
     ) -> Self {
+        let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
         let ownership = Arc::new(Ownership {
             lease: claim.lease,
+            around: outer.map(|held| held.claim.owner).collect(),
             lost: Flag::default(),
             moved: Mutex::new(Instant::now()),
             renewed: Mutex::default(),
@@ -194,10 +197,15 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Does the work, unless the part gets lost or nothing is saved for too long.
     pub async fn watch<T>(&self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        let work = async {
+            self.may_be_called()?;
+            work.await
+        };
         let worked = tokio::select! {
             biased;
-            worked = work => worked,
+            // First, because the job can have put the work aside and come back to it when the part is gone.
             () = self.taken_away() => Err(lost()),
+            worked = work => worked,
             () = self.stuck() => {
                 let limit = self.shared.settings.time_limit;
                 let what = format!("{}: nothing was saved for {limit:?}, which is the `time_limit`", self.name());
@@ -228,11 +236,21 @@ impl<Tx: Send + 'static> Held<Tx> {
     /// question about a transaction: this start can get the part back, and has to know by then what its function has done
     /// (R20).
     async fn taken_away(&self) {
-        self.ownership.lost.wait().await;
-        let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
+        self.left().await;
         if self.may_be_done() {
             std::future::pending().await
         }
+    }
+
+    /// Whether this start has nothing to do with the part any more: another process has it, or it was given back.
+    pub fn is_left(&self) -> bool {
+        self.ownership.lost.is_set()
+    }
+
+    /// Ends when this is so, and nothing is being saved any more for the part or inside of it.
+    pub async fn left(&self) {
+        self.ownership.lost.wait().await;
+        let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// Whether another process has the part by now, for an error of this kind. If that cannot be
@@ -302,6 +320,8 @@ impl<Tx: Send + 'static> Held<Tx> {
         tx: &mut Tx,
         work: impl AsyncFnOnce(&mut Tx) -> Result<T>,
     ) -> Result<T> {
+        // A task that the job has left behind can have heard while this transaction began what the function does (R20).
+        self.may_be_called()?;
         let gone = self.shared.store.gone(tx);
         tokio::select! {
             biased;
@@ -337,7 +357,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     /// Refuses a part whose function this start does not call again.
-    pub fn may_be_called(&self) -> Result<(), Error> {
+    fn may_be_called(&self) -> Result<(), Error> {
         let which = (Arc::clone(&self.claim.at.step), self.claim.part);
         let Some(why) = lock(&self.shared.never_again).get(&which).cloned() else {
             return Ok(());
@@ -370,12 +390,11 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     /// Undoes what was done in a transaction. Says whether it could have been committed.
-    pub async fn try_out(&self, tx: Tx) -> Result<(), Tried> {
-        let judged = self.check_and_undo(tx, |checked| {
-            checked.map_err(|e| match e {
-                CommitError::Unknown(e) => self.no_answer(CHECK, e),
-                e => self.not_committed(e),
-            })
+    pub async fn try_out(&self, tx: Tx) -> Tried {
+        let judged = self.check_and_undo(tx, |checked| match checked {
+            Ok(()) => Tried::Saved,
+            Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),
+            Err(e) => self.not_committed(e),
         });
         judged.await
     }
@@ -395,17 +414,26 @@ impl<Tx: Send + 'static> Held<Tx> {
         around.map(|held| Counted::new(&held.saving)).collect()
     }
 
+    /// A save is not cut off, and neither is a question about a transaction. So the work ends here if the part was lost
+    /// meanwhile. Otherwise it would go on until it has to wait for something, because nobody looks before that.
+    fn unless_lost(&self, tried: Tried) -> Tried {
+        match self.is_left() && !self.may_be_done() {
+            true => Tried::Lost,
+            false => tried,
+        }
+    }
+
     /// `judge` gets the answer as soon as it is there. The step can be cut off before the transaction is undone, and
     /// by then this start has to know what its function has done (R20).
-    async fn check_and_undo<T>(
+    async fn check_and_undo(
         &self,
         mut tx: Tx,
-        judge: impl FnOnce(Result<(), CommitError>) -> T,
-    ) -> T {
+        judge: impl FnOnce(Result<(), CommitError>) -> Tried,
+    ) -> Tried {
         let _asking = self.saving();
         let limit = self.shared.settings.lease;
         let checked = self.shared.store.check(&mut tx, &self.claim);
-        match timeout(limit, checked).await {
+        let judged = match timeout(limit, checked).await {
             Ok(checked) => {
                 let judged = judge(checked);
                 self.undo(tx).await;
@@ -413,7 +441,8 @@ impl<Tx: Send + 'static> Held<Tx> {
             }
             // There would be no answer to a rollback either. The transaction ends with its connection.
             Err(_) => judge(Err(CommitError::Unknown(NoAnswer(limit).into()))),
-        }
+        };
+        self.unless_lost(judged)
     }
 
     pub async fn undo(&self, tx: Tx) {
@@ -454,7 +483,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             return self.fail(tx, e).await;
         }
         let _saving = self.saving();
-        self.commit(tx, save).await
+        self.unless_lost(self.commit(tx, save).await)
     }
 
     async fn commit(&self, tx: Tx, save: &Save) -> Tried {
@@ -527,15 +556,22 @@ impl<Tx: Send + 'static> Held<Tx> {
         lock(&self.shared.owned).remove(&self.claim.owner);
     }
 
+    /// Nobody works on the part here any more or on a step inside of it, also not a task that the job has left behind.
+    fn leave(&self) {
+        self.forget();
+        self.ownership.lost.set();
+        self.shared.leave(Some(self.claim.owner));
+    }
+
     /// Lets others take the part at once.
     pub async fn give_back(&self) {
-        self.forget();
+        self.leave();
         self.shared.release(self.claim.owner).await;
         // The job can drop the step before this.
         self.given_back.store(true, Relaxed);
     }
 
-    /// Nobody works on the part here any more. Gives it back if the job has dropped the step.
+    /// The end of the work on the part here. Gives it back if the job has dropped the step.
     fn let_go(&self) {
         let was_closed = self.closed.load(Relaxed);
         self.close();
@@ -546,7 +582,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             lock(&self.shared.cut_off).insert(which, what);
         }
         if !self.given_back.swap(true, Relaxed) {
-            self.forget();
+            self.leave();
             self.shared.release_later(self.claim.owner);
         }
     }
@@ -569,7 +605,8 @@ impl<Tx: Send + 'static> Drop for AtWork<'_, Tx> {
 }
 
 pub(crate) fn lost() -> Error {
-    Error::new(ErrorKind::Lost, "another process works on this part now")
+    let what = "another process works on this part now, or this start has given it back";
+    Error::new(ErrorKind::Lost, what)
 }
 
 fn ended() -> Error {

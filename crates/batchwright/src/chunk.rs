@@ -965,20 +965,17 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 Ok(mut tx) => {
                     let work = async |tx: &mut Tx| write(tx, items).await;
                     match self.held.work_in(&mut tx, work).await {
-                        Ok(()) => match self.held.try_out(tx).await {
-                            Ok(()) => return Ok(None),
-                            Err(tried) => tried,
-                        },
+                        Ok(()) => self.held.try_out(tx).await,
                         Err(e) => self.held.fail(tx, e).await,
                     }
                 }
             };
             match tried {
+                Tried::Saved => return Ok(None),
                 Tried::Data(e) => return Ok(Some(e)),
                 Tried::Again(e) => patience.wait(|| self.stayed(what, e)).await?,
                 Tried::Failed(e) => return Err(self.failed(what, e)),
                 Tried::Lost => return Err(lost()),
-                Tried::Saved => unreachable!("nothing is saved here"),
             }
         }
     }

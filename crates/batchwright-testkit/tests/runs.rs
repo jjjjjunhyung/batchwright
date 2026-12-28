@@ -2117,15 +2117,15 @@ async fn r30_a_part_cannot_be_used_after_its_function_returned() {
                 let files = cx.step("files").parts(async || Ok(vec![1]));
                 assert_eq!(files.each(1, each).await.is_ok(), works);
                 let part = kept.take().expect("it was called");
+                let work = async |tx: &mut SimTx| tx.insert("late", 1, "").await;
                 let late = match is_step {
-                    false => insert(&part, "late", 1).await,
-                    true => {
-                        let step = part.step("late");
-                        let work = async |tx: &mut SimTx| tx.insert("late", 1, "").await;
-                        step.tx(work).await.map_err(Into::into)
-                    }
+                    false => part.tx(work).await,
+                    true => part.step("late").tx(work).await,
                 };
-                assert!(late.is_err(), "works {works}, is_step {is_step}");
+                let error = late.expect_err("it is too late");
+                let what = "after the function that was given the part has returned";
+                assert!(error.to_string().contains(what), "{is_step}: {error}");
+                assert_eq!(error.kind(), ErrorKind::Misuse);
                 Ok(())
             };
             p.job(Job::new("files", "1"), work).await

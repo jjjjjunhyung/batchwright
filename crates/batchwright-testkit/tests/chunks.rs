@@ -12,9 +12,11 @@ use batchwright_testkit::sim::{Sim, SimError, SimTx};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::error::Error as StdError;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 use std::{fmt, io};
+use tokio::task::{LocalSet, spawn_local};
 use tokio::time::{sleep, timeout};
 
 /// Runs a job with the one step `load`.
@@ -1229,6 +1231,95 @@ async fn r20_nor_does_the_job_get_it_called_again() {
     }
 }
 
+/// The function of a part returns before the work on it is over: a task of its own goes on with that, or the job does so
+/// later. The transaction there begins late: the job has come to the step once more meanwhile, and this start knows what
+/// the function does.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_does_what_was_left_behind_call_it_again() {
+    for is_task in [true, false] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("begin", 1, Fault::Late(20));
+        let calls = Rc::new(Cell::new(0));
+        let work = async |cx: Cx<SimTx>| {
+            let left_behind = RefCell::new(None);
+            for is_first in [true, false] {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let calls = Rc::clone(&calls);
+                    let mut own = Box::pin(async move {
+                        let own = async |tx: &mut SimTx| {
+                            calls.set(calls.get() + 1);
+                            tx.insert("rows", calls.get(), "").await?;
+                            tx.commit().await?;
+                            Err::<(), _>(passing("busy"))
+                        };
+                        part.tx(own).await
+                    });
+                    let time = Duration::from_secs(5);
+                    match (is_first, is_task) {
+                        (false, _) => own.await?,
+                        (true, true) => timeout(time, spawn_local(own)).await???,
+                        (true, false) => {
+                            let done = timeout(time, &mut own).await;
+                            *left_behind.borrow_mut() = Some(own);
+                            done??;
+                        }
+                    }
+                    Ok(())
+                };
+                let parts = cx.step("step").parts(async || Ok(vec![1]));
+                parts.each(1, each).await.unwrap_err();
+            }
+            sleep(Duration::from_secs(60)).await;
+            if let Some(own) = left_behind.take() {
+                own.await.unwrap_err();
+            }
+            Ok(())
+        };
+        let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+        let end = LocalSet::new().run_until(a.start(program)).await;
+        let text = format!("{is_task}: {:?}\n{}", end.error(), sim.log());
+        assert_eq!(sim.keys("rows"), [1], "{text}");
+        assert_eq!(calls.get(), 1, "{text}");
+    }
+}
+
+/// The job has given up on a task that still waits for the answer about its transaction, and has come to the step once
+/// more. That begins a transaction of its own, and the answer is there before the function gets it.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_called_again_if_the_answer_comes_while_a_transaction_begins() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("check", 1, Fault::Late(3));
+    let a = a.on("begin", 2, Fault::Late(5));
+    let calls = Rc::new(Cell::new(0));
+    let work = async |cx: Cx<SimTx>| {
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let calls = Rc::clone(&calls);
+                let own = async move {
+                    let own = async |tx: &mut SimTx| {
+                        calls.set(calls.get() + 1);
+                        tx.insert("rows", calls.get(), "").await?;
+                        tx.commit().await?;
+                        Err::<(), _>(passing("busy"))
+                    };
+                    part.tx(own).await
+                };
+                match is_first {
+                    true => timeout(Duration::from_secs(1), spawn_local(own)).await??,
+                    false => own.await,
+                }?;
+                Ok(())
+            };
+            let parts = cx.step("step").parts(async || Ok(vec![1]));
+            parts.each(1, each).await.unwrap_err();
+        }
+        Ok(())
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    LocalSet::new().run_until(a.start(program)).await.error();
+    assert_eq!(sim.keys("rows"), [1], "{}", sim.log());
+}
+
 /// When `a` hears what became of its transaction, the part belongs to `b`. But `b` dies, and `a` gets it back.
 #[tokio::test(start_paused = true)]
 async fn r20_nor_is_it_called_again_with_a_part_that_was_lost_in_between() {
@@ -1418,42 +1509,66 @@ async fn r20_nor_is_it_if_the_step_is_cut_off_after_the_answer() {
     }
 }
 
-/// Whatever else happens, and whatever the function returns, also if the job comes to the step twice.
-#[test]
-fn r20_no_fault_gets_it_called_again_after_an_answer() {
-    // After these the database has forgotten the commit, or cannot be asked.
-    let is_known = |fault: &Fault| !matches!(fault, Fault::Failover(_) | Fault::Outage(_));
-    let faults: Vec<_> = Fault::all().into_iter().filter(is_known).collect();
-    let asks = |point: &&Point| ["check", "commit"].contains(&point.name);
-    let is_answered = |question: &Point| match &question.fault {
-        Some(Fault::FailBefore(Cause::Passing) | Fault::FailAfter(Cause::Passing)) => false,
-        // The simulator does not look at the transaction if it refuses a commit.
-        Some(Fault::FailBefore(_) | Fault::FailAfter(_)) if question.name == "commit" => false,
-        _ => question.answered,
-    };
-    let own = async |p: &Process, ended: &Cell<Option<usize>>, tx: &mut SimTx, returns| {
-        if let Some(ended) = ended.take() {
+/// A function that commits the transaction itself, and looks whether it may be called.
+struct Committing {
+    /// How many points there were when it did so the last time.
+    ended: Cell<Option<usize>>,
+    /// Kept for the end, because nobody hears of a panic in a task.
+    wrong: Rc<Cell<Option<String>>>,
+}
+
+impl Committing {
+    async fn call(&self, p: &Process, tx: &mut SimTx, returns: Option<Cause>) -> Result<()> {
+        let is_answered = |question: &Point| match &question.fault {
+            Some(Fault::FailBefore(Cause::Passing) | Fault::FailAfter(Cause::Passing)) => false,
+            // The simulator does not look at the transaction if it refuses a commit.
+            Some(Fault::FailBefore(_) | Fault::FailAfter(_)) if question.name == "commit" => false,
+            _ => question.answered,
+        };
+        if let Some(ended) = self.ended.take() {
             let points = p.points();
-            let question = points[ended..].iter().find(asks);
-            let answered = question.is_some_and(is_answered);
-            assert!(!answered, "called again after {question:?}");
+            let mut later = points[ended..].iter();
+            let question = later.find(|point| ["check", "commit"].contains(&point.name));
+            if question.is_some_and(is_answered) {
+                let what = format!("it is called again after {question:?}");
+                self.wrong.set(Some(what));
+            }
         }
         tx.commit().await?;
         // It was not cut off, so the next question is about its transaction.
-        ended.set(Some(p.points().len()));
+        self.ended.set(Some(p.points().len()));
         match returns {
             None => Ok(()),
             Some(cause) => Err(SimError::new(cause, "no more today").into()),
         }
-    };
+    }
+
+    /// Explores a program that has one in each start.
+    fn explore(program: impl AsyncFn(Process, Rc<Committing>) -> Result<Report<()>, Error>) {
+        let wrong = Rc::new(Cell::new(None));
+        let start = async |p| {
+            let (ended, wrong) = (Cell::new(None), Rc::clone(&wrong));
+            program(p, Rc::new(Committing { ended, wrong })).await
+        };
+        // After these the database has forgotten the commit, or cannot be asked.
+        let is_known = |fault: &Fault| !matches!(fault, Fault::Failover(_) | Fault::Outage(_));
+        let faults = Fault::all().into_iter().filter(is_known);
+        let check = |_: &Sim, _: &Case| assert_eq!(wrong.take(), None);
+        let explorer = Explorer::new(start, check).faults(faults);
+        explorer.processes(2).fails().pairs(100).run();
+    }
+}
+
+/// Whatever else happens, and whatever the function returns, also if the job comes to the step twice.
+#[test]
+fn r20_no_fault_gets_it_called_again_after_an_answer() {
     let explore = |returns: Option<Cause>, is_writer: bool, cut_by: CutBy| {
-        let program = async |p: Process| {
-            let ended = Cell::new(None);
+        Committing::explore(async |p, own| {
             let work = async |cx: Cx<SimTx>| {
                 for _ in 0..2 {
                     let step = cx.step("own");
                     if !is_writer {
-                        let work = async |tx: &mut SimTx| own(&p, &ended, tx, returns).await;
+                        let work = async |tx: &mut SimTx| own.call(&p, tx, returns).await;
                         cut_by.wait_for(step.tx(work)).await;
                         continue;
                     }
@@ -1462,7 +1577,7 @@ fn r20_no_fault_gets_it_called_again_after_an_answer() {
                         if items.contains(&2) {
                             tx.fail(Cause::Data).await?;
                         }
-                        own(&p, &ended, tx, returns).await
+                        own.call(&p, tx, returns).await
                     };
                     let items = step.read(records(1..=2)).max_rejects(1);
                     cut_by.wait_for(items.write(write)).await;
@@ -1470,10 +1585,7 @@ fn r20_no_fault_gets_it_called_again_after_an_answer() {
                 Ok(())
             };
             p.job(cut_by.job(), work).await
-        };
-        let explorer = Explorer::new(program, |_: &Sim, _: &Case| {});
-        let explorer = explorer.faults(faults.clone()).processes(2);
-        explorer.fails().pairs(100).run();
+        });
     };
     for returns in [None, Some(Cause::Passing), Some(Cause::Data)] {
         for is_writer in [true, false] {
@@ -1481,6 +1593,33 @@ fn r20_no_fault_gets_it_called_again_after_an_answer() {
                 explore(returns, is_writer, cut_by);
             }
         }
+    }
+}
+
+/// The same if the work on a part is left to a task of its own, which nobody waits for any more after a while.
+#[test]
+fn r20_no_fault_gets_it_called_again_by_a_task_that_was_left_behind() {
+    for returns in [None, Some(Cause::Passing), Some(Cause::Data)] {
+        Committing::explore(async |p, own| {
+            let work = async |cx: Cx<SimTx>| {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let (own, p) = (Rc::clone(&own), p.clone());
+                    let work = async move |tx: &mut SimTx| own.call(&p, tx, returns).await;
+                    let task = spawn_local(async move { part.tx(work).await });
+                    timeout(CutBy::AFTER, task).await???;
+                    Ok(())
+                };
+                for _ in 0..2 {
+                    let step = cx.step("own").parts(async || Ok(vec![1]));
+                    let _ = step.each(1, each).await;
+                }
+                // For a transaction that begins late.
+                sleep(Duration::from_secs(30)).await;
+                Ok(())
+            };
+            let job = p.job(Job::new("job", "1"), work);
+            LocalSet::new().run_until(job).await
+        });
     }
 }
 

@@ -40,7 +40,7 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
       BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs

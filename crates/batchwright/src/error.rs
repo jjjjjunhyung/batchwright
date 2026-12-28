@@ -53,7 +53,7 @@ pub enum ErrorKind {
     Tables,
     /// The start was asked to stop.
     Stopped,
-    /// Another process works on this part now.
+    /// Another process works on this part now, or the job has left the work on it to a task and gone on without it.
     Lost,
     /// The engine was used in a way that cannot work.
     Misuse,

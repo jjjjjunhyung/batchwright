@@ -865,10 +865,13 @@ test = 'batchwright-testkit::parts::r12_a_chunk_that_does_not_follow_the_last_on
 rule = 'R12'
 what = 'a process that lost its part takes its chunk for saved'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(e) => self.not_committed(e),'
+find = '''
+                Err(e) => self.not_committed(e),
+            };'''
 replace = '''
-Err(CommitError::NotOwner) => self.saved(save),
-            Err(e) => self.not_committed(e),'''
+                Err(CommitError::NotOwner) => self.saved(save),
+                Err(e) => self.not_committed(e),
+            };'''
 test = 'batchwright-testkit::parts::r12_a_chunk_that_does_not_follow_the_last_one_saved_is_not_saved'
 
 [[change]]
@@ -1952,20 +1955,26 @@ test = 'batchwright-testkit::chunks::r19_the_two_minutes_begin_anew_after_a_bad_
 rule = 'R20'
 what = 'a chunk counts as written although the writer ended the transaction'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(e) => self.not_committed(e),'
+find = '''
+                Err(e) => self.not_committed(e),
+            };'''
 replace = '''
-Err(CommitError::Ended) => self.saved(save),
-            Err(e) => self.not_committed(e),'''
+                Err(CommitError::Ended) => self.saved(save),
+                Err(e) => self.not_committed(e),
+            };'''
 test = 'batchwright-testkit::chunks::r20_a_writer_that_ends_the_transaction_is_refused'
 
 [[change]]
 rule = 'R20'
 what = 'a chunk counts as written although its transaction could not be committed any more'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(e) => self.not_committed(e),'
+find = '''
+                Err(e) => self.not_committed(e),
+            };'''
 replace = '''
-Err(CommitError::Refused(_)) if save.seq > 0 => self.saved(save),
-            Err(e) => self.not_committed(e),'''
+                Err(CommitError::Refused(_)) if save.seq > 0 => self.saved(save),
+                Err(e) => self.not_committed(e),
+            };'''
 test = 'batchwright-testkit::chunks::r20_a_chunk_does_not_count_as_written_after_a_swallowed_error'
 
 [[change]]
@@ -2009,14 +2018,6 @@ replace = 'self.start_transaction().await.is_ok()'
 test = 'batchwright-mongodb::conformance::r20_a_transaction_that_has_ended_is_noticed_whatever_the_client_is_set_to'
 
 [[change]]
-rule = 'R19'
-what = 'a try that the database cannot judge is made again and again'
-file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Unknown(e) => self.no_answer(CHECK, e),'
-replace = 'CommitError::Unknown(e) => Tried::Again(e),'
-test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once'
-
-[[change]]
 rule = 'R20'
 what = 'MongoDB: a commit that the driver does not know of is an error of the database'
 file = 'crates/batchwright-mongodb/src/errors.rs'
@@ -2031,6 +2032,14 @@ file = 'crates/batchwright-mongodb/src/lib.rs'
 find = 'if !matches!(e, CommitError::Ended) {'
 replace = '{'
 test = 'batchwright-mongodb::conformance::r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once'
+
+[[change]]
+rule = 'R19'
+what = 'a try that the database cannot judge is made again and again'
+file = 'crates/batchwright/src/held.rs'
+find = 'Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),'
+replace = 'Err(CommitError::Unknown(e)) => Tried::Again(e),'
+test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once'
 
 [[change]]
 rule = 'R20'
@@ -2064,11 +2073,29 @@ test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get
 
 [[change]]
 rule = 'R20'
-what = 'a start that comes to a step again calls a function there that has ended its transaction'
-file = 'crates/batchwright/src/step.rs'
-find = 'false => held.may_be_called(),'
-replace = 'false => Ok(()),'
-test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_with_a_part_that_was_lost_in_between'
+what = 'a function that has ended its transaction is called again if this is known while another one begins'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        self.may_be_called()?;
+        let gone = self.shared.store.gone(tx);
+'''
+replace = '''
+        let gone = self.shared.store.gone(tx);
+'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_if_the_answer_comes_while_a_transaction_begins'
+
+[[change]]
+rule = 'R24'
+what = 'a chunk is sent once more for a second function that is not called again'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+            self.may_be_called()?;
+            work.await
+'''
+replace = '''
+            work.await
+'''
+test = 'batchwright-testkit::sending::r24_nothing_is_sent_again_if_the_second_function_is_not_called_again'
 
 [[change]]
 rule = 'R11'
@@ -2077,6 +2104,212 @@ file = 'crates/batchwright-mongodb/src/lib.rs'
 find = 'let is_ours = before.get_i64("by") == Ok(owner);'
 replace = 'let is_ours = false;'
 test = 'batchwright-mongodb::conformance::r11_a_slow_take_does_not_end_the_transaction_of_its_own_owner'
+
+[[change]]
+rule = 'R11'
+what = 'work that was put aside goes on for a moment when its part is lost'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+            () = self.taken_away() => Err(lost()),
+            worked = work => worked,
+'''
+replace = '''
+            worked = work => worked,
+            () = self.taken_away() => Err(lost()),
+'''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_is_given_back'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was left behind goes on after the part around it was given back'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.shared.leave(Some(self.claim.owner));'
+replace = ''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_is_given_back'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was put aside keeps its lease after the part around it was given back'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        for owner in left {
+            self.release_later(owner);
+        }
+'''
+replace = '''
+        drop(left);
+'''
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_given_back_with_the_part_around_it'
+
+[[change]]
+rule = 'R11'
+what = 'only the steps directly in a part are given back with it'
+file = 'crates/batchwright/src/shared.rs'
+find = '!part.around.contains(&around)'
+replace = 'part.around.first() != Some(&around)'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_given_back_with_the_part_around_it'
+
+[[change]]
+rule = 'R11'
+what = 'the steps in other parts are given back with a part'
+file = 'crates/batchwright/src/shared.rs'
+find = '!part.around.contains(&around)'
+replace = 'part.around.is_empty()'
+test = 'batchwright-testkit::parts::r14_a_failed_part_does_not_stop_a_step_in_another_one'
+
+[[change]]
+rule = 'R11'
+what = 'what was left behind goes on after the end of the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.0.leave(None);'
+replace = ''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_with_the_start'
+
+[[change]]
+rule = 'R12'
+what = 'a step is begun inside of a part that is known to be lost'
+file = 'crates/batchwright/src/step.rs'
+find = 'if !stop.is_set() && !self.is_left() {'
+replace = 'if !stop.is_set() {'
+test = 'batchwright-testkit::parts::r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost'
+
+[[change]]
+rule = 'R12'
+what = 'a step inside of a part that is known to be lost is taken again and again'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            if self.is_left() {
+                return Err(self.left().await);
+            }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was left behind is begun after the end of the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.0.over.set();'
+replace = ''
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was left behind is begun after the part around it was given back'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(around) => around.left().await,'
+replace = 'Some(_) => std::future::pending().await,'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a whole step that was left behind goes on until it has its part'
+file = 'crates/batchwright/src/step.rs'
+find = 'match begun.unless_left(first).await {'
+replace = 'match first.await {'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a split step that was left behind goes on until it has a part'
+file = 'crates/batchwright/src/step.rs'
+find = 'let first = match begun.unless_left(begun.first(split)).await {'
+replace = 'let first = match begun.first(split).await {'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a worker that was left behind goes on until it has another part'
+file = 'crates/batchwright/src/step.rs'
+find = 'None => match self.unless_left(self.take(|| lock(here).taken())).await {'
+replace = 'None => match self.take(|| lock(here).taken()).await {'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R14'
+what = 'a step inside of a lost part ends in the middle of a save beside it'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(around) => around.left().await,'
+replace = '''
+                Some(around) => {
+                    while !around.is_left() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+'''
+test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it'
+
+[[change]]
+rule = 'R14'
+what = 'a step that finds out that the part around it is lost ends in the middle of a save beside it'
+file = 'crates/batchwright/src/step.rs'
+find = 'ErrorKind::Lost => self.left().await,'
+replace = 'ErrorKind::Lost => lost(),'
+test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it'
+
+[[change]]
+rule = 'R22'
+what = 'a process that hears during its note that it lost its part sends'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.unless_lost(self.commit(tx, save).await)'
+replace = '''
+match self.commit(tx, save).await {
+            noted if save.sending.is_some() => noted,
+            tried => self.unless_lost(tried),
+        }'''
+test = 'batchwright-testkit::sending::r22_a_process_that_hears_during_the_note_that_it_lost_its_part_sends_nothing'
+
+[[change]]
+rule = 'R11'
+what = 'a task that was left behind goes on after a save that was on its way'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.unless_lost(self.commit(tx, save).await)'
+replace = 'self.commit(tx, save).await'
+test = 'batchwright-testkit::parts::r11_nothing_comes_after_the_last_save_of_what_was_left_behind'
+
+[[change]]
+rule = 'R14'
+what = 'a part that is done counts as lost, because the heartbeat has met its last save'
+file = 'crates/batchwright/src/held.rs'
+find = 'match self.is_left() && !self.may_be_done() {'
+replace = 'match self.is_left() {'
+test = 'batchwright-testkit::parts::r14_a_heartbeat_does_not_cut_off_what_comes_after_the_work_of_a_part'
+
+[[change]]
+rule = 'R11'
+what = 'a task that was left behind goes on after a question about its transaction'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.unless_lost(judged)'
+replace = 'judged'
+test = 'batchwright-testkit::parts::r11_nothing_comes_after_the_last_save_of_what_was_left_behind'
+
+[[change]]
+rule = 'R11'
+what = 'a task that was left behind goes on after its part was given back'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        self.leave();
+        self.shared.release(self.claim.owner).await;
+'''
+replace = '''
+        self.forget();
+        self.shared.release(self.claim.owner).await;
+'''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_is_given_back'
+
+[[change]]
+rule = 'R11'
+what = 'a task that was left behind goes on after the job has dropped its step'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+            self.leave();
+            self.shared.release_later(self.claim.owner);
+'''
+replace = '''
+            self.forget();
+            self.shared.release_later(self.claim.owner);
+'''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_is_given_back'
 
 [[change]]
 rule = 'R20'
@@ -2106,8 +2339,8 @@ test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without
 rule = 'R20'
 what = 'a start does not remember a writer if the database refuses to judge a try with fewer items'
 file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Unknown(e) => self.no_answer(CHECK, e),'
-replace = 'CommitError::Unknown(e) => self.refused(CHECK, e),'
+find = 'Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),'
+replace = 'Err(CommitError::Unknown(e)) => self.refused(CHECK, e),'
 test = 'batchwright-testkit::chunks::r20_nor_is_a_writer_called_again_if_the_database_refuses_to_judge_a_try'
 
 [[change]]
@@ -2384,8 +2617,8 @@ test = 'batchwright-testkit::chunks::r21_an_item_whose_rival_goes_away_in_time_i
 rule = 'R21'
 what = 'an item that is only refused at the end of the transaction is not found'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'Ok(()) => match self.held.try_out(tx).await {'
-replace = 'Ok(()) => match { self.held.undo(tx).await; Ok::<(), Tried>(()) } {'
+find = 'Ok(()) => self.held.try_out(tx).await,'
+replace = 'Ok(()) => { self.held.undo(tx).await; Tried::Saved }'
 test = 'batchwright-testkit::chunks::r21_an_item_that_is_only_refused_at_the_end_is_found'
 
 [[change]]
@@ -3172,8 +3405,8 @@ test = 'batchwright-testkit::runs::r29_a_function_that_stops_after_the_work_of_i
 rule = 'R29'
 what = 'a part that was taken while the wish to stop came is worked on'
 file = 'crates/batchwright/src/step.rs'
-find = 'let may_begin = match stop.is_set() {'
-replace = 'let may_begin = match false {'
+find = 'if !stop.is_set() && !self.is_left() {'
+replace = 'if !self.is_left() {'
 test = 'batchwright-testkit::runs::r29_no_function_is_called_after_the_wish_to_stop'
 
 [[change]]

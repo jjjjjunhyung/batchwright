@@ -252,6 +252,43 @@ impl<Tx: Send + 'static> Begun<Tx> {
         Error::new(kind, format!("step `{}`{what}", self.at.step)).placed()
     }
 
+    /// Whether this start has nothing to do with the step any more, because the part around it is gone or the start is
+    /// over (R11).
+    fn is_left(&self) -> bool {
+        let around = self.around.as_ref();
+        self.shared.over.is_set() || around.is_some_and(|around| around.is_left())
+    }
+
+    /// Ends when this is so. If the job still waits for the step, it is cut off here together with the part around it. An
+    /// error would come too early: a step beside this one can be in the middle of a save (R14).
+    async fn left(&self) -> Error {
+        let around = async {
+            match &self.around {
+                Some(around) => around.left().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.shared.over.wait() => {}
+            () = around => {}
+        }
+        let what = " was left behind: the part around it is gone, or the start is over";
+        self.error(ErrorKind::Lost, what)
+    }
+
+    /// For what the step does before it has a part. After that the part itself is watched.
+    async fn unless_left<T>(
+        &self,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        tokio::select! {
+            biased;
+            error = self.left() => Err(error),
+            worked = work => worked,
+        }
+    }
+
     /// Takes a part, or waits until there is one or none is left.
     async fn take(&self, except: impl Fn() -> Vec<i32>) -> Result<Taken<Tx>, Error> {
         let (stop, longest) = (
@@ -263,21 +300,20 @@ impl<Tx: Send + 'static> Begun<Tx> {
             if stop.is_set() {
                 return Err(stopped());
             }
+            if self.is_left() {
+                return Err(self.left().await);
+            }
             let seen = self.shared.steps.seen_done(&self.within);
             match self.shared.take(&self.at, except(), seen).await? {
                 Take::NotSplit => return Ok(Taken::NotSplit),
                 Take::Part(claim) => {
                     let held = Held::new(&self.shared, self.around.clone(), !self.split, claim);
-                    // The wish to stop can come while the database answers.
-                    let may_begin = match stop.is_set() {
-                        true => Err(stopped()),
-                        false => held.may_be_called(),
-                    };
-                    if let Err(error) = may_begin {
-                        held.give_back().await;
-                        return Err(error);
+                    // Both can have changed while the database answered.
+                    if !stop.is_set() && !self.is_left() {
+                        return Ok(Taken::Part(Arc::new(held)));
                     }
-                    return Ok(Taken::Part(Arc::new(held)));
+                    held.give_back().await;
+                    continue;
                 }
                 Take::Done(done) => return Ok(Taken::Done(done)),
                 Take::Left(given_up) => return Ok(Taken::Left(given_up)),
@@ -364,7 +400,12 @@ impl<Tx: Send + 'static> Begun<Tx> {
         let taken = self.take(Vec::new).await?;
         if let (Taken::NotSplit, Some(around)) = (&taken, &self.around) {
             // Only who has the part around it can split a step inside of it.
-            around.confirm().await?;
+            if let Err(e) = around.confirm().await {
+                return Err(match e.kind() {
+                    ErrorKind::Lost => self.left().await,
+                    _ => e,
+                });
+            }
         }
         Ok(taken)
     }
@@ -479,7 +520,8 @@ impl<Tx: Send + 'static> Work<Tx> {
             Work::Part(held) => return Ok(Next::Part(Arc::clone(held))),
             Work::Step(begun) => begun,
         };
-        match begun.first(async { Ok(vec![Value::Null]) }).await {
+        let first = begun.first(async { Ok(vec![Value::Null]) });
+        match begun.unless_left(first).await {
             Ok(Taken::Part(held)) if held.claim.parts != 1 || !held.claim.input.is_null() => {
                 held.give_back().await;
                 let what = format!(
@@ -702,7 +744,7 @@ where
                 begun.error(ErrorKind::Misuse, what).because(e)
             })
         };
-        let first = match begun.first(split).await {
+        let first = match begun.unless_left(begun.first(split)).await {
             Ok(first) => first,
             Err(e) => return Err(begun.shared.obey(&begun.at, e).await),
         };
@@ -792,7 +834,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
             let taken = lock(first).take();
             let taken = match taken {
                 Some(taken) => taken,
-                None => match self.take(|| lock(here).taken()).await {
+                None => match self.unless_left(self.take(|| lock(here).taken())).await {
                     Err(e) if e.kind() == ErrorKind::Stopped && lock(here).taken().is_empty() => {
                         return self.done_anyway().await.ok_or(e);
                     }

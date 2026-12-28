@@ -48,6 +48,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub steps: Arc<Steps>,
     /// The parts this start owns, by owner number.
     pub owned: Mutex<HashMap<i64, Arc<Ownership>>>,
+    /// Set when the function of the job is over.
+    pub over: Flag,
     /// How many parts are being worked on right now.
     busy: watch::Sender<usize>,
 }
@@ -55,6 +57,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
 /// What the heartbeat knows about a part.
 pub(crate) struct Ownership {
     pub lease: Duration,
+    /// The owner numbers of the parts around it.
+    pub around: Vec<i64>,
     pub lost: Flag,
     /// When something was saved last.
     pub moved: Mutex<Instant>,
@@ -157,6 +161,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             misused: Mutex::default(),
             steps: Arc::default(),
             owned: Mutex::default(),
+            over: Flag::default(),
             busy: watch::Sender::new(0),
         }
     }
@@ -362,6 +367,23 @@ impl<Tx: Send + 'static> Shared<Tx> {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let shared = Arc::clone(self);
             runtime.spawn(async move { shared.release(owner).await });
+        }
+    }
+
+    /// Ends what is still worked on inside of the part of this owner, or anywhere, and gives it back. The job has left it
+    /// to a task of its own.
+    pub fn leave(self: &Arc<Self>, around: Option<i64>) {
+        let mut left = vec![];
+        lock(&self.owned).retain(|owner, part| {
+            let stays = around.is_some_and(|around| !part.around.contains(&around));
+            if !stays {
+                part.lost.set();
+                left.push(*owner);
+            }
+            stays
+        });
+        for owner in left {
+            self.release_later(owner);
         }
     }
 
@@ -610,6 +632,16 @@ pub(crate) async fn pause(time: Duration, stop: Option<&Flag>) -> bool {
         biased;
         () = asked => false,
         () = sleep(time) => true,
+    }
+}
+
+/// As long as the function of the job goes on. What it has left to tasks of its own ends with it (R11).
+pub(crate) struct JobAtWork<'a, Tx: Send + 'static>(pub &'a Arc<Shared<Tx>>);
+
+impl<Tx: Send + 'static> Drop for JobAtWork<'_, Tx> {
+    fn drop(&mut self) {
+        self.0.over.set();
+        self.0.leave(None);
     }
 }
 

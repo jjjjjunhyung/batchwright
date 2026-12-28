@@ -104,6 +104,11 @@ In PostgreSQL the engine takes none of its connections from the pool of the job.
 database counts. A lease is 30 seconds unless set. A start gives its parts back when it ends, and gets none
 after that. It also gives them back if the job drops a step half way.
 
+A step can run in a task of its own (`spawn_local`, `tokio::spawn`), and such a task goes on when nobody waits
+for it any more. So what is left of the work on a part is cut off when the part is given back, with the steps
+inside of it. The same happens to all work that is left when the function of the job returns. Only a save that is
+on its way comes to its end, and so does a function that has done the work of its part already.
+
 **R12. Only the owner saves, and only the next chunk.** The transaction of a chunk also checks the owner
 number and that the chunk follows the last one saved. If either is wrong, nothing of the chunk stays. A
 process that was frozen and wakes up finds out here, and so does one whose database lost its last
@@ -194,10 +199,10 @@ again does not help, and its function has to return another error: `.map_err(|e|
 **R20. The writer leaves the transaction open.** If it commits or rolls back the transaction it was
 given, the chunk is refused with an error that says so. The engine asks the database about this after the
 function, and what the function has committed stays. So this start does not call the function again for the
-same part, whatever its error says, and also not if the job comes to the step once more. The next start does,
-because the chunk is not saved.
+same part, whatever its error says. If the job comes to the step once more, the part is refused before anything
+is read or sent for it. The next start does call the function again, because the chunk is not saved.
 
-Without an answer nobody can tell, and the function is called again: if the step is cut off before that, if the
+Without an answer nobody can tell, and the function is called again: if its work is cut off before that, if the
 process dies, or if the connection is lost or silent for longer than the `lease`. The same can happen to a
 function that has begun another transaction, if something in that one fails with a passing error. The driver of
 MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled the first one back. Then
@@ -231,10 +236,10 @@ it is recorded with `Doubt::Record`, and with `Doubt::Resend` it is a bad item l
 record says that it may have been sent. Items that are recorded as in doubt do not count towards the limit
 for rejects. A chunk that goes out has only items that are in doubt, or none.
 
-A process that was not heard of for half a lease asks the database whether the part is still its own before
-it sends anything. The items in doubt are found by their positions, so these keep their form while a run is
-open. Only the order of the fields in an object does not matter. If a new version of the program gives them
-another form, the step fails before it sends.
+A process that has heard that it lost its part sends nothing any more. One that was not heard of for half a
+lease asks the database before it sends. The items in doubt are found by their positions, so these keep their
+form while a run is open. Only the order of the fields in an object does not matter. If a new version of the
+program gives them another form, the step fails before it sends.
 
 **R23. An error from sending leaves the chunk in doubt**, unless the function says that nothing went out:
 `not_sent(error)`. A passing error (R19) is tried again in the same start if nothing went out, or if
