@@ -771,8 +771,8 @@ test = 'batchwright::mongodb::r11_the_end_of_a_start_and_its_last_take_can_pass_
 rule = 'R11'
 what = 'MongoDB: a transaction is begun in a session that another lease still names'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'lock(&self.ended).get_mut(owned)?.pop()'
-replace = 'lock(&self.ended).values_mut().find(|its| owned.0 != 0 && !its.is_empty())?.pop()'
+find = 'lock(&self.ended).get_mut(&turn)?.pop()'
+replace = 'lock(&self.ended).values_mut().find(|its| turn != 0 && !its.is_empty())?.pop()'
 test = 'batchwright::mongodb::r5_what_happens_to_a_run_is_nothing_to_another_one'
 
 [[change]]
@@ -795,20 +795,20 @@ test = 'batchwright::mongodb::r11_a_split_that_comes_after_the_next_owner_is_for
 rule = 'R11'
 what = 'MongoDB: the driver gets a session back that the next owner is about to end'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'if let Some(lease) = lease.filter(|_| names_none) {'
+find = 'let names_none = free.contains_key("$unset");'
 replace = '''
-lock(&self.sessions.ended).retain(|(its, _), _| *its != owner);
-            if let Some(lease) = lease.filter(|_| names_none) {'''
+let names_none = free.contains_key("$unset");
+            lock(&self.sessions.ended).clear();'''
 test = 'batchwright::mongodb::r11_a_session_is_kept_while_somebody_may_end_it'
 
 [[change]]
 rule = 'R11'
 what = 'MongoDB: the driver gets the sessions of all parts back that an owner has had'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'self.sessions.free((owner, lease.get_str("_id")?.into()));'
+find = 'let mut its = ended.remove(&turn).unwrap_or_default();'
 replace = '''
-self.sessions.free((owner, lease.get_str("_id")?.into()));
-                lock(&self.sessions.ended).retain(|(its, _), _| *its != owner);'''
+let mut its = ended.remove(&turn).unwrap_or_default();
+        ended.clear();'''
 test = 'batchwright::mongodb::r11_a_session_is_kept_if_its_owner_gives_another_part_back'
 
 [[change]]
@@ -831,25 +831,17 @@ test = 'batchwright::lib::mongodb::errors::tests::r11_only_a_refusal_says_that_a
 rule = 'R11'
 what = 'MongoDB: the session of a part that was given back is kept'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'if let Some(lease) = lease.filter(|_| names_none) {'
-replace = 'if let Some(lease) = lease.filter(|_| !names_none) {'
+find = '.filter(|_| names_none)'
+replace = '.filter(|_| !names_none)'
 test = 'batchwright::mongodb::r11_a_session_is_not_kept_for_longer_than_its_part'
 
 [[change]]
 rule = 'R11'
 what = 'MongoDB: the session of a part that is done is kept'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'if gone.is_ok_and(|gone| gone.deleted_count == 1) {'
-replace = 'if gone.is_ok_and(|gone| gone.deleted_count > 1) {'
+find = 'let _ = self.sessions.free(&lease);'
+replace = 'drop(lease);'
 test = 'batchwright::mongodb::r11_a_session_is_not_kept_for_longer_than_its_part'
-
-[[change]]
-rule = 'R11'
-what = 'MongoDB: a lease that is made again cannot be told from the one before'
-file = 'crates/batchwright/src/mongodb.rs'
-find = '"seq": 0_i64, "turn": random(),'
-replace = '"seq": 0_i64, "turn": 0_i64,'
-test = 'batchwright::mongodb::r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again'
 
 [[change]]
 rule = 'R12'
@@ -1439,8 +1431,8 @@ test = 'batchwright::postgres::r15_a_process_that_is_frozen_is_in_nobodys_way'
 rule = 'R15'
 what = 'MongoDB: a transaction begins with the first statement of the job'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'let begun = parts.find_one(mine).session(&mut *tx).into_future();'
-replace = 'let begun = parts.find_one(mine).into_future();'
+find = 'let begun = parts.find_one(mine(claim)).session(&mut *tx).into_future();'
+replace = 'let begun = parts.find_one(mine(claim)).into_future();'
 test = 'batchwright::mongodb::r15_a_transaction_that_was_ended_is_not_begun_again'
 
 [[change]]
@@ -1808,7 +1800,8 @@ rule = 'R18'
 what = 'MongoDB: a commit is looked up while it may still be under way'
 file = 'crates/batchwright/src/mongodb.rs'
 find = '''
-                let _ = self.kill(vec![session.clone()]).await;
+                    let _ = self.kill(vec![session.clone()]).await;
+                }
             }
             // A write waits for a transaction that has changed the same row.
             let row = self.of("part");
@@ -1820,7 +1813,8 @@ find = '''
                 .return_document(ReturnDocument::After);
 '''
 replace = '''
-                drop(session.clone());
+                    drop(session.clone());
+                }
             }
             let row = self.of("part");
             let row = row.find_one(doc! { "_id": id(&claim.at, claim.part) });
@@ -3628,7 +3622,6 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'self.0.source()'
 replace = 'None'
 test = 'batchwright::lib::shared::tests::what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause'
-
 [[change]]
 rule = 'R20'
 what = 'nobody waits for the question what a function has done to its transaction'
@@ -3653,6 +3646,37 @@ find = 'is_other && active.until.is_none_or(|until| Instant::now() < until)'
 replace = 'is_other'
 test = 'batchwright-testkit::chunks::r20_a_question_that_was_put_aside_only_counts_for_as_long_as_the_lease'
 
+[[change]]
+rule = 'R11'
+what = 'MongoDB: the driver gets a session back although somebody else had the part since'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'lock(&self.turns).remove(&(owner, lease.get_str("_id")?.into()));'
+replace = 'let turn = lock(&self.turns).remove(&(owner, lease.get_str("_id")?.into())).unwrap_or(turn);'
+test = 'batchwright::mongodb::r11_a_session_is_kept_if_its_owner_gets_the_part_back'
+
+[[change]]
+rule = 'R11'
+what = 'MongoDB: the driver gets a session back that somebody who looks up a commit is about to end'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let other = doc! { "$set": { "turn": random() } };'
+replace = 'let other = doc! { "$set": { "session": session.clone() } };'
+test = 'batchwright::mongodb::r11_a_session_is_kept_while_another_process_settles_a_commit'
+
+[[change]]
+rule = 'R11'
+what = 'MongoDB: a request that comes late names a session that the driver has back'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'lease.insert("turn", turn);'
+replace = 'lease.insert("turn", doc! { "$ne": 0_i64 });'
+test = 'batchwright::mongodb::r11_a_session_is_not_named_any_more_once_the_driver_has_it_back'
+
+[[change]]
+rule = 'R9'
+what = 'MongoDB: a part counts as one that nobody had, although somebody had it since the look'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"_id": id, "turn": turn, "owner"'
+replace = '"_id": id, "turn": { "$ne": turn + 1 }, "owner"'
+test = 'batchwright::mongodb::r9_a_part_that_somebody_had_in_between_is_not_taken_as_one_that_nobody_had'
 [[change]]
 rule = 'R20'
 what = 'PostgreSQL: a function that has committed is forgotten if its part has another owner'
@@ -3679,3 +3703,11 @@ replace = '''
             }
             // MongoDB checks everything at once.'''
 test = 'batchwright::mongodb::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'
+
+[[change]]
+rule = 'R18'
+what = 'MongoDB: an owner takes its part for lost because somebody has looked up its commit'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'Ok(now) if now != turn => {'
+replace = 'Ok(now) if now != turn && turn == 0 => {'
+test = 'batchwright::mongodb::r18_settle_takes_nothing_from_the_owner'

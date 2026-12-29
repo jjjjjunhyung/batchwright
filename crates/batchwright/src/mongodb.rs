@@ -46,7 +46,6 @@ use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
-use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -80,48 +79,69 @@ pub struct Mongo {
     sessions: Arc<Sessions>,
 }
 
-/// The sessions that our transactions were in, each with the lease that may name it. Whoever takes the part of
-/// that lease, or gives its run up, ends what runs in the session. So until it is sure that the lease does not
-/// name it any more, only the same owner can use it, and only for the same part. The driver would use it for
-/// something else, and that is why it does not get it back before. This process does the same to its own
-/// sessions if it is unsure of them, and then every such call has to be over as well.
+/// The sessions that our transactions were in. The lease of a part names the last one of its owner, so that others
+/// can end what runs in it: whoever takes the part, gives its run up, or looks up what became of a commit. If the
+/// driver had the session back by then, it could be somebody else's work. So it does not get one back before it is
+/// sure that nobody has done so, and that nobody will.
+///
+/// The `turn` of the lease tells. It is another one whenever somebody takes the part. A session is only used under
+/// one `turn`, and no lease names it under another one. Whoever ends what runs in it changes the `turn` first, or
+/// takes the part from its owner. So a session is free once its owner gives the part back, if the lease has its
+/// `turn` until then. This process also ends what runs in its own sessions if it is unsure of them, and then every
+/// such call has to be over as well.
 #[derive(Debug, Default)]
 struct Sessions {
+    /// The `turn` under which an owner has its part. The part is given by the `_id` of its lease.
+    turns: Mutex<HashMap<(i64, String), i64>>,
     /// Nobody knows whether the end of their transactions arrived, so these may still be open.
-    unsure: Mutex<Vec<(Owned, ClientSession)>>,
-    /// For the next transactions of their owners. Those of a part that another process has taken stay,
-    /// because nobody knows when that process has ended what runs in them.
-    ended: Mutex<HashMap<Owned, Vec<ClientSession>>>,
+    unsure: Mutex<Vec<(i64, ClientSession)>>,
+    /// For the next transactions under the same `turn`. Those of a part that somebody else has taken stay,
+    /// because nobody knows when that one has ended what runs in them.
+    ended: Mutex<HashMap<i64, Vec<ClientSession>>>,
     /// Our own calls that end what runs in sessions, with the numbers of these. One that was cut off stays,
     /// because it can still arrive at any time.
     calls: Mutex<HashMap<i64, Vec<Document>>>,
 }
 
-/// An owner, and the `_id` of its lease. An owner that has lost its part can get another one, if a call that takes
-/// one was cut off and arrives late. The same one it cannot get, because such a call only takes the very lease that
-/// it has seen, and only if nobody has taken it since. A lease that is made again has another `turn`.
-type Owned = (i64, String);
-
 impl Sessions {
+    /// An owner has its part under this `turn`.
+    fn has_turn(&self, owner: i64, lease: &str, turn: i64) {
+        lock(&self.turns).insert((owner, lease.into()), turn);
+    }
+
+    /// The `turn` under which an owner has its part, as far as we know. No lease with an owner has 0.
+    fn turn(&self, claim: &Claim) -> i64 {
+        let its = (claim.owner, id(&claim.at, claim.part));
+        lock(&self.turns).get(&its).copied().unwrap_or_default()
+    }
+
     /// The one that was used last.
-    fn next(&self, owned: &Owned) -> Option<ClientSession> {
-        lock(&self.ended).get_mut(owned)?.pop()
+    fn next(&self, turn: i64) -> Option<ClientSession> {
+        lock(&self.ended).get_mut(&turn)?.pop()
     }
 
-    fn has_ended(&self, owned: Owned, session: ClientSession) {
-        let mut ended = lock(&self.ended);
-        ended.entry(owned).or_default().push(session);
+    fn has_ended(&self, turn: i64, session: ClientSession) {
+        lock(&self.ended).entry(turn).or_default().push(session);
     }
 
-    /// Its owner still had this lease, and now it is gone or does not name a session any more.
-    fn free(&self, owned: Owned) {
+    /// Whether this is one of ours, and what ran in it has ended.
+    fn knows(&self, session: &Document) -> bool {
+        let ended = lock(&self.ended);
+        ended.values().flatten().any(|its| its.id() == session)
+    }
+
+    /// This is how the lease was until its owner has given it back. Now it does not name a session any more.
+    fn free(&self, lease: &Document) -> Result<()> {
+        let (owner, turn) = (lease.get_i64("owner")?, lease.get_i64("turn")?);
+        lock(&self.turns).remove(&(owner, lease.get_str("_id")?.into()));
         let calls = lock(&self.calls);
         let mut ended = lock(&self.ended);
-        let mut its = ended.remove(&owned).unwrap_or_default();
+        let mut its = ended.remove(&turn).unwrap_or_default();
         its.retain(|session| calls.values().flatten().any(|id| id == session.id()));
         if !its.is_empty() {
-            ended.insert(owned, its);
+            ended.insert(turn, its);
         }
+        Ok(())
     }
 }
 
@@ -144,8 +164,8 @@ fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct MongoTx {
     /// Taken out as soon as it is sure that the transaction has ended.
     session: Option<ClientSession>,
-    /// The lease that has the number of the session.
-    owned: Owned,
+    /// The one of the lease that names the session.
+    turn: i64,
     sessions: Arc<Sessions>,
 }
 
@@ -168,7 +188,7 @@ impl MongoTx {
     /// It is sure that the transaction has ended.
     fn has_ended(mut self) {
         if let Some(session) = self.session.take() {
-            self.sessions.has_ended(mem::take(&mut self.owned), session);
+            self.sessions.has_ended(self.turn, session);
         }
     }
 }
@@ -188,7 +208,7 @@ struct Free {
 impl Drop for MongoTx {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            lock(&self.sessions.unsure).push((mem::take(&mut self.owned), session));
+            lock(&self.sessions.unsure).push((self.turn, session));
         }
     }
 }
@@ -340,16 +360,15 @@ impl Mongo {
             .collection_with_options(&format!("batchwright_{name}"), options)
     }
 
-    async fn transaction(&self, claim: &Claim) -> Result<MongoTx> {
-        let owned = owned(claim);
-        let session = match self.sessions.next(&owned) {
+    async fn transaction(&self, turn: i64) -> Result<MongoTx> {
+        let session = match self.sessions.next(turn) {
             Some(session) => session,
             None => self.client.start_session().await?,
         };
         // Goes back to the others, and not to the driver, if this is cut off or fails.
         let mut tx = MongoTx {
             session: Some(session),
-            owned,
+            turn,
             sessions: Arc::clone(&self.sessions),
         };
         tx.begin().await?;
@@ -360,13 +379,13 @@ impl Mongo {
     async fn end_unsure(&self) -> Result<()> {
         loop {
             let next = lock(&self.sessions.unsure).pop();
-            let Some((owned, session)) = next else {
+            let Some((turn, session)) = next else {
                 return Ok(());
             };
             // Goes back to the others if this call is cut off or fails.
             let mut tx = MongoTx {
                 session: Some(session),
-                owned,
+                turn,
                 sessions: Arc::clone(&self.sessions),
             };
             let ended = self.kill(vec![tx.id().clone()]).await;
@@ -478,7 +497,7 @@ impl Mongo {
         let leases = (0..inputs.len()).map(|part| {
             doc! {
                 "_id": format!("{id}/{part}"), "run": run, "step": name, "part": part as i32, "owner": 0_i64,
-                "until": DateTime::from_millis(0), "taken": 0, "vanished": 0, "seq": 0_i64, "turn": random(),
+                "until": DateTime::from_millis(0), "taken": 0, "vanished": 0, "seq": 0_i64, "turn": 0_i64,
             }
         });
         for (name, rows) in [
@@ -919,10 +938,10 @@ impl Mongo {
                 }
                 as_read.insert("marks", mark);
             }
-            let factor = 2_u32.pow(vanished.try_into()?);
+            let (factor, next) = (2_u32.pow(vanished.try_into()?), random());
             let new = vec![
                 doc! { "$set": {
-                    "owner": owner, "start": start, "vanished": vanished, "seq": saves, "taken": taken, "turn": random(),
+                    "owner": owner, "start": start, "vanished": vanished, "seq": saves, "taken": taken, "turn": next,
                     "until": { "$add": ["$$NOW", i64::try_from((lease * factor).as_millis())?] },
                 } },
                 doc! { "$unset": "marks" },
@@ -977,6 +996,7 @@ impl Mongo {
             claim.lease = lease * factor;
             claim.parts = step.get_i32("parts")?;
             claim.saves = saves;
+            self.sessions.has_turn(owner, id, next);
             return Ok(Take::Part(claim));
         }
     }
@@ -1098,10 +1118,6 @@ fn id(at: &StepId, part: i32) -> String {
 /// Finds a part, or its lease, as long as it still belongs to this owner.
 fn mine(claim: &Claim) -> Document {
     doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner }
-}
-
-fn owned(claim: &Claim) -> Owned {
-    (claim.owner, id(&claim.at, claim.part))
 }
 
 fn json(row: &Document, name: &str) -> Result<Option<Value>> {
@@ -1401,33 +1417,47 @@ impl Store for Mongo {
             let names_none = free.contains_key("$unset");
             let mine = doc! { "owner": owner };
             let lease = self.of("lease").find_one_and_update(mine, free).await?;
-            if let Some(lease) = lease.filter(|_| names_none) {
-                self.sessions.free((owner, lease.get_str("_id")?.into()));
-            }
-            Ok(())
+            lease
+                .filter(|_| names_none)
+                .map_or(Ok(()), |lease| self.sessions.free(&lease))
         })
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<MongoTx>> {
         Box::pin(async move {
-            // The number of the last transaction is about to be written over, and then nobody else
-            // could end it.
-            self.end_unsure().await?;
-            let mut tx = self.transaction(claim).await?;
             let (leases, parts) = (self.of("lease"), self.of("part"));
-            let mine = mine(claim);
-            // Leaves its number, so that the next owner can end this transaction. If this process
-            // dies in it, its locks would stay for a minute.
-            let known = doc! { "$set": { "session": tx.id().clone(), "by": claim.owner } };
-            let known = leases.update_one(mine.clone(), known).into_future();
-            // A transaction begins with its first statement. If that was one of the job, it could
-            // arrive after the next owner has ended this transaction, and would begin it anew.
-            let begun = parts.find_one(mine).session(&mut *tx).into_future();
-            let (known, begun) = join(known, begun).await;
-            if known?.matched_count == 1 && begun?.is_some() {
-                return Ok(tx);
+            loop {
+                // The number of the last transaction is about to be written over, and then nobody else
+                // could end it.
+                self.end_unsure().await?;
+                let turn = self.sessions.turn(claim);
+                let mut tx = self.transaction(turn).await?;
+                // Leaves its number, so that the next owner can end this transaction. If this process
+                // dies in it, its locks would stay for a minute.
+                let mut lease = mine(claim);
+                lease.insert("turn", turn);
+                let known = doc! { "$set": { "session": tx.id().clone(), "by": claim.owner } };
+                let known = leases.update_one(lease, known).into_future();
+                // A transaction begins with its first statement. If that was one of the job, it could
+                // arrive after the next owner has ended this transaction, and would begin it anew.
+                let begun = parts.find_one(mine(claim)).session(&mut *tx).into_future();
+                let (known, begun) = join(known, begun).await;
+                if known?.matched_count == 1 && begun?.is_some() {
+                    return Ok(tx);
+                }
+                // The part can still belong to the owner, but under another `turn`.
+                let lease = leases.find_one(mine(claim)).await?.unwrap_or_default();
+                match lease.get_i64("turn") {
+                    Ok(now) if now != turn => {
+                        self.sessions
+                            .has_turn(claim.owner, lease.get_str("_id")?, now);
+                    }
+                    _ => {
+                        let what = "another process works on this part now";
+                        return Err(Error::new(ErrorKind::Lost, what).into());
+                    }
+                }
             }
-            Err(Error::new(ErrorKind::Lost, "another process works on this part now").into())
         })
     }
 
@@ -1488,9 +1518,8 @@ impl Store for Mongo {
             }
             if save.done {
                 // If this gets lost, whoever finds the lease of a part that is done deletes it.
-                let gone = self.of("lease").delete_one(mine(claim)).await;
-                if gone.is_ok_and(|gone| gone.deleted_count == 1) {
-                    self.sessions.free(owned(claim));
+                if let Ok(Some(lease)) = self.of("lease").find_one_and_delete(mine(claim)).await {
+                    let _ = self.sessions.free(&lease);
                 }
             }
             Ok(())
@@ -1511,9 +1540,18 @@ impl Store for Mongo {
             // If the commit never arrived, the transaction is still open.
             self.end_unsure().await?;
             // It can also be one of another process, and then its number is in the lease.
-            let lease = self.of("lease").find_one(mine(claim)).await?;
-            if let Some(Ok(session)) = lease.as_ref().map(|lease| lease.get_document("session")) {
-                let _ = self.kill(vec![session.clone()]).await;
+            let leases = self.of("lease");
+            let lease = leases.find_one(mine(claim)).await?.unwrap_or_default();
+            if let Ok(session) = lease.get_document("session")
+                && !self.sessions.knows(session)
+            {
+                // That process can have its answer by now, and must not give the session back to its driver.
+                let mut same = mine(claim);
+                same.insert("session", session.clone());
+                let other = doc! { "$set": { "turn": random() } };
+                if leases.update_one(same, other).await?.matched_count == 1 {
+                    let _ = self.kill(vec![session.clone()]).await;
+                }
             }
             // A write waits for a transaction that has changed the same row.
             let row = self.of("part");

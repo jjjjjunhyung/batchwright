@@ -86,6 +86,19 @@ impl MongoDb {
         session
     }
 
+    /// What the program does next with this client, in a session that the driver had before if there is one.
+    async fn other_transaction(&self, client: &Client, row: i64) -> ClientSession {
+        // The driver takes a session back in a task of its own.
+        sleep(SHORT / 10).await;
+        let mut other = client.start_session().await.expect("no session");
+        let begun = other.start_transaction().await;
+        begun.expect("no transaction");
+        let rows = client.database(&self.name).collection("rows");
+        let insert = rows.insert_one(doc! { "_id": row });
+        insert.session(&mut other).await.expect("no row");
+        other
+    }
+
     async fn index(&self, name: &str, keys: Document) {
         let index = IndexModel::builder().keys(keys).build();
         let made = self.of(name).create_index(index).await;
@@ -613,11 +626,7 @@ fn r11_a_session_is_kept_while_somebody_may_end_it() {
             sleep(SHORT).await;
             let released = old.release(claim.owner).await;
             released.expect("no answer");
-            // The driver takes a session back in a task of its own.
-            sleep(SHORT / 10).await;
-            let (mut other, rows) = (db.begin().await, db.of("rows"));
-            let insert = rows.insert_one(doc! { "_id": 2 });
-            insert.session(&mut other).await.expect("no row");
+            let other = db.other_transaction(&db.client, 2).await;
             line.go();
             other
         };
@@ -647,14 +656,7 @@ fn r11_a_session_is_kept_while_a_call_of_our_own_may_end_it() {
             }
         };
         released.expect("the part cannot be given back");
-        // The driver takes a session back in a task of its own.
-        sleep(SHORT / 10).await;
-        let mut other = client.start_session().await.expect("no session");
-        let begun = other.start_transaction().await;
-        begun.expect("no transaction");
-        let rows = client.database(&db.name).collection("rows");
-        let insert = rows.insert_one(doc! { "_id": 2 });
-        insert.session(&mut other).await.expect("no row");
+        let mut other = db.other_transaction(&client, 2).await;
         line.go();
         sleep(SHORT).await;
         let committed = other.commit_transaction().await;
@@ -709,11 +711,7 @@ fn r11_a_session_is_kept_if_its_owner_gives_another_part_back() {
             }
             let released = old.release(owner).await;
             released.expect("the part cannot be given back");
-            // The driver takes a session back in a task of its own.
-            sleep(SHORT / 10).await;
-            let (mut other, rows) = (db.begin().await, db.of("rows"));
-            let insert = rows.insert_one(doc! { "_id": 2 });
-            insert.session(&mut other).await.expect("no row");
+            let other = db.other_transaction(&db.client, 2).await;
             line.go();
             other
         };
@@ -783,11 +781,7 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
             sleep(SHORT * 5).await;
             let released = old.release(owner).await;
             released.expect("the part cannot be given back");
-            // The driver takes a session back in a task of its own.
-            sleep(SHORT / 10).await;
-            let (mut other, rows) = (db.begin().await, db.of("rows"));
-            let insert = rows.insert_one(doc! { "_id": 3 });
-            insert.session(&mut other).await.expect("no row");
+            let other = db.other_transaction(&db.client, 3).await;
             line.go();
             other
         };
@@ -795,6 +789,127 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
         let (_, mut other) = join(next, goes_on).await;
         let committed = other.commit_transaction().await;
         committed.expect("an owner in between has ended a transaction of the program");
+    });
+}
+
+/// Another process asks what became of a commit, and ends the transaction in case it is still open. But the owner has its
+/// answer by then, gives the part back, and the program goes on with something else.
+#[test]
+fn r11_a_session_is_kept_while_another_process_settles_a_commit() {
+    run(database(), async |db: &MongoDb| {
+        let old = db.store_of(&db.client);
+        let (at, start) = one_part(&old).await;
+        let mut claim = own(&old, &at, start, LONG).await;
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        let (client, line) = db.line("killSessions").await;
+        let far = db.store_of(&client);
+        line.hold();
+        let goes_on = async {
+            sleep(SHORT).await;
+            let released = old.release(claim.owner).await;
+            released.expect("the part cannot be given back");
+            let other = db.other_transaction(&db.client, 2).await;
+            line.go();
+            other
+        };
+        let (settled, mut other) = join(far.settle(&claim, 1), goes_on).await;
+        assert_eq!(settled.expect("no answer"), Settled::Saved);
+        let committed = other.commit_transaction().await;
+        committed.expect("`settle` has ended a transaction of the program");
+    });
+}
+
+/// The next owner freezes before it ends what runs in the session, until its own lease has run out. Then a call with the
+/// number of the old one gets the part once more, so the old one still gives it back in the end.
+#[test]
+fn r11_a_session_is_kept_if_its_owner_gets_the_part_back() {
+    run(database(), async |db: &MongoDb| {
+        let (old, again) = (db.store_of(&db.client), db.process().await);
+        let (at, start) = one_part(&old).await;
+        let mut claim = own(&old, &at, start, SHORT).await;
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        let (client, line) = db.line("killSessions").await;
+        let far = db.store_of(&client);
+        let (_, next) = one_part(&far).await;
+        sleep(SHORT * 2).await;
+        line.hold();
+        let goes_on = async {
+            sleep(SHORT * 3).await;
+            let taken = again.take(&at, start, claim.owner, LONG, &[], &[]).await;
+            assert!(matches!(taken, Ok(Take::Part(_))), "{taken:?}");
+            let released = old.release(claim.owner).await;
+            released.expect("the part cannot be given back");
+            let other = db.other_transaction(&db.client, 2).await;
+            line.go();
+            other
+        };
+        let (_, mut other) = join(own(&far, &at, next, SHORT), goes_on).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("the owner in between has ended a transaction of the program");
+    });
+}
+
+/// The call that begins a transaction is cut off, and the part is given back. Only when the same number has got it once
+/// more, the request arrives that names the session. The program uses that one for something else by then.
+#[test]
+fn r11_a_session_is_not_named_any_more_once_the_driver_has_it_back() {
+    run(database(), async |db: &MongoDb| {
+        // The owner number that goes with the session, as it is on the wire.
+        let (client, line) = db.line("\u{12}by\0").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        let rows = [doc! { "_id": 11 }, doc! { "_id": 12 }];
+        db.of("rows").insert_many(rows).await.expect("no rows");
+        line.hold();
+        let begun = timeout(SHORT * 5, store.begin(&claim)).await;
+        assert!(begun.is_err(), "the request was not held up");
+        // The driver sends every write in a session, too, and the server refuses one that comes after a later one in the
+        // same. Here something else has that session meanwhile: a query that is not read to its end.
+        sleep(SHORT / 10).await;
+        let rows = client.database(&db.name).collection::<Document>("rows");
+        let query = rows.find(doc! {}).batch_size(1).await.expect("no rows");
+        let released = store.release(claim.owner).await;
+        released.expect("the part cannot be given back");
+        let mut other = db.other_transaction(&client, 2).await;
+        let taken = store.take(&at, start, claim.owner, SHORT * 2, &[], &[]);
+        let taken = taken.await;
+        assert!(matches!(taken, Ok(Take::Part(_))), "{taken:?}");
+        line.go();
+        sleep(SHORT * 3).await;
+        own(&db.process().await, &at, start, LONG).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("the next owner has ended a transaction of the program");
+        drop(query);
+    });
+}
+
+/// Another process has looked at the part before somebody else gets it, works on it, and gives it back. The lease is the
+/// same after that as if it all happened within one millisecond, or as if the clock of a new primary was behind.
+#[test]
+fn r9_a_part_that_somebody_had_in_between_is_not_taken_as_one_that_nobody_had() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.store_of(&db.client);
+        let (at, start) = one_part(&store).await;
+        let (client, line) = db.line("findAndModify").await;
+        let slow = db.store_of(&client);
+        line.hold();
+        let goes_on = async {
+            sleep(SHORT).await;
+            let claim = own(&store, &at, start, LONG).await;
+            assert!(!claim.again, "nobody had the part before");
+            let released = store.release(claim.owner).await;
+            released.expect("the part cannot be given back");
+            let (leases, never) = (db.of("batchwright_lease"), DateTime::from_millis(0));
+            let as_before = doc! { "$set": { "until": never } };
+            let changed = leases.update_one(doc! {}, as_before).await;
+            assert_eq!(changed.expect("no answer").modified_count, 1);
+            line.go();
+        };
+        let (claim, ()) = join(own(&slow, &at, start, LONG), goes_on).await;
+        assert!(claim.again, "nobody says that the part had an owner before");
     });
 }
 
@@ -1096,7 +1211,7 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
 #[test]
 fn r18_a_part_that_is_done_keeps_its_last_owner() {
     run(database(), async |db: &MongoDb| {
-        let (client, its_line) = db.line("delete").await;
+        let (client, its_line) = db.line("remove").await;
         let old = db.store_of(&client);
         let (at, start) = one_part(&old).await;
         let mut claim = own(&old, &at, start, SHORT).await;

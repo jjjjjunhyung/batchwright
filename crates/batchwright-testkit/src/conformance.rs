@@ -165,6 +165,7 @@ macro_rules! conformance {
             r16_every_field_of_a_save_comes_back
             r16_rejects_are_saved_with_their_chunk
             r18_settle_knows_the_owner
+            r18_settle_takes_nothing_from_the_owner
             r19_a_call_can_be_made_twice
             r20_a_transaction_that_the_user_ended_is_noticed
             r20_check_notices_a_transaction_that_the_user_ended
@@ -3090,6 +3091,15 @@ pub async fn r18_settle_knows_the_owner<D: Database>(db: &D) {
     );
     let gone = Claim::new(start.at("gone"), 0, new.owner);
     assert_eq!(start.settle(&gone, 1).await, Settled::NotOwner);
+}
+
+/// Another process can look up what became of a commit while the owner is at work.
+pub async fn r18_settle_takes_nothing_from_the_owner<D: Database>(db: &D) {
+    let (start, other) = (Start::new(db, "key").await, Start::new(db, "key").await);
+    let mut claim = start.own_step("step", LONG).await;
+    start.save(&mut claim, 1, chunk()).await;
+    assert_eq!(other.settle(&claim, 1).await, Settled::Saved);
+    start.save(&mut claim, 2, done()).await;
 }
 
 /// Where a call was cut off.
