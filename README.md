@@ -1,5 +1,9 @@
 # batchwright
 
+[![crates.io](https://img.shields.io/crates/v/batchwright.svg)](https://crates.io/crates/batchwright)
+[![docs.rs](https://docs.rs/batchwright/badge.svg)](https://docs.rs/batchwright)
+[![CI](https://github.com/jjjjjunhyung/batchwright/actions/workflows/ci.yml/badge.svg)](https://github.com/jjjjjunhyung/batchwright/actions/workflows/ci.yml)
+
 Batch jobs in Rust that carry on where they were killed.
 
 A job is an ordinary `async fn` made of steps. What a step has done is saved in your own database, in the
@@ -59,11 +63,11 @@ create table orders (id bigint primary key, amount bigint not null);
 create table totals (amount bigint);
 ```
 
-It is not on crates.io yet:
+This goes into `Cargo.toml`:
 
 ```toml
 [dependencies]
-batchwright = { git = "https://github.com/jjjjjunhyung/batchwright", features = ["postgres"] }
+batchwright = { version = "0.0.1", features = ["postgres"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] } # and `tls-rustls` if the database wants it
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -98,28 +102,35 @@ them at a time, and if one dies, the others take over.
 
 ## Why you can rely on it
 
-[docs/rules.md](docs/rules.md) says in 31 rules what the engine does, and what it cannot do. The tests are
+[docs/rules.md][rules] says in 31 rules what the engine does, and what it cannot do. The tests are
 written from the rules, not from the code:
 
 - Small jobs are run with a fault at every single call to the database, and with pairs of faults: the
   process dies, freezes, loses the answer or loses its connection, or the database loses its last commits.
 - Real processes are killed, frozen and cut off in the middle of a COMMIT, on real databases.
-- [tools/sabotage.py](tools/sabotage.py) breaks each rule in the code and checks that a test notices.
+- [tools/sabotage.py][sabotage] breaks each rule in the code and checks that a test notices.
 
 ## More
 
-- [The tables, what to ask them, and what to do when a run is stuck](docs/tables.md)
-- [Coming from Spring Batch](docs/spring-batch.md)
+- [The tables, what to ask them, and what to do when a run is stuck][tables]
+- [Coming from Spring Batch][spring-batch]
 
 ## Status
 
-Under development and not released yet. The tables and the functions can still change.
+An early release. The tables and the functions can still change with every version.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at
+Licensed under either of [Apache License, Version 2.0][apache] or [MIT license][mit] at
 your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work
 by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional
 terms or conditions.
+
+[rules]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
+[sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
+[tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
+[spring-batch]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/spring-batch.md
+[apache]: https://github.com/jjjjjunhyung/batchwright/blob/main/LICENSE-APACHE
+[mit]: https://github.com/jjjjjunhyung/batchwright/blob/main/LICENSE-MIT

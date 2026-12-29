@@ -58,7 +58,8 @@
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
 //! - `csv`, on by default: reads files with delimiters.
 //!
-//! The rules behind this are in `docs/rules.md` of the repository, each with a number.
+//! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
+//! repository, each with a number.
 
 /// Compiles the example of the README.
 #[cfg(all(doctest, feature = "csv", feature = "postgres"))]

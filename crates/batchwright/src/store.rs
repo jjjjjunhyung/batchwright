@@ -4,7 +4,8 @@
 //! for the calls of [`Store`] an operator uses: [`abandon`](Store::abandon),
 //! [`again`](Store::again) and [`unblock`](Store::unblock).
 //!
-//! The rules in `docs/rules.md` say what the engine promises, and `docs/tables.md` what
+//! The rules in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md)
+//! say what the engine promises, and [`docs/tables.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md) what
 //! is stored. The engine makes every call again after its answer was lost, except for
 //! [`commit`](Store::commit), whose outcome [`settle`](Store::settle) finds out. The three calls
 //! of the operator are not made again: a second [`again`](Store::again) finds an open run and

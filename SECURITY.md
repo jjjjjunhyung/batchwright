@@ -5,7 +5,7 @@
 Report a vulnerability privately, through
 [GitHub's private vulnerability reporting](https://github.com/jjjjjunhyung/batchwright/security/advisories/new),
 not in a public issue. Say what goes wrong and how to bring it about, with the
-versions of the crates and of the database.
+versions of the crate and of the database.
 
 Reports that matter most here:
 
@@ -18,4 +18,4 @@ Reports that matter most here:
 
 ## Supported versions
 
-There is no release yet.
+The latest release.
