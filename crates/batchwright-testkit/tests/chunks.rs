@@ -11,13 +11,17 @@ use batchwright_testkit::records::{Records, RecordsReader, records};
 use batchwright_testkit::sim::{Sim, SimError, SimTx};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
-use std::pin::Pin;
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{fmt, io};
+use std::{fmt, io, iter};
 use tokio::sync::Notify;
+use tokio::task::coop::{consume_budget, has_budget_remaining};
 use tokio::task::{LocalSet, block_in_place, spawn_local};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -1436,6 +1440,83 @@ async fn r20_nor_is_it_called_again_after_an_answer_that_was_late() {
     let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
     let error = a.start(program).await.error();
     assert_eq!(calls.get(), 2, "{error:?}\n{}", sim.log());
+}
+
+/// The answer is there, and the job comes back to the question at any moment of the second try, also when Tokio lets others
+/// go first just then. From that moment on the function is not called.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_called_again_from_the_moment_of_the_answer() {
+    fn use_up(cx: &mut Context<'_>) {
+        let _ = pin!(consume_budget()).poll(cx);
+    }
+    // What a task can do before Tokio lets others go first.
+    let budget = poll_fn(|cx| {
+        let used = iter::repeat_with(|| use_up(cx));
+        Poll::Ready(1 + used.take_while(|()| has_budget_remaining()).count())
+    });
+    let budget = budget.await;
+    // For the last poll before that moment, only some of it is left.
+    let moments = (0..12).flat_map(|left| (1..30).map(move |moment| (left, moment)));
+    for (question, fails) in [("check", true), ("commit", false)] {
+        let mut seen = BTreeSet::new();
+        for (left, moment) in moments.clone() {
+            let sim = Sim::new(1);
+            let a = sim.process("a").on(question, 1, Fault::Late(20));
+            let calls = Rc::new(Cell::new(0));
+            let aside = RefCell::new(None::<Aside>);
+            let before = Cell::new(None);
+            let each = async |part: Part<SimTx>, _: i64| {
+                let (count, late) = (Rc::clone(&calls), aside.take());
+                let is_first = late.is_none();
+                let write = async move |tx: &mut SimTx, _: &[i64]| {
+                    count.set(count.get() + 1);
+                    if is_first {
+                        tx.commit().await?;
+                    }
+                    if is_first && fails {
+                        return Err(passing("busy"));
+                    }
+                    Ok(())
+                };
+                let mut own = Box::pin(part.read(records(1..=3)).chunks(1).write(write));
+                let Some(mut late) = late else {
+                    let answer = timeout(Duration::from_secs(1), &mut own).await;
+                    aside.replace(Some(own));
+                    answer??;
+                    return Ok(());
+                };
+                let mut polls = 0;
+                let both = poll_fn(|cx| {
+                    polls += 1;
+                    if polls == moment {
+                        (left..budget).for_each(|_| use_up(cx));
+                    }
+                    if polls == moment + 1 {
+                        before.set(Some(calls.get()));
+                        let _ = late.as_mut().poll(cx);
+                    }
+                    own.as_mut().poll(cx)
+                });
+                both.await?;
+                Ok(())
+            };
+            let work = async |cx: Cx<SimTx>| {
+                for _ in 0..2 {
+                    let parts = cx.step("step").parts(async || Ok(vec![1]));
+                    let _ = parts.each(1, &each).await;
+                }
+                Ok(())
+            };
+            let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+            let end = a.start(program).await;
+            if let Some(before) = before.get() {
+                let text = format!("{question}, {left}, {moment}: {end:?}\n{}", sim.log());
+                assert_eq!(calls.get(), before, "{text}");
+                seen.insert(before);
+            }
+        }
+        assert_eq!(Vec::from_iter(seen), [1, 2, 3, 4], "{question}");
+    }
 }
 
 /// When `a` hears what became of its transaction, the part belongs to `b`. But `b` dies, and `a` gets it back.

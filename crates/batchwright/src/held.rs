@@ -337,12 +337,16 @@ impl<Tx: Send + 'static> Held<Tx> {
         tx: &mut Tx,
         work: impl AsyncFnOnce(&mut Tx) -> Result<T>,
     ) -> Result<T> {
-        // The answer about an earlier owner in this start can be late.
-        self.may_be_called()?;
         let gone = self.shared.store.gone(tx);
+        let work = async {
+            // The answer about an earlier owner in this start can be late. Asked in here, because `select!` can let others go
+            // first before it comes to this.
+            self.may_be_called()?;
+            work(tx).await
+        };
         tokio::select! {
             biased;
-            worked = work(tx) => worked,
+            worked = work => worked,
             why = gone => Err(Gone(why).into()),
         }
     }

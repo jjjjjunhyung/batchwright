@@ -2089,12 +2089,31 @@ rule = 'R20'
 what = 'a function is called for the next chunk after a late answer that it has ended a transaction'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-        // The answer about an earlier owner in this start can be late.
-        self.may_be_called()?;
+            self.may_be_called()?;
+            work(tx).await
 '''
 replace = '''
+            work(tx).await
 '''
 test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_after_an_answer_that_was_late'
+
+[[change]]
+rule = 'R20'
+what = 'a function is called although the answer came while Tokio let others go first'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        let work = async {
+            // The answer about an earlier owner in this start can be late. Asked in here, because `select!` can let others go
+            // first before it comes to this.
+            self.may_be_called()?;
+            work(tx).await
+        };
+'''
+replace = '''
+        self.may_be_called()?;
+        let work = async { work(tx).await };
+'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_from_the_moment_of_the_answer'
 
 [[change]]
 rule = 'R11'
