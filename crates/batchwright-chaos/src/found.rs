@@ -11,6 +11,8 @@ use crate::scene::server;
 use crate::trace::now;
 use batchwright::{Cx, ErrorKind, Job, Report, Result};
 use futures_util::future::join_all;
+use mongodb::Client;
+use mongodb::bson::{Document, doc};
 use std::collections::BTreeMap;
 use std::future::pending;
 use std::mem::forget;
@@ -427,6 +429,46 @@ async fn the_lease_of_a_done_part_is_not_made_again() -> Result<()> {
     let (slow, fast) = tokio::join!(start(&place.far), fast);
     let _ = (slow?, fast?);
     assert_eq!(place.db.kept(&place.case.name).await?.leases, 0);
+    place.end().await
+}
+
+/// A process was killed when its first statement was about to arrive, and the part had a new owner already. The chaos took
+/// the transaction for one that is in the way of others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
+    let place = Place::<Mongodb>::new("BATCHWRIGHT_MONGODB", "begun").await?;
+    let db = Mongodb::connect(&place.url, &format!("{}-0", place.case.name)).await?;
+    let table = place.case.table("out");
+    let open = async || -> Result<usize> { Ok(place.db.left_open(&place.case).await?.len()) };
+    let ended = place.job().run(db.store(), async |cx| {
+        let step = cx.step("one").tx(async |tx| {
+            let begun = open().await?;
+            db.insert(tx, &table, &[(1, 1)]).await?;
+            Ok((begun, open().await?))
+        });
+        Ok(step.await?)
+    });
+    assert_eq!(ended.await?.value, (0, 1));
+
+    // With a client of its own the session is new, so the server does not know it before the first one of these.
+    let address = format!("{}&appName={}-1", place.url, place.case.name);
+    let client = Client::with_uri_str(address).await?;
+    let rows = client.database("chaos").collection::<Document>(&table);
+    let mut session = client.start_session().await?;
+    for id in 2..5 {
+        session.start_transaction().await?;
+        let mut seen = vec![open().await?];
+        rows.find_one(doc! {}).session(&mut session).await?;
+        seen.push(open().await?);
+        rows.find_one(doc! {}).session(&mut session).await?;
+        seen.push(open().await?);
+        let row = doc! { "id": id, "n": 1 };
+        rows.insert_one(row).session(&mut session).await?;
+        seen.push(open().await?);
+        session.abort_transaction().await?;
+        seen.push(open().await?);
+        assert_eq!(seen, [0, 0, 1, 1, 0], "{id}");
+    }
     place.end().await
 }
 

@@ -51,6 +51,18 @@ fn row(document: &Document) -> Result<Row> {
     Ok((document.get_i64("id")?, document.get_i64("n")?))
 }
 
+/// Whether there was only one statement in a transaction so far. As the server counts it, each of them takes one more
+/// `Mutex`, but only the first one also the lock for all databases. In a session that is new to the server it takes more of
+/// them, but as many of both.
+fn has_only_begun(operation: &Document) -> bool {
+    let taken = |what, mode| {
+        let locks = operation.get_document("lockStats").ok()?;
+        let count = locks.get_document(what).ok()?.get_document("acquireCount");
+        count.ok()?.get_i64(mode).ok()
+    };
+    taken("Mutex", "r").is_some_and(|n| taken("Global", "w") == Some(n))
+}
+
 fn text(document: &Document, name: &str) -> Option<String> {
     document.get_str(name).ok().map(Into::into)
 }
@@ -204,7 +216,9 @@ impl Db for Mongodb {
 
     async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>> {
         let mut all = self.operations(&format!("^{}-", case.name)).await?;
-        all.retain(|op| op.contains_key("transaction"));
+        // The first statement is one of the engine and locks nothing. It can arrive when its process is gone and the part has
+        // a new owner. Nobody but the server ends that transaction then, but it is in nobody's way.
+        all.retain(|op| op.contains_key("transaction") && !has_only_begun(op));
         let named = all.iter().map(|op| {
             let (name, session) = (op.get_str("appName"), op.get_document("lsid"));
             let open = op.get_document("transaction");
