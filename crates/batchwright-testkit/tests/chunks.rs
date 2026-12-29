@@ -5,6 +5,7 @@ use batchwright::{
     BoxError, Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result,
     Source, Step, pages, passing,
 };
+use batchwright_testkit::budget;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Point, Process};
 use batchwright_testkit::records::{Records, RecordsReader, records};
@@ -14,14 +15,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::future::poll_fn;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{fmt, io, iter};
+use std::{fmt, io};
 use tokio::sync::Notify;
-use tokio::task::coop::{consume_budget, has_budget_remaining};
 use tokio::task::{LocalSet, block_in_place, spawn_local};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -1446,15 +1445,7 @@ async fn r20_nor_is_it_called_again_after_an_answer_that_was_late() {
 /// go first just then. From that moment on the function is not called.
 #[tokio::test(start_paused = true)]
 async fn r20_nor_is_it_called_again_from_the_moment_of_the_answer() {
-    fn use_up(cx: &mut Context<'_>) {
-        let _ = pin!(consume_budget()).poll(cx);
-    }
-    // What a task can do before Tokio lets others go first.
-    let budget = poll_fn(|cx| {
-        let used = iter::repeat_with(|| use_up(cx));
-        Poll::Ready(1 + used.take_while(|()| has_budget_remaining()).count())
-    });
-    let budget = budget.await;
+    let budget = budget::all().await;
     // For the last poll before that moment, only some of it is left.
     let moments = (0..12).flat_map(|left| (1..30).map(move |moment| (left, moment)));
     for (question, fails) in [("check", true), ("commit", false)] {
@@ -1489,7 +1480,7 @@ async fn r20_nor_is_it_called_again_from_the_moment_of_the_answer() {
                 let both = poll_fn(|cx| {
                     polls += 1;
                     if polls == moment {
-                        (left..budget).for_each(|_| use_up(cx));
+                        (left..budget).for_each(|_| budget::use_up(cx));
                     }
                     if polls == moment + 1 {
                         before.set(Some(calls.get()));
@@ -1595,6 +1586,54 @@ async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection
             assert!(text.contains("the call failed"), "{text}");
             assert!(text.contains("busy"), "{text}");
         }
+    }
+}
+
+/// The engine puts the error of the function into words, and the code of the job panics there. That ends its task, and the
+/// job comes to the step once more.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_if_there_are_no_words_for_its_error() {
+    #[derive(Debug)]
+    struct NoWords;
+    impl fmt::Display for NoWords {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("there are no words for this")
+        }
+    }
+    impl StdError for NoWords {}
+
+    for refused in [false, true] {
+        let sim = Sim::new(1);
+        let mut a = sim.process("a");
+        if refused {
+            a = a.on("check", 1, Fault::FailBefore(Cause::Other));
+        }
+        let calls = Rc::new(Cell::new(0));
+        let ends = RefCell::new(vec![]);
+        let work = async |cx: Cx<SimTx>| {
+            for _ in 0..2 {
+                let (step, calls) = (cx.step("step"), Rc::clone(&calls));
+                let own = async move |tx: &mut SimTx| {
+                    calls.set(calls.get() + 1);
+                    tx.insert("rows", calls.get(), "").await?;
+                    tx.commit().await?;
+                    Result::<()>::Err(passing(NoWords))
+                };
+                let end = spawn_local(async move { step.tx(own).await }).await;
+                ends.borrow_mut().push(end);
+            }
+            Ok(())
+        };
+        let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+        let error = LocalSet::new().run_until(a.start(program)).await.error();
+        let text = format!("refused: {refused}, {error:?}\n{}", sim.log());
+        assert_eq!(sim.keys("rows"), [1], "{text}");
+        let [first, second] = <[_; 2]>::try_from(ends.take()).expect("two calls");
+        assert!(first.is_err_and(|e| e.is_panic()), "{text}");
+        let second = second.expect("no panic").expect_err("it was refused");
+        assert_eq!(second.kind(), ErrorKind::Misuse, "{second:?}");
+        let why = "does not call its function again: it has ended its transaction, or may have";
+        assert!(format!("{second:?}").contains(why), "{second:?}");
     }
 }
 

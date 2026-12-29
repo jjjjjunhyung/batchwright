@@ -206,10 +206,10 @@ is read or sent for it. If a task that the job has left behind waits for the ans
 function keeps a thread busy (R11), the start waits for that before it does anything for the part. Any other
 start does call the function again, because the chunk is not saved.
 
-Without an answer nobody can tell, and the function is called again. This is so if the function panics, or if it
-is cut off, because the job drops the step, the part gets lost or the `time_limit` is over. It is also so if the
-process dies, or if the connection is lost or silent for longer than the `lease`. If the answer comes after that,
-the function is not called any more from then on.
+Without an answer nobody can tell, and the function is called again. This is so if the function panics, or the code
+of its result, such as what turns that into JSON. It is so if the function is cut off, because the job drops the step,
+the part gets lost or the `time_limit` is over. And it is so if the process dies, or if the connection is lost or
+silent for longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
 passing error. The driver of MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled

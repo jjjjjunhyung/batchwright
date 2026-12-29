@@ -2,6 +2,7 @@
 
 use batchwright::store::{Cause, StepId, Store};
 use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, pages, passing};
+use batchwright_testkit::budget;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
 use batchwright_testkit::records::records;
@@ -15,13 +16,14 @@ use std::error::Error as StdError;
 use std::future::{pending, poll_fn};
 use std::iter::successors;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::task::{LocalSet, spawn_local};
+use tokio::task::{LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, timeout};
 
 /// What it is unless set.
@@ -2249,6 +2251,67 @@ async fn r11_a_step_that_was_left_behind_is_not_begun() {
                 "{at:?}, {text}"
             );
         }
+    }
+}
+
+/// The job has put its work on a part aside and comes back to it when the part was given back. Tokio can let others go
+/// first at any moment of that. The work does not go on for that reason.
+#[tokio::test(start_paused = true)]
+async fn r11_what_was_put_aside_does_not_go_on_at_any_moment() {
+    type Aside<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + 'a>>;
+
+    let budget = budget::all().await;
+    for (is_split, left) in [false, true]
+        .iter()
+        .flat_map(|is| (1..12).map(move |n| (*is, n)))
+    {
+        let sim = Sim::new(1);
+        let polls = Cell::new(0);
+        let never = &async || {
+            poll_fn(|_| {
+                polls.set(polls.get() + 1);
+                Poll::<Result<_>>::Pending
+            })
+            .await
+        };
+        let aside = RefCell::new(None::<Aside<'_>>);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let mut own: Aside<'_> = match is_split {
+                    false => Box::pin(async move { part.run(async |_| never().await).await }),
+                    true => Box::pin(async move {
+                        let split = async || {
+                            never().await?;
+                            Ok(vec![1])
+                        };
+                        let parts = part.step("inner").parts(split);
+                        parts.each(1, async |_, _: i64| Ok(())).await.map(|_| ())
+                    }),
+                };
+                let answer = timeout(AT_ONCE, &mut own).await;
+                assert!(answer.is_err(), "{answer:?}");
+                aside.replace(Some(own));
+                Err("that is enough".into())
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            files.each(1, each).await.unwrap_err();
+            let mut late = aside.take().expect("it was put aside");
+            let before = polls.get();
+            assert!(before > 0);
+            yield_now().await;
+            let mut is_first = true;
+            let late = poll_fn(|cx| {
+                if std::mem::take(&mut is_first) {
+                    (left..budget).for_each(|_| budget::use_up(cx));
+                }
+                late.as_mut().poll(cx)
+            });
+            let error = late.await.unwrap_err();
+            assert_eq!(polls.get(), before, "split: {is_split}, {left} left");
+            assert_eq!(error.kind(), ErrorKind::Lost, "{error:?}");
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.error();
     }
 }
 

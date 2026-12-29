@@ -1627,8 +1627,10 @@ test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_
 rule = 'R15'
 what = 'the function of a `.tx` goes on although its transaction is gone'
 file = 'crates/batchwright/src/step.rs'
-find = 'held.work_in(&mut tx, async |tx| work(tx).await).await;'
-replace = 'work(&mut tx).await;'
+find = 'let worked = held.work_in(&mut tx, work).await;'
+replace = '''
+let mut work = work;
+                        let worked = work(&mut tx).await;'''
 test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
 
 [[change]]
@@ -1981,7 +1983,7 @@ test = 'batchwright-testkit::chunks::r20_a_chunk_does_not_count_as_written_after
 rule = 'R20'
 what = 'a writer that ends the transaction is called again and again'
 file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Ended => self.never_again(ended()),'
+find = 'CommitError::Ended => self.never_again(ended),'
 replace = 'CommitError::Ended => Tried::Again(ended().into()),'
 test = 'batchwright-testkit::chunks::r20_a_writer_that_ends_the_transaction_is_refused'
 
@@ -2037,7 +2039,7 @@ test = 'batchwright::mongodb::r20_a_commit_that_the_driver_does_not_know_of_is_n
 rule = 'R19'
 what = 'a try that the database cannot judge is made again and again'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),'
+find = 'Err(CommitError::Unknown(e)) => self.no_answer(|| CHECK.into(), e),'
 replace = 'Err(CommitError::Unknown(e)) => Tried::Again(e),'
 test = 'batchwright-testkit::chunks::r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once'
 
@@ -2341,7 +2343,7 @@ test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_
 rule = 'R20'
 what = 'a start only remembers a function that has ended its transaction if it failed as well'
 file = 'crates/batchwright/src/held.rs'
-find = 'CommitError::Ended => self.never_again(ended()),'
+find = 'CommitError::Ended => self.never_again(ended),'
 replace = 'CommitError::Ended => Tried::Failed(ended().into()),'
 test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
 
@@ -2349,7 +2351,7 @@ test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
 rule = 'R20'
 what = 'a start only remembers a function that has ended its transaction if it did not fail'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(CommitError::Ended) => self.never_again(ended().because(error)),'
+find = 'Err(CommitError::Ended) => self.never_again(|| ended().because(error)),'
 replace = 'Err(CommitError::Ended) => Tried::Failed(ended().because(error).into()),'
 test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
 
@@ -2357,17 +2359,45 @@ test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get
 rule = 'R20'
 what = 'a start does not remember a function if the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
-find = 'self.never_again(refused(question, error))'
-replace = 'Tried::Failed(refused(question, error).into())'
+find = 'self.never_again(|| refused(&question(), error))'
+replace = 'Tried::Failed(refused(&question(), error).into())'
 test = 'batchwright-testkit::chunks::r20_a_function_is_only_called_again_without_an_answer_if_the_connection_is_lost'
 
 [[change]]
 rule = 'R20'
 what = 'a start does not remember a writer if the database refuses to judge a try with fewer items'
 file = 'crates/batchwright/src/held.rs'
-find = 'Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),'
+find = 'Err(CommitError::Unknown(e)) => self.no_answer(|| CHECK.into(), e),'
 replace = 'Err(CommitError::Unknown(e)) => self.refused(CHECK, e),'
 test = 'batchwright-testkit::chunks::r20_nor_is_a_writer_called_again_if_the_database_refuses_to_judge_a_try'
+
+[[change]]
+rule = 'R11'
+what = 'work that was put aside goes on once more if Tokio lets others go first at that moment'
+file = 'crates/batchwright/src/held.rs'
+find = 'unconstrained(async {'
+replace = '(async {'
+test = 'batchwright-testkit::parts::r11_what_was_put_aside_does_not_go_on_at_any_moment'
+
+[[change]]
+rule = 'R20'
+what = 'a start does not remember a function if the code of the job panics while the engine says what it has asked'
+file = 'crates/batchwright/src/held.rs'
+find = '_ => self.never_again(|| refused(&question(), error)),'
+replace = '''
+_ => {
+                let question = question();
+                self.never_again(|| refused(&question, error))
+            }'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
+
+[[change]]
+rule = 'R20'
+what = 'a start does not remember a function if the code of the job panics over its error'
+file = 'crates/batchwright/src/held.rs'
+find = 'note("it has ended its transaction, or may have".into());'
+replace = ''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
 
 [[change]]
 rule = 'R20'

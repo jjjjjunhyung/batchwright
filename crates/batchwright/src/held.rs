@@ -12,6 +12,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
+use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, sleep, timeout};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
@@ -240,7 +241,8 @@ impl<Tx: Send + 'static> Held<Tx> {
                 if !e.is_late() && self.is_lost(e.kind()).await {
                     return Err(lost());
                 }
-                lock(&self.shared.failures).insert(self.which(), self.shared.text(&e));
+                let failure = self.shared.text(&e);
+                lock(&self.shared.failures).insert(self.which(), failure);
                 Err(e)
             }
             worked => worked,
@@ -266,8 +268,12 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Ends when this is so, and nothing is being saved any more for the part or inside of it.
     pub async fn left(&self) {
-        self.ownership.lost.wait().await;
-        let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
+        // Tokio lets others go first after so many waits. If that was between these two, the work would go on once more.
+        unconstrained(async {
+            self.ownership.lost.wait().await;
+            let _ = self.saving.subscribe().wait_for(|n| *n == 0).await;
+        })
+        .await;
     }
 
     /// Whether another process has the part by now, for an error of this kind. If that cannot be
@@ -371,8 +377,12 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// For a function that has ended its transaction, or may have. What it has committed itself is still there, and it would
     /// do that once more. So this start does not call it again, whatever the job makes of the error (R20).
-    fn never_again(&self, error: Error) -> Tried {
-        lock(&self.shared.never_again).insert(self.which(), self.shared.text(&error));
+    fn never_again(&self, why: impl FnOnce() -> Error) -> Tried {
+        let note = |why| lock(&self.shared.never_again).insert(self.which(), why);
+        // The error can have one of the job in it, whose code can panic when it is put into words. So this comes first.
+        note("it has ended its transaction, or may have".into());
+        let error = why();
+        note(self.shared.text(&error));
         Tried::Failed(error.into())
     }
 
@@ -427,7 +437,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                 self.ownership.lost.set();
                 Tried::Lost
             }
-            CommitError::Ended => self.never_again(ended()),
+            CommitError::Ended => self.never_again(ended),
             CommitError::Undone(steps) => {
                 let what = || {
                     let steps = names(&steps);
@@ -444,7 +454,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     pub async fn try_out(&self, tx: Tx) -> Tried {
         let judged = self.check_and_undo(tx, |checked| match checked {
             Ok(()) => Tried::Saved,
-            Err(CommitError::Unknown(e)) => self.no_answer(CHECK, e),
+            Err(CommitError::Unknown(e)) => self.no_answer(|| CHECK.into(), e),
             Err(e) => self.not_committed(e),
         });
         judged.await
@@ -452,10 +462,10 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// For a question whether a function has ended its transaction. Nobody will ever know if the connection is lost, and
     /// then it was hardly the function. With any other error there is no reason to believe that (R20).
-    fn no_answer(&self, question: &str, error: BoxError) -> Tried {
+    fn no_answer(&self, question: impl FnOnce() -> String, error: BoxError) -> Tried {
         match self.shared.cause(&error) {
             Cause::Passing => Tried::Again(error),
-            _ => self.never_again(refused(question, error)),
+            _ => self.never_again(|| refused(&question(), error)),
         }
     }
 
@@ -509,12 +519,14 @@ impl<Tx: Send + 'static> Held<Tx> {
             return self.judge(error);
         }
         let judged = self.check_and_undo(tx, |checked| match checked {
-            Err(CommitError::Ended) => self.never_again(ended().because(error)),
+            Err(CommitError::Ended) => self.never_again(|| ended().because(error)),
             Err(CommitError::NotOwner) => self.not_committed(CommitError::NotOwner),
             Err(CommitError::Unknown(e)) => {
-                let failed = self.shared.text(&*error);
-                let question = format!("{CHECK} after its function has failed: {failed}");
-                match self.no_answer(&question, e) {
+                let question = || {
+                    let failed = self.shared.text(&*error);
+                    format!("{CHECK} after its function has failed: {failed}")
+                };
+                match self.no_answer(question, e) {
                     Tried::Again(_) => match self.judge(error) {
                         // Another owner may have written the same, and nobody knows whether there was one. Then the
                         // data is not to blame (R21).

@@ -658,11 +658,12 @@ where
                         return Err(stopped());
                     }
                     Ok(mut tx) => {
-                        let worked = held.work_in(&mut tx, async |tx| work(tx).await).await;
-                        let worked = worked.and_then(|value| {
-                            save.output = Some(stored(&value).map_err(|e| held.unusable(e))?);
+                        let work = async |tx: &mut Tx| {
+                            let returned = work(tx).await?;
+                            save.output = Some(stored(&returned).map_err(|e| held.unusable(e))?);
                             Ok(())
-                        });
+                        };
+                        let worked = held.work_in(&mut tx, work).await;
                         held.conclude(tx, worked, &save).await
                     }
                 };
