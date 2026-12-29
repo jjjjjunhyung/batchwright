@@ -8,7 +8,7 @@ use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take,
 };
-use batchwright::{Cx, ErrorKind, Job, Part, Result};
+use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, new_name, run, server,
@@ -25,10 +25,21 @@ use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::any::Any;
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
+
+/// Nobody waits for longer than this, unless it is for a transaction that only the server ends, after a minute.
+const SOON: Duration = Duration::from_secs(10);
+
+/// Whether an owner is told that the part is not its own any more.
+fn is_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    let error = error.downcast_ref::<batchwright::Error>();
+    error.is_some_and(|error| error.kind() == ErrorKind::Lost)
+}
 
 /// A database of its own on the server.
 struct MongoDb {
@@ -108,6 +119,21 @@ impl MongoDb {
         let insert = rows.insert_one(doc! { "_id": row });
         insert.session(&mut other).await.expect("no row");
         other
+    }
+
+    /// The lease of the only part.
+    async fn lease(&self) -> Document {
+        let lease = self.of("batchwright_lease").find_one(doc! {}).await;
+        lease.expect("no answer").expect("no lease")
+    }
+
+    /// Locks the row of the only part, as an owner does that is about to commit.
+    async fn lock_part(&self, tx: &mut MongoTx) {
+        let parts = tx.client().database(&self.name);
+        let parts = parts.collection::<Document>("batchwright_part");
+        let change = parts.update_one(doc! {}, doc! { "$inc": { "seq": 1_i64 } });
+        let changed = change.session(&mut **tx).await;
+        changed.expect("nobody else has the row");
     }
 
     async fn index(&self, name: &str, keys: Document) {
@@ -588,6 +614,44 @@ async fn save_and(
     Ok(())
 }
 
+/// The same for an owner that nobody may hold up.
+async fn save_soon(db: &MongoDb, store: &Mongo, claim: &mut Claim, row: i64) {
+    let saved = async {
+        while let Err(e) = save(db, store, claim, row).await {
+            println!("the owner cannot save yet: {e}");
+            sleep(SHORT).await;
+        }
+    };
+    let saved = timeout(SOON, saved).await;
+    saved.expect("the owner waits for a transaction of somebody else");
+}
+
+/// Commits a transaction with a command that the driver only passes on.
+async fn commit_unseen(tx: &mut MongoTx) {
+    let admin = tx.client().database("admin");
+    let commit = admin.run_command(doc! { "commitTransaction": 1 });
+    let committed = commit.session(&mut **tx).await;
+    committed.expect("the function cannot commit");
+}
+
+/// Cuts a call off as soon as its request waits on the line.
+async fn cut_off<T: Debug>(call: impl Future<Output = T>, line: &Line) {
+    tokio::select! {
+        answer = call => panic!("the call was not held up: {answer:?}"),
+        () = line.holds() => {}
+    }
+}
+
+/// The words of a call that writes to one of our collections.
+macro_rules! on {
+    ($call:literal, part) => {
+        concat!($call, "\0\u{11}\0\0\0batchwright_part")
+    };
+    ($call:literal, lease) => {
+        concat!($call, "\0\u{12}\0\0\0batchwright_lease")
+    };
+}
+
 /// The number of a session stays in the lease, and whoever takes the part or gives the run up ends
 /// what runs in it. The driver would use the session again for whatever the program does next.
 #[test]
@@ -634,7 +698,7 @@ fn r11_a_session_is_kept_while_somebody_may_end_it() {
         sleep(SHORT * 2).await;
         line.hold();
         let goes_on = async {
-            sleep(SHORT).await;
+            line.holds().await;
             let released = old.release(claim.owner).await;
             released.expect("no answer");
             let other = db.other_transaction(&db.client, 2).await;
@@ -662,7 +726,7 @@ fn r11_a_session_is_kept_while_a_call_of_our_own_may_end_it() {
         line.silence();
         // Every call that is cut off takes one of the silent connections with it.
         let released = loop {
-            if let Ok(released) = timeout(SHORT * 2, store.release(claim.owner)).await {
+            if let Ok(released) = timeout(SHORT * 5, store.release(claim.owner)).await {
                 break released;
             }
         };
@@ -673,6 +737,63 @@ fn r11_a_session_is_kept_while_a_call_of_our_own_may_end_it() {
         let committed = other.commit_transaction().await;
         committed.expect("a late call has ended a transaction of the program");
     });
+}
+
+/// The last chunk is committed while the part is given back. So the lease keeps the number of its session, and the next owner
+/// ends what runs there, although nothing does. The program is at something else by then.
+#[test]
+fn r11_a_session_is_kept_as_long_as_the_lease_names_it() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line(on!("findAndModify", lease)).await;
+        let (store, near) = (db.store_of(&client), db.process().await);
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        let mut tx = store.begin(&claim).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        line.hold();
+        let goes_on = async {
+            line.holds().await;
+            let save = Save {
+                seq: 1,
+                ..Save::default()
+            };
+            let committed = store.commit(tx, &claim, &save).await;
+            committed.expect("the part still has its owner");
+            line.go();
+        };
+        let (released, ()) = join(store.release(claim.owner), goes_on).await;
+        released.expect("the part cannot be given back");
+        let mut other = db.other_transaction(&client, 2).await;
+        own(&near, &at, start, LONG).await;
+        let committed = other.commit_transaction().await;
+        committed.expect("the next owner has ended a transaction of the program");
+    });
+}
+
+/// The owner has given the part back, and the program goes on in the session that it has used. Nobody ends that.
+#[test]
+fn r11_a_session_that_the_driver_has_back_is_not_ended() {
+    for call in ["take", "abandon"] {
+        run(database(), async |db: &MongoDb| {
+            let (old, near) = (db.store_of(&db.client), db.process().await);
+            let (at, start) = one_part(&old).await;
+            let mut claim = own(&old, &at, start, LONG).await;
+            let saved = save(db, &old, &mut claim, 1).await;
+            saved.expect("the owner cannot save");
+            let released = old.release(claim.owner).await;
+            released.expect("the part cannot be given back");
+            let mut other = db.other_transaction(&db.client, 2).await;
+            if call == "take" {
+                own(&near, &at, start, LONG).await;
+            } else {
+                let given_up = near.abandon("job", "key").await;
+                given_up.expect("the run cannot be given up");
+            }
+            let committed = other.commit_transaction().await;
+            committed
+                .unwrap_or_else(|e| panic!("`{call}` ended a transaction of the program: {e}"));
+        });
+    }
 }
 
 /// The call that takes part 1 is cut off, and the next one takes part 0 for the same owner. Somebody else gets that
@@ -698,8 +819,7 @@ fn r11_a_session_is_kept_if_its_owner_gives_another_part_back() {
         let busy = own(&old, &at, start, LONG).await;
         first.hold();
         let late = slow.take(&at, start, owner, LONG, &[], &[]);
-        let late = timeout(SHORT * 5, late).await;
-        assert!(late.is_err(), "the first call was not held up: {late:?}");
+        cut_off(late, &first).await;
         let released = old.release(busy.owner).await;
         released.expect("the part cannot be given back");
         let taken = old.take(&at, start, owner, SHORT, &[], &[]).await;
@@ -752,18 +872,20 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
         };
 
         let (start, owner) = (number(), number());
+        let is_his = async || {
+            let lease = lease().await;
+            lease.is_some_and(|lease| lease.get_i64("owner") == Ok(owner))
+        };
         let opened = maker.open("job", "key", &Value::Null, start).await;
         let run = opened.expect("no run").run;
         let step = "step".into();
         let at = StepId { run, step };
         making.hold();
         let split = maker.split(&at, start, &[Value::Null], None, &[]);
-        let split = timeout(SHORT * 5, split).await;
-        assert!(split.is_err(), "the lease was not held up: {split:?}");
+        cut_off(split, &making).await;
         taking.hold();
         let late = slow.take(&at, start, owner, LONG, &[], &[]);
-        let late = timeout(SHORT * 5, late).await;
-        assert!(late.is_err(), "the first call was not held up: {late:?}");
+        cut_off(late, &taking).await;
         let taken = old.take(&at, start, owner, SHORT, &[], &[]).await;
         let Ok(Take::Part(mut claim)) = taken else {
             panic!("the part is free, but `take` says {taken:?}");
@@ -774,10 +896,7 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
 
         line.hold();
         let goes_on = async {
-            while lease()
-                .await
-                .is_some_and(|its| its.get_i64("owner") == Ok(owner))
-            {
+            while is_his().await {
                 sleep(SHORT / 10).await;
             }
             sleep(SHORT * 2).await;
@@ -789,7 +908,9 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
                 sleep(SHORT / 10).await;
             }
             taking.go();
-            sleep(SHORT * 5).await;
+            while !is_his().await {
+                sleep(SHORT / 10).await;
+            }
             let released = old.release(owner).await;
             released.expect("the part cannot be given back");
             let other = db.other_transaction(&db.client, 3).await;
@@ -817,7 +938,7 @@ fn r11_a_session_is_kept_while_another_process_settles_a_commit() {
         let far = db.store_of(&client);
         line.hold();
         let goes_on = async {
-            sleep(SHORT).await;
+            line.holds().await;
             let released = old.release(claim.owner).await;
             released.expect("the part cannot be given back");
             let other = db.other_transaction(&db.client, 2).await;
@@ -831,62 +952,177 @@ fn r11_a_session_is_kept_while_another_process_settles_a_commit() {
     });
 }
 
-/// Somebody gives the run up, and is slow with it. A late call with the number of the owner takes the part once more in
-/// between. So the owner goes on in another session, gives the part back, and the program goes on with something else.
+/// The same, but the other process freezes when it has read the number of the session. The owner gives the part back, and a
+/// late call with its number takes the part once more. The lease does not name the session any more.
 #[test]
-fn r11_a_session_is_kept_while_somebody_gives_the_run_up() {
+fn r11_a_session_that_the_driver_has_back_is_not_ended_by_who_settles_a_commit() {
+    run(database(), async |db: &MongoDb| {
+        let (old, near) = (db.store_of(&db.client), db.process().await);
+        let (at, start) = one_part(&old).await;
+        let mut claim = own(&old, &at, start, LONG).await;
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        let (client, line) = db.line(on!("update", lease)).await;
+        let far = db.store_of(&client);
+        line.hold();
+        let goes_on = async {
+            line.holds().await;
+            let released = old.release(claim.owner).await;
+            released.expect("the part cannot be given back");
+            let other = db.other_transaction(&db.client, 2).await;
+            let late = near.take(&at, start, claim.owner, LONG, &[], &[]).await;
+            assert!(matches!(late, Ok(Take::Part(_))), "{late:?}");
+            line.go();
+            other
+        };
+        let (settled, mut other) = join(far.settle(&claim, 1), goes_on).await;
+        assert_eq!(settled.expect("no answer"), Settled::Saved);
+        let committed = other.commit_transaction().await;
+        committed.expect("`settle` has ended a transaction of the program");
+    });
+}
+
+/// Somebody gives the run up, and is slow with it. A late call with the number of the owner takes the part once more in
+/// between. The owner cannot go on with it all the same, so it locks nothing. It gives the part back, and the program goes
+/// on with something else.
+#[test]
+fn r5_a_late_call_does_not_bring_an_owner_back() {
     run(database(), async |db: &MongoDb| {
         let old = db.store_of(&db.client);
         let (at, start) = one_part(&old).await;
         let mut claim = own(&old, &at, start, LONG).await;
         let saved = save(db, &old, &mut claim, 1).await;
         saved.expect("the owner cannot save");
-        let lease = async || {
-            let lease = db.of("batchwright_lease").find_one(doc! {}).await;
-            let lease = lease.expect("no answer").expect("no lease");
-            (
-                lease.get_i64("owner").unwrap(),
-                lease.get_i64("turn").unwrap(),
-            )
-        };
-        let (_, turn) = lease().await;
+        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn"));
 
         // This one has seen that the run is open, and comes as far as the lease.
-        let part = "findAndModify\0\u{11}\0\0\0batchwright_part";
-        let (client, [step, part]) = db.lines(["batchwright_step", part]).await;
-        let (slow, owner) = (db.store_of(&client), claim.owner);
+        let words = ["batchwright_step", on!("findAndModify", part)];
+        let (client, [step, part]) = db.lines(words).await;
+        let slow = db.store_of(&client);
         step.hold();
         part.hold();
         let late = tokio::spawn(async move {
             let _ = slow.take(&at, start, owner, LONG, &[], &[]).await;
         });
-        sleep(SHORT).await;
+        step.holds().await;
         // And this one waits before it looks for the sessions, and before it ends what runs in them.
         let (client, [look, kill]) = db.lines(["$exists", "killSessions"]).await;
         let far = db.store_of(&client);
         look.hold();
         kill.hold();
         let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
-        while lease().await.0 == owner {
+        while db.lease().await.get_i64("owner") == Ok(owner) {
             sleep(SHORT / 10).await;
         }
         step.go();
-        while lease().await.1 == turn {
+        while db.lease().await.get_i64("turn") == turn {
             sleep(SHORT / 10).await;
         }
         late.abort();
-        let saved = save(db, &old, &mut claim, 2).await;
-        saved.expect("the owner cannot save");
+        let mut begun = old.begin(&claim).await;
+        if let Ok(tx) = &mut begun {
+            db.lock_part(tx).await;
+        }
         look.go();
-        sleep(SHORT).await;
+        kill.holds().await;
         let released = old.release(owner).await;
         released.expect("the part cannot be given back");
         let mut other = db.other_transaction(&db.client, 3).await;
         kill.go();
-        let given_up = given_up.await.expect("no end");
+        let given_up = timeout(SOON, given_up).await;
+        let given_up = given_up.expect("`abandon` waits for an owner that is frozen");
+        let given_up = given_up.expect("no end");
         given_up.expect("the run cannot be given up");
+        let refused = begun.expect_err("an owner goes on in a run that was given up");
+        assert!(is_lost(&*refused), "{refused}");
         let committed = other.commit_transaction().await;
         committed.expect("whoever gave the run up has ended a transaction of the program");
+    });
+}
+
+/// A late call takes a part of a run that was given up, and gives it back at once. Its owner is frozen in a transaction, and
+/// whoever gives the run up still has to find that one.
+#[test]
+fn r5_a_late_call_hides_no_transaction() {
+    run(database(), async |db: &MongoDb| {
+        let old = db.process().await;
+        let (at, start) = one_part(&old).await;
+        let claim = own(&old, &at, start, LONG).await;
+        let mut tx = old.begin(&claim).await.expect("no transaction");
+        db.lock_part(&mut tx).await;
+        let turn = db.lease().await.get_i64("turn");
+
+        let (client, part) = db.line(on!("findAndModify", part)).await;
+        let (slow, owner) = (db.store_of(&client), claim.owner);
+        part.hold();
+        let late = tokio::spawn(async move { slow.take(&at, start, owner, LONG, &[], &[]).await });
+        while db.lease().await.get_i64("turn") == turn {
+            sleep(SHORT / 10).await;
+        }
+        let (client, leases) = db.line(on!("update", lease)).await;
+        let far = db.store_of(&client);
+        leases.hold();
+        let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
+        let open = doc! { "state": "open" };
+        let runs = db.of("batchwright_run");
+        while runs
+            .find_one(open.clone())
+            .await
+            .expect("no answer")
+            .is_some()
+        {
+            sleep(SHORT / 10).await;
+        }
+        part.go();
+        let late = late.await.expect("no end");
+        assert!(matches!(late, Ok(Take::Closed)), "{late:?}");
+        leases.go();
+        let given_up = timeout(SOON, given_up).await;
+        let given_up = given_up.expect("`abandon` waits for an owner that is frozen");
+        let given_up = given_up.expect("no end");
+        given_up.expect("the run cannot be given up");
+        old.rollback(tx).await;
+    });
+}
+
+/// The same if that call has the lease, but not the part yet, when somebody looks for the transactions to end.
+#[test]
+fn r5_a_late_call_that_goes_on_hides_no_transaction() {
+    run(database(), async |db: &MongoDb| {
+        let old = db.process().await;
+        let (at, start) = one_part(&old).await;
+        let claim = own(&old, &at, start, LONG).await;
+        let mut tx = old.begin(&claim).await.expect("no transaction");
+        db.lock_part(&mut tx).await;
+        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn"));
+
+        let words = ["batchwright_step", on!("findAndModify", part)];
+        let (client, [step, part]) = db.lines(words).await;
+        let slow = db.store_of(&client);
+        step.hold();
+        part.hold();
+        let late = tokio::spawn(async move { slow.take(&at, start, owner, LONG, &[], &[]).await });
+        step.holds().await;
+        let (client, look) = db.line("$exists").await;
+        let far = db.store_of(&client);
+        look.hold();
+        let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
+        while db.lease().await.get_i64("owner") == Ok(owner) {
+            sleep(SHORT / 10).await;
+        }
+        step.go();
+        while db.lease().await.get_i64("turn") == turn {
+            sleep(SHORT / 10).await;
+        }
+        look.go();
+        let given_up = timeout(SOON, given_up).await;
+        let given_up = given_up.expect("`abandon` waits for an owner that is frozen");
+        let given_up = given_up.expect("no end");
+        given_up.expect("the run cannot be given up");
+        part.go();
+        let late = late.await.expect("no end");
+        assert!(matches!(late, Ok(Take::Closed)), "{late:?}");
+        old.rollback(tx).await;
     });
 }
 
@@ -906,7 +1142,8 @@ fn r11_a_session_is_kept_if_its_owner_gets_the_part_back() {
         sleep(SHORT * 2).await;
         line.hold();
         let goes_on = async {
-            sleep(SHORT * 3).await;
+            line.holds().await;
+            sleep(SHORT * 2).await;
             let taken = again.take(&at, start, claim.owner, LONG, &[], &[]).await;
             assert!(matches!(taken, Ok(Take::Part(_))), "{taken:?}");
             let released = old.release(claim.owner).await;
@@ -934,8 +1171,7 @@ fn r11_a_session_is_not_named_any_more_once_the_driver_has_it_back() {
         let rows = [doc! { "_id": 11 }, doc! { "_id": 12 }];
         db.of("rows").insert_many(rows).await.expect("no rows");
         line.hold();
-        let begun = timeout(SHORT * 5, store.begin(&claim)).await;
-        assert!(begun.is_err(), "the request was not held up");
+        cut_off(store.begin(&claim), &line).await;
         // The driver sends every write in a session, too, and the server refuses one that comes after a later one in the
         // same. Here something else has that session meanwhile: a query that is not read to its end.
         sleep(SHORT / 10).await;
@@ -967,7 +1203,7 @@ fn r9_a_part_that_somebody_had_in_between_is_not_taken_as_one_that_nobody_had() 
         let slow = db.store_of(&client);
         line.hold();
         let goes_on = async {
-            sleep(SHORT).await;
+            line.holds().await;
             let claim = own(&store, &at, start, LONG).await;
             assert!(!claim.again, "nobody had the part before");
             let released = store.release(claim.owner).await;
@@ -1050,18 +1286,15 @@ fn r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once() {
         for (row, call) in [(1, "check"), (2, "commit")] {
             let mut tx = store.begin(&claim).await.expect("no transaction");
             db.put(&mut tx, row).await.expect("no row");
-            let admin = tx.client().database("admin");
-            let commit = admin.run_command(doc! { "commitTransaction": 1 });
-            let ended = commit.session(&mut *tx).await;
-            ended.expect("the function cannot commit");
+            commit_unseen(&mut tx).await;
             line.hold();
             let save = Save {
                 seq: 1,
                 ..Save::default()
             };
             let answer = match call {
-                "check" => timeout(20 * SHORT, store.check(&mut tx, &claim)).await,
-                _ => timeout(20 * SHORT, store.commit(tx, &claim, &save)).await,
+                "check" => timeout(SOON, store.check(&mut tx, &claim)).await,
+                _ => timeout(SOON, store.commit(tx, &claim, &save)).await,
             };
             line.go();
             assert!(
@@ -1070,6 +1303,37 @@ fn r20_a_commit_that_the_driver_does_not_know_of_is_noticed_at_once() {
             );
         }
         assert_eq!(db.rows().await, [1, 2]);
+    });
+}
+
+/// The server refuses what is larger than a document may be before it looks at the transaction. So it does not say by itself
+/// that the function has committed that one.
+#[test]
+fn r20_such_a_commit_is_noticed_also_if_the_save_is_too_large() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        let save = Save {
+            seq: 1,
+            output: Some("x".repeat(17 << 20).into()),
+            ..Save::default()
+        };
+        for (row, commits) in [(1, true), (2, false)] {
+            let mut tx = store.begin(&claim).await.expect("no transaction");
+            db.put(&mut tx, row).await.expect("no row");
+            if commits {
+                commit_unseen(&mut tx).await;
+            }
+            match store.commit(tx, &claim, &save).await {
+                Err(CommitError::Ended) if commits => {}
+                Err(CommitError::Refused(e)) if !commits => {
+                    assert_eq!(store.cause(&*e), Cause::Data, "{e}");
+                }
+                other => panic!("the function commits: {commits}, but the answer is {other:?}"),
+            }
+        }
+        assert_eq!(db.rows().await, [1]);
     });
 }
 
@@ -1088,7 +1352,7 @@ fn r11_a_session_is_not_kept_for_longer_than_its_part() {
             let released = store.release(claim.owner).await;
             released.expect("the part cannot be given back");
         }
-        let ended = timeout(SHORT * 25, client.shutdown()).await;
+        let ended = timeout(SOON, client.shutdown()).await;
         ended.expect("the store has kept a session");
         drop(store);
     });
@@ -1110,9 +1374,10 @@ fn r11_a_split_that_comes_after_the_next_owner_is_for_nobody() {
                 step: step.into(),
                 ..at.clone()
             };
+            let is_saved = Notify::new();
             let late = async {
                 if is_cut_off {
-                    sleep(SHORT * 6).await;
+                    is_saved.notified().await;
                     let split = doc! {
                         "_id": format!("{}/{step}", at.run), "run": at.run, "step": step, "parts": 1,
                         "inputs": ["null"], "ready": false, "start": start, "created_at": DateTime::now(),
@@ -1126,6 +1391,9 @@ fn r11_a_split_that_comes_after_the_next_owner_is_for_nobody() {
                 assert_eq!(split.await.expect("no split"), [""; 0]);
             };
             let next = async {
+                if !is_cut_off {
+                    line.holds().await;
+                }
                 sleep(SHORT * 2).await;
                 let (_, start) = one_part(&near).await;
                 let mut claim = own(&near, &at, start, LONG).await;
@@ -1134,6 +1402,7 @@ fn r11_a_split_that_comes_after_the_next_owner_is_for_nobody() {
                 let saved = save_and(db, &near, &mut claim, 1, true).await;
                 saved.expect("the next owner cannot save");
                 line.go();
+                is_saved.notify_one();
                 start
             };
             let ((), next) = join(late, next).await;
@@ -1227,7 +1496,7 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     line.hold();
     let seen = ["before".to_owned()];
     let failover = async {
-        sleep(SHORT).await;
+        line.holds().await;
         let steps = db.of("batchwright_step");
         let gone = steps.delete_one(doc! { "step": "before" }).await;
         assert_eq!(gone.expect("no answer").deleted_count, 1);
@@ -1262,7 +1531,7 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     // Now it is known from the beginning, and nobody even tries.
     line.hold();
     let taken = far.take(&at, start, number(), LONG, &[], &seen);
-    let taken = timeout(SHORT * 10, taken).await;
+    let taken = timeout(SOON, taken).await;
     let taken = taken.expect("the part was taken before the look at the steps");
     assert_eq!(taken.expect("no answer"), Take::Undone(seen.to_vec()));
 
@@ -1274,6 +1543,100 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     let taken = taken.expect("no answer");
     assert!(matches!(taken, Take::Part(_)), "{taken:?}");
     assert_eq!(db.table("lease").await, leases().await);
+}
+
+/// Holds up what `store` asks for once it has looked at the step, but not what it only wants as new as it gets. Then comes a
+/// failover, and takes back what nobody but the last primary has had.
+async fn fail_over(lines: &[Line; 2], takes_back: impl AsyncFnOnce()) {
+    let [step, durable] = lines;
+    step.holds().await;
+    durable.hold();
+    step.go();
+    durable.holds().await;
+    takes_back().await;
+    durable.go();
+}
+
+/// The owner of a part has saved its end, and has not come to deleting its lease. Somebody finds that, and would delete the
+/// lease, right before a failover takes the end back. Nobody could take the part any more without its lease.
+#[test]
+fn r11_a_part_whose_end_a_failover_takes_back_is_taken_again() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let set = async |done: bool| {
+            let set = doc! { "$set": { "done": done } };
+            let set = db.of("batchwright_part").update_one(doc! {}, set).await;
+            assert_eq!(set.expect("no answer").modified_count, 1);
+        };
+        set(true).await;
+        let (client, lines) = db.lines(["batchwright_step", "majority"]).await;
+        let far = db.store_of(&client);
+        lines[0].hold();
+        let taken = far.take(&at, start, number(), LONG, &[], &[]);
+        let failover = fail_over(&lines, async || set(false).await);
+        let (taken, ()) = join(taken, failover).await;
+        taken.expect("no answer");
+        own(&near, &at, start, LONG).await;
+    });
+}
+
+/// The same for a split of which no parts are made yet. The next one can be another one.
+#[test]
+fn r10_a_split_that_a_failover_takes_back_leaves_no_parts() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let at = StepId {
+            step: "load".into(),
+            ..at
+        };
+        let steps = db.of("batchwright_step");
+        let split = doc! {
+            "_id": format!("{}/load", at.run), "run": at.run, "step": "load", "parts": 2, "inputs": ["1", "2"],
+            "ready": false, "start": start, "created_at": DateTime::now(),
+        };
+        steps.insert_one(split).await.expect("no step");
+        let (client, lines) = db.lines(["batchwright_step", "majority"]).await;
+        let far = db.store_of(&client);
+        lines[0].hold();
+        let taken = far.take(&at, start, number(), LONG, &[], &[]);
+        let failover = fail_over(&lines, async || {
+            let gone = steps.delete_one(doc! { "step": "load" }).await;
+            assert_eq!(gone.expect("no answer").deleted_count, 1);
+        });
+        let (taken, ()) = join(taken, failover).await;
+        assert_eq!(taken.expect("no answer"), Take::Wait);
+        let split = near.split(&at, start, &[json!(3)], None, &[]).await;
+        split.expect("no step");
+        assert_eq!(own(&near, &at, start, LONG).await.input, json!(3));
+    });
+}
+
+/// The same for the end of a run. It is open after that, and its owners go on.
+#[test]
+fn r5_a_run_whose_end_a_failover_takes_back_is_not_begun_anew() {
+    run(database(), async |db: &MongoDb| {
+        one_part(&db.process().await).await;
+        let runs = db.of("batchwright_run");
+        let set = async |state: &str| {
+            let set = doc! { "$set": { "state": state } };
+            let set = runs.update_one(doc! {}, set).await;
+            assert_eq!(set.expect("no answer").modified_count, 1);
+        };
+        set("completed").await;
+        let (client, durable) = db.line("majority").await;
+        let far = db.store_of(&client);
+        durable.hold();
+        let failover = async {
+            durable.holds().await;
+            set("open").await;
+            durable.go();
+        };
+        let (begun, ()) = join(far.again("job", "key"), failover).await;
+        begun.expect_err("a run that is open was begun anew");
+        assert_eq!(db.table("run").await.len(), 1);
+    });
 }
 
 /// The old owner commits the end of its part while the next one is taking it, and has not come to deleting its lease.
@@ -1293,9 +1656,9 @@ fn r18_a_part_that_is_done_keeps_its_last_owner() {
         its_line.hold();
         let ends = async {
             // The next owner has seen that the part is not done.
-            sleep(SHORT).await;
+            line.holds().await;
             let goes_on = async {
-                sleep(SHORT).await;
+                its_line.holds().await;
                 line.go();
                 sleep(SHORT).await;
                 its_line.go();
@@ -1395,7 +1758,7 @@ fn r15_a_transaction_that_was_begun_meanwhile_is_in_nobodys_way() {
         sleep(SHORT * 2).await;
         line.hold();
         let freeze = async {
-            sleep(SHORT).await;
+            line.holds().await;
             // The first one is in the session of the last chunk, which is known already.
             let first = old.begin(&claim).await.expect("the part is not taken yet");
             let mut last = old.begin(&claim).await.expect("the part is not taken yet");
@@ -1410,7 +1773,7 @@ fn r15_a_transaction_that_was_begun_meanwhile_is_in_nobodys_way() {
                 sleep(SHORT).await;
             }
         };
-        let saved = timeout(SHORT * 25, saved).await;
+        let saved = timeout(SOON, saved).await;
         for tx in frozen {
             old.rollback(tx).await;
         }
@@ -1420,9 +1783,9 @@ fn r15_a_transaction_that_was_begun_meanwhile_is_in_nobodys_way() {
         let operator = db.store_of(&client);
         line.hold();
         let parts = db.of("batchwright_part");
-        let abandon = timeout(SHORT * 25, operator.abandon("job", "key"));
+        let abandon = timeout(SOON, operator.abandon("job", "key"));
         let freeze = async {
-            sleep(SHORT).await;
+            line.holds().await;
             let mut begun = far.begin(&new).await;
             if let Ok(tx) = &mut begun {
                 let change = doc! { "$inc": { "seq": 1_i64 } };
@@ -1439,5 +1802,324 @@ fn r15_a_transaction_that_was_begun_meanwhile_is_in_nobodys_way() {
         }
         let abandoned = abandoned.expect("`abandon` waits for an owner that is frozen");
         abandoned.expect("the run cannot be given up");
+    });
+}
+
+/// The first statement of a transaction arrives when whoever takes the part or gives the run up has already ended what runs
+/// in its session. Nobody would end what begins after that.
+#[test]
+fn r15_a_transaction_that_begins_too_late_is_in_nobodys_way() {
+    let calls = [
+        ("take", on!("findAndModify", part)),
+        ("abandon", on!("update", part)),
+    ];
+    for (call, words) in calls {
+        run(database(), async |db: &MongoDb| {
+            let (client, first) = db.line("startTransaction").await;
+            let old = db.store_of(&client);
+            let (at, start) = one_part(&old).await;
+            let claim = own(&old, &at, start, SHORT * 2).await;
+            first.hold();
+            let begun = tokio::spawn(async move { old.begin(&claim).await });
+            while !db.lease().await.contains_key("session") {
+                sleep(SHORT / 10).await;
+            }
+            sleep(SHORT * 2).await;
+            let (client, part) = db.line(words).await;
+            let far = db.store_of(&client);
+            part.hold();
+            let next = tokio::spawn(async move {
+                match call {
+                    "take" => {
+                        let taken = far.take(&at, start, number(), LONG, &[], &[]).await?;
+                        assert!(matches!(taken, Take::Part(_)), "{taken:?}");
+                    }
+                    _ => far.abandon("job", "key").await?,
+                }
+                Ok::<_, BoxError>(())
+            });
+            part.holds().await;
+            first.go();
+            let mut begun = begun.await.expect("no end");
+            if let Ok(tx) = &mut begun {
+                db.lock_part(tx).await;
+            }
+            part.go();
+            let next = timeout(SOON, next).await;
+            let next = next
+                .unwrap_or_else(|_| panic!("`{call}` waits for what has begun too late"))
+                .expect("no end");
+            next.unwrap_or_else(|e| panic!("`{call}` has failed: {e}"));
+            let refused = begun.expect_err("an owner that has lost its part begins");
+            assert!(is_lost(&*refused), "{refused}");
+        });
+    }
+}
+
+/// A call that takes a part is cut off before it has ended what the last owner has left open, and the part is given back. So
+/// the next owner has to end it.
+#[test]
+fn r15_a_call_that_was_cut_off_hides_no_transaction() {
+    run(database(), async |db: &MongoDb| {
+        let (old, new) = (db.process().await, db.process().await);
+        let (at, start) = one_part(&old).await;
+        let claim = own(&old, &at, start, SHORT).await;
+        let mut tx = old.begin(&claim).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        sleep(SHORT * 2).await;
+        let (client, line) = db.line("killSessions").await;
+        let (far, owner) = (db.store_of(&client), number());
+        line.hold();
+        let late = far.take(&at, start, owner, LONG, &[], &[]);
+        cut_off(late, &line).await;
+        let released = far.release(owner).await;
+        released.expect("the part cannot be given back");
+        let mut claim = own(&new, &at, start, LONG).await;
+        save_soon(db, &new, &mut claim, 1).await;
+        old.rollback(tx).await;
+    });
+}
+
+/// The request that writes the name of a session into the lease is cut off, and arrives when its owner has begun again and
+/// locks the part. What it names is still the session of the owner, and so the next one can end what runs there.
+#[test]
+fn r15_a_name_that_comes_late_hides_no_transaction() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line(on!("update", lease)).await;
+        let (old, near) = (db.store_of(&client), db.process().await);
+        let (at, start) = one_part(&old).await;
+        let claim = own(&old, &at, start, SHORT).await;
+        line.hold();
+        cut_off(old.begin(&claim), &line).await;
+        line.go_past();
+        // The server refuses the late request if the driver writes something in the same session before it arrives. The driver
+        // has it back by now, and somebody else uses it.
+        sleep(SHORT / 10).await;
+        let _used = client.start_session().await.expect("no session");
+        let mut tx = old.begin(&claim).await.expect("no transaction");
+        db.lock_part(&mut tx).await;
+        line.go();
+        sleep(SHORT).await;
+        let mut new = own(&near, &at, start, LONG).await;
+        save_soon(db, &near, &mut new, 1).await;
+        old.rollback(tx).await;
+    });
+}
+
+/// The request that ends the transaction of an owner is cut off, and arrives in its next one. That one is tried again, and
+/// nothing else becomes of it.
+#[test]
+fn r15_a_late_request_to_end_a_transaction_costs_its_owner_only_the_next_one() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let tx = store.begin(&claim).await.expect("no transaction");
+        line.hold();
+        cut_off(store.rollback(tx), &line).await;
+        line.go_past();
+        let mut tx = store.begin(&claim).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        line.go();
+        sleep(SHORT).await;
+        let first = Save {
+            seq: 1,
+            ..Save::default()
+        };
+        let saved = store.commit(tx, &claim, &first).await;
+        assert!(matches!(saved, Err(CommitError::Refused(_))), "{saved:?}");
+        let saved = save(db, &store, &mut claim, 1).await;
+        saved.expect("the owner cannot go on");
+    });
+}
+
+/// The request that ends the transaction of an owner gets lost. Whoever has made it hears of that and makes it once more,
+/// instead of waiting for the limit of the server.
+#[test]
+fn r15_a_request_to_end_a_transaction_is_made_again_if_it_got_lost() {
+    for call in ["take", "abandon", "settle", "settle its own"] {
+        run(database(), async |db: &MongoDb| {
+            let (client, line) = db.line("killSessions").await;
+            let (far, owner) = (db.store_of(&client), number());
+            let is_own = call == "settle its own";
+            let old = match is_own {
+                true => far.clone(),
+                false => db.process().await,
+            };
+            let (at, start) = one_part(&old).await;
+            let claim = own(&old, &at, start, SHORT).await;
+            let mut tx = old.begin(&claim).await.expect("no transaction");
+            db.lock_part(&mut tx).await;
+            // Its own one was cut off, and that of another process goes on.
+            let frozen = (!is_own).then_some(tx);
+            sleep(SHORT * 2).await;
+            let make = async || {
+                match call {
+                    "take" => {
+                        let taken = far.take(&at, start, owner, LONG, &[], &[]).await?;
+                        assert!(matches!(taken, Take::Part(_)), "{taken:?}");
+                    }
+                    "abandon" => far.abandon("job", "key").await?,
+                    _ => assert_eq!(far.settle(&claim, 1).await?, Settled::NotSaved),
+                }
+                Ok::<_, BoxError>(())
+            };
+            let in_time = async || {
+                let made = timeout(SOON, make()).await;
+                made.unwrap_or_else(|_| panic!("`{call}` waits for the limit of the server"))
+            };
+            line.lose();
+            let lost = in_time().await.expect_err("nobody hears of what got lost");
+            assert_eq!(far.cause(&*lost), Cause::Passing, "{lost}");
+            line.go();
+            let made = in_time().await;
+            made.unwrap_or_else(|e| panic!("`{call}` cannot be made again: {e}"));
+            if let Some(tx) = frozen {
+                old.rollback(tx).await;
+            }
+        });
+    }
+}
+
+/// Two calls begin a transaction for the same owner, and nobody knows yet whether its last one is over. The lease names the
+/// session of the new one from then on, so nobody could end the old one any more.
+#[test]
+fn r15_no_transaction_begins_before_the_last_one_is_over() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        let mut tx = store.begin(&claim).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        drop(tx);
+        line.hold();
+        let begin = async || timeout(SHORT * 5, store.begin(&claim)).await.is_ok();
+        let begun = join(begin(), begin()).await;
+        assert_eq!(begun, (false, false), "a transaction may still be open");
+        line.go();
+        let begun = store.begin(&claim).await;
+        store.rollback(begun.expect("no transaction")).await;
+    });
+}
+
+/// The part is being given back, and a task that the job has left behind begins one more transaction. The lease does not name
+/// a session any more once the request has arrived, so nobody could end that one.
+#[test]
+fn r15_no_transaction_begins_while_the_part_is_given_back() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line(on!("findAndModify", lease)).await;
+        let (store, near) = (db.store_of(&client), db.process().await);
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let saved = save(db, &store, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        line.hold();
+        let goes_on = async {
+            line.holds().await;
+            let mut begun = store.begin(&claim).await;
+            if let Ok(tx) = &mut begun {
+                db.put(tx, 2).await.expect("no row");
+            }
+            line.go();
+            begun
+        };
+        let (released, begun) = join(store.release(claim.owner), goes_on).await;
+        released.expect("the part cannot be given back");
+        let mut new = own(&near, &at, start, LONG).await;
+        save_soon(db, &near, &mut new, 2).await;
+        let refused = begun.expect_err("a transaction has begun");
+        assert!(is_lost(&*refused), "{refused}");
+    });
+}
+
+/// A transaction of one part may still be open, and nobody hears whether it has ended. The other parts of the process go on.
+#[test]
+fn r15_a_transaction_that_was_left_open_holds_up_no_other_part() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = parts(&store, 2).await;
+        let first = own(&store, &at, start, LONG).await;
+        let mut second = own(&store, &at, start, LONG).await;
+        let mut tx = store.begin(&first).await.expect("no transaction");
+        db.put(&mut tx, 1).await.expect("no row");
+        drop(tx);
+        line.hold();
+        save_soon(db, &store, &mut second, 2).await;
+    });
+}
+
+/// A transaction was cut off, and nobody takes the part after that. What it has locked is free as soon as the part is, or the
+/// start is over.
+#[test]
+fn r15_a_transaction_that_was_left_open_ends_with_its_owner() {
+    for call in ["release", "finish"] {
+        run(database(), async |db: &MongoDb| {
+            let store = db.process().await;
+            let (at, start) = one_part(&store).await;
+            let claim = own(&store, &at, start, LONG).await;
+            let mut tx = store.begin(&claim).await.expect("no transaction");
+            db.put(&mut tx, 1).await.expect("no row");
+            drop(tx);
+            if call == "release" {
+                let released = store.release(claim.owner).await;
+                released.expect("the part cannot be given back");
+            } else {
+                let end = Ending::Stopped(None);
+                let ended = store.finish(at.run, start, &end, &[]).await;
+                ended.expect("the start cannot end");
+            }
+            let rows = db.of("rows");
+            let same = rows.insert_one(doc! { "_id": 1_i64 }).into_future();
+            let same = timeout(SOON, same).await;
+            let same = same.unwrap_or_else(|_| panic!("after `{call}` its row is still locked"));
+            same.expect("no row");
+        });
+    }
+}
+
+/// A start ends, and the owner of another one has left a transaction open. That is for the other one to end. If this one asked
+/// for it as well, its request could be late, and end the next transaction there.
+#[test]
+fn r15_the_end_of_a_start_leaves_the_transactions_of_others_alone() {
+    run(database(), async |db: &MongoDb| {
+        let (client, line) = db.line("killSessions").await;
+        let store = db.store_of(&client);
+        let (at, start) = one_part(&store).await;
+        let (_, other) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        drop(store.begin(&claim).await.expect("no transaction"));
+        line.hold();
+        let end = Ending::Stopped(None);
+        let ended = timeout(SOON, store.finish(at.run, other, &end, &[])).await;
+        let ended = ended.expect("the start ends what another one has left open");
+        ended.expect("the start cannot end");
+        line.go();
+        let saved = save(db, &store, &mut claim, 1).await;
+        saved.expect("the other start cannot go on");
+    });
+}
+
+/// The server does not do it if it is told to end what runs in a session. Then its own limit has to do, and nobody fails for
+/// that reason.
+#[test]
+fn r15_a_server_that_ends_no_session_stops_nobody() {
+    run(database(), async |db: &MongoDb| {
+        let (old, new) = (db.process().await, db.process().await);
+        let (at, start) = one_part(&old).await;
+        own(&old, &at, start, SHORT).await;
+        // It does not know what this is.
+        let odd = doc! { "$set": { "session": { "id": "odd" }, "by": number() } };
+        let leases = db.of("batchwright_lease");
+        let named = leases.update_one(doc! {}, odd).await.expect("no answer");
+        assert_eq!(named.matched_count, 1);
+        sleep(SHORT * 2).await;
+        let claim = own(&new, &at, start, LONG).await;
+        let settled = old.settle(&claim, 1).await;
+        assert_eq!(settled.expect("no answer"), Settled::NotSaved);
+        let given_up = new.abandon("job", "key").await;
+        given_up.expect("the run cannot be given up");
     });
 }

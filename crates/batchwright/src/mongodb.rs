@@ -68,15 +68,15 @@ const LARGEST: usize = (16 << 20) - 100_000;
 /// transaction, and may do so late. This process does the same when it does not know whether a transaction of its
 /// own has ended, and such a call can arrive late as well if it got no answer. The driver would use the session for
 /// something else by then, so `Mongo` keeps it, which takes about a kilobyte for each such part. So have one `Mongo`
-/// for as long as the program uses its client. [`Client::shutdown`] waits for all sessions, so drop the `Mongo` and
-/// its clones before you call it.
+/// for as long as the program uses its client. Once the last clone is dropped, such a call can end whatever else the
+/// program does. [`Client::shutdown`] waits for all sessions, so drop the `Mongo` and its clones before you call it.
 #[derive(Debug, Clone)]
 pub struct Mongo {
     client: Client,
     /// For the heartbeat, because a job can use up the connections of the other one.
     own: Client,
     database: String,
-    sessions: Arc<Sessions>,
+    sessions: Arc<Mutex<Sessions>>,
 }
 
 /// The sessions that our transactions were in. The lease of a part names the last one of its owner, so that others
@@ -86,60 +86,135 @@ pub struct Mongo {
 ///
 /// The `turn` of the lease tells. It is another one whenever somebody takes the part. A session is only used under
 /// one `turn`, and only written into a lease that has it. Whoever ends what runs in it changes the `turn` first, or
-/// has found it in a lease without an owner, which changes with the next one. So a session is free once its owner
-/// gives the part back, if the lease has its `turn` until then. This process also ends what runs in its own sessions
-/// if it is unsure of them, and then every such call has to be over as well.
+/// has taken all leases of the run from their owners, and then none of them begins anything any more. So a session is
+/// free once its owner gives the part back, if the lease has its `turn` until then. This process also ends what runs
+/// in its own sessions if it is unsure of them, and then every such call has to be over as well. Its owner does not wait
+/// for that. If a late one ends its next transaction, that is tried again. Nobody else hears of it, because a start only
+/// ends what its own owners have left open.
+///
+/// The other way round, a lease names a session for as long as something may be open in it. So its name goes away
+/// only together with the owner, and only if everything in it is over.
 #[derive(Debug, Default)]
 struct Sessions {
-    /// The `turn` under which an owner has its part. The part is given by the `_id` of its lease.
-    turns: Mutex<HashMap<(i64, String), i64>>,
-    /// Nobody knows whether the end of their transactions arrived, so these may still be open.
-    unsure: Mutex<Vec<(i64, ClientSession)>>,
+    /// Under which `turn` an owner has its part. The part is given by the `_id` of its lease.
+    turns: HashMap<(i64, String), Turn>,
+    /// Nobody knows whether the end of their transactions arrived, so these may still be open. They stay here until it
+    /// is sure that they are not. Each time a session comes here it gets another number.
+    unsure: HashMap<i64, Unsure>,
     /// For the next transactions under the same `turn`. Those of a part that somebody else has taken stay,
     /// because nobody knows when that one has ended what runs in them.
-    ended: Mutex<HashMap<i64, Vec<ClientSession>>>,
+    ended: HashMap<i64, Vec<ClientSession>>,
     /// Our own calls that end what runs in sessions, with the numbers of these. One that was cut off stays,
     /// because it can still arrive at any time.
-    calls: Mutex<HashMap<i64, Vec<Document>>>,
+    calls: HashMap<i64, Vec<Document>>,
+}
+
+/// One of `calls`.
+#[derive(Debug)]
+struct Call {
+    number: i64,
+    sessions: Vec<Document>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Turn {
+    number: i64,
+    /// The start that the owner works for.
+    start: i64,
+    /// The owner gives the part back, and begins nothing under this `turn` any more.
+    is_over: bool,
+}
+
+#[derive(Debug)]
+struct Unsure {
+    start: i64,
+    owner: i64,
+    turn: i64,
+    session: ClientSession,
 }
 
 impl Sessions {
     /// An owner has its part under this `turn`.
-    fn has_turn(&self, owner: i64, lease: &str, turn: i64) {
-        lock(&self.turns).insert((owner, lease.into()), turn);
+    fn has_turn(&mut self, start: i64, owner: i64, lease: &str, number: i64) {
+        let turn = Turn {
+            number,
+            start,
+            is_over: false,
+        };
+        self.turns.insert((owner, lease.into()), turn);
     }
 
-    /// The `turn` under which an owner has its part, as far as we know. No lease with an owner has 0.
-    fn turn(&self, claim: &Claim) -> i64 {
+    /// The `turn` under which an owner has its part, as far as we know, and the session that it has used under this one. It
+    /// goes on in the same one, because a late request can still write this name into the lease, and would hide another
+    /// one. No lease with an owner has the `turn` 0. None if the owner gives the part back.
+    fn next(&mut self, claim: &Claim) -> Option<(Turn, Option<ClientSession>)> {
         let its = (claim.owner, id(&claim.at, claim.part));
-        lock(&self.turns).get(&its).copied().unwrap_or_default()
+        let turn = self.turns.get(&its).copied().unwrap_or_default();
+        if turn.is_over {
+            return None;
+        }
+        let session = self.ended.get_mut(&turn.number).and_then(Vec::pop);
+        Some((turn, session))
     }
 
-    /// The one that was used last.
-    fn next(&self, turn: i64) -> Option<ClientSession> {
-        lock(&self.ended).get_mut(&turn)?.pop()
+    fn has_ended(&mut self, turn: i64, session: ClientSession) {
+        self.ended.entry(turn).or_default().push(session);
     }
 
-    fn has_ended(&self, turn: i64, session: ClientSession) {
-        lock(&self.ended).entry(turn).or_default().push(session);
+    /// Notes a call that ends what runs in these sessions.
+    fn call(&mut self, sessions: Vec<Document>) -> Call {
+        let number = random();
+        self.calls.insert(number, sessions.clone());
+        Call { number, sessions }
+    }
+
+    /// The same for what may still be open of these transactions, with their numbers in `unsure`. None if there is nothing.
+    /// This is one step, because another task can end the same: before the call is noted it could give a session back, and
+    /// the call would end what runs there by then.
+    fn call_unsure(&mut self, these: impl Fn(&Unsure) -> bool) -> Option<(Call, Vec<i64>)> {
+        let its = self.unsure.iter().filter(|(_, its)| these(its));
+        let its = its.map(|(number, its)| (*number, its.session.id().clone()));
+        let (numbers, sessions): (Vec<_>, Vec<_>) = its.unzip();
+        (!numbers.is_empty()).then(|| (self.call(sessions), numbers))
+    }
+
+    /// Nothing is open in these any more.
+    fn are_sure(&mut self, numbers: &[i64]) {
+        for number in numbers {
+            if let Some(its) = self.unsure.remove(number) {
+                self.has_ended(its.turn, its.session);
+            }
+        }
     }
 
     /// Whether this is one of ours, and what ran in it has ended.
     fn knows(&self, session: &Document) -> bool {
-        let ended = lock(&self.ended);
-        ended.values().flatten().any(|its| its.id() == session)
+        let mut ended = self.ended.values().flatten();
+        ended.any(|its| its.id() == session)
     }
 
-    /// This is how the lease was until its owner has given it back. Now it does not name a session any more.
-    fn free(&self, lease: &Document) -> Result<()> {
+    /// The owner gives its part back. Returns the sessions in which everything is over, and it stays like that.
+    fn leave(&mut self, owner: i64) -> Vec<Document> {
+        let its = self.turns.iter_mut().filter(|(its, _)| its.0 == owner);
+        let mut over = vec![];
+        for (_, turn) in its {
+            turn.is_over = true;
+            let ended = self.ended.get(&turn.number).into_iter().flatten();
+            over.extend(ended.map(|session| session.id().clone()));
+        }
+        over
+    }
+
+    /// This is how the lease was until its owner has given it back. Now it names none of these sessions any more, so
+    /// those that were used under its `turn` are free.
+    fn free(&mut self, lease: &Document, over: impl Fn(&Document) -> bool) -> Result<()> {
         let (owner, turn) = (lease.get_i64("owner")?, lease.get_i64("turn")?);
-        lock(&self.turns).remove(&(owner, lease.get_str("_id")?.into()));
-        let calls = lock(&self.calls);
-        let mut ended = lock(&self.ended);
-        let mut its = ended.remove(&turn).unwrap_or_default();
-        its.retain(|session| calls.values().flatten().any(|id| id == session.id()));
+        self.turns.remove(&(owner, lease.get_str("_id")?.into()));
+        let called: Vec<_> = self.calls.values().flatten().collect();
+        let mut its = self.ended.remove(&turn).unwrap_or_default();
+        its.retain(|session| !over(session.id()) || called.contains(&session.id()));
         if !its.is_empty() {
-            ended.insert(turn, its);
+            self.ended.insert(turn, its);
         }
         Ok(())
     }
@@ -157,16 +232,19 @@ fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
 /// because a key is there already. A function that ignores such an error has lost its
 /// transaction, and everything it does after that fails.
 ///
-/// The function that gets it must not end the transaction. One that commits it and begins
-/// another is not noticed. One that sends `abortTransaction` itself, and does not ask the driver for it, looks as if the
-/// server had ended the transaction, so it is called again. Nothing of it is there then.
+/// The function that gets it must not end the transaction, and must not put another session in its place. One that
+/// commits it and begins another is not noticed. One that sends `abortTransaction` itself, and does not ask the driver
+/// for it, looks as if the server had ended the transaction, so it is called again. Nothing of it is there then. One that
+/// sends `commitTransaction` itself and gives up before the answer can be called again, too, although the commit arrives.
 #[derive(Debug)]
 pub struct MongoTx {
     /// Taken out as soon as it is sure that the transaction has ended.
     session: Option<ClientSession>,
+    start: i64,
+    owner: i64,
     /// The one of the lease that names the session.
     turn: i64,
-    sessions: Arc<Sessions>,
+    sessions: Arc<Mutex<Sessions>>,
 }
 
 impl MongoTx {
@@ -188,7 +266,7 @@ impl MongoTx {
     /// It is sure that the transaction has ended.
     fn has_ended(mut self) {
         if let Some(session) = self.session.take() {
-            self.sessions.has_ended(self.turn, session);
+            lock(&self.sessions).has_ended(self.turn, session);
         }
     }
 }
@@ -208,7 +286,13 @@ struct Free {
 impl Drop for MongoTx {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            lock(&self.sessions.unsure).push((self.turn, session));
+            let its = Unsure {
+                start: self.start,
+                owner: self.owner,
+                turn: self.turn,
+                session,
+            };
+            lock(&self.sessions).unsure.insert(random(), its);
         }
     }
 }
@@ -360,72 +444,76 @@ impl Mongo {
             .collection_with_options(&format!("batchwright_{name}"), options)
     }
 
-    async fn transaction(&self, turn: i64) -> Result<MongoTx> {
-        let session = match self.sessions.next(turn) {
+    /// Begins a transaction of this owner in the session that it has used before, if there is one.
+    async fn transaction(
+        &self,
+        owner: i64,
+        (turn, session): (Turn, Option<ClientSession>),
+    ) -> Result<MongoTx> {
+        let session = match session {
             Some(session) => session,
             None => self.client.start_session().await?,
         };
         // Goes back to the others, and not to the driver, if this is cut off or fails.
         let mut tx = MongoTx {
             session: Some(session),
-            turn,
+            start: turn.start,
+            owner,
+            turn: turn.number,
             sessions: Arc::clone(&self.sessions),
         };
+        // If the last one was ended by `kill`, the driver does not know that yet. It refuses this if there is none.
+        let _ = tx.abort_transaction().await;
         tx.begin().await?;
         Ok(tx)
     }
 
-    /// Ends the transactions of this process that may still be open.
-    async fn end_unsure(&self) -> Result<()> {
+    /// Ends what may still be open of these transactions.
+    async fn end_unsure(&self, these: impl Fn(&Unsure) -> bool) -> Result<()> {
         loop {
-            let next = lock(&self.sessions.unsure).pop();
-            let Some((turn, session)) = next else {
+            let unsure = lock(&self.sessions).call_unsure(&these);
+            let Some((call, numbers)) = unsure else {
                 return Ok(());
             };
-            // Goes back to the others if this call is cut off or fails.
-            let mut tx = MongoTx {
-                session: Some(session),
-                turn,
-                sessions: Arc::clone(&self.sessions),
-            };
-            let ended = self.kill(vec![tx.id().clone()]).await;
-            match ended {
-                Err(e) if errors::cause(&e) == Cause::Passing => return Err(e.into()),
-                // If the server does not allow it, its own limit of a minute has to do.
-                _ => {
-                    // The driver does not know yet that this transaction is over.
-                    let _ = tx.abort_transaction().await;
-                    tx.has_ended();
-                }
+            self.make(call).await?;
+            lock(&self.sessions).are_sure(&numbers);
+        }
+    }
+
+    /// Ends what runs in these sessions. If the server does not allow it, its own limit of a minute has to do. The same goes
+    /// for a session of another user, for which the server does nothing and says so to nobody.
+    async fn kill(&self, sessions: Vec<Document>) -> Result<()> {
+        let call = lock(&self.sessions).call(sessions);
+        self.make(call).await
+    }
+
+    async fn make(&self, call: Call) -> Result<()> {
+        let kill = doc! { "killSessions": call.sessions };
+        match self.client.database("admin").run_command(kill).await {
+            // It can still arrive.
+            Err(e) if !errors::is_refusal(&e) => Err(e.into()),
+            _ => {
+                lock(&self.sessions).calls.remove(&call.number);
+                Ok(())
             }
         }
     }
 
-    /// Ends what runs in these sessions.
-    async fn kill(&self, sessions: Vec<Document>) -> Result<(), mongodb::error::Error> {
-        let call = random();
-        lock(&self.sessions.calls).insert(call, sessions.clone());
-        let kill = doc! { "killSessions": sessions };
-        let admin = self.client.database("admin");
-        let killed = admin.run_command(kill).await;
-        if killed.as_ref().err().is_none_or(errors::is_refusal) {
-            lock(&self.sessions.calls).remove(&call);
-        }
-        killed.map(|_| ())
-    }
-
     /// The highest round of a run.
-    async fn find_run(&self, job: &str, key: &str) -> Result<Option<Document>> {
+    async fn find_run(&self, job: &str, key: &str, read: ReadConcern) -> Result<Option<Document>> {
         let runs = self.of("run");
         let rounds = runs.find_one(doc! { "job": job, "key": key });
-        Ok(rounds.sort(doc! { "round": -1 }).await?)
+        let rounds = rounds.sort(doc! { "round": -1 }).read_concern(read);
+        Ok(rounds.await?)
     }
 
-    async fn known_run(&self, job: &str, key: &str) -> Result<Document> {
-        let found = self.find_run(job, key).await?;
+    /// The same for one that is there.
+    async fn known_run(&self, job: &str, key: &str, read: ReadConcern) -> Result<Document> {
+        let found = self.find_run(job, key, read).await?;
         found.ok_or_else(|| misuse(format!("there is no run `{key}` of `{job}`")))
     }
 
+    /// Not as new as it gets. Once this says no, what `left` finds after it must not be older.
     async fn is_open(&self, run: i64) -> Result<bool> {
         let run = self.of("run").find_one(doc! { "_id": run }).await?;
         Ok(run.is_some_and(|run| run.get_str("state") == Ok("open")))
@@ -434,41 +522,39 @@ impl Mongo {
     /// Whether the run knows this start, and it has not ended.
     async fn knows(&self, run: i64, start: i64) -> Result<bool> {
         let start = doc! { "_id": start, "run": run, "ended_at": null };
-        Ok(self.of("start").find_one(start).await?.is_some())
+        self.is_there("start", start).await
     }
 
-    /// What gives a lease back.
-    async fn freed(&self) -> Document {
-        let mut free = doc! { "$set": { "owner": 0_i64 } };
-        // If one of them is still open, the next owner has to end it.
-        if self.end_unsure().await.is_ok() {
-            free.insert("$unset", doc! { "session": "" });
-        }
-        free
+    /// Whether an owner of this start can go on. Whoever gives a run up says so first, and then takes the parts from
+    /// their owners. The same goes for the end of a start. So if this is asked after somebody has seen that an owner has
+    /// its part, either the owner is seen there, or that is seen here.
+    async fn goes_on(&self, run: i64, start: i64) -> Result<bool> {
+        let open = doc! { "_id": run, "state": "open" };
+        let (known, open) = join(self.knows(run, start), self.is_there("run", open)).await;
+        Ok(known? && open?)
     }
 
     /// Takes the parts of a run that was given up from their owners.
     async fn dispossess(&self, run: i64) -> Result<()> {
-        let nobody = doc! { "$set": { "owner": 0_i64 } };
-        // After this nobody can begin a transaction, unless a late call takes the part once more.
         let leases = self.of("lease");
-        leases
-            .update_many(doc! { "run": run }, nobody.clone())
-            .await?;
-        // Ends those of the owners. One whose process hangs would be waited for until the limit of the
-        // server, which has to do if this is not allowed. An owner that is there again by now is left alone, because
-        // its process can give the session back to the driver before this arrives.
-        let begun = doc! { "run": run, "owner": 0_i64, "session": { "$exists": true } };
-        let begun: Vec<_> = leases.find(begun).await?.try_collect().await?;
+        leases.update_many(doc! { "run": run }, nobody()).await?;
+        // After this no owner gets a transaction any more. A late call can still take a part, but its owner looks at the run
+        // before it goes on under the `turn` of that call. So every transaction in which something can be locked is named in
+        // a lease now, and none of these sessions goes back to its driver any more. One whose process hangs would be waited
+        // for until the limit of the server.
+        let begun = doc! { "run": run, "session": { "$exists": true } };
+        // As new as it gets. What an owner has given back before is in use for something else.
+        let begun = leases.find(begun).read_concern(ReadConcern::local());
+        let begun: Vec<_> = begun.await?.try_collect().await?;
         let begun = begun.iter().map(|lease| lease.get_document("session"));
         let begun = begun.map(|session| session.cloned());
         let begun = begun.collect::<Result<Vec<_>, _>>()?;
         if !begun.is_empty() {
-            let _ = self.kill(begun).await;
+            self.kill(begun).await?;
         }
         // Waits for the chunks that are being committed. After this the owners cannot save.
         let undone = doc! { "run": run, "done": false };
-        self.of("part").update_many(undone, nobody).await?;
+        self.of("part").update_many(undone, nobody()).await?;
         Ok(())
     }
 
@@ -541,14 +627,19 @@ impl Mongo {
             return Ok(true);
         };
         let its = doc! { "_id": around, "start": start, "owner": { "$ne": 0_i64 } };
-        self.has_lease(its).await
+        self.is_there("lease", its).await
     }
 
-    /// As new as it gets, because this can be about a write that was acknowledged just now.
-    async fn has_lease(&self, like: Document) -> Result<bool> {
-        let leases = self.of("lease");
-        let found = leases.find_one(like).read_concern(ReadConcern::local());
-        Ok(found.await?.is_some())
+    /// As new as it gets, because this can be about a write that was acknowledged just now. Right after a failover the
+    /// other reads can be older than that. But the next failover can still take back what is found here.
+    async fn newest(&self, name: &str, like: Document) -> Result<Option<Document>> {
+        let rows = self.of(name);
+        let found = rows.find_one(like).read_concern(ReadConcern::local());
+        Ok(found.await?)
+    }
+
+    async fn is_there(&self, name: &str, like: Document) -> Result<bool> {
+        Ok(self.newest(name, like).await?.is_some())
     }
 
     /// How often something was saved for the steps inside of the parts of these leases.
@@ -601,8 +692,11 @@ impl Mongo {
                 continue;
             };
             if part.get_bool("done")? {
-                // Its owner did not come to it.
-                self.of("lease").delete_one(doc! { "_id": id }).await?;
+                // Its owner did not come to it. But if a failover takes the end back, the part needs its lease.
+                let part = doc! { "_id": id, "done": true };
+                if self.of("part").find_one(part).await?.is_some() {
+                    self.of("lease").delete_one(doc! { "_id": id }).await?;
+                }
                 continue;
             }
             let saves = part.get_i64("seq")? + inside;
@@ -876,11 +970,8 @@ impl Mongo {
         }
         let (open, lost) = (open?, lost?);
         // As new as it gets, so that whoever was told that it is split already finds it.
-        let steps = self.of("step");
-        let step = steps
-            .find_one(doc! { "_id": step_id(at) })
-            .read_concern(ReadConcern::local());
-        let Some(step) = step.await? else {
+        let this = doc! { "_id": step_id(at) };
+        let Some(step) = self.newest("step", this.clone()).await? else {
             return Ok(if open { Take::NotSplit } else { Take::Closed });
         };
         if !open {
@@ -892,6 +983,10 @@ impl Mongo {
             if !self.has_around(at, start).await? {
                 return Ok(Take::NotSplit);
             }
+            // A failover can still take it back, and then the next split can be another one.
+            if self.of("step").find_one(this).await?.is_none() {
+                return Ok(Take::Wait);
+            }
             if !self.unfold(&step).await? {
                 return Ok(Take::Closed);
             }
@@ -900,10 +995,8 @@ impl Mongo {
         let mut among = 1;
         loop {
             // An earlier call with this number can have taken a part before its answer was lost.
-            let mine = leases
-                .find_one(doc! { "run": at.run, "step": &*at.step, "owner": owner })
-                .read_concern(ReadConcern::local());
-            let mine = mine.await?.into_iter().collect();
+            let mine = doc! { "run": at.run, "step": &*at.step, "owner": owner };
+            let mine = self.newest("lease", mine).await?.into_iter().collect();
             let free = match self.look_at(mine, owner).await?.pop() {
                 Some(mine) => Some(mine),
                 None => self.choose(at, owner, except, among).await?,
@@ -963,7 +1056,7 @@ impl Mongo {
             if let Some(session) = before.get_document("session").ok().filter(|_| !is_ours) {
                 // The transaction that the last owner may have left open, perhaps since we looked for a
                 // part. If this is not allowed, the next line waits until the server ends it.
-                let _ = self.kill(vec![session.clone()]).await;
+                self.kill(vec![session.clone()]).await?;
             }
             // Waits for a chunk that the old owner is just committing, and then sees it. If this line
             // comes so late that our lease has run out, it takes nothing from the next owner. A part that is
@@ -978,12 +1071,11 @@ impl Mongo {
                 // If it is done, the next look at our lease deletes it.
                 continue;
             };
-            // Whoever gives a run up says so first, and then takes the parts from their owners. The same
-            // goes for the end of a start. So either this part is seen there, or that is seen here.
-            let (known, open) = join(self.knows(at.run, start), self.is_open(at.run)).await;
-            if !(known? && open?) {
+            if !self.goes_on(at.run, start).await? {
+                // The lease still names its session. If an earlier call with this number was quicker, the owner can be in a
+                // transaction there.
                 let mine = doc! { "_id": id, "owner": owner };
-                leases.update_one(mine, self.freed().await).await?;
+                leases.update_one(mine, nobody()).await?;
                 return Ok(Take::Closed);
             }
             let mut claim = Claim::new(at.clone(), part.get_i32("part")?, owner);
@@ -997,9 +1089,18 @@ impl Mongo {
             claim.lease = lease * factor;
             claim.parts = step.get_i32("parts")?;
             claim.saves = saves;
-            self.sessions.has_turn(owner, id, next);
+            lock(&self.sessions).has_turn(start, owner, id, next);
             return Ok(Take::Part(claim));
         }
+    }
+
+    /// Asks the server whether the transaction still goes on.
+    async fn ask(&self, tx: &mut MongoTx, claim: &Claim) -> Result<(), CommitError> {
+        // For what the first statement has read, because on another shard this could begin a transaction.
+        let lease = doc! { "_id": id(&claim.at, claim.part) };
+        let leases = self.of("lease");
+        let read = leases.find_one(lease).session(&mut **tx).await;
+        read.map(|_| ()).map_err(refused)
     }
 
     /// Puts everything into the transaction.
@@ -1121,6 +1222,15 @@ fn mine(claim: &Claim) -> Document {
     doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner }
 }
 
+/// What takes a lease or a part from its owner.
+fn nobody() -> Document {
+    doc! { "$set": { "owner": 0_i64 } }
+}
+
+fn lost(why: &str) -> BoxError {
+    Error::new(ErrorKind::Lost, why).into()
+}
+
 fn json(row: &Document, name: &str) -> Result<Option<Value>> {
     match row.get_str(name) {
         Ok(text) => Ok(Some(serde_json::from_str(text)?)),
@@ -1170,7 +1280,8 @@ impl Store for Mongo {
             let runs = self.of("run");
             // What others have just written can be there without being found yet.
             let (number, run) = loop {
-                let Some(run) = self.find_run(job, key).await? else {
+                let run = self.find_run(job, key, ReadConcern::majority());
+                let Some(run) = run.await? else {
                     let new = doc! {
                         "_id": start, "job": job, "key": key, "round": 1, "state": "open", "params": params.to_string(),
                         "steps": 0_i64, "created_at": DateTime::now(),
@@ -1247,9 +1358,11 @@ impl Store for Mongo {
                 doc! { "$set": { "ended_at": "$$NOW", "ending": ending, "failure": failure.map(|f| doc! { "$literal": f }) } },
             ];
             starts.update_one(doc! { "_id": start }, ended).await?;
+            // What is still open would lock its rows for a minute. If it cannot be ended here, its session is still in the
+            // lease, and the next owner ends it.
+            let _ = self.end_unsure(|its| its.start == start).await;
             let mine = doc! { "run": run, "start": start, "owner": { "$ne": 0_i64 } };
-            let free = self.freed().await;
-            self.of("lease").update_many(mine, free).await?;
+            self.of("lease").update_many(mine, nobody()).await?;
             Ok(vec![])
         })
     }
@@ -1314,13 +1427,13 @@ impl Store for Mongo {
         seen: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            if !self.knows(at.run, start).await? || !self.is_open(at.run).await? {
+            if !self.goes_on(at.run, start).await? {
                 return Ok(vec![]);
             }
             let has_around = async || match around {
                 Some(around) => {
                     let its = doc! { "_id": id(&around.at, around.part), "owner": around.owner };
-                    self.has_lease(its).await
+                    self.is_there("lease", its).await
                 }
                 None => Ok(true),
             };
@@ -1414,50 +1527,55 @@ impl Store for Mongo {
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
-            let free = self.freed().await;
-            let names_none = free.contains_key("$unset");
+            // The next owner ends what is still open, so the lease only forgets a session in which nothing is.
+            let _ = self.end_unsure(|its| its.owner == owner).await;
+            let over = lock(&self.sessions).leave(owner);
+            let is_over = doc! { "$in": ["$session", { "$literal": over.clone() }] };
+            let free = vec![doc! { "$set": {
+                "owner": 0_i64, "session": { "$cond": [is_over, "$$REMOVE", "$session"] },
+            } }];
             let mine = doc! { "owner": owner };
             let lease = self.of("lease").find_one_and_update(mine, free).await?;
-            lease
-                .filter(|_| names_none)
-                .map_or(Ok(()), |lease| self.sessions.free(&lease))
+            let is_over = |session: &_| over.contains(session);
+            lease.map_or(Ok(()), |lease| lock(&self.sessions).free(&lease, is_over))
         })
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<MongoTx>> {
         Box::pin(async move {
-            let (leases, parts) = (self.of("lease"), self.of("part"));
+            let leases = self.of("lease");
             loop {
                 // The number of the last transaction is about to be written over, and then nobody else
                 // could end it.
-                self.end_unsure().await?;
-                let turn = self.sessions.turn(claim);
-                let mut tx = self.transaction(turn).await?;
+                self.end_unsure(|its| its.owner == claim.owner).await?;
+                let next = lock(&self.sessions).next(claim);
+                let next = next.ok_or_else(|| lost("this process has given the part back"))?;
+                let turn = next.0.number;
+                let mut tx = self.transaction(claim.owner, next).await?;
                 // Leaves its number, so that the next owner can end this transaction. If this process
                 // dies in it, its locks would stay for a minute.
                 let mut lease = mine(claim);
                 lease.insert("turn", turn);
-                let known = doc! { "$set": { "session": tx.id().clone(), "by": claim.owner } };
-                let known = leases.update_one(lease, known).into_future();
+                let named = doc! { "$set": { "session": tx.id().clone(), "by": claim.owner } };
+                let named = leases.update_one(lease.clone(), named).into_future();
                 // A transaction begins with its first statement. If that was one of the job, it could
-                // arrive after the next owner has ended this transaction, and would begin it anew.
-                let begun = parts.find_one(mine(claim)).session(&mut *tx).into_future();
-                let (known, begun) = join(known, begun).await;
-                if known?.matched_count == 1 && begun?.is_some() {
+                // arrive after somebody has ended this transaction, and would begin it anew. Whoever does
+                // that has changed the lease before, so then this one does not find it.
+                let begun = leases.find_one(lease).session(&mut *tx).into_future();
+                let (named, begun) = join(named, begun).await;
+                if named?.matched_count == 1 && begun?.is_some() {
                     return Ok(tx);
                 }
                 // The part can still belong to the owner, but under another `turn`.
-                let lease = leases.find_one(mine(claim)).await?.unwrap_or_default();
-                match lease.get_i64("turn") {
-                    Ok(now) if now != turn => {
-                        self.sessions
-                            .has_turn(claim.owner, lease.get_str("_id")?, now);
-                    }
-                    _ => {
-                        let what = "another process works on this part now";
-                        return Err(Error::new(ErrorKind::Lost, what).into());
-                    }
+                let lease = self.newest("lease", mine(claim)).await?.unwrap_or_default();
+                let now = lease.get_i64("turn").unwrap_or(turn);
+                let start = lease.get_i64("start").unwrap_or_default();
+                // Whoever gives the run up may have been there before a late call has taken the part once more.
+                if now == turn || !self.goes_on(claim.at.run, start).await? {
+                    return Err(lost("another process works on this part now"));
                 }
+                let id = lease.get_str("_id")?;
+                lock(&self.sessions).has_turn(start, claim.owner, id, now);
             }
         })
     }
@@ -1474,20 +1592,15 @@ impl Store for Mongo {
             // MongoDB checks everything at once. But it ends the transaction if a statement fails, and
             // says so to the next one only. As long as it answers, all that the function can see is from before
             // the next owner.
-            let next = self.of("version");
-            let next = next.find_one(doc! {}).session(&mut **tx).await;
-            let refused = match next {
-                Ok(_) => return Ok(()),
-                Err(e) => match refused(e) {
-                    CommitError::Ended => return Err(CommitError::Ended),
-                    refused => refused,
-                },
+            let refused = match self.ask(tx, claim).await {
+                Err(CommitError::Refused(e)) => CommitError::Refused(e),
+                answer => return answer,
             };
             // No failover takes back what another owner has committed, so this can go over any connection.
-            Err(match self.of("lease").find_one(mine(claim)).await {
+            Err(match self.newest("lease", mine(claim)).await {
                 Ok(Some(_)) => refused,
                 Ok(None) => CommitError::NotOwner,
-                Err(e) => CommitError::Unknown(e.into()),
+                Err(e) => CommitError::Unknown(e),
             })
         })
     }
@@ -1502,7 +1615,13 @@ impl Store for Mongo {
             if tx.is_over().await {
                 return Err(CommitError::Ended);
             }
-            if let Err(e) = self.save_in(&mut tx, claim, save).await {
+            if let Err(mut e) = self.save_in(&mut tx, claim, save).await {
+                // The server refuses what is too large without a look at the transaction.
+                if matches!(e, CommitError::Refused(_))
+                    && let Err(CommitError::Ended) = self.ask(&mut tx, claim).await
+                {
+                    e = CommitError::Ended;
+                }
                 // What the function has done must not get lost because the step is cut off while this waits (R20).
                 // Whoever begins the next transaction ends this one.
                 if !matches!(e, CommitError::Ended) {
@@ -1520,7 +1639,7 @@ impl Store for Mongo {
             if save.done {
                 // If this gets lost, whoever finds the lease of a part that is done deletes it.
                 if let Ok(Some(lease)) = self.of("lease").find_one_and_delete(mine(claim)).await {
-                    let _ = self.sessions.free(&lease);
+                    let _ = lock(&self.sessions).free(&lease, |_| true);
                 }
             }
             Ok(())
@@ -1529,29 +1648,30 @@ impl Store for Mongo {
 
     fn rollback<'a>(&'a self, mut tx: MongoTx) -> Fut<'a, ()> {
         Box::pin(async move {
+            let owner = tx.owner;
             let _ = tx.abort_transaction().await;
             // The driver does not say whether this worked.
             drop(tx);
-            let _ = self.end_unsure().await;
+            let _ = self.end_unsure(|its| its.owner == owner).await;
         })
     }
 
     fn settle<'a>(&'a self, claim: &'a Claim, seq: i64) -> Fut<'a, Result<Settled>> {
         Box::pin(async move {
             // If the commit never arrived, the transaction is still open.
-            self.end_unsure().await?;
+            self.end_unsure(|its| its.owner == claim.owner).await?;
             // It can also be one of another process, and then its number is in the lease.
-            let leases = self.of("lease");
-            let lease = leases.find_one(mine(claim)).await?.unwrap_or_default();
+            let lease = self.newest("lease", mine(claim)).await?.unwrap_or_default();
             if let Ok(session) = lease.get_document("session")
-                && !self.sessions.knows(session)
+                && !lock(&self.sessions).knows(session)
             {
                 // That process can have its answer by now, and must not give the session back to its driver.
                 let mut same = mine(claim);
                 same.insert("session", session.clone());
                 let other = doc! { "$set": { "turn": random() } };
-                if leases.update_one(same, other).await?.matched_count == 1 {
-                    let _ = self.kill(vec![session.clone()]).await;
+                let changed = self.of("lease").update_one(same, other).await?;
+                if changed.matched_count == 1 {
+                    self.kill(vec![session.clone()]).await?;
                 }
             }
             // A write waits for a transaction that has changed the same row.
@@ -1584,7 +1704,9 @@ impl Store for Mongo {
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             let abandoned = async {
-                let run = self.known_run(job, key).await?.get_i64("_id")?;
+                // As new as it gets, because `again` can have made it just now.
+                let run = self.known_run(job, key, ReadConcern::local()).await?;
+                let run = run.get_i64("_id")?;
                 let open = doc! { "_id": run, "state": { "$ne": "completed" } };
                 let given_up = vec![doc! { "$set": { "state": "abandoned", "ended_at": "$$NOW" } }];
                 let given_up = self.of("run").update_one(open, given_up).await?;
@@ -1602,7 +1724,8 @@ impl Store for Mongo {
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             let begun = async {
-                let old = self.known_run(job, key).await?;
+                // A failover can still take back what is newer. If there is another round by now, this one cannot be stored.
+                let old = self.known_run(job, key, ReadConcern::majority()).await?;
                 match old.get_str("state")? {
                     "open" => return Err(is_open(job, key)),
                     // Whoever gave it up may have died before this.
@@ -1628,7 +1751,8 @@ impl Store for Mongo {
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             let unblocked = async {
-                let run = self.known_run(job, key).await?.get_i64("_id")?;
+                let run = self.known_run(job, key, ReadConcern::local()).await?;
+                let run = run.get_i64("_id")?;
                 let free = doc! { "run": run, "$or": [{ "owner": 0_i64 }, { "$expr": { "$lt": ["$until", "$$NOW"] } }] };
                 let anew = doc! { "$set": { "owner": 0_i64, "vanished": 0 } };
                 self.of("lease").update_many(free, anew).await?;
@@ -1638,5 +1762,62 @@ impl Store for Mongo {
                 .await
                 .map_err(|e| error("unblock the run", e))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody is asked for anything there.
+    async fn session() -> ClientSession {
+        let client = Client::with_uri_str("mongodb://localhost:1").await;
+        client.unwrap().start_session().await.unwrap()
+    }
+
+    fn leave_open(sessions: &Arc<Mutex<Sessions>>, session: ClientSession) {
+        drop(MongoTx {
+            session: Some(session),
+            start: 1,
+            owner: 1,
+            turn: 1,
+            sessions: Arc::clone(sessions),
+        });
+    }
+
+    /// Two calls end what runs in a session. One has its answer, and the session is in use again when the answer to the
+    /// other one comes. That says nothing about what is open in it now.
+    #[tokio::test]
+    async fn r15_a_late_answer_does_not_count_for_the_next_transaction() {
+        let sessions = Arc::default();
+        leave_open(&sessions, session().await);
+        let (_, asked) = lock(&sessions).call_unsure(|_| true).unwrap();
+        lock(&sessions).are_sure(&asked);
+        let session = lock(&sessions).ended.remove(&1).unwrap().remove(0);
+        assert!(lock(&sessions).unsure.is_empty());
+        leave_open(&sessions, session);
+        lock(&sessions).are_sure(&asked);
+        assert_eq!(lock(&sessions).unsure.len(), 1);
+    }
+
+    /// Another task also ends what an owner has left open, and its thread freezes before it sends the request. The owner has
+    /// an answer to its own one by then, and gives the part back. The driver must not have the session when the other
+    /// request arrives.
+    #[tokio::test]
+    async fn r11_a_session_is_kept_while_a_call_that_is_not_sent_yet_may_end_it() {
+        let sessions = Arc::default();
+        leave_open(&sessions, session().await);
+        let mut sessions = lock(&sessions);
+        sessions.has_turn(1, 1, "part", 1);
+        let (late, _) = sessions.call_unsure(|_| true).unwrap();
+        let (own, asked) = sessions.call_unsure(|_| true).unwrap();
+        sessions.calls.remove(&own.number);
+        sessions.are_sure(&asked);
+        let over = sessions.leave(1);
+        assert_eq!(over, late.sessions);
+        let lease = doc! { "_id": "part", "owner": 1_i64, "turn": 1_i64 };
+        let freed = sessions.free(&lease, |session| over.contains(session));
+        freed.unwrap();
+        assert!(sessions.knows(&over[0]), "the driver has the session back");
     }
 }

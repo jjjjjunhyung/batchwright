@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(cause(&around), Cause::Passing);
     }
 
-    /// A router that cannot reach one of its servers has told it all the same.
+    /// A router that cannot reach one of its servers has told it all the same. An answer that nobody can read says nothing.
     #[test]
     fn r11_only_a_refusal_says_that_a_call_is_over() {
         let said = |code: i32| {
@@ -160,5 +160,6 @@ mod tests {
         assert!(is_refusal(&unauthorized));
         assert!(!is_refusal(&unreachable));
         assert!(!is_refusal(&lost.into()));
+        assert!(!is_refusal(&mongodb::error::Error::custom("unreadable")));
     }
 }

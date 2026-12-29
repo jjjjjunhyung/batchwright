@@ -63,7 +63,7 @@ after what was saved, and when the part is done the step does not count.
 **R5. A start ends as completed, stopped or failed, or it vanished.** A run is open until it is
 completed or abandoned. A failed or stopped run is carried on by the next start.
 - *Abandon* gives an open run up. Its owners cannot save anything from then on, and every later start is
-  refused. If one of them is just saving, abandon waits for that, at most for as long as its lease. If the
+  refused. If one of them is just saving, abandon waits for that, at most for as long as its lease (R15). If the
   call itself fails half way, it can be made again.
 - *Again* begins a completed or abandoned run anew under the same key, as its next round. What the
   earlier round wrote stays where it is. A run that is open is not begun anew.
@@ -151,7 +151,10 @@ go of its thread cannot be cut off, but its lease is not renewed any more, so th
 the part. What is saved for a step inside of the part counts for the part. The function that splits a step
 has the same hour. A part that is taken from this start five times in a row, without anybody saving
 anything, ends the step with an error. What a dead process has left open holds nobody up for longer than
-its lease.
+its lease. MongoDB only lets the same user end it, so all processes need the same one there. Otherwise, and in
+rare cases on a sharded cluster, it holds others up for a minute, which is MongoDB's own limit. A request that
+ends a transaction there can also come late, and end the next one for the same part. That one is done again,
+as after any passing error (R19).
 
 If the server of the database vanishes, a statement of the job can wait for an answer that never comes. So a
 function that works in a transaction is cut off once another server, or the same one after it has started
@@ -213,7 +216,8 @@ silent for longer than the `lease`. If the answer comes after that, the function
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
 passing error. The driver of MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled
-the first one back. Then what it has committed in between is there twice.
+the first one back. Then what it has committed in between is there twice. The same can happen on MongoDB if a function
+sends the command for the commit to the server itself and gives up before the answer.
 
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
 (`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were

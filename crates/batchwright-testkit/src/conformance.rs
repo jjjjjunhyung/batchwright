@@ -161,6 +161,7 @@ macro_rules! conformance {
             r13_what_is_saved_inside_of_a_part_counts
             r14_a_start_that_ended_has_no_parts
             r15_a_transaction_that_is_there_is_not_gone
+            r15_a_transaction_that_was_left_open_is_in_nobodys_way
             r16_rows_and_state_are_saved_together
             r16_every_field_of_a_save_comes_back
             r16_rejects_are_saved_with_their_chunk
@@ -1864,9 +1865,9 @@ pub async fn r11_a_beat_does_not_wait_for_a_commit<D: Remote>(db: &D) {
         line.hold();
         let commit = far.store.commit(begun, &claim, &save);
         let beat = async {
-            sleep(SHORT).await;
+            line.holds().await;
             let owners = [(claim.owner, LONG), (other.owner, LEASE)];
-            let beat = timeout(LEASE / 2, near.store.beat(far.id, &owners)).await;
+            let beat = timeout(PATIENCE, near.store.beat(far.id, &owners)).await;
             line.go();
             beat.is_err()
         };
@@ -1900,6 +1901,7 @@ pub async fn r11_a_take_does_not_wait_for_a_commit<D: Remote>(db: &D) {
     let commit = far.store.commit(begun, &old, &save);
     let take = async {
         sleep(LEASE * 3 / 10).await;
+        // The server ends the transaction after a lease.
         let taken = timeout(LEASE / 2, near.own(&at, LONG)).await;
         line.cut();
         taken
@@ -3340,6 +3342,31 @@ pub async fn r15_a_transaction_that_is_there_is_not_gone<D: Database>(db: &D) {
     }
 }
 
+/// A function that does not let go of its thread is still in its transaction when the part is given back or the start ends.
+/// The next owner does not wait for it for longer than a lease either.
+pub async fn r15_a_transaction_that_was_left_open_is_in_nobodys_way<D: Database>(db: &D) {
+    for (row, end) in [(1, "release"), (2, "finish")] {
+        let (left, next) = (Start::new(db, end).await, Start::new(db, end).await);
+        let old = left.own_step("step", LEASE).await;
+        let begun = left.begin(&old, row).await.expect("no transaction");
+        match end {
+            "release" => left.release(&old).await,
+            _ => {
+                let ended = left.finish_after(&[], &Ending::Stopped(None)).await;
+                assert_eq!(ended.expect("the start cannot end"), [""; 0]);
+            }
+        }
+        let mut new = next.own(&old.at, LONG).await;
+        let save = timeout(LEASE * 3, next.save(&mut new, row, chunk())).await;
+        save.unwrap_or_else(|_| {
+            panic!("after `{end}` the next owner waits for a transaction that was left open")
+        });
+        let answer = left.store.commit(begun, &old, &chunk()).await;
+        assert!(answer.is_err(), "after `{end}` two owners have saved");
+    }
+    assert_eq!(db.rows().await, [1, 2]);
+}
+
 /// The same for calls that a store may need a transaction for. What a dead process has left open
 /// must not hold up the next one for longer than ten seconds.
 pub async fn r15_a_process_that_died_is_in_nobodys_way<D: Remote>(db: &D) {
@@ -3369,14 +3396,20 @@ pub async fn r5_a_run_is_begun_anew_once<D: Database>(db: &D) {
 /// Wherever the program of an operator died that gave a run up: if the run can be begun anew, the
 /// owners of the old round cannot save any more.
 pub async fn r5_a_run_that_was_begun_anew_has_no_old_owners<D: Remote>(db: &D) {
-    let own = async |far: &Start<'_, D>| (far.own_step("step", LONG).await, number());
-    let abandon = async |far: &Start<'_, D>, _: &(Claim, i64)| {
+    // They have nothing to do with that program, and know nothing of all this.
+    let at_work = db.process().await;
+    let own = async |far: &Start<'_, D>| {
+        let old = Start::by(db, at_work.clone(), &far.key).await;
+        let claim = old.own_step("step", LONG).await;
+        (old, claim)
+    };
+    let abandon = async |far: &Start<'_, D>, _: &(Start<'_, D>, Claim)| {
         let _ = far.store.abandon(JOB, &far.key).await;
     };
-    let save = async |near: &Start<'_, D>, (claim, row): (Claim, i64), _, cut| {
+    let save = async |near: &Start<'_, D>, (old, claim): (Start<'_, D>, Claim), _, cut| {
         let again = async || Ok(near.store.again(JOB, &near.key).await?);
         let is_anew = insist(&near.store, again).await.is_ok();
-        let saved = near.insist_to_save(&claim, row, &chunk()).await;
+        let saved = old.insist_to_save(&claim, number(), &chunk()).await;
         let wrong = || format!("{cut:?}: anew: {is_anew}, and the old owner saves: {saved:?}");
         (is_anew == saved.is_ok()).then(wrong)
     };
@@ -3653,6 +3686,11 @@ struct Wire {
 #[derive(Default)]
 struct State {
     held: bool,
+    /// The connection of the last one that has come since then.
+    waits: Option<usize>,
+    /// One in which nothing goes on, although the others do.
+    late: Option<usize>,
+    lost: bool,
     cut: bool,
     delay: Duration,
     /// How many connections were made.
@@ -3694,13 +3732,38 @@ impl Line {
 
     /// Commits wait on the line from now on.
     pub fn hold(&self) {
-        self.wire.lock().held = true;
+        let mut state = self.wire.lock();
+        (state.held, state.waits) = (true, None);
+    }
+
+    /// Comes back as soon as one waits there.
+    pub async fn holds(&self) {
+        let holds = async {
+            while self.wire.lock().waits.is_none() {
+                sleep(SHORT / 10).await;
+            }
+        };
+        let holds = timeout(PATIENCE, holds).await;
+        holds.expect("nothing has come to the line that it holds");
+    }
+
+    /// Commits get lost from now on, each with its connection. Everything else comes through.
+    pub fn lose(&self) {
+        self.wire.lock().lost = true;
+    }
+
+    /// Commits go on, but the one that waits there stays until `go`, and is late then.
+    pub fn go_past(&self) {
+        let mut state = self.wire.lock();
+        (state.held, state.late) = (false, state.waits);
+        self.wire.changed.notify_all();
     }
 
     /// Commits go on, and so does what waits in connections that went silent.
     pub fn go(&self) {
         let mut state = self.wire.lock();
-        (state.held, state.silent) = (false, 0);
+        (state.held, state.lost) = (false, false);
+        (state.late, state.silent) = (None, 0);
         self.wire.changed.notify_all();
     }
 
@@ -3780,11 +3843,15 @@ impl Wire {
         let commit = self.commit.as_bytes();
         let ends = request.windows(commit.len()).any(|word| word == commit);
         let mut state = self.wait_while(|state| {
-            let waits = state.held && ends || connection < state.silent;
-            waits && !state.cut
+            let is_held = state.held && ends;
+            if is_held {
+                state.waits = Some(connection);
+            }
+            let is_silent = connection < state.silent || state.late == Some(connection);
+            (is_held || is_silent) && !state.cut
         });
         match state.left {
-            _ if state.cut => return false,
+            _ if state.cut || state.lost && ends => return false,
             Some((0, End::Unanswered)) if state.last.is_some() => {
                 return state.last == Some(connection);
             }
@@ -3804,8 +3871,8 @@ impl Wire {
         !state.cut
     }
 
-    fn wait_while(&self, wait: impl Fn(&State) -> bool) -> MutexGuard<'_, State> {
-        let state = self.changed.wait_while(self.lock(), |state| wait(state));
+    fn wait_while(&self, wait: impl FnMut(&mut State) -> bool) -> MutexGuard<'_, State> {
+        let state = self.changed.wait_while(self.lock(), wait);
         state.unwrap_or_else(PoisonError::into_inner)
     }
 
