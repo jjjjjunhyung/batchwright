@@ -85,10 +85,10 @@ pub struct Mongo {
 /// sure that nobody has done so, and that nobody will.
 ///
 /// The `turn` of the lease tells. It is another one whenever somebody takes the part. A session is only used under
-/// one `turn`, and no lease names it under another one. Whoever ends what runs in it changes the `turn` first, or
-/// takes the part from its owner. So a session is free once its owner gives the part back, if the lease has its
-/// `turn` until then. This process also ends what runs in its own sessions if it is unsure of them, and then every
-/// such call has to be over as well.
+/// one `turn`, and only written into a lease that has it. Whoever ends what runs in it changes the `turn` first, or
+/// has found it in a lease without an owner, which changes with the next one. So a session is free once its owner
+/// gives the part back, if the lease has its `turn` until then. This process also ends what runs in its own sessions
+/// if it is unsure of them, and then every such call has to be over as well.
 #[derive(Debug, Default)]
 struct Sessions {
     /// The `turn` under which an owner has its part. The part is given by the `_id` of its lease.
@@ -450,14 +450,15 @@ impl Mongo {
     /// Takes the parts of a run that was given up from their owners.
     async fn dispossess(&self, run: i64) -> Result<()> {
         let nobody = doc! { "$set": { "owner": 0_i64 } };
-        // After this nobody can begin a transaction.
+        // After this nobody can begin a transaction, unless a late call takes the part once more.
         let leases = self.of("lease");
         leases
             .update_many(doc! { "run": run }, nobody.clone())
             .await?;
         // Ends those of the owners. One whose process hangs would be waited for until the limit of the
-        // server, which has to do if this is not allowed.
-        let begun = doc! { "run": run, "session": { "$exists": true } };
+        // server, which has to do if this is not allowed. An owner that is there again by now is left alone, because
+        // its process can give the session back to the driver before this arrives.
+        let begun = doc! { "run": run, "owner": 0_i64, "session": { "$exists": true } };
         let begun: Vec<_> = leases.find(begun).await?.try_collect().await?;
         let begun = begun.iter().map(|lease| lease.get_document("session"));
         let begun = begun.map(|session| session.cloned());

@@ -2117,6 +2117,14 @@ test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_from_the_moment_
 
 [[change]]
 rule = 'R11'
+what = 'MongoDB: whoever gives a run up ends what runs in the session of an owner that has the part again'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let begun = doc! { "run": run, "owner": 0_i64, "session"'
+replace = 'let begun = doc! { "run": run, "session"'
+test = 'batchwright::mongodb::r11_a_session_is_kept_while_somebody_gives_the_run_up'
+
+[[change]]
+rule = 'R11'
 what = 'MongoDB: a second call with the same number ends the transaction of its own owner'
 file = 'crates/batchwright/src/mongodb.rs'
 find = 'let is_ours = before.get_i64("by") == Ok(owner);'

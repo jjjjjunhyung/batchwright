@@ -60,15 +60,26 @@ impl MongoDb {
 
     /// A client whose requests with this word can be held up.
     async fn line(&self, word: &'static str) -> (Client, Line) {
+        let (client, [line]) = self.lines([word]).await;
+        (client, line)
+    }
+
+    /// The same for several words, each by itself.
+    async fn lines<const N: usize>(&self, words: [&'static str; N]) -> (Client, [Line; N]) {
         let mut options = ClientOptions::parse(&self.address)
             .await
             .expect("no address");
         let ServerAddress::Tcp { host, port } = &options.hosts[0] else {
             panic!("the tests need a server with a port");
         };
-        let line = Line::new(host, port.unwrap_or(27017), word);
-        let host = "127.0.0.1".into();
-        let port = Some(line.port);
+        let (mut host, mut port) = (host.clone(), port.unwrap_or(27017));
+        // One behind the other.
+        let lines = words.map(|word| {
+            let line = Line::new(&host, port, word);
+            (host, port) = ("127.0.0.1".into(), line.port);
+            line
+        });
+        let port = Some(port);
         options.hosts = vec![ServerAddress::Tcp { host, port }];
         options.direct_connection = Some(true);
         options.app_name = Some(self.name.clone());
@@ -76,7 +87,7 @@ impl MongoDb {
         // So that hardly anything but the calls goes over the line.
         options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
         options.heartbeat_freq = Some(Duration::from_secs(60));
-        (Client::with_options(options).expect("no client"), line)
+        (Client::with_options(options).expect("no client"), lines)
     }
 
     async fn begin(&self) -> ClientSession {
@@ -817,6 +828,65 @@ fn r11_a_session_is_kept_while_another_process_settles_a_commit() {
         assert_eq!(settled.expect("no answer"), Settled::Saved);
         let committed = other.commit_transaction().await;
         committed.expect("`settle` has ended a transaction of the program");
+    });
+}
+
+/// Somebody gives the run up, and is slow with it. A late call with the number of the owner takes the part once more in
+/// between. So the owner goes on in another session, gives the part back, and the program goes on with something else.
+#[test]
+fn r11_a_session_is_kept_while_somebody_gives_the_run_up() {
+    run(database(), async |db: &MongoDb| {
+        let old = db.store_of(&db.client);
+        let (at, start) = one_part(&old).await;
+        let mut claim = own(&old, &at, start, LONG).await;
+        let saved = save(db, &old, &mut claim, 1).await;
+        saved.expect("the owner cannot save");
+        let lease = async || {
+            let lease = db.of("batchwright_lease").find_one(doc! {}).await;
+            let lease = lease.expect("no answer").expect("no lease");
+            (
+                lease.get_i64("owner").unwrap(),
+                lease.get_i64("turn").unwrap(),
+            )
+        };
+        let (_, turn) = lease().await;
+
+        // This one has seen that the run is open, and comes as far as the lease.
+        let part = "findAndModify\0\u{11}\0\0\0batchwright_part";
+        let (client, [step, part]) = db.lines(["batchwright_step", part]).await;
+        let (slow, owner) = (db.store_of(&client), claim.owner);
+        step.hold();
+        part.hold();
+        let late = tokio::spawn(async move {
+            let _ = slow.take(&at, start, owner, LONG, &[], &[]).await;
+        });
+        sleep(SHORT).await;
+        // And this one waits before it looks for the sessions, and before it ends what runs in them.
+        let (client, [look, kill]) = db.lines(["$exists", "killSessions"]).await;
+        let far = db.store_of(&client);
+        look.hold();
+        kill.hold();
+        let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
+        while lease().await.0 == owner {
+            sleep(SHORT / 10).await;
+        }
+        step.go();
+        while lease().await.1 == turn {
+            sleep(SHORT / 10).await;
+        }
+        late.abort();
+        let saved = save(db, &old, &mut claim, 2).await;
+        saved.expect("the owner cannot save");
+        look.go();
+        sleep(SHORT).await;
+        let released = old.release(owner).await;
+        released.expect("the part cannot be given back");
+        let mut other = db.other_transaction(&db.client, 3).await;
+        kill.go();
+        let given_up = given_up.await.expect("no end");
+        given_up.expect("the run cannot be given up");
+        let committed = other.commit_transaction().await;
+        committed.expect("whoever gave the run up has ended a transaction of the program");
     });
 }
 
