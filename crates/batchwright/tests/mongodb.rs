@@ -4,11 +4,11 @@
 //! own. The server keeps the files of a removed database for some minutes, about 2,000 for one run of
 //! all tests. So leave pauses if you run them many times, or its memory runs out.
 
+use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take,
 };
 use batchwright::{Cx, ErrorKind, Job, Part, Result};
-use batchwright_mongodb::{Mongo, MongoTx};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, new_name, run, server,

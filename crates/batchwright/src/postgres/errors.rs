@@ -1,7 +1,7 @@
 //! What the errors of sqlx and PostgreSQL mean, and how to say it.
 
-use batchwright::store::{Cause, causes};
-use batchwright::{BoxError, Error, ErrorKind};
+use crate::store::{Cause, causes};
+use crate::{BoxError, Error, ErrorKind};
 use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use std::error::Error as StdError;

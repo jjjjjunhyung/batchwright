@@ -31,8 +31,14 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-# The databases by the crate whose tests need them.
-NEEDS = {"batchwright-sqlx": "BATCHWRIGHT_PG", "batchwright-mongodb": "BATCHWRIGHT_MONGODB"}
+# The databases by the tests that need them.
+NEEDS = {
+    "batchwright::postgres": "BATCHWRIGHT_PG",
+    "batchwright::spawn": "BATCHWRIGHT_PG",
+    "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
+}
+# The features these tests need. The other database is left out, because everything is built again for each change.
+FEATURES = {"postgres": "postgres", "spawn": "postgres", "mongodb": "mongodb"}
 # Longer than any test takes. A change that makes one hang is noticed, too.
 LIMIT = 180
 
@@ -54,7 +60,8 @@ def run(command, place):
 
 def test(place, crate, target, names):
     """Runs these tests in a copy. Returns whether they passed, or `None` if they cannot be run, and the output."""
-    command = ["cargo", "test", "--quiet", "-p", crate, *(["--lib"] if target == "lib" else ["--test", target])]
+    features = ["--features", FEATURES[target]] if target in FEATURES else ["--all-features"]
+    command = ["cargo", "test", "--quiet", "-p", crate, *features, *(["--lib"] if target == "lib" else ["--test", target])]
     # The build has no time limit.
     build = subprocess.run([*command, "--no-run"], cwd=place, capture_output=True, text=True)
     if build.returncode:
@@ -128,7 +135,7 @@ def main():
         return
     if options.rules:
         changes = [change for change in changes if change["rule"] in options.rules]
-    left_out = [c for c in changes if (need := NEEDS.get(c["test"].split("::")[0])) and need not in os.environ]
+    left_out = [c for c in changes if (need := NEEDS.get("::".join(c["test"].split("::")[:2]))) and need not in os.environ]
     changes = [change for change in changes if change not in left_out]
 
     # Each copy has a build of its own.

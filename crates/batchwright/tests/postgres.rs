@@ -2,9 +2,9 @@
 //!
 //! `BATCHWRIGHT_PG` is the address of a server on which the tests make databases of their own.
 
+use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::store::{Cause, Claim, CommitError, Fut, Save, StepId, Store, Take};
 use batchwright::{Cx, Error, ErrorKind, Job, Result};
-use batchwright_sqlx::{Pg, PgTx, pool_options};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,

@@ -6,9 +6,11 @@
 //! there once.
 //!
 //! ```no_run
-//! # mod batchwright_sqlx { pub type PgTx = (); }
+//! # mod postgres { pub type PgTx = (); }
 //! use batchwright::{Cx, Job, Result, csv};
-//! use batchwright_sqlx::PgTx;
+//! # /*
+//! use batchwright::postgres::PgTx;
+//! # */ use postgres::PgTx;
 //!
 //! #[derive(serde::Deserialize)]
 //! struct Order { id: i64, amount: i64 }
@@ -50,7 +52,18 @@
 //! Several processes can work on the same run: start the same job with the same key more than
 //! once. Each part belongs to one of them at a time, and if one dies, the others take over.
 //!
+//! # Features
+//!
+//! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
+//! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
+//! - `csv`, on by default: reads files with delimiters.
+//!
 //! The rules behind this are in `docs/rules.md` of the repository, each with a number.
+
+/// Compiles the example of the README.
+#[cfg(all(doctest, feature = "csv", feature = "postgres"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
 
 mod chunk;
 #[cfg(feature = "csv")]
@@ -59,6 +72,10 @@ mod error;
 mod held;
 mod job;
 mod json;
+#[cfg(feature = "mongodb")]
+pub mod mongodb;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 mod shared;
 mod source;
 mod step;

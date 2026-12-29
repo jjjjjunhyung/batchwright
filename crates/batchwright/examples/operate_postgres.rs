@@ -1,11 +1,12 @@
 //! Gives a run up, begins it anew, or lets the parts that were given up be tried again.
 //!
 //! ```sh
-//! DATABASE_URL=postgres://localhost/shop cargo run --example operate_postgres -- unblock import-orders 2026-12-27
+//! export DATABASE_URL=postgres://localhost/shop
+//! cargo run -p batchwright --features postgres --example operate_postgres -- unblock import-orders 2026-12-27
 //! ```
 
+use batchwright::postgres::{Pg, pool_options};
 use batchwright::{Result, store::Store};
-use batchwright_sqlx::{Pg, pool_options};
 
 #[tokio::main]
 async fn main() -> Result<()> {

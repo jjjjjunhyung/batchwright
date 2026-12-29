@@ -8,9 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-batchwright.workspace = true
-batchwright-mongodb.workspace = true
-batchwright-sqlx.workspace = true
+batchwright = { workspace = true, features = ["mongodb", "postgres"] }
 futures-util.workspace = true
 mongodb = "3.11"
 serde.workspace = true

@@ -28,10 +28,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Without the reader for files.
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Without the reader for files and the databases.
       - run: cargo clippy -p batchwright --all-targets --no-default-features -- -D warnings
-      - run: cargo doc --workspace --no-deps
+      - run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       # The changes themselves are tried by the workflow for it.
@@ -51,18 +51,18 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: tools/databases.sh
-      - run: cargo test --workspace
+      - run: cargo test --workspace --all-features
 
   msrv:
-    name: ${{ matrix.crate }} on Rust ${{ matrix.rust }}
+    name: ${{ matrix.features }} on Rust ${{ matrix.rust }}
     strategy:
       fail-fast: false
       matrix:
-        # Keep in step with rust-version in each Cargo.toml.
+        # Keep in step with Cargo.toml and the documentation of the features.
         include:
-          - { crate: batchwright, rust: "1.85" }
-          - { crate: batchwright-sqlx, rust: "1.94" }
-          - { crate: batchwright-mongodb, rust: "1.94.1" }
+          - { features: csv, rust: "1.85" }
+          - { features: postgres, rust: "1.94" }
+          - { features: mongodb, rust: "1.94.1" }
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -71,7 +71,7 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check -p ${{ matrix.crate }}
+      - run: cargo check -p batchwright --features ${{ matrix.features }}
 
   minimal-versions:
     name: minimum dependency versions
@@ -88,4 +88,4 @@ jobs:
       # Resolves each direct dependency to the lowest version Cargo.toml allows.
       - run: cargo +nightly generate-lockfile -Z direct-minimal-versions
       - run: cargo +stable test -p batchwright -p batchwright-testkit --locked
-      - run: cargo +stable check -p batchwright-sqlx -p batchwright-mongodb --locked
+      - run: cargo +stable check -p batchwright --all-features --locked

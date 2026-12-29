@@ -1,4 +1,4 @@
-//! Keeps the runs of [`batchwright`] jobs in MongoDB.
+//! Keeps the runs of jobs in MongoDB. Needs the feature `mongodb`.
 //!
 //! It needs transactions, so a replica set or a sharded cluster, but [not one behind a load
 //! balancer](Mongo::connect). The values that a split returns are stored in one document, so all of them
@@ -6,7 +6,7 @@
 //!
 //! ```no_run
 //! use batchwright::{Cx, Job, Result};
-//! use batchwright_mongodb::{Mongo, MongoTx};
+//! use batchwright::mongodb::{Mongo, MongoTx};
 //! use mongodb::bson::{Document, doc};
 //!
 //! async fn job(cx: Cx<MongoTx>, orders: mongodb::Collection<Document>) -> Result<()> {
@@ -28,11 +28,11 @@
 
 mod errors;
 
-use batchwright::store::{
+use crate::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
     Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result};
+use crate::{BoxError, Error, ErrorKind, Result};
 use errors::{error, there_already};
 use futures_util::TryStreamExt;
 use futures_util::future::{join, join3};
@@ -1112,12 +1112,12 @@ fn json(row: &Document, name: &str) -> Result<Option<Value>> {
 }
 
 fn counts(row: &Document) -> Result<Counts> {
-    let mut counts = Counts::default();
-    counts.read = row.get_i64("read")?.try_into()?;
-    counts.written = row.get_i64("written")?.try_into()?;
-    counts.rejected = row.get_i64("rejected")?.try_into()?;
-    counts.in_doubt = row.get_i64("in_doubt")?.try_into()?;
-    Ok(counts)
+    Ok(Counts {
+        read: row.get_i64("read")?.try_into()?,
+        written: row.get_i64("written")?.try_into()?,
+        rejected: row.get_i64("rejected")?.try_into()?,
+        in_doubt: row.get_i64("in_doubt")?.try_into()?,
+    })
 }
 
 fn misuse(what: String) -> BoxError {

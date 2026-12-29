@@ -8,7 +8,7 @@ after the last chunk that was committed, and every row is there once.
 
 ```rust,no_run
 use batchwright::{Cx, Job, Result, csv};
-use batchwright_sqlx::{Pg, PgTx, pool_options};
+use batchwright::postgres::{Pg, PgTx, pool_options};
 
 #[derive(serde::Deserialize)]
 struct Order {
@@ -59,12 +59,11 @@ create table orders (id bigint primary key, amount bigint not null);
 create table totals (amount bigint);
 ```
 
-The crates are not on crates.io yet:
+It is not on crates.io yet:
 
 ```toml
 [dependencies]
-batchwright = { git = "https://github.com/jjjjjunhyung/batchwright" }
-batchwright-sqlx = { git = "https://github.com/jjjjjunhyung/batchwright" }
+batchwright = { git = "https://github.com/jjjjjunhyung/batchwright", features = ["postgres"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] } # and `tls-rustls` if the database wants it
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -92,10 +91,10 @@ them at a time, and if one dies, the others take over.
 
 ## Databases
 
-| Crate | Database |
+| Feature | Database |
 |---|---|
-| `batchwright-sqlx` | PostgreSQL, through [sqlx](https://crates.io/crates/sqlx) |
-| `batchwright-mongodb` | MongoDB with transactions, through the [official driver](https://crates.io/crates/mongodb) |
+| `postgres` | PostgreSQL, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
+| `mongodb` | MongoDB with transactions, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
 
 ## Why you can rely on it
 

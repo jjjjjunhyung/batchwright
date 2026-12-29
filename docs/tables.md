@@ -183,7 +183,7 @@ Do not change the tables by hand while a run is open. There are three calls for 
 | `abandon(job, key)` | the run is not wanted any more, or its steps, its parameters or its input have changed (R5). If the call fails, make it again: only then can no process go on with the run |
 | `again(job, key)` | a run that is completed or was given up shall be done once more (R5). The next start does everything again, and what the earlier round wrote is still there. Make the first step of the job delete it, if that matters. If the call fails, look at the run before you repeat it: the new round can be there all the same, and once it is completed this would begin one more |
 
-[operate_postgres.rs](../crates/batchwright-sqlx/examples/operate_postgres.rs) is a small program for them.
+[operate_postgres.rs](../crates/batchwright/examples/operate_postgres.rs) is a small program for them.
 
 ## Delete old runs
 

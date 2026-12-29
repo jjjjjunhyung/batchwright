@@ -10,8 +10,6 @@ repository = "https://github.com/jjjjjunhyung/batchwright"
 
 [workspace.dependencies]
 batchwright = { path = "crates/batchwright", version = "0.0.1" }
-batchwright-mongodb = { path = "crates/batchwright-mongodb", version = "0.0.1" }
-batchwright-sqlx = { path = "crates/batchwright-sqlx", version = "0.0.1" }
 batchwright-testkit = { path = "crates/batchwright-testkit" }
 futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
 serde = { version = "1.0.221", features = ["derive"] }

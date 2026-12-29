@@ -4,7 +4,7 @@ use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
-use batchwright_sqlx::{Pg, PgTx, pool_options};
+use batchwright::postgres::{Pg, PgTx, pool_options};
 use sqlx::AssertSqlSafe as Sql;
 use sqlx::postgres::{PgConnectOptions, PgPool};
 use std::collections::BTreeMap;

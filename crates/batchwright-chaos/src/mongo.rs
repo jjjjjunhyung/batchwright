@@ -4,7 +4,7 @@ use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
-use batchwright_mongodb::{Mongo, MongoTx};
+use batchwright::mongodb::{Mongo, MongoTx};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Document, doc};
 use mongodb::options::{ClientOptions, IndexOptions};

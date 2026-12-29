@@ -1,11 +1,12 @@
 //! Loads a file of orders and sums them up. Kill it at any moment and start it again.
 //!
 //! ```sh
-//! DATABASE_URL=postgres://localhost/shop cargo run --example import_postgres -- orders.csv 2026-12-27
+//! export DATABASE_URL=postgres://localhost/shop
+//! cargo run -p batchwright --features postgres --example import_postgres -- orders.csv 2026-12-27
 //! ```
 
+use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::{Cx, Job, Result, csv};
-use batchwright_sqlx::{Pg, PgTx, pool_options};
 
 #[derive(serde::Deserialize)]
 struct Order {

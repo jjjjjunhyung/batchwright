@@ -1,7 +1,7 @@
 //! What the errors of the driver and of MongoDB mean, and how to say it.
 
-use batchwright::store::{Cause, causes};
-use batchwright::{BoxError, Error, ErrorKind};
+use crate::store::{Cause, causes};
+use crate::{BoxError, Error, ErrorKind};
 use mongodb::error::{ErrorKind as Kind, TRANSIENT_TRANSACTION_ERROR, WriteFailure};
 use std::error::Error as StdError;
 

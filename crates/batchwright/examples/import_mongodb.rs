@@ -1,11 +1,12 @@
 //! Loads a file of orders and sums them up. Kill it at any moment and start it again.
 //!
 //! ```sh
-//! MONGODB_URI='mongodb://localhost/?replicaSet=rs' cargo run --example import_mongodb -- orders.csv 2026-12-27
+//! export MONGODB_URI='mongodb://localhost/?replicaSet=rs'
+//! cargo run -p batchwright --features mongodb --example import_mongodb -- orders.csv 2026-12-27
 //! ```
 
+use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::{Cx, Job, Result, csv};
-use batchwright_mongodb::{Mongo, MongoTx};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Document, doc};
 use mongodb::{Collection, Database};

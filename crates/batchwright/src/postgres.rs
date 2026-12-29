@@ -1,8 +1,8 @@
-//! Keeps the runs of [`batchwright`] jobs in PostgreSQL, through sqlx.
+//! Keeps the runs of jobs in PostgreSQL, through sqlx. Needs the feature `postgres`.
 //!
 //! ```no_run
 //! use batchwright::{Cx, Job, Result};
-//! use batchwright_sqlx::{Pg, PgTx, pool_options};
+//! use batchwright::postgres::{Pg, PgTx, pool_options};
 //!
 //! async fn job(cx: Cx<PgTx>) -> Result<()> {
 //!     cx.step("old orders").tx(async |tx| {
@@ -24,11 +24,11 @@ mod connections;
 mod errors;
 mod statements;
 
-use batchwright::store::{
+use crate::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
     Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result};
+use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{Connections, Lent};
 use errors::{code, error, severity};
 use serde_json::Value;
@@ -49,13 +49,8 @@ use tokio::time::{sleep, timeout};
 /// The version of the tables this crate works with.
 const VERSION: i32 = 1;
 
-/// Compiles the example of the README.
-#[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
-struct ReadmeExamples;
-
 /// The statements that make the tables, for databases that are changed by migrations only.
-pub const SCHEMA: &str = include_str!("schema.sql");
+pub const SCHEMA: &str = include_str!("postgres/schema.sql");
 
 /// Options for a pool that gets rid of connections that do not answer any more. They are for the functions
 /// of a job that use the pool themselves, for example to read from it. The engine has connections of its
@@ -75,7 +70,7 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 ///
 /// A query waits just as long if the server vanishes before it has answered, and the engine cannot see that.
 /// So give the queries that a function makes over the pool a time limit as well, and say with
-/// [`passing`](batchwright::passing) that they are worth another try:
+/// [`passing`](crate::passing) that they are worth another try:
 ///
 /// ```no_run
 /// # use batchwright::{Pages, Result, pages, passing};
@@ -140,7 +135,7 @@ impl Known {
 
 /// A transaction of PostgreSQL. `&mut **tx` is the connection that sqlx wants.
 ///
-/// Between two statements it can wait for no longer than the [`lease`](batchwright::Job::lease).
+/// Between two statements it can wait for no longer than the [`lease`](crate::Job::lease).
 /// After that the server ends it, so that a process that was frozen holds nobody up. A function that
 /// needs more time in between can set `idle_in_transaction_session_timeout` with `set local`.
 ///

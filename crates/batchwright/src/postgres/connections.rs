@@ -1,6 +1,6 @@
 //! The connections of the engine.
 
-use batchwright::Result;
+use crate::Result;
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::ops::{Deref, DerefMut};

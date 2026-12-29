@@ -1,7 +1,7 @@
 //! A server can run a job with every kind of step beside its other work. This only has to compile.
 
+use batchwright::postgres::{Pg, PgTx};
 use batchwright::{Cx, Doubt, Job, Result, csv, pages};
-use batchwright_sqlx::{Pg, PgTx};
 use sqlx::PgPool;
 
 #[derive(serde::Deserialize)]
