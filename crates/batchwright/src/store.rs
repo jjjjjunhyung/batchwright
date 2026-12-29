@@ -225,7 +225,8 @@ pub struct Reject {
 pub enum CommitError {
     /// The caller is not the owner any more, or this is not the next save. Nothing was saved.
     NotOwner,
-    /// The transaction had ended already, so nothing could be saved in it (R20).
+    /// The transaction had ended already, so nothing could be saved in it (R20). This goes before
+    /// [`NotOwner`](Self::NotOwner): what the function has committed stays, whoever has the part.
     Ended,
     /// These steps inside of the part are not done, or not there. Nothing was saved (R4).
     Undone(Vec<String>),
@@ -423,14 +424,15 @@ pub trait Store: Send + Sync + 'static {
     /// transaction that will be undone.
     ///
     /// The function that worked in it may have failed, and is called again if its error is a passing one. So
-    /// [`Refused`](CommitError::Refused) also says that it has not committed the transaction before that. If it has, the
-    /// answer is [`Ended`](CommitError::Ended), no matter what became of another one that it has begun then, as
-    /// far as the database can tell. [`Unknown`](CommitError::Unknown) is for a question without an answer.
+    /// [`Refused`](CommitError::Refused) also says that it has not committed the transaction before
+    /// that. If it has, the answer is [`Ended`](CommitError::Ended), no matter who has the part by now, and
+    /// what became of another transaction that it has begun then, as far as the database can tell.
+    /// [`Unknown`](CommitError::Unknown) is for a question without an answer.
     ///
-    /// If the part has another owner by now, the answer is [`NotOwner`](CommitError::NotOwner), also after an error. What
-    /// that one has written can be why the function has failed (R21). A database that can lose commits in a failover
-    /// has to be asked over the connection of the transaction. On any other the failover could have come in between, and
-    /// have taken back both.
+    /// Otherwise, if the part has another owner by now, the answer is [`NotOwner`](CommitError::NotOwner),
+    /// also after an error. What that one has written can be why the function has failed (R21). A database that
+    /// can lose commits in a failover has to be asked over the connection of the transaction. On any other the
+    /// failover could have come in between, and have taken back both.
     fn check<'a>(
         &'a self,
         tx: &'a mut Self::Tx,

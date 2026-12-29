@@ -168,6 +168,7 @@ macro_rules! conformance {
             r19_a_call_can_be_made_twice
             r20_a_transaction_that_the_user_ended_is_noticed
             r20_check_notices_a_transaction_that_the_user_ended
+            r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner
             r21_a_constraint_at_the_end_blames_the_data
             r21_an_error_that_was_swallowed_is_no_success
             r21_check_notices_that_the_part_has_another_owner
@@ -2918,6 +2919,30 @@ pub async fn r20_check_notices_a_transaction_that_the_user_ended<D: Database>(db
             "the user has ended the transaction (commit: {commit}), but the answer is {checked:?}"
         );
         start.store.rollback(begun).await;
+    }
+}
+
+/// What the user has committed stays, whoever has the part by now. So it counts more than that the part is lost.
+pub async fn r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner<D: Database>(
+    db: &D,
+) {
+    let start = Start::new(db, "key").await;
+    let at = start.split("step", 1).await;
+    for (row, call) in [(1, "check"), (2, "commit")] {
+        let claim = start.own(&at, LEASE).await;
+        let mut begun = start.begin(&claim, row).await.expect("no transaction");
+        db.end(&mut begun, true).await;
+        run_out(&claim).await;
+        let next = start.own(&at, LONG).await;
+        let answer = match call {
+            "check" => start.store.check(&mut begun, &claim).await,
+            _ => start.store.commit(begun, &claim, &chunk()).await,
+        };
+        assert!(
+            matches!(answer, Err(CommitError::Ended)),
+            "`{call}` says {answer:?}"
+        );
+        start.release(&next).await;
     }
 }
 

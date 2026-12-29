@@ -106,8 +106,10 @@ after that. It also gives them back if the job drops a step half way.
 
 A step can run in a task of its own (`spawn_local`, `tokio::spawn`), and such a task goes on when nobody waits
 for it any more. So what is left of the work on a part is cut off when the part is given back, with the steps
-inside of it. The same happens to all work that is left when the function of the job returns. Only a save that is
-on its way comes to its end, and so does a function that has done the work of its part already.
+inside of it. The same happens to all work that is left when the function of the job returns. Only what is on
+its way comes to its end: a save, the question what became of a transaction (R20), and a function that has done
+the work of its part already. A function that does not let go of its thread cannot be cut off either, and then
+the next owner in the same start waits for it.
 
 **R12. Only the owner saves, and only the next chunk.** The transaction of a chunk also checks the owner
 number and that the chunk follows the last one saved. If either is wrong, nothing of the chunk stays. A
@@ -200,13 +202,18 @@ again does not help, and its function has to return another error: `.map_err(|e|
 given, the chunk is refused with an error that says so. The engine asks the database about this after the
 function, and what the function has committed stays. So this start does not call the function again for the
 same part, whatever its error says. If the job comes to the step once more, the part is refused before anything
-is read or sent for it. The next start does call the function again, because the chunk is not saved.
+is read or sent for it. If a task that the job has left behind waits for the answer at that moment, or its
+function keeps a thread busy (R11), the start waits for that before it does anything for the part. Any other
+start does call the function again, because the chunk is not saved.
 
-Without an answer nobody can tell, and the function is called again: if its work is cut off before that, if the
-process dies, or if the connection is lost or silent for longer than the `lease`. The same can happen to a
-function that has begun another transaction, if something in that one fails with a passing error. The driver of
-MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled the first one back. Then
-what it has committed in between is there twice.
+Without an answer nobody can tell, and the function is called again. This is so if the function panics, or if it
+is cut off, because the job drops the step, the part gets lost or the `time_limit` is over. It is also so if the
+process dies, or if the connection is lost or silent for longer than the `lease`. If the answer comes after that,
+the function is not called any more from then on.
+
+A function that has begun another transaction can be called again as well, if something in that one fails with a
+passing error. The driver of MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled
+the first one back. Then what it has committed in between is there twice.
 
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
 (`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were

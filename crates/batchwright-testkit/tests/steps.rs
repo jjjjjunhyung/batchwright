@@ -10,9 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::future::pending;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 /// What it is unless set.
 const LEASE: Duration = Duration::from_secs(30);
@@ -387,6 +388,44 @@ async fn r7_a_part_that_comes_back_to_a_process_can_use_its_names_again() {
     a.completed();
     let rows = sim.rows("rows");
     assert_eq!((drawn.get(), rows.len(), rows[0].writes), (1, 1, 1));
+}
+
+/// The job has put a step in a part aside and drops it later. The part was worked on once more meanwhile, so another step
+/// has the name by then.
+#[tokio::test(start_paused = true)]
+async fn r7_a_step_that_was_left_behind_does_not_free_its_name() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let aside = RefCell::new(None);
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let inner = async |table| {
+                    let insert = async |tx: &mut SimTx| tx.insert(table, 1, "").await;
+                    part.step("inner").tx(insert).await
+                };
+                if is_first {
+                    let hang = async |_: &mut SimTx| pending::<Result<()>>().await;
+                    let mut old = Box::pin(part.step("inner").tx(hang));
+                    let _ = timeout(Duration::from_secs(1), &mut old).await;
+                    aside.replace(Some(old));
+                    return Err("no more patience".into());
+                }
+                inner("first").await?;
+                drop(aside.take());
+                Ok(inner("second").await?)
+            };
+            let parts = cx.step("outer").parts(async || Ok(vec![1]));
+            let ended = parts.each(1, each).await;
+            if !is_first {
+                ended?;
+            }
+        }
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+    assert!(error.to_string().contains("`outer[0] > inner`"), "{error}");
+    assert_eq!((sim.keys("first"), sim.keys("second")), (vec![1], vec![]));
 }
 
 /// Fails at this point the first two times it comes to it.

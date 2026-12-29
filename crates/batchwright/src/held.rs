@@ -2,13 +2,16 @@
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use crate::shared::{
-    Counted, Flag, Gone, NoAnswer, Ownership, Patience, Shared, lock, names, refused,
+    Active, Activity, Counted, Flag, Gone, NoAnswer, Ownership, Patience, Shared, Which, lock,
+    names, refused,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
@@ -99,6 +102,10 @@ impl<Tx: Send + 'static> Held<Tx> {
             true => format!("step `{}`", self.claim.at.step),
             false => format!("step `{}`, part {}", self.claim.at.step, self.claim.part),
         }
+    }
+
+    fn which(&self) -> Which {
+        (Arc::clone(&self.claim.at.step), self.claim.part)
     }
 
     /// What the names of the steps inside of this part begin with.
@@ -197,22 +204,33 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Does the work, unless the part gets lost or nothing is saved for too long.
     pub async fn watch<T>(&self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        let work = async {
-            self.may_be_called()?;
-            work.await
-        };
-        let worked = tokio::select! {
-            biased;
-            // First, because the job can have put the work aside and come back to it when the part is gone.
-            () = self.taken_away() => Err(lost()),
-            worked = work => worked,
-            () = self.stuck() => {
-                let limit = self.shared.settings.time_limit;
-                let what = format!("{}: nothing was saved for {limit:?}, which is the `time_limit`", self.name());
-                Err(Error::new(ErrorKind::TimeLimit, what).placed())
+        // Steps can be inside of steps, so the future must not have room for the work more than once.
+        let mut work = pin!(work);
+        let mut worked = pin!(async {
+            let work = async {
+                self.alone().await;
+                self.may_be_called()?;
+                work.as_mut().await
+            };
+            tokio::select! {
+                biased;
+                // First, because the job can have put the work aside and come back to it when the part is gone.
+                () = self.taken_away() => Err(lost()),
+                worked = work => worked,
+                () = self.stuck() => {
+                    let limit = self.shared.settings.time_limit;
+                    let what = format!("{}: nothing was saved for {limit:?}, which is the `time_limit`", self.name());
+                    Err(Error::new(ErrorKind::TimeLimit, what).placed())
+                }
             }
-        };
-        match worked {
+        });
+        let worked = poll_fn(|cx| {
+            // On several threads the part can be given back at any moment. The next owner looks for this after that, so
+            // this has to be there before the look whether it was.
+            let _active = self.active(None);
+            worked.as_mut().poll(cx)
+        });
+        match worked.await {
             Err(e) if [ErrorKind::Lost, ErrorKind::Stopped].contains(&e.kind()) => Err(e),
             Err(e) => {
                 // Those that stop wait for this one, or its error could get lost (R29).
@@ -222,8 +240,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                 if !e.is_late() && self.is_lost(e.kind()).await {
                     return Err(lost());
                 }
-                let which = (Arc::clone(&self.claim.at.step), self.claim.part);
-                lock(&self.shared.failures).insert(which, self.shared.text(&e));
+                lock(&self.shared.failures).insert(self.which(), self.shared.text(&e));
                 Err(e)
             }
             worked => worked,
@@ -320,7 +337,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         tx: &mut Tx,
         work: impl AsyncFnOnce(&mut Tx) -> Result<T>,
     ) -> Result<T> {
-        // A task that the job has left behind can have heard while this transaction began what the function does (R20).
+        // The answer about an earlier owner in this start can be late.
         self.may_be_called()?;
         let gone = self.shared.store.gone(tx);
         tokio::select! {
@@ -351,15 +368,14 @@ impl<Tx: Send + 'static> Held<Tx> {
     /// For a function that has ended its transaction, or may have. What it has committed itself is still there, and it would
     /// do that once more. So this start does not call it again, whatever the job makes of the error (R20).
     fn never_again(&self, error: Error) -> Tried {
-        let which = (Arc::clone(&self.claim.at.step), self.claim.part);
-        lock(&self.shared.never_again).insert(which, self.shared.text(&error));
+        lock(&self.shared.never_again).insert(self.which(), self.shared.text(&error));
         Tried::Failed(error.into())
     }
 
-    /// Refuses a part whose function this start does not call again.
+    /// Refuses a part whose function this start does not call again (R20).
     fn may_be_called(&self) -> Result<(), Error> {
-        let which = (Arc::clone(&self.claim.at.step), self.claim.part);
-        let Some(why) = lock(&self.shared.never_again).get(&which).cloned() else {
+        let never_again = lock(&self.shared.never_again).get(&self.which()).cloned();
+        let Some(why) = never_again else {
             return Ok(());
         };
         let what = format!(
@@ -367,6 +383,37 @@ impl<Tx: Send + 'static> Held<Tx> {
             self.name()
         );
         Err(Error::new(ErrorKind::Misuse, what).placed())
+    }
+
+    /// Waits for what is left of the work of an earlier owner in this start. The job can have left it to a task of its own and
+    /// come to the step once more. It was cut off when the part was given back, but not a function that keeps its thread busy,
+    /// and not the question what a function has done to its transaction.
+    async fn alone(&self) {
+        let part = self.which();
+        let goes_on = |active: &&mut Active| {
+            let is_other = active.part == part && active.owner != self.claim.owner;
+            is_other && active.until.is_none_or(|until| Instant::now() < until)
+        };
+        loop {
+            let (ended, end) = oneshot::channel();
+            match lock(&self.shared.active).iter_mut().find(goes_on) {
+                Some(other) => other.waiting.push(ended),
+                None => return,
+            }
+            // There is none if the job has put the question aside.
+            let _ = timeout(self.shared.settings.lease, end).await;
+        }
+    }
+
+    /// Says that the work on the part goes on, for as long as this lives.
+    fn active(&self, until: Option<Instant>) -> Activity<'_> {
+        let this = Active {
+            part: self.which(),
+            owner: self.claim.owner,
+            until,
+            waiting: vec![],
+        };
+        Activity::new(&self.shared.active, this)
     }
 
     /// What it means that a transaction cannot be committed.
@@ -408,10 +455,12 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
     }
 
-    /// As long as this lives, the work is not cut off because the part is lost.
-    fn saving(&self) -> Vec<Counted> {
+    /// As long as this lives, the work is not cut off because the part is lost, and the next owner in this start waits.
+    fn saving(&self) -> (Vec<Counted>, Activity<'_>) {
         let around = self.and_around();
-        around.map(|held| Counted::new(&held.saving)).collect()
+        let counted = around.map(|held| Counted::new(&held.saving)).collect();
+        let until = Instant::now() + self.shared.settings.lease;
+        (counted, self.active(Some(until)))
     }
 
     /// A save is not cut off, and neither is a question about a transaction. So the work ends here if the part was lost
@@ -576,10 +625,9 @@ impl<Tx: Send + 'static> Held<Tx> {
         let was_closed = self.closed.load(Relaxed);
         self.close();
         if !self.whole && !was_closed && self.may_be_done() {
-            let which = (Arc::clone(&self.claim.at.step), self.claim.part);
             let how = if self.is_done() { "is" } else { "may be" };
             let what = format!("{} {how} done", self.name());
-            lock(&self.shared.cut_off).insert(which, what);
+            lock(&self.shared.cut_off).insert(self.which(), what);
         }
         if !self.given_back.swap(true, Relaxed) {
             self.leave();

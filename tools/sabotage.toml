@@ -282,7 +282,7 @@ rule = 'R7'
 what = 'a step that failed cannot be tried again'
 file = 'crates/batchwright/src/steps.rs'
 find = '            state: State::Free,'
-replace = '            state: State::Running,'
+replace = '            state: running,'
 test = 'batchwright-testkit::steps::r7_a_step_that_failed_may_be_tried_again'
 
 [[change]]
@@ -328,7 +328,7 @@ rule = 'R7'
 what = 'a step that is done can be used once more'
 file = 'crates/batchwright/src/steps.rs'
 find = 'if steps.states[at] != State::Free => return None,'
-replace = 'if steps.states[at] == State::Running => return None,'
+replace = 'if matches!(steps.states[at], State::Running(_)) => return None,'
 test = 'batchwright-testkit::steps::r7_a_second_step_of_the_same_name_is_an_error'
 
 [[change]]
@@ -372,6 +372,14 @@ file = 'Cargo.toml'
 find = 'serde_json = { version = "1.0.142", features = ["float_roundtrip"] }'
 replace = 'serde_json = "1.0.142"'
 test = 'batchwright::postgres::r2_a_completed_run_keeps_its_value'
+
+[[change]]
+rule = 'R7'
+what = 'the end of a step that was left behind frees the name of the next one'
+file = 'crates/batchwright/src/steps.rs'
+find = 'state.filter(|state| **state == self.running)'
+replace = 'state.filter(|state| **state != State::Free)'
+test = 'batchwright-testkit::steps::r7_a_step_that_was_left_behind_does_not_free_its_name'
 
 [[change]]
 rule = 'R8'
@@ -1309,10 +1317,8 @@ test = 'batchwright-testkit::parts::r14_a_part_that_was_not_done_after_all_is_no
 rule = 'R14'
 what = 'a save inside of a part that got lost is cut off'
 file = 'crates/batchwright/src/held.rs'
-find = '''
-let around = self.and_around();
-        around.map(|held| Counted::new(&held.saving)).collect()'''
-replace = 'vec![Counted::new(&self.saving)]'
+find = 'let counted = around.map(|held| Counted::new(&held.saving)).collect();'
+replace = 'let counted = around.take(1).map(|held| Counted::new(&held.saving)).collect();'
 test = 'batchwright-testkit::parts::r14_a_part_that_got_lost_waits_for_a_save_inside_of_it'
 
 [[change]]
@@ -2072,30 +2078,29 @@ replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Passing>(&**e
 test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
 
 [[change]]
-rule = 'R20'
-what = 'a function that has ended its transaction is called again if this is known while another one begins'
-file = 'crates/batchwright/src/held.rs'
-find = '''
-        self.may_be_called()?;
-        let gone = self.shared.store.gone(tx);
-'''
-replace = '''
-        let gone = self.shared.store.gone(tx);
-'''
-test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_if_the_answer_comes_while_a_transaction_begins'
-
-[[change]]
 rule = 'R24'
 what = 'a chunk is sent once more for a second function that is not called again'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            self.may_be_called()?;
-            work.await
+                self.may_be_called()?;
+                work.as_mut().await
 '''
 replace = '''
-            work.await
+                work.as_mut().await
 '''
 test = 'batchwright-testkit::sending::r24_nothing_is_sent_again_if_the_second_function_is_not_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'a function is called for the next chunk after a late answer that it has ended a transaction'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        // The answer about an earlier owner in this start can be late.
+        self.may_be_called()?;
+'''
+replace = '''
+'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_after_an_answer_that_was_late'
 
 [[change]]
 rule = 'R11'
@@ -2110,12 +2115,12 @@ rule = 'R11'
 what = 'work that was put aside goes on for a moment when its part is lost'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            () = self.taken_away() => Err(lost()),
-            worked = work => worked,
+                () = self.taken_away() => Err(lost()),
+                worked = work => worked,
 '''
 replace = '''
-            worked = work => worked,
-            () = self.taken_away() => Err(lost()),
+                worked = work => worked,
+                () = self.taken_away() => Err(lost()),
 '''
 test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_when_its_part_is_given_back'
 
@@ -2370,8 +2375,8 @@ test = 'batchwright-testkit::chunks::r20_nor_is_it_if_the_step_is_cut_off_after_
 rule = 'R20'
 what = 'the other parts are not worked on either after a function has ended its transaction'
 file = 'crates/batchwright/src/held.rs'
-find = '.get(&which).cloned() else {'
-replace = '.values().find(|_| which.1 >= 0).cloned() else {'
+find = '.get(&self.which()).cloned()'
+replace = '.values().find(|_| self.claim.part >= 0).cloned()'
 test = 'batchwright-testkit::chunks::r20_nor_does_the_job_get_it_called_again'
 
 [[change]]
@@ -3623,3 +3628,54 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'self.0.source()'
 replace = 'None'
 test = 'batchwright::lib::shared::tests::what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause'
+
+[[change]]
+rule = 'R20'
+what = 'nobody waits for the question what a function has done to its transaction'
+file = 'crates/batchwright/src/held.rs'
+find = '(counted, self.active(Some(until)))'
+replace = '(counted, self.active(Some(until - self.shared.settings.lease)))'
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_before_the_answer'
+
+[[change]]
+rule = 'R20'
+what = 'nobody waits for a function that keeps its thread busy after its part was given back'
+file = 'crates/batchwright/src/held.rs'
+find = 'let _active = self.active(None);'
+replace = ''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_while_it_keeps_its_thread_busy'
+
+[[change]]
+rule = 'R20'
+what = 'a question that the job has put aside is waited for without end'
+file = 'crates/batchwright/src/held.rs'
+find = 'is_other && active.until.is_none_or(|until| Instant::now() < until)'
+replace = 'is_other'
+test = 'batchwright-testkit::chunks::r20_a_question_that_was_put_aside_only_counts_for_as_long_as_the_lease'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a function that has committed is forgotten if its part has another owner'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok((open, _)) if open.as_deref() != Some("open") => return Err(CommitError::Ended),'
+replace = 'Ok((open, true)) if open.as_deref() != Some("open") => return Err(CommitError::Ended),'
+test = 'batchwright::postgres::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'
+
+[[change]]
+rule = 'R20'
+what = 'MongoDB: a function that has committed is forgotten if its part has another owner'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            if tx.is_over().await {
+                return Err(CommitError::Ended);
+            }
+            // MongoDB checks everything at once.'''
+replace = '''
+            if let Ok(None) = self.of("lease").find_one(mine(claim)).await {
+                return Err(CommitError::NotOwner);
+            }
+            if tx.is_over().await {
+                return Err(CommitError::Ended);
+            }
+            // MongoDB checks everything at once.'''
+test = 'batchwright::mongodb::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'

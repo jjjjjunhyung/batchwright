@@ -13,6 +13,9 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
+/// A part, by the name of its step and its number.
+pub(crate) type Which = (Arc<str>, i32);
+
 /// The times a job can set.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Settings {
@@ -36,11 +39,13 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     /// Whether a function of the job has asked, and was told of the wish to stop.
     pub told: AtomicBool,
     /// What went wrong with a part of a step, for a start that ends for another reason.
-    pub failures: Mutex<BTreeMap<(Arc<str>, i32), String>>,
+    pub failures: Mutex<BTreeMap<Which, String>>,
     /// The parts that are done, or may be, and whose functions were cut off after that.
-    pub cut_off: Mutex<BTreeMap<(Arc<str>, i32), String>>,
+    pub cut_off: Mutex<BTreeMap<Which, String>>,
     /// The parts whose function this start does not call again, and why.
-    pub never_again: Mutex<BTreeMap<(Arc<str>, i32), String>>,
+    pub never_again: Mutex<BTreeMap<Which, String>>,
+    /// What goes on for the parts at this moment.
+    pub active: Mutex<Vec<Active>>,
     /// Since when no call has come through, if the last one did not.
     away: Mutex<Option<Instant>>,
     /// The first thing the program asked for that cannot be done.
@@ -157,6 +162,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             failures: Mutex::default(),
             cut_off: Mutex::default(),
             never_again: Mutex::default(),
+            active: Mutex::default(),
             away: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
@@ -488,6 +494,41 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Work on a part that goes on at this moment: a thread is busy with it, or it waits for an answer of the database.
+pub(crate) struct Active {
+    pub part: Which,
+    pub owner: i64,
+    /// The answer does not count any more after that.
+    pub until: Option<Instant>,
+    /// Those that wait for the end hear of it when these are dropped.
+    pub waiting: Vec<oneshot::Sender<()>>,
+}
+
+/// Says so for as long as it lives.
+pub(crate) struct Activity<'a> {
+    all: &'a Mutex<Vec<Active>>,
+    owner: i64,
+    until: Option<Instant>,
+}
+
+impl<'a> Activity<'a> {
+    pub fn new(all: &'a Mutex<Vec<Active>>, this: Active) -> Self {
+        let (owner, until) = (this.owner, this.until);
+        lock(all).push(this);
+        Activity { all, owner, until }
+    }
+}
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(self.all);
+        let this = all
+            .iter()
+            .position(|active| (active.owner, active.until) == (self.owner, self.until));
+        this.map(|this| all.swap_remove(this));
     }
 }
 

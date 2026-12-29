@@ -27,6 +27,8 @@ struct Inner {
     /// In the order the program came to them.
     reports: Vec<StepReport>,
     states: Vec<State>,
+    /// How often the program has come to a step.
+    entered: usize,
     index: HashMap<Arc<str>, usize>,
     /// Those beside each other, by what their names begin with. There can be thousands of parts with
     /// steps of their own, and nobody looks through all of them for the ones in one part.
@@ -42,7 +44,8 @@ impl Inner {
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
-    Running,
+    /// The program is in it. The number tells it from an earlier one with the same name.
+    Running(usize),
     Done,
     /// It can be tried again: it ended with an error, was dropped, or the part around it is worked
     /// on once more.
@@ -54,15 +57,17 @@ impl Steps {
     /// it already, or was.
     pub fn enter(self: &Arc<Self>, within: &str, name: &Arc<str>) -> Option<Entered> {
         let steps = &mut *lock(&self.0);
+        steps.entered += 1;
+        let running = State::Running(steps.entered);
         match steps.index.get(name) {
             Some(&at) if steps.states[at] != State::Free => return None,
-            Some(&at) => steps.states[at] = State::Running,
+            Some(&at) => steps.states[at] = running,
             None => {
                 let at = steps.reports.len();
                 steps.index.insert(Arc::clone(name), at);
                 let beside = steps.beside.entry(within.to_owned()).or_default();
                 beside.push(at);
-                steps.states.push(State::Running);
+                steps.states.push(running);
                 steps.reports.push(StepReport {
                     name: name.to_string(),
                     done: false,
@@ -73,6 +78,7 @@ impl Steps {
         Some(Entered {
             steps: Arc::clone(self),
             name: Arc::clone(name),
+            running,
             state: State::Free,
         })
     }
@@ -152,6 +158,8 @@ impl Steps {
 pub(crate) struct Entered {
     steps: Arc<Steps>,
     name: Arc<str>,
+    running: State,
+    /// What comes after it.
     state: State,
 }
 
@@ -172,8 +180,10 @@ impl Entered {
 impl Drop for Entered {
     fn drop(&mut self) {
         let steps = &mut *lock(&self.steps.0);
-        if let Some(at) = steps.index.get(&self.name) {
-            steps.states[*at] = self.state;
+        let state = steps.index.get(&self.name).map(|at| &mut steps.states[*at]);
+        // The job can have left this behind, and another step has the name by now.
+        if let Some(state) = state.filter(|state| **state == self.running) {
+            *state = self.state;
         }
     }
 }

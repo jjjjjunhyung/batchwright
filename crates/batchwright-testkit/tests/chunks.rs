@@ -12,12 +12,14 @@ use batchwright_testkit::sim::{Sim, SimError, SimTx};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::error::Error as StdError;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 use std::{fmt, io};
-use tokio::task::{LocalSet, spawn_local};
-use tokio::time::{sleep, timeout};
+use tokio::sync::Notify;
+use tokio::task::{LocalSet, block_in_place, spawn_local};
+use tokio::time::{Instant, sleep, timeout};
 
 /// Runs a job with the one step `load`.
 async fn one_step(
@@ -1283,31 +1285,147 @@ async fn r20_nor_does_what_was_left_behind_call_it_again() {
     }
 }
 
-/// The job has given up on a task that still waits for the answer about its transaction, and has come to the step once
-/// more. That begins a transaction of its own, and the answer is there before the function gets it.
+/// The job has given up on a task that still waits for the answer about its transaction, and comes to the step once more.
+/// That waits for the answer as well.
 #[tokio::test(start_paused = true)]
-async fn r20_nor_is_it_called_again_if_the_answer_comes_while_a_transaction_begins() {
+async fn r20_nor_is_it_called_again_before_the_answer() {
+    for (question, fails) in [("check", true), ("commit", false)] {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on(question, 1, Fault::Late(20));
+        let calls = Rc::new(Cell::new(0));
+        let work = async |cx: Cx<SimTx>| {
+            for is_first in [true, false] {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let calls = Rc::clone(&calls);
+                    let own = async move {
+                        let own = async |tx: &mut SimTx| {
+                            calls.set(calls.get() + 1);
+                            tx.insert("rows", calls.get(), "").await?;
+                            tx.commit().await?;
+                            match fails {
+                                true => Err(passing("busy")),
+                                false => Ok(()),
+                            }
+                        };
+                        part.tx(own).await
+                    };
+                    match is_first {
+                        true => timeout(Duration::from_secs(1), spawn_local(own)).await??,
+                        false => own.await,
+                    }?;
+                    Ok(())
+                };
+                let parts = cx.step("step").parts(async || Ok(vec![1]));
+                parts.each(1, each).await.unwrap_err();
+            }
+            Ok(())
+        };
+        let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+        LocalSet::new().run_until(a.start(program)).await.error();
+        assert_eq!(sim.keys("rows"), [1], "{}", sim.log());
+    }
+}
+
+/// On several threads a function that keeps its thread busy goes on when the job has given up on its task. The job comes to
+/// the step once more before the function has returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn r20_nor_is_it_called_again_while_it_keeps_its_thread_busy() {
+    static COMMITTED: Notify = Notify::const_new();
+    async fn own(tx: &mut SimTx) -> Result<()> {
+        tx.commit().await?;
+        COMMITTED.notify_one();
+        block_in_place(|| std::thread::sleep(Duration::from_millis(400)));
+        Err(passing("busy"))
+    }
+    let calls = AtomicI64::new(0);
     let sim = Sim::new(1);
-    let a = sim.process("a").on("check", 1, Fault::Late(3));
-    let a = a.on("begin", 2, Fault::Late(5));
-    let calls = Rc::new(Cell::new(0));
     let work = async |cx: Cx<SimTx>| {
         for is_first in [true, false] {
             let each = async |part: Part<SimTx>, _: i64| {
-                let calls = Rc::clone(&calls);
-                let own = async move {
-                    let own = async |tx: &mut SimTx| {
-                        calls.set(calls.get() + 1);
-                        tx.insert("rows", calls.get(), "").await?;
-                        tx.commit().await?;
-                        Err::<(), _>(passing("busy"))
-                    };
-                    part.tx(own).await
+                calls.fetch_add(1, Relaxed);
+                let own = tokio::spawn(async move { part.tx(own).await });
+                if is_first {
+                    COMMITTED.notified().await;
+                    return Err("no more patience".into());
+                }
+                Ok(own.await??)
+            };
+            let parts = cx.step("step").parts(async || Ok(vec![1]));
+            parts.each(1, each).await.unwrap_err();
+        }
+        Ok(())
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    sim.process("a").start(program).await.error();
+    assert_eq!(calls.into_inner(), 1, "{}", sim.log());
+}
+
+/// If the job has put the work aside instead, nobody ever hears of the answer.
+#[tokio::test(start_paused = true)]
+async fn r20_a_question_that_was_put_aside_only_counts_for_as_long_as_the_lease() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("check", 1, Fault::Late(20));
+    let aside = RefCell::new(None);
+    let work = async |cx: Cx<SimTx>| {
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let own = async move |tx: &mut SimTx| {
+                    tx.insert("rows", i64::from(is_first), "").await?;
+                    if is_first {
+                        Err(passing("busy"))
+                    } else {
+                        Ok(())
+                    }
                 };
-                match is_first {
-                    true => timeout(Duration::from_secs(1), spawn_local(own)).await??,
-                    false => own.await,
-                }?;
+                let mut own = Box::pin(async move { part.tx(own).await });
+                let answer = timeout(Duration::from_secs(1), &mut own).await;
+                aside.replace(Some(own));
+                Ok(answer??)
+            };
+            let parts = cx.step("step").parts(async || Ok(vec![1]));
+            let _ = parts.each(1, each).await;
+        }
+        Ok(())
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    a.start(program).await.completed();
+    assert_eq!(sim.keys("rows"), [0], "{}", sim.log());
+}
+
+/// Work on a part that the job has put aside.
+type Aside = Pin<Box<dyn Future<Output = Result<Counts, Error>>>>;
+
+/// The job comes back to the question while the part is worked on once more. From then on it is known what the function does,
+/// so it is not called for the next chunk.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_called_again_after_an_answer_that_was_late() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("check", 1, Fault::Late(20));
+    let calls = Rc::new(Cell::new(0));
+    let aside = Rc::new(RefCell::new(None::<Aside>));
+    let work = async |cx: Cx<SimTx>| {
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let (calls, late) = (Rc::clone(&calls), Rc::clone(&aside));
+                let write = async move |tx: &mut SimTx, _: &[i64]| {
+                    calls.set(calls.get() + 1);
+                    if is_first {
+                        tx.commit().await?;
+                        return Err(passing("busy"));
+                    }
+                    let late = late.take();
+                    if let Some(late) = late {
+                        late.await.unwrap_err();
+                    }
+                    Ok(())
+                };
+                let items = part.read(records(1..=3)).chunks(1);
+                let mut own = Box::pin(items.write(write));
+                let answer = timeout(Duration::from_secs(1), &mut own).await;
+                if is_first {
+                    aside.replace(Some(own));
+                }
+                answer??;
                 Ok(())
             };
             let parts = cx.step("step").parts(async || Ok(vec![1]));
@@ -1316,8 +1434,8 @@ async fn r20_nor_is_it_called_again_if_the_answer_comes_while_a_transaction_begi
         Ok(())
     };
     let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
-    LocalSet::new().run_until(a.start(program)).await.error();
-    assert_eq!(sim.keys("rows"), [1], "{}", sim.log());
+    let error = a.start(program).await.error();
+    assert_eq!(calls.get(), 2, "{error:?}\n{}", sim.log());
 }
 
 /// When `a` hears what became of its transaction, the part belongs to `b`. But `b` dies, and `a` gets it back.
@@ -1511,8 +1629,10 @@ async fn r20_nor_is_it_if_the_step_is_cut_off_after_the_answer() {
 
 /// A function that commits the transaction itself, and looks whether it may be called.
 struct Committing {
-    /// How many points there were when it did so the last time.
-    ended: Cell<Option<usize>>,
+    /// Whether it is called in a task of its own. There nobody cuts off the question about its transaction.
+    in_a_task: bool,
+    /// When it did so the last time, and how many points there were.
+    ended: Cell<Option<(Instant, usize)>>,
     /// Kept for the end, because nobody hears of a panic in a task.
     wrong: Rc<Cell<Option<String>>>,
 }
@@ -1525,18 +1645,22 @@ impl Committing {
             Some(Fault::FailBefore(_) | Fault::FailAfter(_)) if question.name == "commit" => false,
             _ => question.answered,
         };
-        if let Some(ended) = self.ended.take() {
+        if let Some((ended, before)) = self.ended.take() {
+            // The engine waits for an answer for as long as the lease.
+            let is_on_its_way = |question: &Point| {
+                self.in_a_task && !question.answered && ended.elapsed() < Duration::from_secs(30)
+            };
             let points = p.points();
-            let mut later = points[ended..].iter();
+            let mut later = points[before..].iter();
             let question = later.find(|point| ["check", "commit"].contains(&point.name));
-            if question.is_some_and(is_answered) {
+            if question.is_some_and(|question| is_answered(question) || is_on_its_way(question)) {
                 let what = format!("it is called again after {question:?}");
                 self.wrong.set(Some(what));
             }
         }
         tx.commit().await?;
         // It was not cut off, so the next question is about its transaction.
-        self.ended.set(Some(p.points().len()));
+        self.ended.set(Some((Instant::now(), p.points().len())));
         match returns {
             None => Ok(()),
             Some(cause) => Err(SimError::new(cause, "no more today").into()),
@@ -1544,11 +1668,18 @@ impl Committing {
     }
 
     /// Explores a program that has one in each start.
-    fn explore(program: impl AsyncFn(Process, Rc<Committing>) -> Result<Report<()>, Error>) {
+    fn explore(
+        in_a_task: bool,
+        program: impl AsyncFn(Process, Rc<Committing>) -> Result<Report<()>, Error>,
+    ) {
         let wrong = Rc::new(Cell::new(None));
         let start = async |p| {
-            let (ended, wrong) = (Cell::new(None), Rc::clone(&wrong));
-            program(p, Rc::new(Committing { ended, wrong })).await
+            let function = Committing {
+                in_a_task,
+                ended: Cell::new(None),
+                wrong: Rc::clone(&wrong),
+            };
+            program(p, Rc::new(function)).await
         };
         // After these the database has forgotten the commit, or cannot be asked.
         let is_known = |fault: &Fault| !matches!(fault, Fault::Failover(_) | Fault::Outage(_));
@@ -1563,7 +1694,7 @@ impl Committing {
 #[test]
 fn r20_no_fault_gets_it_called_again_after_an_answer() {
     let explore = |returns: Option<Cause>, is_writer: bool, cut_by: CutBy| {
-        Committing::explore(async |p, own| {
+        Committing::explore(false, async |p, own| {
             let work = async |cx: Cx<SimTx>| {
                 for _ in 0..2 {
                     let step = cx.step("own");
@@ -1600,7 +1731,7 @@ fn r20_no_fault_gets_it_called_again_after_an_answer() {
 #[test]
 fn r20_no_fault_gets_it_called_again_by_a_task_that_was_left_behind() {
     for returns in [None, Some(Cause::Passing), Some(Cause::Data)] {
-        Committing::explore(async |p, own| {
+        Committing::explore(true, async |p, own| {
             let work = async |cx: Cx<SimTx>| {
                 let each = async |part: Part<SimTx>, _: i64| {
                     let (own, p) = (Rc::clone(&own), p.clone());
