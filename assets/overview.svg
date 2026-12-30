@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="569" viewBox="0 0 760 470" role="img" aria-labelledby="t d">
+<!-- The smallest text is 15 units high, because crates.io shows the picture only 575 pixels wide. -->
+<title id="t">batchwright: the process breaks, the data does not</title>
+<desc id="d">A program with the crate batchwright reads a file and writes it into a database in chunks of 1,000 rows. Each chunk is one transaction: its rows, and the position up to which the file has been read. Chunks 1 and 2 are saved. The process is killed in the middle of chunk 3, and nothing of that chunk is saved. Then it is started again with the same name and the same key. It goes on after chunk 2 and saves chunks 3 and 4. In the database every row is there once.</desc>
+<style>
+text{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#535e6b}
+.zone{font-weight:600;letter-spacing:.08em}.h{font-weight:600;fill:#1b2230}.big{font-size:18px;font-weight:700;fill:#1b2230}
+.name,.code{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;fill:#1b2230}.name{font-size:21px;font-weight:700}
+.num,.kt{font-weight:700;fill:#fff}.two{fill:#c4252f}.kt{font-size:17px}.red{fill:#b81f29;font-weight:600}
+.bg0{stop-color:#fff}.bg1{stop-color:#f3f7fb}.frame{fill:none;stroke:#dde4ec}.dot{fill:#a9b6c6}.halo{opacity:.3}
+.half{fill:#fff;stroke:url(#edge);stroke-width:2;stroke-linejoin:round}.chip{fill:#fff;stroke:#d5dde7}
+.db{fill:#fff;stroke:#b9c6d4;stroke-width:1.5}.tile{fill:#edf8f0;stroke:#a9d8b6}.row{fill:#2f9e52}
+.lost{fill:none;stroke:#e5484d;stroke-width:6.4;stroke-linecap:round;opacity:.3}
+.ghost{fill:#fff1f1;stroke:#d6353c;stroke-width:1.6;stroke-dasharray:5 4}.kill{fill:#d42f37}.glow{opacity:.6}
+.ok{fill:#1a7f37}.tick,.x{fill:none;stroke:#fff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.go{fill:#fff;stroke:#fff;stroke-width:2;stroke-linejoin:round}
+.mark,.n{fill:#1c6ed6}.line,.tip{fill:none;stroke:#7fb0e6;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.tip{stroke:#1c6ed6}
+.run{fill:none;stroke:#0b84ff;stroke-width:3.6;stroke-linecap:round;stroke-dasharray:16 200;stroke-dashoffset:17;opacity:0}
+.ring{fill:none;stroke:#1c6ed6;stroke-width:2;opacity:0;transform-box:fill-box;transform-origin:center}.r2{stroke:#d42f37}
+/* One round of 12 s, which begins and ends with the finished picture: two chunks are saved, the third is lost, the program is started again. */
+@media (prefers-reduced-motion:no-preference){
+.run,.ring,.s1,.s2,.s3,.s4,.s5,.l0,.l1,.l2,.glow{animation-duration:12s;animation-timing-function:linear;animation-iteration-count:infinite;animation-delay:0s}
+.run{animation-name:run}.ring{animation-name:ring}.glow{animation-name:glow}
+.s1{animation-name:s1}.s2{animation-name:s2}.s3{animation-name:s3}.s4{animation-name:s4}.s5{animation-name:s5}
+.l0{animation-name:l0}.l1{animation-name:l1}.l2{animation-name:l2}
+}
+@keyframes run{0%{stroke-dashoffset:17;opacity:0}1%,6.5%{opacity:1}7.5%,100%{stroke-dashoffset:-90;opacity:0}}
+@keyframes ring{0%{opacity:.9;transform:none}7%,100%{opacity:0;transform:scale(1.9)}}
+@keyframes glow{0%,40.8%{opacity:.6}41.7%,45%{opacity:1}55%,100%{opacity:.6}}
+@keyframes s1{0%,8.3%{opacity:1}11.7%,20.8%{opacity:.35}22.5%,100%{opacity:1}}
+@keyframes s2{0%,8.3%{opacity:1}11.7%,31.7%{opacity:.35}33.3%,100%{opacity:1}}
+@keyframes s3{0%,8.3%{opacity:1}11.7%,69.2%{opacity:.35}70.8%,100%{opacity:1}}
+@keyframes s4{0%,8.3%{opacity:1}11.7%,80%{opacity:.35}81.7%,100%{opacity:1}}
+@keyframes s5{0%,8.3%{opacity:1}11.7%,82.5%{opacity:.35}84.2%,100%{opacity:1}}
+@keyframes l0{0%,8.3%{opacity:0.3}11.7%,33.3%{opacity:0}35%,41.7%{opacity:1;transform:none}47.5%{opacity:0;transform:translateY(9px)}48.3%,51.7%{opacity:0;transform:none}56.7%,100%{opacity:0.3}}
+@keyframes l1{0%,8.3%{opacity:0.3}11.7%,36.2%{opacity:0}37.9%,41.7%{opacity:1;transform:none}47.5%{opacity:0;transform:translateY(14px)}48.3%,51.7%{opacity:0;transform:none}56.7%,100%{opacity:0.3}}
+@keyframes l2{0%,8.3%{opacity:0.3}11.7%,39.2%{opacity:0}40.8%,41.7%{opacity:1;transform:none}47.5%{opacity:0;transform:translateY(18px)}48.3%,51.7%{opacity:0;transform:none}56.7%,100%{opacity:0.3}}
+@media (prefers-color-scheme:dark){
+text{fill:#a3afbf}.h,.big,.name,.code{fill:#f0f4f9}.num,.kt{fill:#fff}.two{fill:#c4252f}.red{fill:#ff8b8b}
+.bg0{stop-color:#0a0f15}.bg1{stop-color:#0f1722}.frame{stroke:#263241}.dot{fill:#435164}.halo{opacity:.42}
+.half{fill:#111a26}.chip{fill:#0c131c;stroke:#334256}.db{fill:#0e1620;stroke:#3b4b60}.tile{fill:#10261a;stroke:#23573a}.row{fill:#46c46b}
+.lost{stroke:#ff6b6b}.ghost{fill:#26141a;stroke:#ff6b6b}.crack{fill:#ff5c61}.ok{fill:#1f8040}
+.mark{fill:#5cb3ff}.line{stroke:#35618f}.tip,.ring{stroke:#6cbcff}.r2{stroke:#ff6b6b}.run{stroke:#a5d8ff}
+}
+</style>
+<defs>
+<linearGradient id="bg" x2="0" y2="1"><stop class="bg0"/><stop offset="1" class="bg1"/></linearGradient>
+<linearGradient id="logo" x2="1" y2="1"><stop stop-color="#12b8c8"/><stop offset=".5" stop-color="#2f80f5"/><stop offset="1" stop-color="#6a5cf6"/></linearGradient>
+<linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="24" x2="736"><stop stop-color="#12b8c8"/><stop offset=".5" stop-color="#2f80f5"/><stop offset="1" stop-color="#6a5cf6"/></linearGradient>
+<radialGradient id="teal"><stop stop-color="#12b8c8" stop-opacity=".16"/><stop offset="1" stop-color="#12b8c8" stop-opacity="0"/></radialGradient>
+<radialGradient id="violet"><stop stop-color="#5a6cf6" stop-opacity=".16"/><stop offset="1" stop-color="#5a6cf6" stop-opacity="0"/></radialGradient>
+<radialGradient id="red"><stop stop-color="#ff4d55" stop-opacity=".5"/><stop offset="1" stop-color="#ff4d55" stop-opacity="0"/></radialGradient>
+<radialGradient id="fade"><stop offset=".3" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+<pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="10" cy="10" r="1" class="dot"/></pattern>
+<pattern id="rows" width=".076923" height=".25"><circle cx="5.75" cy="5.75" r="3.2" class="row"/></pattern>
+<mask id="soft"><ellipse cx="380" cy="230" rx="420" ry="270" fill="url(#fade)"/><path d="M136 184h146v104H136zM380 272h80v20h-80zM22 24h152v22H22zM548 24h112v22H548z"/></mask>
+<filter id="blur" x="-30%" y="-40%" width="160%" height="180%"><feGaussianBlur stdDeviation="16"/></filter>
+<marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M2.5 1.5 8 5 2.5 8.5" class="tip"/></marker>
+</defs>
+<!-- Ground -->
+<rect x=".5" y=".5" width="759" height="469" rx="20" fill="url(#bg)"/>
+<rect width="760" height="470" rx="20" fill="url(#dots)" mask="url(#soft)"/>
+<ellipse cx="200" cy="180" rx="200" ry="180" fill="url(#teal)"/><ellipse cx="560" cy="180" rx="200" ry="180" fill="url(#violet)"/>
+<rect x=".5" y=".5" width="759" height="469" rx="20" class="frame"/>
+<!-- The program with the crate in it, broken in two -->
+<text x="26" y="40" class="zone">YOUR PROGRAM</text>
+<path d="M42 56H488L479 80 494 99 477 123 493 146 482 178H42a18 18 0 0 1-18-18V74a18 18 0 0 1 18-18zM718 56H510L501 80 516 99 499 123 515 146 504 178H718a18 18 0 0 0 18-18V74a18 18 0 0 0-18-18z" class="halo" fill="url(#edge)" filter="url(#blur)"/>
+<ellipse cx="497" cy="150" rx="62" ry="140" fill="url(#red)" class="glow"/>
+<path d="M42 56H488L479 80 494 99 477 123 493 146 482 178H42a18 18 0 0 1-18-18V74a18 18 0 0 1 18-18z" class="half"/>
+<path d="M718 56H510L501 80 516 99 499 123 515 146 504 178H718a18 18 0 0 0 18-18V74a18 18 0 0 0-18-18z" class="half"/>
+<rect x="40" y="70" width="32" height="32" rx="9" fill="url(#logo)"/><path d="M50 79.5v13" class="x" stroke-width="3"/><path d="M56.5 80v12l8-6z" class="go"/>
+<text x="83" y="93.5" class="name">batchwright</text>
+<rect x="251" y="73" width="98" height="26" rx="13" class="chip"/><text x="300" y="91.3" text-anchor="middle">Rust crate</text>
+<circle cx="56" cy="129" r="12" class="ring" style="animation-delay:1.2s"/><circle cx="56" cy="129" r="12" class="n"/><text x="56" y="134.4" class="num" text-anchor="middle">1</text>
+<text x="83" y="135" class="big">Start it</text><text x="160" y="135" class="code">import-orders 2026-12-27</text>
+<text x="83" y="159">reads orders.csv in chunks of 1,000 rows</text>
+<circle cx="532" cy="86" r="12" class="ring" style="animation-delay:6.8s"/><circle cx="532" cy="86" r="12" class="n"/><text x="532" y="91.4" class="num" text-anchor="middle">3</text>
+<text x="552" y="92" class="big">Start it again</text>
+<text x="552" y="119">same name, same key</text>
+<path d="M527 137h10v14l-5-4-5 4z" class="mark"/><text x="552" y="149" class="h">goes on after chunk 2</text>
+<!-- Killed: the crack goes through the program and the open chunk, and ends at the database -->
+<path d="M491 192 494 198 482 219 495 240 483 262 484.9 266H393a10 10 0 0 1-10-10V202a10 10 0 0 1 10-10z" class="ghost"/><path d="M436 178v13" class="ghost"/>
+<path d="M397 228h.01M397 239.5h.01M397 251h.01M408.5 228h.01M408.5 239.5h.01M408.5 251h.01M420 228h.01M420 239.5h.01M420 251h.01" class="lost l0"/><path d="M431.5 228h.01M431.5 239.5h.01M431.5 251h.01M443 228h.01M443 239.5h.01M443 251h.01" class="lost l1"/><path d="M454.5 228h.01M454.5 251h.01M466 239.5h.01" class="lost l2"/>
+<path d="M494.9 52 486.2 80 501.5 99 484.8 123 501.1 146 490.4 178 500.8 198 489.1 219 502.4 240 490.7 262 500 281 495 296L495 296 502 281 493.3 262 505.6 240 492.9 219 505.2 198 495.6 178 506.9 146 491.2 123 508.5 99 493.8 80 503.1 52z" class="kill crack"/>
+<circle cx="402" cy="209" r="8.5" class="kill"/><path d="m399 206 6 6m0-6-6 6" class="x"/><text x="415" y="214.3" class="h">chunk 3</text>
+<text x="383" y="286" class="red">not saved</text>
+<rect x="450" y="18" width="92" height="32" rx="16" class="kill"/><circle cx="467" cy="34" r="11" class="ring r2" style="animation-delay:5s"/><circle cx="467" cy="34" r="11" fill="#fff"/><text x="467" y="39.4" class="num two" text-anchor="middle">2</text><text x="485" y="40" class="kt">Kill it</text>
+<text x="553" y="39.5">at any moment</text>
+<!-- Each chunk is one transaction -->
+<path d="M121 178V295" class="line" marker-end="url(#tip)"/><path d="M121 178V294" class="run" pathLength="100" style="animation-delay:1.6s"/>
+<path d="M294 178V295" class="line" marker-end="url(#tip)"/><path d="M294 178V294" class="run" pathLength="100" style="animation-delay:2.9s"/>
+<path d="M531 178V295" class="line" marker-end="url(#tip)"/><path d="M531 178V294" class="run" pathLength="100" style="animation-delay:7.4s"/>
+<path d="M639 178V295" class="line" marker-end="url(#tip)"/><path d="M639 178V294" class="run" pathLength="100" style="animation-delay:8.7s"/>
+<text x="148" y="207">each chunk is</text><text x="148" y="227" class="h">one transaction</text>
+<circle cx="154" cy="242" r="3.2" class="row"/><circle cx="154" cy="250" r="3.2" class="row"/><circle cx="162" cy="242" r="3.2" class="row"/><circle cx="162" cy="250" r="3.2" class="row"/><text x="174" y="251">its rows</text>
+<path d="M153 262h10v14l-5-4-5 4z" class="mark"/><text x="174" y="274">file position</text>
+<!-- The database: whole -->
+<rect x="24" y="298" width="712" height="150" rx="18" class="db"/>
+<rect x="38" y="308" width="166.5" height="86" rx="10" class="tile"/>
+<g class="s1"><rect x="47.5" y="341" width="149.5" height="46" fill="url(#rows)"/><circle cx="58" cy="325" r="8.5" class="ok"/><path d="m54.2 325.2 2.7 2.7 4.9-5.4" class="tick"/><path d="M182 317h10v14l-5-4-5 4z" class="mark"/></g>
+<text x="73" y="330.3" class="h">chunk 1</text>
+<rect x="210.5" y="308" width="166.5" height="86" rx="10" class="tile"/>
+<g class="s2"><rect x="220" y="341" width="149.5" height="46" fill="url(#rows)"/><circle cx="230.5" cy="325" r="8.5" class="ok"/><path d="m226.7 325.2 2.7 2.7 4.9-5.4" class="tick"/><path d="M354.5 317h10v14l-5-4-5 4z" class="mark"/></g>
+<text x="245.5" y="330.3" class="h">chunk 2</text>
+<rect x="383" y="308" width="166.5" height="86" rx="10" class="tile"/>
+<g class="s3"><rect x="392.5" y="341" width="149.5" height="46" fill="url(#rows)"/><circle cx="403" cy="325" r="8.5" class="ok"/><path d="m399.2 325.2 2.7 2.7 4.9-5.4" class="tick"/><path d="M527 317h10v14l-5-4-5 4z" class="mark"/></g>
+<text x="418" y="330.3" class="h">chunk 3</text>
+<rect x="555.5" y="308" width="166.5" height="86" rx="10" class="tile"/>
+<g class="s4"><rect x="565" y="341" width="149.5" height="46" fill="url(#rows)"/><circle cx="575.5" cy="325" r="8.5" class="ok"/><path d="m571.7 325.2 2.7 2.7 4.9-5.4" class="tick"/><path d="M699.5 317h10v14l-5-4-5 4z" class="mark"/></g>
+<text x="590.5" y="330.3" class="h">chunk 4</text>
+<text x="40" y="427"><tspan class="zone">YOUR DATABASE</tspan><tspan dx="12">PostgreSQL or MongoDB</tspan></text>
+<g class="s5"><circle cx="469" cy="421.5" r="11" class="ok"/><path d="m464 421.8 3.5 3.5 6.3-7" class="tick"/></g><text x="488" y="428" class="big">Every row is there once</text>
+</svg>
