@@ -10,6 +10,12 @@ A job is an ordinary `async fn` made of steps. What a step has done is saved in 
 same transaction as the rows it writes. Kill the process at any moment and start it again: it goes on
 after the last chunk that was committed, and every row is there once.
 
+![You start the job import-orders for the key 2026-12-27. It reads orders.csv in chunks of 1,000 rows, and
+each chunk is one transaction with its rows and the position in the file. Chunks 1 and 2 are saved. You kill
+the process in the middle of chunk 3, and nothing of that chunk is saved. You start it again with the same
+name and the same key: it goes on after chunk 2 and saves chunks 3 and 4. In your database, PostgreSQL or
+MongoDB, every row is there once.][overview]
+
 ```rust,no_run
 use batchwright::{Cx, Job, Result, csv};
 use batchwright::postgres::{Pg, PgTx, pool_options};
@@ -128,6 +134,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional
 terms or conditions.
 
+[overview]: https://raw.githubusercontent.com/jjjjjunhyung/batchwright/main/assets/overview.svg
 [rules]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
 [sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
 [tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
