@@ -2,27 +2,50 @@
 
 use crate::store::{Cause, causes};
 use crate::{BoxError, Error, ErrorKind};
-use mongodb::error::{ErrorKind as Kind, TRANSIENT_TRANSACTION_ERROR, WriteFailure};
+use mongodb::error::{
+    ErrorKind as Kind, RETRYABLE_ERROR, RETRYABLE_WRITE_ERROR, SYSTEM_OVERLOADED_ERROR,
+    TRANSIENT_TRANSACTION_ERROR, WriteFailure,
+};
 use std::error::Error as StdError;
 
 const DUPLICATE_KEY: i32 = 11_000;
 
-/// The document breaks a rule, has values of a type or at a path that do not go together with what is
-/// stored or cannot be converted, has a key that cannot be one, does not fit an index, or is larger than
-/// 16 MB, perhaps only after the update.
-const DATA: [i32; 12] = [
-    DUPLICATE_KEY,
-    14,
-    28,
-    52,
-    53,
-    121,
-    171,
-    241,
-    10_334,
-    16_755,
-    17_419,
-    17_420,
+/// What only a document or a value can be the reason for: the document breaks a rule, does not fit an index or is
+/// larger than 16 MB, perhaps only after the update, or it has values of a type, a size or at a path with which an
+/// operator cannot do its work. If it has too many levels (15), the server does not even read the command. The large
+/// numbers have no names. They are what 4.4, 6.0, 7.0 and 8.0 answered when every operator got every kind of value.
+const DATA: [i32; 189] = [
+    14, 15, 28, 34, 52, 53, 54, 56, 66, 121, 171, 241, 10334, 11000, 13026, 13027, 13068, 16004,
+    16006, 16007, 16034, 16035, 16493, 16554, 16555, 16556, 16608, 16609, 16610, 16611, 16612,
+    16613, 16702, 16755, 16766, 16804, 16883, 17040, 17041, 17042, 17043, 17044, 17046, 17047,
+    17048, 17049, 17124, 17260, 17261, 17262, 17419, 17420, 18533, 18535, 18536, 18537, 28651,
+    28664, 28680, 28689, 28690, 28691, 28714, 28724, 28725, 28726, 28727, 28728, 28729, 28756,
+    28757, 28758, 28759, 28761, 28762, 28763, 28764, 28765, 28766, 31034, 31095, 31109, 31266,
+    31393, 34435, 34443, 34444, 34445, 34446, 34447, 34448, 34449, 34450, 34451, 34452, 34453,
+    34454, 34455, 34468, 34471, 34473, 40066, 40080, 40081, 40085, 40086, 40087, 40090, 40091,
+    40092, 40093, 40094, 40096, 40097, 40228, 40386, 40390, 40391, 40392, 40393, 40394, 40395,
+    40396, 40397, 40398, 40400, 40485, 40515, 40517, 40521, 40523, 40533, 40684, 50699, 50700,
+    50752, 50989, 51044, 51045, 51080, 51081, 51082, 51083, 51091, 51104, 51105, 51106, 51108,
+    51109, 51110, 51111, 51151, 51276, 51744, 51745, 51746, 327391, 327392, 2942504, 3041704,
+    4161105, 4161107, 4341115, 4940400, 4940401, 5166307, 5166403, 5166404, 5166405, 5439006,
+    5439012, 5439013, 5439014, 5439015, 5439016, 5439017, 5439018, 5654602, 5687301, 5687302,
+    5733415, 5787902, 5787903, 5787908, 5788200, 5894900, 5976500, 6045000, 9534700,
+];
+
+/// These can have other reasons as well: a value that is wrong or out of range, a list in a shard key, a function in
+/// JavaScript that failed, too much memory, a time out of range, a text of more than 64 MB. If a write fails with one,
+/// it is taken for one of the data, although it can be a mistake of the program. An item is only set aside if it is
+/// refused on its own, and the job allows it. 9 is not among them, although a date in an unknown unit has it, because an
+/// operator that is not there has it as well.
+const DATA_IN_A_WRITE: [i32; 6] = [2, 61, 139, 146, 159, 13548];
+
+/// How bson 3 says that something cannot become BSON. The driver has it if a program turns on its feature `bson-3`. The
+/// kind of error for it is only there with that feature, so it cannot be named here, and it is the same one for what
+/// cannot be read.
+const NOT_BSON: [&str; 3] = [
+    "Unsigned integer",
+    "A serialization error",
+    "cstring with interior null",
 ];
 
 /// The transaction is not there any more, or was ended.
@@ -34,6 +57,15 @@ const NO_TRANSACTION: [i32; 2] = [251, 290];
 const PASSING: [i32; 27] = [
     6, 7, 24, 43, 64, 89, 91, 112, 133, 134, 189, 202, 225, 237, 246, 251, 262, 290, 365, 9001,
     10058, 10107, 11600, 11601, 11602, 13435, 13436,
+];
+
+/// What the server and the driver call an error after which the same can work. Not `UnknownTransactionCommitResult`:
+/// such a commit is looked up (R18).
+const PASSING_LABELS: [&str; 4] = [
+    TRANSIENT_TRANSACTION_ERROR,
+    RETRYABLE_WRITE_ERROR,
+    RETRYABLE_ERROR,
+    SYSTEM_OVERLOADED_ERROR,
 ];
 
 /// An error of a call that is not made by the engine.
@@ -88,7 +120,17 @@ pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Cause {
 
 fn of_one(error: &mongodb::error::Error) -> Cause {
     let said = said(error);
-    if error.contains_label(TRANSIENT_TRANSACTION_ERROR)
+    let is_all =
+        |codes: &[i32]| !said.is_empty() && said.iter().all(|(code, _)| codes.contains(code));
+    // For a connection that was logging in only this one has the code of the server. The driver keeps it in a box.
+    let because = error
+        .source()
+        .and_then(|e| e.downcast_ref::<Box<mongodb::error::Error>>());
+    let because = because.map(|e| of_one(e));
+    if because == Some(Cause::Passing)
+        || PASSING_LABELS
+            .iter()
+            .any(|label| error.contains_label(label))
         || said.iter().any(|(code, _)| PASSING.contains(code))
     {
         return Cause::Passing;
@@ -103,8 +145,33 @@ fn of_one(error: &mongodb::error::Error) -> Cause {
         Kind::InvalidArgument { message, .. } if message.contains("document must be within") => {
             Cause::Data
         }
-        _ if !said.is_empty() && said.iter().all(|(code, _)| DATA.contains(code)) => Cause::Data,
-        _ => Cause::Other,
+        // Nor an update with a zero in the name of a field, but there it calls that an answer it cannot read.
+        Kind::InvalidResponse { message, .. } if message.contains("cannot contain null bytes") => {
+            Cause::Data
+        }
+        _ if is_all(&DATA) || is_all(&DATA_IN_A_WRITE) && is_about_a_write(error) => Cause::Data,
+        kind => {
+            let words = kind.to_string();
+            let is_not_bson = NOT_BSON.iter().any(|what| words.contains(what));
+            match words.starts_with("BSON error") && is_not_bson {
+                true => Cause::Data,
+                false => Cause::Other,
+            }
+        }
+    }
+}
+
+/// Whether the server has refused to write a document. For `find_one_and_update` and its like the driver only knows
+/// that a command has failed, and the words tell whether the server had come to the document.
+fn is_about_a_write(error: &mongodb::error::Error) -> bool {
+    match &*error.kind {
+        Kind::Write(WriteFailure::WriteError(_)) => true,
+        Kind::InsertMany(errors) => errors.write_concern_error.is_none(),
+        Kind::BulkWrite(errors) => errors.write_concern_errors.is_empty(),
+        Kind::Command(error) => error
+            .message
+            .starts_with("Plan executor error during findAndModify"),
+        _ => false,
     }
 }
 
@@ -161,5 +228,21 @@ mod tests {
         assert!(!is_refusal(&unreachable));
         assert!(!is_refusal(&lost.into()));
         assert!(!is_refusal(&mongodb::error::Error::custom("unreadable")));
+    }
+
+    /// A sharded collection does not take a document with a list in its key. A program that forgets the key in a filter
+    /// gets the same number for its command.
+    #[test]
+    fn r21_a_list_in_a_shard_key_is_an_error_of_the_data() {
+        let said = |code: i32| json!({ "code": code, "codeName": "", "errmsg": "", "index": 0 });
+        let write = |code: i32| {
+            let error = serde_json::from_value(said(code)).expect("no such error");
+            mongodb::error::Error::from(Kind::Write(WriteFailure::WriteError(error)))
+        };
+        assert_eq!(cause(&write(54)), Cause::Data);
+        assert_eq!(cause(&write(61)), Cause::Data);
+        let command: CommandError = serde_json::from_value(said(61)).expect("no such error");
+        let command = mongodb::error::Error::from(Kind::Command(command));
+        assert_eq!(cause(&command), Cause::Other);
     }
 }

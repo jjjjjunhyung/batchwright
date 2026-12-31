@@ -14,7 +14,8 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
+use std::net::ToSocketAddrs;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -135,8 +136,8 @@ async fn r16_data_position_counts_and_rejects_are_saved_in_one_transaction() {
         sim.failover(1);
     }
     positions.dedup();
-    // What is before a bad item is saved with it, so the chunk of 7 to 9 has two saves.
-    assert_eq!(positions, [14, 12, 9, 8, 6, 3, 0]);
+    // What is before a bad item is saved first, and that item with the next one. So the chunk of 7 to 9 has two saves.
+    assert_eq!(positions, [14, 12, 9, 7, 6, 3, 0]);
 }
 
 /// The item 5 cannot be used, wherever this turns out, or the source breaks off before it. The
@@ -771,37 +772,38 @@ async fn r19_a_source_that_fails_before_any_chunk_is_full_comes_to_its_end() {
     assert!(sim.elapsed() < Duration::from_secs(7 * 70 + 1));
 }
 
-/// Two deadlocks, and more than two minutes between them in which 5 is found to be bad.
+/// Two deadlocks for 5, and more than two minutes between them in which the engine comes closer to it.
 #[tokio::test(start_paused = true)]
-async fn r19_the_two_minutes_begin_anew_after_a_bad_item_was_found() {
+async fn r19_the_two_minutes_begin_anew_while_a_bad_item_is_looked_for() {
     let sim = Sim::new(1);
-    let (calls, before) = (Cell::new(0), Cell::new(0));
+    let calls = RefCell::new(vec![]);
     let end = start(sim.process("a"), async |step| {
-        let items = step.read(records(1..=7)).max_rejects(1);
+        let items = step.read(records([5, 6, 7, 8])).max_rejects(1);
         let write = async |tx: &mut SimTx, items: &[i64]| {
-            sleep(Duration::from_secs(20)).await;
-            calls.set(calls.get() + 1);
-            if items.contains(&5) {
-                let cause = if calls.get() == 1 {
-                    Cause::Passing
-                } else {
-                    Cause::Data
-                };
-                tx.fail(cause).await?;
-            }
-            // Twice to be sure that 5 is to blame, and then for good.
-            before.set(before.get() + usize::from(items == [1, 2, 3, 4]));
-            if items == [1, 2, 3, 4] && before.get() == 3 {
-                assert!(sim.elapsed() > Duration::from_secs(20 + 120));
+            sleep(Duration::from_secs(25)).await;
+            tx.get("rows", 0).await?;
+            sleep(Duration::from_secs(25)).await;
+            calls.borrow_mut().push(items.to_vec());
+            let deadlocks = [1, 5].contains(&calls.borrow().len());
+            if deadlocks {
                 tx.fail(Cause::Passing).await?;
+            }
+            if items.contains(&5) {
+                tx.fail(Cause::Data).await?;
             }
             insert(tx, items).await
         };
         items.write(write).await
     });
     end.await.completed();
-    assert_eq!(before.get(), 4);
-    assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 6, 7]);
+    let first: Vec<_> = calls.take().into_iter().take(6).collect();
+    let [all, two, one] = [vec![5, 6, 7, 8], vec![5, 6], vec![5]];
+    let expected = [all.clone(), all, two, one.clone(), one.clone(), one];
+    assert_eq!(
+        first, expected,
+        "the second deadlock is 200 s after the first"
+    );
+    assert_eq!(sim.keys("rows"), [6, 7, 8]);
     assert_eq!(rejected(&sim), [5]);
 }
 
@@ -850,41 +852,6 @@ async fn r19_any_other_error_ends_the_step_at_once() {
         assert_eq!(sim.keys("rows"), (1..=there).collect::<Vec<_>>());
         let counts = (there as u64, there as u64, 0);
         assert_eq!(read_written_rejected(&sim), counts);
-    }
-}
-
-/// The same while a bad item is looked for. The writer has no error there, but the database does not say whether that
-/// would have worked.
-#[tokio::test(start_paused = true)]
-async fn r19_a_try_that_the_database_cannot_judge_ends_the_step_at_once() {
-    for (cause, goes_on) in [(Cause::Passing, true), (Cause::Other, false)] {
-        let sim = Sim::new(1);
-        // The first two questions are about the whole chunk, whose writer has failed.
-        let a = sim.process("a").on("check", 3, Fault::FailBefore(cause));
-        let end = start(a, async |step| {
-            let items = step.read(records(1..=2)).max_rejects(1);
-            let write = async |tx: &mut SimTx, items: &[i64]| {
-                if items.contains(&2) {
-                    tx.fail(Cause::Data).await?;
-                }
-                insert(tx, items).await
-            };
-            items.write(write).await
-        });
-        let end = end.await;
-        assert!(sim.elapsed() < Duration::from_secs(2));
-        if goes_on {
-            end.completed();
-            assert_eq!(sim.keys("rows"), [1]);
-            continue;
-        }
-        let error = end.error();
-        let text = format!("{error:?}");
-        assert_eq!(error.kind(), ErrorKind::Database, "{text}");
-        assert!(
-            text.contains("cannot check a transaction: the call failed"),
-            "{text}"
-        );
     }
 }
 
@@ -1004,6 +971,67 @@ async fn r19_a_service_that_is_away_is_tried_again() {
         let ended = sim.elapsed().as_secs();
         assert!((115..=125).contains(&ended), "{ended}");
         assert!(sim.rejects().is_empty());
+    }
+}
+
+/// An error of an HTTP client, which has a type of its own.
+#[derive(Debug)]
+struct Said(&'static str);
+
+impl fmt::Display for Said {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl StdError for Said {}
+
+/// What a function can get instead of an answer. No item is to blame for that, so it is made once more. The others are answers, or
+/// the job wants the item to be set aside and leaves nothing but a text.
+#[tokio::test(start_paused = true)]
+async fn r19_a_call_without_an_answer_is_made_again_whoever_says_so() {
+    let elapsed = async || {
+        let late = timeout(Duration::from_millis(1), pending::<()>()).await;
+        late.expect_err("it never ends")
+    };
+    let elapsed = [elapsed().await, elapsed().await];
+    let nowhere = || ("no-such-host.invalid", 80).to_socket_addrs().map(drop);
+    let kinds = [
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::NetworkDown,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::ConnectionReset,
+    ];
+    let mut errors: Vec<(bool, BoxError)> = vec![
+        (true, nowhere().expect_err("there is such a host").into()),
+        (
+            true,
+            Said("connection closed before message completed").into(),
+        ),
+        (true, Said("operation timed out").into()),
+        (false, Said("status 404").into()),
+        (false, "the amount is no number".into()),
+        (false, "operation timed out".into()),
+        (false, io::Error::from(io::ErrorKind::NotFound).into()),
+    ];
+    errors.extend(elapsed.map(|e| (true, e.into())));
+    errors.extend(kinds.map(|kind| (true, io::Error::from(kind).into())));
+    for (passes, error) in errors {
+        let text = format!("{error:?}");
+        let sim = Sim::new(1);
+        let error = RefCell::new(Some(ShopError(error)));
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(1);
+            let items = items.map(async |n| match error.borrow_mut().take_if(|_| n == 2) {
+                Some(error) => Err(error)?,
+                None => Ok(n),
+            });
+            items.write(insert).await
+        });
+        end.await.completed();
+        let expected = if passes { vec![] } else { vec![2] };
+        assert_eq!(rejected(&sim), expected, "{text}");
     }
 }
 
@@ -1637,34 +1665,6 @@ async fn r20_nor_is_it_if_there_are_no_words_for_its_error() {
     }
 }
 
-/// The same for a piece of a chunk that could be written. The first two questions are about the whole chunk, whose writer
-/// has failed.
-#[tokio::test(start_paused = true)]
-async fn r20_nor_is_a_writer_called_again_if_the_database_refuses_to_judge_a_try() {
-    let sim = Sim::new(1);
-    let refused = Fault::FailBefore(Cause::Other);
-    let a = sim.process("a").on("check", 3, refused);
-    let calls = Cell::new(0);
-    let work = async |cx: Cx<SimTx>| {
-        let write = async |tx: &mut SimTx, items: &[i64]| {
-            if items.contains(&2) {
-                tx.fail(Cause::Data).await?;
-            }
-            calls.set(calls.get() + 1);
-            tx.insert("rows", calls.get(), "").await?;
-            tx.commit().await
-        };
-        for _ in 0..2 {
-            let items = cx.step("load").read(records(1..=2)).max_rejects(1);
-            let _ = items.write(write).await;
-        }
-        Ok(())
-    };
-    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
-    let error = a.start(program).await.error();
-    assert_eq!(sim.keys("rows"), [1], "{error:?}");
-}
-
 /// The heart of `a` stands still for a while. So its lease is over, and it hears that the part belongs to `b` while it still
 /// waits for the answer about the transaction. Then `b` dies, and `a` gets the part back.
 #[tokio::test(start_paused = true)]
@@ -1874,7 +1874,7 @@ fn r20_no_fault_gets_it_called_again_by_a_task_that_was_left_behind() {
     }
 }
 
-/// The same while the engine looks for the bad item. The writer only does this to a piece of the chunk.
+/// The same while the engine looks for a bad item. The writer only does this to a piece of the chunk.
 #[tokio::test(start_paused = true)]
 async fn r20_a_writer_that_ends_its_transaction_and_fails_is_not_tried_again() {
     let sim = Sim::new(1);
@@ -1894,7 +1894,7 @@ async fn r20_a_writer_that_ends_its_transaction_and_fails_is_not_tried_again() {
     });
     let error = end.await.error();
     assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
-    assert_eq!(*pieces.borrow(), [4, 4, 2]);
+    assert_eq!(*pieces.borrow(), [4, 2]);
     assert_eq!(sim.keys("rows"), [1, 2]);
 }
 
@@ -2305,10 +2305,9 @@ async fn r21_exactly_the_items_to_blame_are_set_aside() {
     }
 }
 
-/// The database takes a sum of at most 10 in one transaction, so no item is bad on its own. What
-/// comes after 7 is written in the next one.
+/// The database takes a sum of at most 10 in one transaction, so no item is bad on its own.
 #[tokio::test(start_paused = true)]
-async fn r21_an_item_is_blamed_if_the_ones_before_it_can_be_written_without_it() {
+async fn r21_items_that_only_do_not_go_together_are_all_written() {
     let sim = Sim::new(1);
     let end = start(sim.process("a"), async |step| {
         let items = step.read(records([6, 7, 1, 3, 2])).max_rejects(1);
@@ -2322,8 +2321,44 @@ async fn r21_an_item_is_blamed_if_the_ones_before_it_can_be_written_without_it()
             .await
     });
     end.await.completed();
-    assert_eq!(sim.keys("rows"), [6, 1, 3, 2]);
-    assert_eq!(rejected(&sim), [7]);
+    assert_eq!(sim.keys("rows"), [6, 7, 1, 3, 2]);
+    assert!(sim.rejects().is_empty());
+}
+
+/// Changes of accounts, in order. A database refuses to change a row twice in one statement, which is what
+/// `insert .. on conflict do update` does with a chunk that has an account twice. The last change of each account has to be there,
+/// with a limit for bad items and without.
+#[tokio::test(start_paused = true)]
+async fn r21_the_last_change_counts_if_a_row_comes_twice_in_a_chunk() {
+    let changes = [1, 2, 1, 3, 1, 1, 2, 4];
+    for limit in [0, 8] {
+        for chunks in 1..=9 {
+            let sim = Sim::new(1);
+            let end = start(sim.process("a"), async |step| {
+                let changes = (0..).zip(changes).map(|(at, account)| 10 * at + account);
+                let items = step.read(records(changes)).chunks(chunks);
+                items
+                    .max_rejects(limit)
+                    .write(async |tx, items| {
+                        let accounts: BTreeSet<_> = items.iter().map(|n| n % 10).collect();
+                        if accounts.len() < items.len() {
+                            tx.fail(Cause::Data).await?;
+                        }
+                        for n in items {
+                            tx.upsert("accounts", n % 10, n / 10).await?;
+                        }
+                        Ok(())
+                    })
+                    .await
+            });
+            end.await.completed();
+            let mut rows = sim.rows("accounts");
+            rows.sort_by_key(|row| row.key);
+            let rows: Vec<_> = rows.into_iter().map(|row| row.value).collect();
+            assert_eq!(rows, ["5", "6", "3", "7"], "chunks of {chunks}");
+            assert!(sim.rejects().is_empty(), "chunks of {chunks}");
+        }
+    }
 }
 
 /// 4 is a line of the order 2. The database refuses the order, and then the line has no order.
@@ -2399,11 +2434,11 @@ async fn calls_when_refused(sim: &Sim, times: usize, limit: u64) -> Vec<Vec<i64>
     calls
 }
 
-/// The row that was in the way is gone when the engine begins to look for the bad item, or when it
-/// looks a second time.
+/// The row that was in the way is gone when the engine tries it with fewer items, or when it tries the item once more on its
+/// own.
 #[tokio::test(start_paused = true)]
 async fn r21_an_item_whose_rival_goes_away_in_time_is_written() {
-    for (times, limit) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+    for (times, limit) in [(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)] {
         let sim = Sim::new(1);
         calls_when_refused(&sim, times, limit).await;
         assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
@@ -2412,18 +2447,57 @@ async fn r21_an_item_whose_rival_goes_away_in_time_is_written() {
     }
 }
 
+/// Nothing else is in the transaction when 5 is blamed, and what comes before it is saved already.
 #[tokio::test(start_paused = true)]
-async fn r21_an_item_is_tried_twice_with_and_without_before_it_is_blamed() {
+async fn r21_an_item_is_refused_twice_on_its_own_before_it_is_blamed() {
     let sim = Sim::new(1);
     let calls = calls_when_refused(&sim, usize::MAX, 1).await;
     assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 6, 7]);
     assert_eq!(rejected(&sim), [5]);
-    let times = |items: &[i64]| calls.iter().filter(|call| *call == items).count();
-    assert_eq!(times(&[4]), 3, "without it, and then for good: {calls:?}");
-    assert_eq!(times(&[4, 5]), 2, "with it: {calls:?}");
+    let expected = [&[4, 5, 6][..], &[4], &[5, 6], &[5], &[5], &[6]];
+    assert_eq!(calls, expected);
 }
 
-/// The row in the way of 5 goes away while the bad item is looked for, and one in the way of 4 comes.
+/// The database refuses 5, then something else goes wrong, and then it refuses 5 again. Nobody knows what it would have said in
+/// between.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records([5])).max_rejects(1);
+        items
+            .write(async |tx, items| {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 | 3 => tx.fail(Cause::Data).await?,
+                    2 => tx.fail(Cause::Passing).await?,
+                    _ => {}
+                }
+                insert(tx, items).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![5], vec![]));
+}
+
+/// The database has not seen any item then, whatever its error looks like.
+#[tokio::test(start_paused = true)]
+async fn r21_no_item_is_to_blame_if_its_transaction_does_not_begin() {
+    let sim = Sim::new(1);
+    let refused = Fault::FailBefore(Cause::Data);
+    let end = start(sim.process("a").on("begin", 1, refused), async |step| {
+        let items = step.read(records([5])).max_rejects(1);
+        items.write(insert).await
+    });
+    let error = end.await.error();
+    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert!(error.to_string().contains("begin a transaction"), "{error}");
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![], vec![]));
+}
+
+/// The row in the way of 5 goes away while the bad item is looked for, and one in the way of 6 comes.
 #[tokio::test(start_paused = true)]
 async fn r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile() {
     let sim = Sim::new(1);
@@ -2434,9 +2508,9 @@ async fn r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile() {
             .write(async |tx, items| {
                 if items.contains(&bad.get()) {
                     refused.set(refused.get() + 1);
-                    // The whole chunk twice, and then the items up to 5.
+                    // The whole chunk, then 5 and 6, and then 5 on its own.
                     if refused.get() == 3 {
-                        bad.set(4);
+                        bad.set(6);
                     }
                     tx.fail(Cause::Data).await?;
                 }
@@ -2445,7 +2519,29 @@ async fn r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile() {
             .await
     });
     end.await.completed();
-    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![5, 6], vec![4]));
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![4, 5], vec![6]));
+}
+
+/// The database refuses every item, and each time takes 40 seconds for it. A part that saved nothing before all of them are
+/// known would be cut off after the hour.
+#[tokio::test(start_paused = true)]
+async fn r21_a_long_row_of_bad_items_is_saved_on_the_way() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=100)).max_rejects(100);
+        items
+            .write(async |tx, _| {
+                for _ in 0..2 {
+                    sleep(Duration::from_secs(20)).await;
+                    tx.get("rows", 0).await?;
+                }
+                tx.fail(Cause::Data).await
+            })
+            .await
+    });
+    end.await.completed();
+    assert!(sim.elapsed() > Duration::from_secs(2 * 3600));
+    assert_eq!(rejected(&sim), (1..=100).collect::<Vec<_>>());
 }
 
 #[tokio::test(start_paused = true)]

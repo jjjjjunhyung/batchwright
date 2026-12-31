@@ -2,7 +2,7 @@
 
 use batchwright::Result;
 use batchwright::store::{
-    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Save, Settled, StepId, Store, Take,
+    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Room, Save, Settled, StepId, Store, Take,
     Unfinished,
 };
 use batchwright::{BoxError, Error};
@@ -185,6 +185,10 @@ impl<S: Store> Store for Traced<S> {
         traced("release", owner, self.0.release(owner))
     }
 
+    fn room(&self, is_urgent: bool) -> Fut<'_, Room> {
+        self.0.room(is_urgent)
+    }
+
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<S::Tx>> {
         Box::pin(async move {
             let going = LOG.begin("begin", part(claim));
@@ -192,6 +196,10 @@ impl<S: Store> Store for Traced<S> {
             going.end(tx.as_ref().map(|_| ()));
             tx
         })
+    }
+
+    fn gone<'a>(&'a self, tx: &S::Tx) -> Fut<'a, BoxError> {
+        self.0.gone(tx)
     }
 
     fn check<'a>(

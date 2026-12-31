@@ -12,10 +12,14 @@ pub(crate) const BEGIN: &str = "begin isolation level read committed;
 pub(crate) const BEGIN_TO_WAIT: &str = "begin isolation level read committed;
     set local idle_in_transaction_session_timeout = '2s'; set local lock_timeout = 0; set local statement_timeout = 0";
 
-/// Comes before a transaction for a function of the job, in the same message. Says which process of the server works for
-/// the connection, and when that server was started, in microseconds. This is a transaction of its own, because after a
-/// query the function could not choose the isolation level any more.
-pub(crate) const PROCESS: &str = "begin; select pg_backend_pid(), (extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint; commit";
+/// The first thing a connection is asked when it is used again. Says which process of the server works for it, when that server
+/// was started, in microseconds, and the settings that a function of a job may have changed for the whole session.
+pub(crate) const ABOUT: &str = "select pg_backend_pid(), (extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint,
+    concat_ws('|', session_user, current_setting('role'), current_setting('search_path'), current_setting('row_security'),
+        current_setting('session_replication_role'), current_setting('default_transaction_isolation'),
+        current_setting('default_transaction_read_only'), current_setting('statement_timeout'), current_setting('lock_timeout'),
+        current_setting('idle_in_transaction_session_timeout'), current_setting('timezone'), current_setting('datestyle'),
+        current_setting('check_function_bodies'))";
 
 /// Whether the server that was started at $1 still has the process $2 (R15). True as well if nobody can tell.
 pub(crate) const HAS: &str = "select pg_is_in_recovery() or (
@@ -38,11 +42,14 @@ const VANISHED: &str = "case
     else l.vanished + 1
 end";
 
+/// The leases of parts that are not done. A part that is done can have one for a while, see [`FORGET`], and it means nothing.
+const OPEN: &str = "batchwright_lease l join batchwright_part p on not p.done and (p.run, p.step, p.part) = (l.run, l.step, l.part)";
+
 /// Those of the steps {seen} that are not done, or not there (R12).
 const LOST: &str = "
     select name from unnest({seen}::text[]) as seen (name)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name)
-        or exists (select from batchwright_lease l where l.run = $1 and l.step = seen.name)";
+        or exists (select from {open} where l.run = $1 and l.step = seen.name)";
 
 /// Takes the row of the part as well as that of the lease. An old owner that is about to commit
 /// still has the first one, and then the part is not free yet. The run comes first, as everywhere,
@@ -62,7 +69,7 @@ with start as (
 ), used as (
     select l.part, l.taken + case when l.owner = $4 then 0 else 1 end as taken, {vanished} as vanished,
         l.run, l.step, p.seq, l.owner = $4 as own
-    from batchwright_lease l join batchwright_part p using (run, step, part)
+    from {open}
     where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0) and l.part <> all($6)
         and (l.owner in (0, $4) or l.until < clock_timestamp()) and {vanished} < $7 and exists (select from start)
     order by own desc, 3, l.part
@@ -71,7 +78,7 @@ with start as (
 ), fresh as (
     select l.part, l.taken + 1 as taken, 0 as vanished, l.run, l.step, p.seq
     from batchwright_lease l
-        join batchwright_part p on p.run = l.run and p.step = l.step and p.part = any (array[l.part])
+        join batchwright_part p on not p.done and p.run = l.run and p.step = l.step and p.part = any (array[l.part])
     where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0 and l.part <> all($6)
         and exists (select from start)
     order by l.part
@@ -104,11 +111,11 @@ const LEFT: &str = "
 with used as (
     select l.part, l.owner <> 0 and l.until >= clock_timestamp() as owned, l.part = any($3) as unwanted,
         {vanished} >= $5 as given_up
-    from batchwright_lease l join batchwright_part p using (run, step, part)
+    from {open}
     where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0)
 ), fresh as (
-    select part = any($3) as unwanted from batchwright_lease
-    where run = $1 and step = $2 and owner = 0 and vanished = 0
+    select l.part = any($3) as unwanted from {open}
+    where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0
 )
 select r.state = 'open', s.step is not null,
     (select count(*) from used) + (select count(*) from fresh),
@@ -121,11 +128,13 @@ pub(crate) fn take() -> String {
     TAKE.replace("{vanished}", VANISHED)
         .replace("{inside}", INSIDE)
         .replace("{lost}", &lost("$8"))
+        .replace("{open}", OPEN)
 }
 
 pub(crate) fn left() -> String {
     LEFT.replace("{vanished}", VANISHED)
         .replace("{inside}", INSIDE)
+        .replace("{open}", OPEN)
 }
 
 pub(crate) fn split() -> String {
@@ -133,7 +142,7 @@ pub(crate) fn split() -> String {
 }
 
 pub(crate) fn lost(seen: &str) -> String {
-    LOST.replace("{seen}", seen)
+    LOST.replace("{seen}", seen).replace("{open}", OPEN)
 }
 
 /// What a step came to whose parts are all done.
@@ -178,16 +187,20 @@ pub(crate) const MANY: usize = 1000;
 
 /// The steps from $2 to $3 that are not done, but not those inside of their parts, and whether somebody
 /// works on them (R8). After them those of $4 that are not there (R28).
-pub(crate) const UNFINISHED: &str = "
+pub(crate) fn unfinished() -> String {
+    UNFINISHED.replace("{open}", OPEN)
+}
+
+const UNFINISHED: &str = "
 select step, owned from (
     select s.step, s.created_at, exists (
-        select from batchwright_lease l
+        select from {open}
         where l.run = s.run and l.step = s.step and l.owner <> 0 and l.until >= clock_timestamp()
     ) as owned
     from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
         and strpos(substr(s.step, length($2) + 1), ' > ') = 0
-        and exists (select from batchwright_lease l where l.run = s.run and l.step = s.step)
+        and exists (select from {open} where l.run = s.run and l.step = s.step)
     union all
     select begun.step, null, false from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step)
@@ -200,11 +213,15 @@ where run = $1 and step >= $2 and ($3 = '' or step < $3) and strpos(substr(step,
 order by step limit 10";
 
 /// The steps from $2 to $3 that are not done, and those of $4 that are not there (R4).
-pub(crate) const UNDONE: &str = "
+pub(crate) fn undone() -> String {
+    UNDONE.replace("{open}", OPEN)
+}
+
+const UNDONE: &str = "
 select step from (
     select s.step, s.created_at from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
-        and exists (select from batchwright_lease l where l.run = s.run and l.step = s.step)
+        and exists (select from {open} where l.run = s.run and l.step = s.step)
     union all
     select begun.step, null from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step)
@@ -230,8 +247,14 @@ from unnest($2) as beat (owner) where owner not in (select owner from renewed)";
 
 /// The last statement of every transaction. The setting is gone if the transaction is another one
 /// than it was at the beginning (R20).
+///
+/// The lease goes away with the last save. But a function can choose an isolation level in which a transaction must not touch a
+/// row that has changed since it began, and the heartbeat changes that one every few seconds. Then it stays, which the third
+/// value says.
 pub(crate) const SAVE: &str = "
-with part as (
+with level as (
+    select current_setting('transaction_isolation') in ('read committed', 'read uncommitted') as is_low
+), part as (
     update batchwright_part
     set seq = $5, position = coalesce($6::json, position), source = coalesce($7::json, source), sending = $8::json,
         read = read + $9, written = written + $10, rejected = rejected + $11, in_doubt = in_doubt + $12,
@@ -240,9 +263,16 @@ with part as (
         and current_setting('batchwright.tx', true) = 'open'
     returning run, step, part
 ), lease as (
-    delete from batchwright_lease l using part where $14 and (l.run, l.step, l.part) = (part.run, part.step, part.part)
+    delete from batchwright_lease l using part, level
+    where $14 and is_low and (l.run, l.step, l.part) = (part.run, part.step, part.part)
 ), reject as (
     insert into batchwright_reject (run, step, part, position, kind, reason)
     select part.*, x.position::json, x.kind, x.reason from part, unnest($15, $16, $17) as x (position, kind, reason)
 )
-select exists (select from part), current_setting('batchwright.tx', true) is not distinct from 'open'";
+select exists (select from part), current_setting('batchwright.tx', true) is not distinct from 'open', $14 and not is_low
+from level";
+
+/// Takes the lease of a part away after its last save, if that could not do it. It does not matter whether this works,
+/// because nobody looks at the lease of a part that is done.
+pub(crate) const FORGET: &str =
+    "delete from batchwright_lease where run = $1 and step = $2 and part = $3 and owner = $4";

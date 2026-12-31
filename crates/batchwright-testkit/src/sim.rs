@@ -44,8 +44,8 @@
 //! What an operator does goes through [`Store`]: `sim.abandon("import", "1").await`.
 
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
-    Store, Take, Unfinished, VANISHED_LIMIT, causes,
+    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Room, Rooms, RunState, Save,
+    Settled, StepId, Store, Take, Unfinished, VANISHED_LIMIT, causes,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result};
 use serde_json::Value;
@@ -78,6 +78,8 @@ struct Db {
     state: Mutex<State>,
     /// A transaction has ended, so its rows are free.
     ended: Notify,
+    /// If there can only be so many transactions of functions at the same time.
+    rooms: Mutex<Option<Rooms>>,
     began: Instant,
 }
 
@@ -364,6 +366,7 @@ impl Sim {
         let db = Db {
             state: Mutex::new(state),
             ended: Notify::new(),
+            rooms: Mutex::default(),
             began,
         };
         Sim {
@@ -459,6 +462,12 @@ impl Sim {
     /// Changes the version of the engine's tables. `None` stands for no tables at all (R6).
     pub fn set_version(&self, version: Option<i32>) {
         self.state().tables.version = version;
+    }
+
+    /// From now on there can be so many transactions of functions at the same time, in all processes together (R15).
+    pub fn set_rooms(&self, rooms: usize) {
+        let mut all = self.db.rooms.lock().unwrap_or_else(PoisonError::into_inner);
+        *all = Some(Rooms::new(rooms));
     }
 
     /// A replica that was behind takes over: the last commits are lost, at most 32, and so is
@@ -1632,6 +1641,17 @@ impl Store for Sim {
             Ok(())
         };
         Box::pin(self.call(what, release, |_, ()| "ok".into()))
+    }
+
+    fn room(&self, is_urgent: bool) -> Fut<'_, Room> {
+        let rooms = self.db.rooms.lock().unwrap_or_else(PoisonError::into_inner);
+        let rooms = rooms.clone();
+        Box::pin(async move {
+            match rooms {
+                Some(rooms) => rooms.room(is_urgent).await,
+                None => Room::default(),
+            }
+        })
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<SimTx>> {

@@ -144,17 +144,29 @@ that the work of its part is saved. Then the start fails at its end and names th
 one that may be, unless it has done this part once more after that. If the process dies there, nobody hears of
 it. So what must not get lost is a step of its own.
 
-**R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the
-length of the lease. One that takes longer is given up and made again. A part for which nothing was saved for an
-hour, unless set, is given back, and its step fails with an error that says so. A function that does not let
-go of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have
-the part. What is saved for a step inside of the part counts for the part. The function that splits a step
-has the same hour. A part that is taken from this start five times in a row, without anybody saving
-anything, ends the step with an error. What a dead process has left open holds nobody up for longer than
-its lease. MongoDB only lets the same user end it, so all processes need the same one there. Otherwise, and in
-rare cases on a sharded cluster, it holds others up for a minute, which is MongoDB's own limit. A request that
-ends a transaction there can also come late, and end the next one for the same part. That one is done again,
-as after any passing error (R19).
+**R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the length of the
+lease. One that takes longer is given up and made again. A part for which nothing was saved for an hour, unless set, is
+given back, and its step fails with an error that says so. The hour begins when the engine asks for the save, also if
+the process stands still after that. A function that does not let go of its thread cannot be cut off, but its lease is
+not renewed any more, so that another process can have the part. What is saved for a step inside of the part counts for
+the part. The function that splits a step has the same hour. A part that is taken from this start five times in a row,
+without anybody saving anything, ends the step with an error. What a dead process has left open holds nobody up for
+longer than its lease. MongoDB only lets the same user end it, so all processes need the same one there, and a client
+that is not bound to the stable API (`strict`). Otherwise, and in rare cases on a sharded cluster, it holds others up
+for a minute, which is MongoDB's own limit. A request that ends a transaction there can also come late, and end the next
+one for the same part. That one is done again, as after any passing error (R19).
+
+Waiting for a connection is no call. Only so many functions of the job work in a transaction at the same time as there
+are connections for them: in PostgreSQL as many as the pool may have, and in MongoDB two less than the client of
+`Mongo::connect` may have, which needs three. They can take hours, so the next one waits for as long as it takes. This
+counts for none of the limits, neither for its own part nor for those around it, and it says nothing about the
+database. The engine keeps some connections for itself, so parts are taken, saved and given back meanwhile. One more
+is for the second function of `send_then`: its items are sent already, so it does not wait until one of those that
+take hours has ended, only until others of its kind have. But a function that works in a transaction and waits for
+another step keeps its connection, and its hour goes on. If all of them do that and the other steps need a connection,
+too, none of them gets on. When the hour of a function is over, its turn goes to the next one with the next heartbeat,
+also if it does not let go of its thread, or if the job has put it aside. It does not go on if the job comes back to
+it. Its connection is only free once it ends or the job drops it.
 
 If the server of the database vanishes, a statement of the job can wait for an answer that never comes. So a
 function that works in a transaction is cut off once another server, or the same one after it has started
@@ -183,14 +195,22 @@ the lost transaction to end, and reads whether the chunk is there. Then it goes 
 again. It never assumes either.
 
 **R19. A passing error is tried again**, with growing pauses, for two minutes unless set. The last try is
-at the end of this time. Passing are deadlocks, serialization failures and the like in the database, a call
-without an answer, a connection that was refused or lost, whatever it goes to, and what the job marks with
-`passing`. It does not matter which function returns it.
+at the end of this time. Passing are deadlocks, serialization failures and the like in the database, what MongoDB
+marks as an error after which the same can work, such as one of a server that is overloaded, a call that got no
+answer, whatever it goes to, and what the job marks with `passing`. It does not matter which function returns it.
 - The writer and `.tx` are called again in a new transaction, so they must not change anything else.
 - `.run` and the function that splits a step are called again. For sending see R23.
 - If it comes from reading or from the function of an item, reading begins again after the items of the
   chunk that are ready. The functions of the others are called again. The two minutes begin anew with every
   item that got further, so a source that fails now and then is still read to its end.
+
+That a call got no answer has to be in the error in a way that the engine knows. It knows an `io::Error` that says that
+a connection was refused or lost, that there is no way to a host, that its name was not found or that it took too long,
+the time limit of tokio (`timeout`), what the drivers of both databases say, and two messages of HTTP clients: the one
+of hyper if a server closes the connection before it has answered, and the one of reqwest after its time limit. Every
+other client has errors of its own. So let a function mark all errors of such a call: `.map_err(passing)`. The other way
+round, the call can have failed because of the item, such as a host that only this one names. Then the function returns
+the error as a text, `.map_err(|e| e.to_string())`, in which the engine finds nothing.
 
 If the database stays away, the calls that only ask or begin something share the two minutes. So the start
 ends after about this time, however many steps are around the one that noticed it. What was sent or done and
@@ -222,20 +242,25 @@ sends the command for the commit to the server itself and gives up before the an
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit
 (`max_rejects`) is 0 unless set. It counts per part over all starts, in the order in which the items were
 read. To blame are: a record that cannot be read, an item whose own function returned an error, and an item
-the database refuses because of its data. For the last kind the engine finds the item by trying smaller
-pieces in transactions it rolls back, also if the limit is 0, so that the error can name it. An item is only
-blamed if the ones before it can be written without it and not with it, twice in a row, because other
-processes write as well. One that needs a later item is to blame too, because the chunk could have ended
-between the two.
+the database refuses because of its data. For the last kind the engine looks for the item, also if the limit is
+0, so that the error can name it: it writes the first half of the chunk, then the rest, and does the same with a
+half that is refused. So whatever can be written is saved on the way. An item is only blamed if the database
+refuses it on its own, in a transaction without any other item, after everything before it was saved, and twice in a
+row, because other processes write as well. Two items that only do not go together in one statement, such as two
+changes of the same row in an `insert .. on conflict do update`, are both written. One that needs a later item
+is to blame, because the chunk could have ended between the two.
 
 After an error of the data the database is also asked whether the part still belongs to this process. Another
 owner could have written the item already, and a failover could take back both. Without an answer nobody is to
 blame, and it is tried again. The error of an item's own function is not checked like that.
 
+MongoDB often uses the same number for a value that does not fit and for a mistake of the program. If it
+refuses to write a document with such a number, this counts as an error of the data.
+
 An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
 step inside of the function of an item fails or does not begin any more, this ends the step around it. Each
-item set aside is recorded with its position, the kind and the reason, in one transaction with the items
-before it. What comes after it is written next.
+item set aside is recorded with its position, the kind and the reason, in the transaction that saves a position
+behind it.
 
 ## Sending
 
@@ -267,10 +292,14 @@ recorded at the end of the part, and it changes nothing for the other items.
 
 ## Sources
 
-**R26. A reader gives every record with the position after it**, also a record it cannot read. An error
-without a position ends the step, and so does a position that comes back from JSON as another one or not at
-all. What was read before it is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
+**R26. A reader gives every record with the position after it**, also a record it cannot read. An error without a
+position ends the step, and so does a position that comes back from JSON as another one or not at all. What was read
+before it is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
 after it is inside of it. A file that was written without quotes is read with `quotes(false)`.
+
+No value of a file changes silently. A type that asks for any value, as `Decimal` does and what is behind `flatten`,
+gets a number only if that is worth exactly what the field says, and else the text. `007` is a text, too. What the type
+makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text.
 
 **R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
 across two pages. A number that does not grow, or a text that is the same as the last one, ends the step
@@ -284,6 +313,10 @@ size and a fingerprint of the file. The description is saved with the first chun
 when the part is carried on, the step fails and shows both, before it reads or writes. It is compared once
 more at the end of the source and whenever reading begins again. For a file its size and time are enough,
 unless they have changed or are only seconds old.
+
+What can be read only once, such as standard input or a pipe, is refused before a row of it is read, because
+whoever goes on has to read once more from the middle. If a file ends somewhere else than it did for its
+description, the row at that end is not read, and the step fails.
 
 A step also fails if it does something else now, and so does a part. One that has written or sent items
 cannot become a `.tx` or `.run`. One that has items on their way out cannot write them. And one that has begun
@@ -316,7 +349,8 @@ run.
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no
 function works on the items, a lease of less than a second or more than a hundred years, and a time limit of
 zero. In MongoDB an address with `loadBalanced=true` is refused as well: once a call was cut off there, the
-driver mixes up the answers to all later ones. A part that comes back without having done anything is an
+driver mixes up the answers to all later ones. And `prepare` refuses a server of MongoDB that is neither in a replica
+set nor a router, because it has no transactions. A part that comes back without having done anything is an
 error, and so is one that is used twice, or after its function has returned. The job cannot hide this: if it
 goes on, the start fails all the same. Every setting of a step works the same before `.write` and before
 `.send`.
@@ -332,6 +366,9 @@ start its first 4,000 characters.
 ## What the engine cannot see
 
 - A writer that uses another connection than the transaction it was given. Its rows are not protected.
+- What a function leaves in the session of its transaction, such as a temporary table or a lock that belongs to the
+  session. Another function can get the same connection later. In PostgreSQL a connection is not used again if one of
+  the usual settings was changed for the whole session.
 - That the server has vanished to which a function has a connection of its own, for example one from the pool. In
   PostgreSQL the function waits until the operating system gives up, which takes Linux a quarter of an hour. So
   give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
@@ -341,7 +378,8 @@ start its first 4,000 characters.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
 - A query for pages that sorts texts by other rules than it compares them, such as another collation. The
-  rows in between are passed over.
+  rows in between are passed over. The same goes for `{ _id: { $gt: last } }` in MongoDB if the `_id`s have
+  several types.
 - Whether the outside acted on a request whose answer was lost. That is what `Doubt` is for.
 - That a step was renamed after it was done. Its new name is a new step, and its work is done again.
 - That a process was frozen in the middle of sending, or just before the function of a `.run`. When it

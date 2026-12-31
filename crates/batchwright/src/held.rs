@@ -2,18 +2,19 @@
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use crate::shared::{
-    Active, Activity, Counted, Flag, Gone, NoAnswer, Ownership, Patience, Shared, Which, lock,
-    names, refused,
+    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Shared, Which, lock, names,
+    refused, stopped,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
+use futures_util::FutureExt;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, timeout};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
@@ -49,7 +50,6 @@ pub(crate) enum Use {
 
 /// What a try to save came to.
 pub(crate) enum Tried {
-    /// Or it could have been, if it was only tried out.
     Saved,
     /// Another process works on the part now, or it was given back.
     Lost,
@@ -69,13 +69,9 @@ impl<Tx: Send + 'static> Held<Tx> {
         claim: Claim,
     ) -> Self {
         let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
-        let ownership = Arc::new(Ownership {
-            lease: claim.lease,
-            around: outer.map(|held| held.claim.owner).collect(),
-            lost: Flag::default(),
-            moved: Mutex::new(Instant::now()),
-            renewed: Mutex::default(),
-        });
+        let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
+        let limit = shared.settings.time_limit;
+        let ownership = Arc::new(Ownership::new(claim.owner, claim.lease, limit, outer));
         lock(&shared.owned).insert(claim.owner, Arc::clone(&ownership));
         // It was not done after all.
         let which = (Arc::clone(&claim.at.step), claim.part);
@@ -217,12 +213,9 @@ impl<Tx: Send + 'static> Held<Tx> {
                 biased;
                 // First, because the job can have put the work aside and come back to it when the part is gone.
                 () = self.taken_away() => Err(lost()),
+                // The same for its time. Another function can have its room by now.
+                () = self.ownership.still.over() => Err(self.too_slow()),
                 worked = work => worked,
-                () = self.stuck() => {
-                    let limit = self.shared.settings.time_limit;
-                    let what = format!("{}: nothing was saved for {limit:?}, which is the `time_limit`", self.name());
-                    Err(Error::new(ErrorKind::TimeLimit, what).placed())
-                }
             }
         });
         let worked = poll_fn(|cx| {
@@ -294,15 +287,13 @@ impl<Tx: Send + 'static> Held<Tx> {
         matches!(self.ask(patience).await, Err(e) if e.kind() == ErrorKind::Lost)
     }
 
-    async fn stuck(&self) {
+    fn too_slow(&self) -> Error {
         let limit = self.shared.settings.time_limit;
-        loop {
-            let still = lock(&self.ownership.moved).elapsed();
-            if still >= limit {
-                return;
-            }
-            sleep(limit - still).await;
-        }
+        let what = format!(
+            "{}: nothing was saved for {limit:?}, which is the `time_limit`",
+            self.name()
+        );
+        Error::new(ErrorKind::TimeLimit, what).placed()
     }
 
     /// Asks the database whether the part is still ours, and renews the lease. This process may
@@ -330,11 +321,45 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
     }
 
+    /// Waits until the database has room for one more transaction in which a function of the job works. The others can take
+    /// hours, so this has no time limit, and does not count for the one of the part, nor for how long something is tried
+    /// again (R15).
+    ///
+    /// `is_urgent` is for what the job writes about items that were sent. That does not end with the wish to stop.
+    pub async fn room(
+        &self,
+        is_urgent: bool,
+        patience: &mut Patience<'_>,
+    ) -> Result<InRoom<'_>, Error> {
+        let (own, store) = (&self.ownership, &self.shared.store);
+        if let Some(room) = store.room(is_urgent).now_or_never() {
+            return own.has_room(room).then_some(InRoom(own)).ok_or_else(lost);
+        }
+        let since = Instant::now();
+        let there = own.wait_for_room(Arc::clone(store), is_urgent);
+        let there = there.ok_or_else(lost)?;
+        let in_room = InRoom(own);
+        tokio::select! {
+            biased;
+            () = there.notified() => {}
+            // Nothing is lost if the function does not begin any more.
+            () = self.shared.stop.wait(), if !is_urgent => return Err(stopped()),
+        }
+        patience.leave_out(since.elapsed());
+        Ok(in_room)
+    }
+
     pub async fn begin(&self) -> Result<Tx, Tried> {
         self.shared
             .limited(self.shared.store.begin(&self.claim))
             .await
-            .map_err(|e| self.refused("begin a transaction", e))
+            .map_err(|e| match self.judge(e) {
+                // No item has come to the database, so none is to blame.
+                Tried::Data(e) | Tried::Failed(e) => {
+                    Tried::Failed(refused("begin a transaction", e).into())
+                }
+                tried => tried,
+            })
     }
 
     /// Has a function of the job work in a transaction, for as long as the database knows that (R15).
@@ -450,16 +475,6 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
     }
 
-    /// Undoes what was done in a transaction. Says whether it could have been committed.
-    pub async fn try_out(&self, tx: Tx) -> Tried {
-        let judged = self.check_and_undo(tx, |checked| match checked {
-            Ok(()) => Tried::Saved,
-            Err(CommitError::Unknown(e)) => self.no_answer(|| CHECK.into(), e),
-            Err(e) => self.not_committed(e),
-        });
-        judged.await
-    }
-
     /// For a question whether a function has ended its transaction. Nobody will ever know if the connection is lost, and
     /// then it was hardly the function. With any other error there is no reason to believe that (R20).
     fn no_answer(&self, question: impl FnOnce() -> String, error: BoxError) -> Tried {
@@ -554,12 +569,19 @@ impl<Tx: Send + 'static> Held<Tx> {
     async fn commit(&self, tx: Tx, save: &Save) -> Tried {
         let (shared, claim) = (&self.shared, &self.claim);
         let limit = shared.settings.lease;
+        // Nobody knows when it is saved, only that it was not before this.
+        let clocks = self.and_around().map(|held| &held.ownership.still);
+        let began: Vec<_> = clocks.map(|clock| (clock, clock.now())).collect();
+        let saved = || {
+            began.iter().for_each(|(clock, began)| clock.reset(*began));
+            self.saved(save)
+        };
         // The job can drop this before the answer comes.
         self.unknown.store(save.done, Relaxed);
         let answer = timeout(limit, shared.store.commit(tx, claim, save)).await;
         let tried =
             match answer.unwrap_or_else(|_| Err(CommitError::Unknown(NoAnswer(limit).into()))) {
-                Ok(()) => self.saved(save),
+                Ok(()) => saved(),
                 Err(CommitError::Unknown(e)) => {
                     let settle = || shared.store.settle(claim, save.seq);
                     match shared
@@ -570,7 +592,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                         )
                         .await
                     {
-                        Ok(Settled::Saved) => self.saved(save),
+                        Ok(Settled::Saved) => saved(),
                         Ok(Settled::NotSaved) => Tried::Again(e),
                         Ok(Settled::NotOwner) => self.not_committed(CommitError::NotOwner),
                         Err(e) => return Tried::Failed(e.into()),
@@ -583,9 +605,6 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     fn saved(&self, save: &Save) -> Tried {
-        for held in self.and_around() {
-            *lock(&held.ownership.moved) = Instant::now();
-        }
         self.shared.steps.saved(&self.claim.at.step, save.counts);
         if save.done {
             self.done.store(true, Relaxed);
@@ -624,7 +643,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     /// Nobody works on the part here any more or on a step inside of it, also not a task that the job has left behind.
     fn leave(&self) {
         self.forget();
-        self.ownership.lost.set();
+        self.ownership.leave();
         self.shared.leave(Some(self.claim.owner));
     }
 
@@ -655,6 +674,15 @@ impl<Tx: Send + 'static> Held<Tx> {
 impl<Tx: Send + 'static> Drop for Held<Tx> {
     fn drop(&mut self) {
         self.let_go();
+    }
+}
+
+/// Room for a transaction, for as long as this lives and the part is not given back.
+pub(crate) struct InRoom<'a>(&'a Ownership);
+
+impl Drop for InRoom<'_> {
+    fn drop(&mut self) {
+        self.0.leave_room();
     }
 }
 

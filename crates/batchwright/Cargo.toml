@@ -38,6 +38,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 [dev-dependencies]
 anyhow = "1"
 batchwright-testkit.workspace = true
+rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "test-util", "time"] }
 

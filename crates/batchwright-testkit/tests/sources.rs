@@ -14,7 +14,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::fs::{self, File};
+#[cfg(unix)]
+use std::io::Write as _;
 use std::ops::Bound;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1493,4 +1497,132 @@ async fn r28_a_file_that_changes_while_it_is_read_is_noticed_at_the_end() {
 #[tokio::test]
 async fn r28_a_change_in_the_middle_of_a_large_file_is_noticed() {
     assert!(is_noticed(50_000).await);
+}
+
+/// Loads what is at this path, and returns the error and the rows. It does so in a thread of its own, because whoever
+/// opens a pipe waits until somebody writes to it, and that would hold up the test for ever.
+#[cfg(unix)]
+fn load_within_a_minute(path: PathBuf) -> (Option<String>, Vec<i64>) {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(true).build().unwrap();
+        let sim = Sim::new(1);
+        let a = sim.process("a");
+        let end = runtime.block_on(a.start(async |p| load_file(p, csv(&path)).await));
+        let error = (!sim.completed()).then(|| format!("{:?}", end.error()));
+        tell.send((error, sim.keys("rows"))).unwrap();
+    });
+    let end = told.recv_timeout(Duration::from_secs(60));
+    end.expect("the job waits for ever")
+}
+
+#[cfg(unix)]
+fn is_no_file((error, rows): (Option<String>, Vec<i64>), path: &Path) {
+    let error = error.expect("this can be read only once");
+    for part in [&*path.to_string_lossy(), "write the input to a file"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// Nobody writes to the first one. The second one has all rows, and the end of them.
+#[cfg(unix)]
+#[test]
+fn r28_a_pipe_is_refused_before_anything_is_read() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("r28_pipe");
+    let _ = fs::remove_file(&path);
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let end = load_within_a_minute(path.clone());
+    // `tools/sabotage.py` copies the folder it is in, and nobody can copy a pipe.
+    fs::remove_file(&path).unwrap();
+    is_no_file(end, &path);
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"id,name\n1,a\n2,b\n").unwrap();
+    drop(writer);
+    let path = PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+    is_no_file(load_within_a_minute(path.clone()), &path);
+}
+
+/// `import /dev/stdin < orders.csv`. On macOS the file is read to its end for its description, and then there is
+/// nothing left. On Linux it is opened once more, and is a file like any other.
+#[cfg(unix)]
+#[test]
+fn r28_a_file_that_goes_on_where_another_one_stopped_is_refused() {
+    let file = File::open(file("r28_shared.csv", "id,name\n1,a\n2,b\n")).unwrap();
+    let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+    let end = load_within_a_minute(path.clone());
+    match cfg!(target_os = "linux") {
+        true => assert_eq!(end, (None, vec![1, 2])),
+        false => is_no_file(end, &path),
+    }
+}
+
+/// While the first row is worked on, the file loses its end in the middle of a number, or a digit is added to its
+/// last one. Every row is a chunk, so nothing that is read can be taken back at the end.
+#[tokio::test(start_paused = true)]
+async fn r28_a_row_at_an_end_that_is_somewhere_else_is_not_read() {
+    let ids: Vec<i64> = (100_000..103_000).collect();
+    let content = ids.iter().map(|id| format!("\n{id}")).collect::<String>();
+    let content = format!("id{content}");
+    for new in [&content[..content.len() - 3], &format!("{content}7")] {
+        let path = file("r28_end.csv", &content);
+        let sim = Sim::new(1);
+        let a = sim.process("a");
+        let end = a.start(async |p: Process| {
+            p.job(Job::new("job", "1"), async |cx| {
+                let items = cx.step("load").read(csv::<(i64,)>(&path)).chunks(1);
+                let items = items.map(async |(id,)| {
+                    if id == ids[0] {
+                        fs::write(&path, new)?;
+                    }
+                    Ok(id)
+                });
+                items.write(insert).await?;
+                Ok(())
+            })
+            .await
+        });
+        let error = end.await.error();
+        assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+        let there = sim.keys("rows");
+        assert!(ids.starts_with(&there), "{there:?}");
+        assert!(there.len() < ids.len());
+    }
+}
+
+/// What the system says about the size and the time of a file is not always true. So the file is another one
+/// for good, once a reader has found another end.
+#[tokio::test]
+async fn r28_a_file_that_ended_somewhere_else_is_another_one() {
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("r28_ended.csv");
+    let write = |content: &str| {
+        fs::write(&path, content).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    let content = "id,name\n1,one\n2,two";
+    for (n, other) in ["id,name\n1,one\n2,t", "id,name\n1,one\n2,two\n3,c"]
+        .into_iter()
+        .enumerate()
+    {
+        write(content);
+        let source = csv::<Row>(&path);
+        let first = source.describe().await.unwrap();
+        let all = rest(&source, None).await;
+        assert_eq!(all.len(), 2);
+        // Whoever goes on after the last row begins behind a line end that is not there.
+        assert_eq!(rest(&source, Some(&all[1].1)).await, []);
+        assert_eq!(source.describe().await.unwrap(), first);
+
+        let after = serde_json::from_str(&all[n].1.to_string()).unwrap();
+        let mut reader = source.open(Some(after)).await.unwrap();
+        write(other);
+        assert!(reader.next().await.unwrap().is_none());
+        write(content);
+        assert_ne!(source.describe().await.unwrap(), first);
+    }
 }

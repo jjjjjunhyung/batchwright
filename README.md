@@ -10,6 +10,11 @@ A job is an ordinary `async fn` made of steps. What a step has done is saved in 
 same transaction as the rows it writes. Kill the process at any moment and start it again: it goes on
 after the last chunk that was committed, and every row is there once.
 
+After a kill the next start waits for up to 30 seconds before it goes on, because the other process could still be at
+work. `Job::lease` sets this time. If the same part kills one process after another, it is longer each time, and after
+the fifth the part has to be released by hand, with `unblock`. A process that is told to stop, for example
+with Ctrl-C, finishes its chunk first, and then the next start goes on at once.
+
 ![You start the job import-orders for the key 2026-12-27. It reads orders.csv in chunks of 1,000 rows, and
 each chunk is one transaction with its rows and the position in the file. Chunks 1 and 2 are saved. You kill
 the process in the middle of chunk 3, and nothing of that chunk is saved. You start it again with the same
@@ -53,8 +58,12 @@ async fn main() -> Result<()> {
 
     // The name of the job, and what this run is for. The same two again carry the run on.
     let report = Job::new("import-orders", "2026-12-27")
+        .stop_on(async { drop(tokio::signal::ctrl_c().await) })
         .run(&store, async |cx| import(cx, "orders.csv").await)
         .await?;
+    if report.already_completed {
+        println!("run {} was done before", report.run);
+    }
     for step in report.steps {
         println!("{step:?}"); // how much was read, written and set aside
     }
@@ -76,7 +85,7 @@ This goes into `Cargo.toml`:
 batchwright = { version = "0.0.1", features = ["postgres"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] } # and `tls-rustls` if the database wants it
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
 ## What a step can do
@@ -103,8 +112,8 @@ them at a time, and if one dies, the others take over.
 
 | Feature | Database |
 |---|---|
-| `postgres` | PostgreSQL, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
-| `mongodb` | MongoDB with transactions, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
+| `postgres` | PostgreSQL 13 to 18, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
+| `mongodb` | MongoDB 6 to 8 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
 
 ## Why you can rely on it
 

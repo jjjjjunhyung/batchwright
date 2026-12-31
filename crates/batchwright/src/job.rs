@@ -96,6 +96,9 @@ impl Job {
     /// How long a process counts as alive after it was last heard of. When it has died, others
     /// wait for this long until they take over. 30 seconds unless set, and at least one.
     ///
+    /// If processes die one after the other before a part has saved anything, others wait twice as long each time. After the
+    /// fifth the part is left alone until somebody calls [`unblock`](crate::store::Store::unblock) (R13).
+    ///
     /// Two limits depend on it. One call of the engine to the database takes no longer. And a
     /// transaction that a function of the job was given does not wait for longer between two of
     /// its statements, or the database ends it.
@@ -158,8 +161,11 @@ impl Job {
     /// Begins the run, carries it on, or joins the processes that work on it.
     ///
     /// The job function is called in every start that finds the run not completed. Code in
-    /// it that is outside of steps runs every time. When it returns, the work on the run ends here:
-    /// a step that it has left to a task of its own is cut off, and is not done.
+    /// it that is outside of steps runs every time, also in a process that joins while another one works. So it must
+    /// not change anything: one that cleans up there deletes what the other has just written (R7).
+    ///
+    /// When the function returns, the work on the run ends here: a step that it has left to a task of its own is cut
+    /// off, and is not done.
     ///
     /// # In a program that does other things
     ///

@@ -179,8 +179,8 @@ async fn spring_5558_a_failure_while_looking_for_the_bad_item_loses_nothing() {
         }
         let text = format!("{:?}", end.error());
         assert!(text.contains("the shop is closed"), "{text}");
-        // 6 is written after 5 was set aside.
-        assert!([3, 5].contains(&saved(&sim, &[5])));
+        // 4 is written on its own, and 6 after 5 was set aside.
+        assert!([3, 4].contains(&saved(&sim, &[5])));
         let open = async |tx: &mut SimTx, items: &[i64]| write(tx, items, &[5]).await;
         let b = sim.process("b");
         b.start(async |p| load(p, 1, open).await).await.completed();

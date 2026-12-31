@@ -1056,6 +1056,58 @@ fn r24_every_item_has_one_row_that_tells_what_became_of_it_whatever_happens() {
     }
 }
 
+/// A function of another step has all the room there is for ten minutes. What is written about the mails does not wait for that, only
+/// for others that write about theirs. That does not end with the wish to stop, because the mails are out.
+#[tokio::test(start_paused = true)]
+async fn r24_what_is_written_about_sent_items_does_not_wait_for_long_functions() {
+    for stops in [false, true] {
+        let sim = Sim::new(1);
+        sim.set_rooms(1);
+        let a = sim.process("a");
+        let took = Cell::new(Duration::ZERO);
+        let program = async |p: Process| {
+            let long = async |tx: &mut SimTx| {
+                for _ in 0..60 {
+                    sleep(Duration::from_secs(10)).await;
+                    tx.get("rows", 0).await?;
+                }
+                Ok(())
+            };
+            let each = async |part: Part<SimTx>, n: i64| {
+                let send = async |items: &[i64], again| p.deliver(items, again).await;
+                let then = async |tx: &mut SimTx, items: &[i64], _: Option<&()>| {
+                    sleep(Duration::from_secs(20)).await;
+                    tx.insert("mails", items[0], "").await
+                };
+                let items = part.read(records([n]));
+                items.send_then(Doubt::Resend, send, then).await?;
+                took.set(sim.elapsed());
+                Ok(())
+            };
+            let work = async |cx: Cx<SimTx>| {
+                let mails = cx.step("mails").parts(async || Ok(vec![1, 2, 3]));
+                tokio::try_join!(cx.step("long").tx(long), mails.each(3, each))?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let asked = async {
+            sleep(Duration::from_secs(10)).await;
+            if stops {
+                a.stop();
+            }
+        };
+        let (end, ()) = tokio::join!(a.start(program), asked);
+        end.completed();
+        assert_eq!(took.get().as_secs(), 60, "stops: {stops}");
+        let sent = sim.sent().iter().map(|sent| sent.item).collect();
+        for mut mails in [sim.keys("mails"), sent] {
+            mails.sort_unstable();
+            assert_eq!(mails, [1, 2, 3], "stops: {stops}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn r24_the_chunk_is_not_sent_again_when_its_rows_are_tried_again() {
     let places = [("then", 2), ("commit", 4)];
