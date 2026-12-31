@@ -1,7 +1,7 @@
--- The tables of batchwright, version 1. `Pg::prepare` runs this file. If your database is
+-- The tables of batchwright, version 2. `Pg::prepare` runs this file. If your database is
 -- changed by migrations only, use it as one. The columns are explained in docs/tables.md.
 
-create table batchwright_version (version int not null);
+create table batchwright_version (version int primary key);
 
 create table batchwright_run (
     run bigint generated always as identity primary key,
@@ -82,8 +82,9 @@ create table batchwright_reject (
     position json not null,
     kind text not null check (kind in ('read', 'work', 'write', 'doubt')),
     reason text not null,
-    created_at timestamptz not null default clock_timestamp()
+    created_at timestamptz not null default clock_timestamp(),
+    id bigint generated always as identity primary key
 );
 create index on batchwright_reject (run, step, part);
 
-insert into batchwright_version values (1);
+insert into batchwright_version values (2);

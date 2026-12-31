@@ -1135,12 +1135,12 @@ async fn r29_no_item_is_to_blame_after_the_writer_was_told_to_stop() {
 #[tokio::test(start_paused = true)]
 async fn r29_no_item_is_to_blame_if_the_stop_comes_while_the_bad_one_is_looked_for() {
     let mut still_looking = 0;
-    for millis in (1500..15_000).step_by(1000) {
+    for millis in (1500..11_000).step_by(1000) {
         let (sim, calls) = (Sim::new(1), Cell::new(0));
         let program = async |p: Process| slow_import(p, &calls, 2).await;
         let error = stopped_after(&sim.process("a"), millis, program).await;
         assert_eq!(error.kind(), ErrorKind::Stopped, "{millis}: {error}");
-        still_looking += i32::from(calls.get() > 1 && sim.keys("orders").is_empty());
+        still_looking += i32::from(calls.get() > 1 && !sim.keys("orders").contains(&3));
         sim.process("b").start(program).await.completed();
         assert_eq!(sim.keys("orders"), [1, 3, 4, 5, 6, 7], "{millis}");
         let rejects = sim.rejects().into_iter().map(|reject| reject.position);

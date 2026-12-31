@@ -130,6 +130,22 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// [`filter_map`](Self::filter_map) at the same time, in this process and part. 1 unless
     /// set. They are still written in the order they were read.
     ///
+    /// This is for functions that wait, such as for a service. All of them are one task, so they compute one after the
+    /// other, on one core. A function that computes for long hands that to another thread:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # type Order = (i64, i64);
+    /// # fn price(order: Order) -> i64 { order.1 }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("price").read(csv::<Order>("orders.csv"));
+    /// let prices = orders.at_once(8).map(async |order| {
+    ///     Ok(tokio::task::spawn_blocking(move || price(order)).await?)
+    /// });
+    /// # prices.write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
     /// Writing and sending get whole chunks, one after the other. To have several of them on
     /// their way at the same time, split the step into [`parts`](crate::Step::parts).
     pub fn at_once(mut self, items: usize) -> Self {
@@ -144,9 +160,10 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// the table `batchwright_reject`, and the limit counts them over all starts. The run
     /// completes without them, so look at the [`Counts`] of the step.
     ///
-    /// An error that is not about an item never counts. The engine knows this of a lost
-    /// connection, of a step inside of the function, and of the wish to stop. Of others the
-    /// function has to say so, with [`passing`](crate::passing).
+    /// An error that is not about an item never counts. The engine knows this of a call that got no answer, if the
+    /// error says so (R19), of a step inside of the function, and of the wish to stop. Of others the
+    /// function has to say so, with [`passing`](crate::passing). For example, give it all errors of an HTTP
+    /// client: `.map_err(passing)`. Otherwise good items are set aside while the service is away.
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.sizes.max_rejects = items;
         self
@@ -202,9 +219,13 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// The function has to use the transaction it is given and must not end it: what it commits
     /// itself stays, whatever becomes of the chunk. It is called again with the same items if
-    /// the transaction lost against another one, and with fewer of them to find out which one
-    /// is bad, so it must not change anything else. It must not let the transaction wait for
-    /// longer than the [`lease`](crate::Job::lease) between two statements.
+    /// the transaction lost against another one, so it must not change anything else. It must not
+    /// let the transaction wait for longer than the [`lease`](crate::Job::lease) between two statements.
+    ///
+    /// If the database refuses the data, the function gets the first half of the items, and then the
+    /// others. So a chunk can be saved in several pieces, and an item is only a bad one if the database refuses
+    /// it on its own, after everything before it was saved. Two rows that do not go together in one statement, such
+    /// as the same key twice in `insert .. on conflict do update`, are both written like this.
     ///
     /// An item can need the ones before it, but none that comes later, such as the row its foreign
     /// key refers to. A chunk can end between the two, and then the item is a bad one.
@@ -284,7 +305,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         P: Process<S::Item>,
         W: AsyncFn(&[P::Out], bool) -> Result<()>,
     {
-        self.send_then(doubt, send, nothing::<Tx, P::Out>).await
+        self.send_and(doubt, send, nothing::<Tx, P::Out>, false)
+            .await
     }
 
     /// The same as [`send`](Self::send), and writes something about it to the database.
@@ -293,6 +315,21 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// `send` returned for them, such as the numbers of the messages. This is `None` if they
     /// were not sent, because they are in doubt and [`Doubt::Record`] leaves them out.
     pub async fn send_then<A, W, T>(self, doubt: Doubt, send: W, then: T) -> Result<Counts, Error>
+    where
+        P: Process<S::Item>,
+        W: AsyncFn(&[P::Out], bool) -> Result<A>,
+        T: AsyncFn(&mut Tx, &[P::Out], Option<&A>) -> Result<()>,
+    {
+        self.send_and(doubt, send, then, true).await
+    }
+
+    async fn send_and<A, W, T>(
+        self,
+        doubt: Doubt,
+        send: W,
+        then: T,
+        writes_too: bool,
+    ) -> Result<Counts, Error>
     where
         P: Process<S::Item>,
         W: AsyncFn(&[P::Out], bool) -> Result<A>,
@@ -317,6 +354,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
                 held.has_no_steps().await?;
                 let mut flow = Flow::new(&held, sizes);
                 flow.maybe = flow.noted::<S::Position>()?;
+                flow.writes_too = writes_too;
                 flow.send(&source, &process, doubt, &send, &then).await?;
                 Ok(flow.done())
             });
@@ -361,6 +399,8 @@ struct Flow<'a, Tx: Send + 'static> {
     source: Option<Value>,
     /// The positions of the items that are in doubt, by their text (R22).
     maybe: BTreeMap<String, Value>,
+    /// Whether a function of the job writes something about the items that were sent.
+    writes_too: bool,
 }
 
 /// Why reading ends before the source does.
@@ -417,6 +457,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             counts: claim.counts,
             source: claim.source.clone(),
             maybe: BTreeMap::new(),
+            writes_too: false,
         }
     }
 
@@ -829,9 +870,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     /// Writes the items and saves the position, in one transaction (R16). Returns whether this was
     /// the end.
     ///
-    /// If one of them is bad, only what is before it is written with it, and the rest goes to
-    /// `later`. So nothing has to be done again after the next bad one, which may be one too many.
-    /// The search for all bad ones of a chunk could also take longer than a start may.
+    /// If the database refuses the data, this writes the first half of them, and the others go to `later`. So whatever
+    /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21).
     async fn write_chunk<O, K: Serialize + DeserializeOwned>(
         &mut self,
         mut chunk: Chunk<O, K>,
@@ -842,142 +882,101 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             return Err(error);
         }
         let held = self.held;
-        // Since these were set aside, others before them were as well.
-        let more = self.sizes.max_rejects.saturating_sub(self.counts.rejected);
-        if let Some((at, reject)) = chunk.rejects.get(more as usize) {
-            let (at, reason) = (*at, reject.reason.clone().into());
-            let already = self.counts.rejected + more;
-            let error = self.one_too_many(reject.kind, &reject.position, already, false, reason);
-            drop(chunk.split(at));
-            later.push(Chunk::failed(error));
-        }
         let mut patience = held.shared.patience();
+        // Whether the database has refused the only item before.
+        let mut refused = false;
         loop {
+            // Since these were set aside, others before them were as well.
+            let more = self.sizes.max_rejects.saturating_sub(self.counts.rejected);
+            if let Some((at, reject)) = chunk.rejects.get(more as usize) {
+                let (at, reason) = (*at, reject.reason.clone().into());
+                let already = self.counts.rejected + more;
+                let error =
+                    self.one_too_many(reject.kind, &reject.position, already, false, reason);
+                drop(chunk.split(at));
+                later.push(Chunk::failed(error));
+            }
             if chunk.places.is_empty() && !chunk.done {
                 return Ok(false);
             }
             let mut save = self.next(self.save(&chunk)?);
             save.counts.written = chunk.items.len() as u64;
-            let tried = match held.begin().await {
-                Err(tried) => tried,
-                Ok(mut tx) => {
-                    let worked = if chunk.items.is_empty() {
-                        Ok(())
-                    } else {
-                        held.work_in(&mut tx, async |tx| write(tx, &chunk.items).await)
-                            .await
-                    };
-                    held.conclude(tx, worked, &save).await
+            let tried = if chunk.items.is_empty() {
+                match held.begin().await {
+                    Err(tried) => tried,
+                    Ok(tx) => held.conclude(tx, Ok(()), &save).await,
+                }
+            } else {
+                let _room = held.room(false, &mut patience).await?;
+                match held.begin().await {
+                    Err(tried) => tried,
+                    Ok(mut tx) => {
+                        let write = async |tx: &mut Tx| write(tx, &chunk.items).await;
+                        let worked = held.work_in(&mut tx, write).await;
+                        held.conclude(tx, worked, &save).await
+                    }
                 }
             };
             let what = || format!("cannot write the chunk {}", chunk.name());
-            match tried {
+            let error = match tried {
                 Tried::Saved => {
                     self.after(&save);
                     return Ok(save.done);
                 }
                 Tried::Lost => return Err(lost()),
+                Tried::Again(e) => {
+                    // Something else came between the two, so nobody knows what the database would have said to the item.
+                    refused = false;
+                    patience.wait(|| self.stayed(what(), e)).await?;
+                    continue;
+                }
                 // A writer that was told to stop can break off with any error (R29).
                 Tried::Data(e) if held.shared.may_be_stopping() => {
                     return Err(stopped().because(self.failed(what(), e)));
                 }
-                Tried::Data(e) if !chunk.items.is_empty() => {
-                    match self.first_bad(&chunk.items, write).await? {
-                        Some((_, e)) if held.shared.may_be_stopping() => {
-                            return Err(stopped().because(self.failed(what(), e)));
-                        }
-                        Some((bad, e)) => {
-                            let at = chunk.of[bad];
-                            let rest = chunk.split(at + 1);
-                            let places = chunk.split(at).places;
-                            let place = self.json(&places[0])?;
-                            match self.set_aside(&mut chunk, "write", place, e) {
-                                Ok(()) => {
-                                    chunk.places.extend(places);
-                                    match rest.places.is_empty() {
-                                        true => chunk.done = rest.done,
-                                        false => later.push(rest),
-                                    }
-                                }
-                                // Another process can spoil one before it meanwhile, which is
-                                // the first one then.
-                                Err(error) => later.push(Chunk::failed(error)),
-                            }
-                            patience.reset();
-                        }
-                        // It works now, so it was not the fault of an item.
-                        None => patience.wait(|| self.failed(what(), e)).await?,
-                    }
-                }
-                Tried::Again(e) => patience.wait(|| self.stayed(what(), e)).await?,
+                Tried::Data(e) if !chunk.items.is_empty() => e,
                 Tried::Data(e) | Tried::Failed(e) => return Err(self.failed(what(), e)),
+            };
+            if chunk.items.len() > 1 {
+                later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
+            } else if !refused {
+                // Other processes write as well, and what was in the way can be gone in a moment.
+                refused = true;
+                continue;
+            } else {
+                self.set_only_item_aside(&mut chunk, later, error)?;
+                refused = false;
             }
+            patience.reset();
         }
     }
 
-    /// Finds the first item that cannot be written after the ones before it, and why (R21).
-    ///
-    /// Tries smaller and smaller pieces from the beginning, in transactions that are undone.
-    /// `None` if the whole chunk can be written now.
-    async fn first_bad<O>(
+    /// For a chunk whose only item cannot be written. It is recorded together with what comes after it (R21).
+    fn set_only_item_aside<O, K: Serialize>(
         &self,
-        items: &[O],
-        write: &impl AsyncFn(&mut Tx, &[O]) -> Result<()>,
-    ) -> Result<Option<(usize, BoxError)>, Error> {
-        let mut patience = self.held.shared.patience();
-        loop {
-            let Some(mut error) = self.probe(items, write).await? else {
-                return Ok(None);
-            };
-            // The first `good` items can be written, the first `bad` cannot.
-            let (mut good, mut bad) = (0, items.len());
-            while bad - good > 1 {
-                let half = good + (bad - good) / 2;
-                match self.probe(&items[..half], write).await? {
-                    None => good = half,
-                    Some(e) => (bad, error) = (half, e),
-                }
-            }
-            // Other processes write as well, and what they did meanwhile may have misled the
-            // search. So both halves of the answer have to hold once more.
-            let good = good == 0 || self.probe(&items[..good], write).await?.is_none();
-            match self.probe(&items[..bad], write).await? {
-                Some(error) if good => return Ok(Some((bad - 1, error))),
-                _ => {
-                    let what = "cannot find out which item is bad";
-                    patience.wait(|| self.failed(what, error)).await?;
-                }
-            }
+        chunk: &mut Chunk<O, K>,
+        later: &mut Vec<Chunk<O, K>>,
+        error: BoxError,
+    ) -> Result<(), Error> {
+        let at = chunk.of[0];
+        let rest = chunk.split(at + 1);
+        let places = chunk.split(at).places;
+        let place = self.json(&places[0])?;
+        if let Err(error) = self.set_aside(chunk, "write", place, error) {
+            // What was read before it is saved first.
+            later.push(Chunk::failed(error));
+            return Ok(());
         }
-    }
-
-    /// Writes items and undoes it. Returns the error if the data is to blame for it.
-    async fn probe<O>(
-        &self,
-        items: &[O],
-        write: &impl AsyncFn(&mut Tx, &[O]) -> Result<()>,
-    ) -> Result<Option<BoxError>, Error> {
-        let mut patience = self.held.shared.patience();
-        let what = "cannot find out which item is bad";
-        loop {
-            let tried = match self.held.begin().await {
-                Err(tried) => tried,
-                Ok(mut tx) => {
-                    let work = async |tx: &mut Tx| write(tx, items).await;
-                    match self.held.work_in(&mut tx, work).await {
-                        Ok(()) => self.held.try_out(tx).await,
-                        Err(e) => self.held.fail(tx, e).await,
-                    }
-                }
-            };
-            match tried {
-                Tried::Saved => return Ok(None),
-                Tried::Data(e) => return Ok(Some(e)),
-                Tried::Again(e) => patience.wait(|| self.stayed(what, e)).await?,
-                Tried::Failed(e) => return Err(self.failed(what, e)),
-                Tried::Lost => return Err(lost()),
-            }
+        chunk.places.extend(places);
+        chunk.append(rest);
+        // But a long row of bad items must not keep the part from saving anything.
+        let can_wait = chunk.rejects.len() < 2;
+        match later.pop() {
+            Some(next) if can_wait && next.failed.is_none() => chunk.append(next),
+            Some(next) => later.push(next),
+            None => {}
         }
+        Ok(())
     }
 
     async fn send<S, P, A, W, T>(
@@ -1126,15 +1125,21 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             ),
             None => format!("cannot save that the chunk {} is in doubt", chunk.name()),
         };
+        let has_function = self.writes_too && !chunk.items.is_empty();
         loop {
+            // The longer this takes, the more likely the items stay in doubt. So it does not wait for those that work for hours.
+            let _room = match has_function {
+                true => Some(self.held.room(true, &mut patience).await?),
+                false => None,
+            };
             let tried = match self.held.begin().await {
                 Err(tried) => tried,
                 Ok(mut tx) => {
-                    let worked = if chunk.items.is_empty() {
-                        Ok(())
-                    } else {
+                    let worked = if has_function {
                         let then = async |tx: &mut Tx| then(tx, &chunk.items, answer).await;
                         self.held.work_in(&mut tx, then).await
+                    } else {
+                        Ok(())
                     };
                     self.held.conclude(tx, worked, save).await
                 }
@@ -1185,6 +1190,18 @@ impl<O, K> Chunk<O, K> {
     /// Records the one that is read next, instead of making it an item.
     fn record(&mut self, reject: Reject) {
         self.rejects.push((self.places.len(), reject));
+    }
+
+    /// Puts what was read next behind it.
+    fn append(&mut self, next: Self) {
+        let before = self.places.len();
+        self.places.extend(next.places);
+        self.items.extend(next.items);
+        self.of.extend(next.of.iter().map(|at| at + before));
+        let rejects = next.rejects.into_iter();
+        self.rejects
+            .extend(rejects.map(|(at, reject)| (at + before, reject)));
+        self.done = next.done;
     }
 
     /// Takes out what was read from this record on.

@@ -16,10 +16,13 @@ use crate::error::{BoxError, Error, Result};
 use crate::shared::NoAnswer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::any::Any;
 use std::error::Error as StdError;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 /// A future on the heap, so that a [`Store`] can be used without its type.
@@ -270,6 +273,53 @@ pub enum Cause {
     Other,
 }
 
+/// Room for one more transaction in which a function of a job works, see [`Store::room`]. Others can have it once this
+/// is dropped.
+#[derive(Default)]
+pub struct Room(Option<Box<dyn Any + Send + Sync>>);
+
+impl Room {
+    /// One that takes the place of something else for as long as it lives.
+    pub fn new(place: impl Any + Send + Sync) -> Self {
+        Room(Some(Box::new(place)))
+    }
+}
+
+impl fmt::Debug for Room {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_limited = self.0.is_some();
+        f.debug_struct("Room")
+            .field("is_limited", &is_limited)
+            .finish()
+    }
+}
+
+/// So much room, and one place more for what is urgent, see [`Store::room`].
+#[derive(Debug, Clone)]
+pub struct Rooms([Arc<Semaphore>; 2]);
+
+impl Rooms {
+    /// For so many transactions at the same time, but one at least.
+    pub fn new(places: usize) -> Self {
+        let places = places.clamp(1, Semaphore::MAX_PERMITS);
+        Rooms([places, 1].map(|places| Arc::new(Semaphore::new(places))))
+    }
+
+    /// Waits for one of them.
+    pub async fn room(&self, is_urgent: bool) -> Room {
+        let [usual, urgent] = self.0.clone();
+        let place = match is_urgent {
+            false => usual.acquire_owned().await,
+            true => tokio::select! {
+                biased;
+                place = usual.acquire_owned() => place,
+                place = urgent.acquire_owned() => place,
+            },
+        };
+        Room::new(place.expect("nobody closes it"))
+    }
+}
+
 /// Where this process runs, for the list of starts.
 pub fn host() -> String {
     let process = format!("process {}", std::process::id());
@@ -405,6 +455,21 @@ pub trait Store: Send + Sync + 'static {
 
     /// Gives back the part that belongs to this owner number, if there is one.
     fn release(&self, owner: i64) -> Fut<'_, Result<()>>;
+
+    /// Waits until there is a connection for one more transaction in which a function of the job works.
+    ///
+    /// Such a function can take hours, and then this does, too. That says nothing about the database, so the engine gives it
+    /// no time limit, and there is no error (R15). The engine asks for room before it begins such a transaction, and not
+    /// for one of its own. A store whose connections can all be in use has to keep some for those: a part cannot be
+    /// saved, given back or taken without.
+    ///
+    /// It `is_urgent` if the function writes something about items that were sent. The longer that takes, the more likely
+    /// they stay in doubt. So a store has one more place for these, which they use one after the other while all others
+    /// are taken by functions that can go on for hours.
+    fn room(&self, is_urgent: bool) -> Fut<'_, Room> {
+        let _ = is_urgent;
+        Box::pin(std::future::ready(Room::default()))
+    }
 
     /// Begins a transaction. It must not outlive its process for longer than a lease.
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<Self::Tx>>;

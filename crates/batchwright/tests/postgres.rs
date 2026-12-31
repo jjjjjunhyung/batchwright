@@ -4,7 +4,7 @@
 
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::store::{Cause, Claim, CommitError, Fut, Save, StepId, Store, Take};
-use batchwright::{Cx, Error, ErrorKind, Job, Result};
+use batchwright::{Cx, Error, ErrorKind, Job, Result, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,
@@ -13,8 +13,10 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
 /// A database of its own on the server.
@@ -159,15 +161,18 @@ impl Remote for Postgres {
         (Pg::new(pool), line)
     }
 
-    /// The functions of the job have both connections of the pool, and both that the engine may have next to that of the
-    /// heartbeat.
+    /// The functions of the job have both connections of the pool, and all four that the engine may have next to that of
+    /// the heartbeat.
     async fn busy(&self) -> (Pg, Box<dyn Any>) {
         let pool = PgPoolOptions::new().max_connections(2);
         let pool = pool.connect_lazy_with(self.options.clone());
         let used = [pool.acquire().await, pool.acquire().await];
         let used = used.map(|connection| connection.expect("no connection"));
         let store = Pg::new(pool);
-        let parts = [begin(&store, MINUTE).await, begin(&store, MINUTE).await];
+        let mut parts = vec![];
+        for _ in 0..4 {
+            parts.push(begin(&store, MINUTE).await);
+        }
         (store, Box::new((used, parts)))
     }
 }
@@ -590,25 +595,27 @@ fn r11_the_engine_needs_no_connection_of_the_job() {
 }
 
 /// The connections are used again after each end of a transaction, and there are never more of them than the pool
-/// may have.
+/// may have and two more.
 #[test]
-fn r11_the_engine_has_no_more_connections_than_the_pool_may_have() {
+fn r11_the_engine_has_two_connections_more_than_the_pool_may_have() {
     run(database(), async |db: &Postgres| {
-        let two = PgPoolOptions::new().max_connections(2);
-        // Time enough to open one on a machine that is busy.
-        let store = db.store(two.acquire_timeout(20 * SHORT));
-        let before = processes(&store, 2).await;
-        let used = (begin(&store, MINUTE).await, begin(&store, MINUTE).await);
-        let third = store.unfinished(1, "", &[]).await;
-        let error = third.expect_err("there is a third one");
-        assert_eq!(store.cause(&*error), Cause::Passing, "{error}");
-        store.rollback(used.0).await;
-        store.rollback(used.1).await;
-        assert_eq!(processes(&store, 2).await, before);
+        let store = db.store(PgPoolOptions::new().max_connections(2));
+        store.prepare().await.expect("no tables");
+        let before = processes(&store, 4).await;
+        let mut used = vec![];
+        for _ in 0..4 {
+            used.push(begin(&store, MINUTE).await);
+        }
+        let fifth = timeout(5 * SHORT, store.unfinished(1, "", &[])).await;
+        fifth.expect_err("there is a fifth one");
+        for tx in used {
+            store.rollback(tx).await;
+        }
+        assert_eq!(processes(&store, 4).await, before);
 
         let work = async |cx: Cx<PgTx>| {
             let mut processes = vec![];
-            for n in 0..4 {
+            for n in 0..8 {
                 let step = cx.step(format!("step {n}"));
                 processes.push(step.tx(process).await?);
             }
@@ -987,8 +994,532 @@ fn r6_tables_are_made_once() {
             "`prepare` has removed a run"
         );
 
-        db.set_version(Some(2)).await;
+        db.set_version(Some(3)).await;
         let newer = one.prepare().await.expect_err("tables that are newer");
         assert_eq!(newer.kind(), ErrorKind::Tables, "{newer}");
+    });
+}
+
+/// The columns, keys and indexes of the tables, as the database has them.
+async fn form(db: &Postgres) -> Vec<String> {
+    let sql = "select format('%s.%s %s %s %s %s', table_name, column_name, ordinal_position, data_type, is_nullable,
+            concat(column_default, identity_generation)) as line
+        from information_schema.columns where table_name like 'batchwright%'
+        union all select indexdef from pg_indexes where tablename like 'batchwright%'
+        union all select format('%s %s', conrelid::regclass, pg_get_constraintdef(oid)) from pg_constraint
+            where conrelid::regclass::text like 'batchwright%' and contype <> 'n'
+        order by line";
+    let form = sqlx::query_scalar(sql).fetch_all(&db.pool).await;
+    form.expect("no tables")
+}
+
+/// A run of version 0.0.1 is open, and one of its items was set aside. A start refuses the tables and says what to do. After
+/// that they are the same as new ones, and the run is carried on.
+#[test]
+fn r6_older_tables_are_brought_up_to_date() {
+    run(database(), async |db: &Postgres| {
+        let new = form(db).await;
+        db.set_version(None).await;
+        db.run(include_str!("tables-1.sql")).await;
+        db.run(
+            "insert into batchwright_run (job, key, params) values ('job', '1', 'null');
+             insert into batchwright_step (run, step, parts, start) values (1, 'load', 1, 7);
+             insert into batchwright_part (run, step, part, input, seq, source, position, read, written, rejected)
+                values (1, 'load', 0, 'null', 1, '{\"key\":\"id\"}', '3', 3, 2, 1);
+             insert into batchwright_lease (run, step, part) values (1, 'load', 0);
+             insert into batchwright_reject (run, step, part, position, kind, reason) values (1, 'load', 0, '2', 'work', 'bad')",
+        )
+        .await;
+        let work = async |cx: Cx<PgTx>| {
+            let numbers = |after: Option<i64>| async move {
+                let first = after.unwrap_or(0) + 1;
+                Ok((first..=5).collect::<Vec<_>>())
+            };
+            let load = cx.step("load").read(pages("id", numbers, |n| *n));
+            let write = async |tx: &mut PgTx, rows: &[i64]| {
+                for row in rows {
+                    db.put(tx, *row).await?;
+                }
+                Ok(())
+            };
+            Ok(load.max_rejects(1).write(write).await?)
+        };
+        let store = db.process().await;
+        let refused = Job::new("job", 1).run(&store, work).await;
+        let refused = refused.expect_err("the tables are older");
+        assert_eq!(refused.kind(), ErrorKind::Tables, "{refused:?}");
+        assert!(
+            format!("{refused:?}").contains("`Pg::prepare`"),
+            "{refused:?}"
+        );
+
+        for _ in 0..2 {
+            store.prepare().await.expect("the tables cannot be changed");
+        }
+        assert_eq!(form(db).await, new);
+        let done = Job::new("job", 1).run(&store, work).await;
+        let counts = done.expect("the run is not carried on").value;
+        assert_eq!((counts.read, counts.written, counts.rejected), (5, 4, 1));
+        assert_eq!(db.rows().await, [4, 5]);
+        assert_eq!(db.table("reject").await[0]["id"], 1);
+    });
+}
+
+/// Nobody writes these, but the table takes them.
+#[test]
+fn r6_a_version_that_never_was_is_refused() {
+    run(database(), async |db: &Postgres| {
+        for version in [i32::MIN, -1, 0, i32::MAX] {
+            db.set_version(Some(version)).await;
+            let refused = db.process().await.prepare().await;
+            let refused = refused.expect_err("there is no such version");
+            assert_eq!(refused.kind(), ErrorKind::Tables, "{version}: {refused:?}");
+        }
+    });
+}
+
+/// Capturing changes needs a publication, often for all tables. The statement of docs/tables.md that deletes old runs works all the
+/// same, and so does the upgrade.
+#[test]
+fn old_runs_can_be_deleted_where_the_changes_of_all_tables_are_published() {
+    run(database(), async |db: &Postgres| {
+        db.set_version(None).await;
+        db.run(include_str!("tables-1.sql")).await;
+        db.run("create publication everything for all tables").await;
+        let store = db.process().await;
+        store.prepare().await.expect("the tables cannot be changed");
+        let work = async |cx: Cx<PgTx>| {
+            let one = |after: Option<i64>| async move { Ok(vec![1; usize::from(after.is_none())]) };
+            let load = cx.step("load").read(pages("id", one, |n| *n));
+            let load = load
+                .max_rejects(1)
+                .map(async |_| Err::<i64, _>("bad".into()));
+            Ok(load.write(async |_, _| Ok(())).await?.rejected)
+        };
+        let done = Job::new("job", 1).run(&store, work).await;
+        assert_eq!(done.expect("the job failed").value, 1);
+        db.run("update batchwright_run set ended_at = now() - interval '100 days'")
+            .await;
+        db.run("delete from batchwright_run where state <> 'open' and ended_at < now() - interval '90 days'")
+            .await;
+        for table in ["run", "start", "step", "part", "reject"] {
+            assert!(db.table(table).await.is_empty(), "{table}");
+        }
+    });
+}
+
+/// The heartbeat changes the row of the lease all the time, and a transaction of a higher level must not touch a row that has
+/// changed since it began. So these could never be committed if they took longer than the time between two heartbeats.
+#[test]
+fn r9_a_function_can_take_long_whatever_its_isolation_level() {
+    run(database(), async |db: &Postgres| {
+        for (key, level) in [
+            (1, "read committed"),
+            (2, "repeatable read"),
+            (3, "serializable"),
+        ] {
+            let store = db.store(PgPoolOptions::new());
+            let slowly = async |tx: &mut PgTx, row: i64| {
+                let choose = AssertSqlSafe(format!("set transaction isolation level {level}"));
+                sqlx::raw_sql(choose).execute(&mut **tx).await?;
+                db.put(tx, row).await?;
+                sqlx::raw_sql("select pg_sleep(0.8)")
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(())
+            };
+            let work = async |cx: Cx<PgTx>| {
+                cx.step("tx")
+                    .tx(async |tx| slowly(tx, 10 * key).await)
+                    .await?;
+                let one =
+                    |after: Option<i64>| async move { Ok(vec![1; usize::from(after.is_none())]) };
+                let load = cx.step("load").read(pages("id", one, |n| *n));
+                load.write(async |tx, _| slowly(tx, 10 * key + 1).await)
+                    .await?;
+                let leases = sqlx::query_scalar("select count(*) from batchwright_lease");
+                Ok(leases.fetch_one(&db.pool).await?)
+            };
+            let job = Job::new("job", key).lease(Duration::from_secs(1));
+            let done = job.patience(5 * SHORT).run(&store, work).await;
+            let leases: i64 = done.expect(level).value;
+            assert_eq!(leases, 0, "{level}");
+        }
+        assert_eq!(db.rows().await, [10, 11, 20, 21, 30, 31]);
+    });
+}
+
+/// A process can die after the last save of a part and before it has taken the lease away. It means nothing then: the step is
+/// done, the next one begins, and the run is completed.
+#[test]
+fn r7_the_lease_of_a_part_that_is_done_means_nothing() {
+    run(database(), async |db: &Postgres| {
+        for (owner, until) in [(0, "-infinity"), (99, "-infinity"), (99, "infinity")] {
+            let store = db.process().await;
+            let work = async |cx: Cx<PgTx>, last: bool| {
+                cx.step("first").tx(async |_| Ok(())).await?;
+                let files = cx.step("files").parts(async || Ok(vec![1, 2]));
+                files
+                    .each(1, async |part, _: i64| {
+                        Ok(part.tx(async |_| Ok(())).await?)
+                    })
+                    .await?;
+                if last {
+                    cx.step("last").tx(async |_| Ok(())).await?;
+                }
+                Ok(())
+            };
+            let key = format!("{owner} {until}");
+            let failed = Job::new("job", &key)
+                .run(&store, async |cx| {
+                    work(cx, false).await?;
+                    Err::<(), _>("not yet".into())
+                })
+                .await;
+            failed.expect_err("the first start does not come to the end");
+            for (step, part) in [("first", 0), ("files", 1)] {
+                let left = "insert into batchwright_lease (run, step, part, owner, until)
+                    select max(run), $1, $2, $3 + $2, $4::timestamptz from batchwright_run";
+                let left = sqlx::query(left).bind(step).bind(part);
+                let left = left.bind(owner).bind(until).execute(&db.pool).await;
+                left.expect("no lease");
+            }
+            let job = Job::new("job", &key).lease(Duration::from_secs(1));
+            let done = timeout(20 * SHORT, job.run(&store, async |cx| work(cx, true).await)).await;
+            let done = done.expect("somebody waits for a part that is done");
+            let _ = done.expect(&key);
+            db.run("delete from batchwright_lease").await;
+        }
+    });
+}
+
+/// Eight parts, and connections for two of them. The others wait for longer than a start tries again, and also for longer than one
+/// call may take. A step beside them takes its part and saves it before the next ones have their turn.
+#[test]
+fn r15_parts_that_wait_for_a_connection_do_not_fail() {
+    run(database(), async |db: &Postgres| {
+        let store = db.store(PgPoolOptions::new().max_connections(2));
+        let since = Instant::now();
+        let work = async |cx: Cx<PgTx>| {
+            let begun = AtomicI64::new(0);
+            let long = cx.step("long").parts(async || Ok((1..=8).collect()));
+            let long = long.each(8, async |part, row: i64| {
+                let work = async |tx: &mut PgTx| {
+                    begun.fetch_add(1, Relaxed);
+                    db.put(tx, row).await?;
+                    let slow = sqlx::raw_sql("select pg_sleep(0.8)");
+                    slow.execute(&mut **tx).await?;
+                    Ok(())
+                };
+                Ok(part.tx(work).await?)
+            });
+            let short = async {
+                sleep(SHORT).await;
+                let short = cx.step("short").run(async |_| Ok(())).await;
+                let begun = begun.load(Relaxed);
+                assert!(begun <= 4, "{begun} functions have begun before it");
+                short
+            };
+            tokio::try_join!(long, short)?;
+            Ok(())
+        };
+        let job = Job::new("job", 1).lease(Duration::from_secs(1));
+        let done = job.patience(5 * SHORT).run(&store, work).await;
+        let _ = done.expect("the database is healthy");
+        assert_eq!(db.rows().await, (1..=8).collect::<Vec<_>>());
+        assert!(since.elapsed() > 31 * SHORT, "more than two at once");
+    });
+}
+
+/// The server refuses connections, and the pool only says that it has none. The error has to say why.
+#[test]
+fn r31_an_error_says_that_the_server_refuses_connections() {
+    run(database(), async |db: &Postgres| {
+        let nobody = db.options.clone().port(1);
+        let pool = PgPoolOptions::new().acquire_timeout(SHORT);
+        let store = Pg::new(pool.connect_lazy_with(nobody));
+        let work = async |_: Cx<PgTx>| Ok(());
+        let error = Job::new("job", 1).patience(SHORT).run(&store, work).await;
+        let error = format!("{:?}", error.expect_err("there is no server"));
+        assert!(error.contains("refused"), "{error}");
+    });
+}
+
+/// A script of `pg_dump` sets the `search_path` for the whole session. The next functions get the same connection, and have to
+/// find their tables. So does `prepare`.
+#[test]
+fn r20_what_a_function_sets_for_the_session_does_not_reach_the_next_one() {
+    run(database(), async |db: &Postgres| {
+        let store = db.store(PgPoolOptions::new().max_connections(1));
+        for (key, script) in [
+            (1, "select pg_catalog.set_config('search_path', '', false)"),
+            (2, "set session_replication_role = replica"),
+            (3, "set default_transaction_read_only = on"),
+        ] {
+            let first = async |cx: Cx<PgTx>| {
+                let work = async |tx: &mut PgTx| {
+                    sqlx::raw_sql(script).execute(&mut **tx).await?;
+                    Ok(())
+                };
+                Ok(cx.step("script").tx(work).await?)
+            };
+            let done = Job::new("first", key).run(&store, first).await;
+            let _ = done.expect(script);
+            store.prepare().await.expect(script);
+            let second = async |cx: Cx<PgTx>| {
+                let work = async |tx: &mut PgTx| {
+                    db.put(tx, key).await?;
+                    let role = "select current_setting('session_replication_role')";
+                    Ok(sqlx::query_scalar(role).fetch_one(&mut **tx).await?)
+                };
+                Ok(cx.step("row").tx(work).await?)
+            };
+            let done = Job::new("second", key).run(&store, second).await;
+            let role: String = done.expect(script).value;
+            assert_eq!(role, "origin", "{script}");
+        }
+        assert_eq!(db.rows().await, [1, 2, 3]);
+    });
+}
+
+/// The role has a time limit for each statement. Somebody locks a table of the engine for longer than that, which passes. A
+/// statement of the job that is too slow does not, so its function is called once.
+#[test]
+fn r19_a_time_limit_for_statements_ends_no_start_that_only_waits() {
+    run(database(), async |db: &Postgres| {
+        let options = PgPoolOptions::new().after_connect(|connection, _| {
+            Box::pin(async move {
+                let set = sqlx::raw_sql("set statement_timeout = 200");
+                set.execute(connection).await.map(drop)
+            })
+        });
+        let store = db.store(options);
+        for (key, table) in [(1, "part"), (2, "lease"), (3, "run")] {
+            let work = async |cx: Cx<PgTx>| {
+                let numbers = |after: Option<i64>| async move {
+                    let first = after.unwrap_or(0) + 1;
+                    Ok((first..=30).collect::<Vec<_>>())
+                };
+                let load = cx.step("load").read(pages("id", numbers, |n| *n)).chunks(1);
+                let write = async |tx: &mut PgTx, rows: &[i64]| {
+                    db.put(tx, 100 * key + rows[0]).await?;
+                    sqlx::raw_sql("select pg_sleep(0.01)")
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok(())
+                };
+                load.write(write).await?;
+                Ok(())
+            };
+            let lock = async {
+                sleep(SHORT).await;
+                let sql = format!(
+                    "begin; lock table batchwright_{table} in access exclusive mode; select pg_sleep(0.8); commit"
+                );
+                sqlx::raw_sql(AssertSqlSafe(sql)).execute(&db.pool).await
+            };
+            let (done, locked) = tokio::join!(Job::new("job", key).run(&store, work), lock);
+            locked.expect(table);
+            let _ = done.expect(table);
+        }
+        assert_eq!(db.rows().await.len(), 90);
+
+        let calls = AtomicI64::new(0);
+        let slow = async |cx: Cx<PgTx>| {
+            let work = async |tx: &mut PgTx| {
+                calls.fetch_add(1, Relaxed);
+                sqlx::raw_sql("select pg_sleep(1)")
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(())
+            };
+            Ok(cx.step("slow").tx(work).await?)
+        };
+        let error = Job::new("slow", 1).run(&store, slow).await;
+        let error = error.expect_err("its statement takes too long");
+        assert_eq!(
+            (error.kind(), calls.load(Relaxed)),
+            (ErrorKind::Function, 1),
+            "{error:?}"
+        );
+    });
+}
+
+/// The same while the store does not know the tables yet, which is the first thing it asks for. If somebody has a table for longer
+/// than a start tries again, the error is one of the database, although the function has done its work.
+#[test]
+fn r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done() {
+    run(database(), async |db: &Postgres| {
+        let options = PgPoolOptions::new().after_connect(|connection, _| {
+            Box::pin(async move {
+                let set = sqlx::raw_sql("set statement_timeout = 100");
+                set.execute(connection).await.map(drop)
+            })
+        });
+        for (key, table, secs) in [(1, "version", 0.8), (2, "version", 3.0), (3, "part", 3.0)] {
+            let (store, calls) = (db.store(options.clone()), AtomicI64::new(0));
+            let is_at_work = Notify::new();
+            let locks = async |secs: f64| {
+                let sql = format!(
+                    "begin; lock table batchwright_{table} in access exclusive mode; select pg_sleep({secs}); commit"
+                );
+                sqlx::raw_sql(AssertSqlSafe(sql)).execute(&db.pool).await
+            };
+            let work = async |cx: Cx<PgTx>| {
+                let work = async |tx: &mut PgTx| {
+                    calls.fetch_add(1, Relaxed);
+                    is_at_work.notify_one();
+                    db.put(tx, key).await?;
+                    sleep(3 * SHORT).await;
+                    Ok(())
+                };
+                Ok(cx.step("step").tx(work).await?)
+            };
+            let is_at_the_end = table == "part";
+            let start = async {
+                if !is_at_the_end {
+                    sleep(2 * SHORT).await;
+                }
+                let job = Job::new("job", key).patience(12 * SHORT);
+                job.run(&store, work).await
+            };
+            let lock = async {
+                if is_at_the_end {
+                    is_at_work.notified().await;
+                }
+                locks(secs).await
+            };
+            let (done, locked) = tokio::join!(start, lock);
+            locked.expect(table);
+            let kind = done.as_ref().err().map(Error::kind);
+            let expected = (secs > 1.0).then_some(ErrorKind::Database);
+            assert_eq!(kind, expected, "{table} for {secs} s: {done:?}");
+            let says_why = format!("{done:?}").contains("statement timeout");
+            assert_eq!(says_why, kind.is_some(), "{done:?}");
+            assert_eq!(calls.load(Relaxed) > 0, key != 2, "{table} for {secs} s");
+        }
+        assert_eq!(db.rows().await, [1]);
+    });
+}
+
+/// A function runs another job, whose last try is over while somebody still has a table. The function has more time than that job.
+#[test]
+fn r19_what_another_job_has_given_up_can_work_the_next_time() {
+    run(database(), async |db: &Postgres| {
+        let options = PgPoolOptions::new().after_connect(|connection, _| {
+            Box::pin(async move {
+                let set = sqlx::raw_sql("set statement_timeout = 100");
+                set.execute(connection).await.map(drop)
+            })
+        });
+        let (outer, inner) = (db.process().await, db.store(options));
+        let (tries, is_at_work) = (AtomicI64::new(0), Notify::new());
+        let work = async |cx: Cx<PgTx>| {
+            let run_another = async |_| {
+                tries.fetch_add(1, Relaxed);
+                let work = async |cx: Cx<PgTx>| {
+                    let work = async |tx: &mut PgTx| {
+                        db.put(tx, 1).await?;
+                        is_at_work.notify_one();
+                        sleep(2 * SHORT).await;
+                        Ok(())
+                    };
+                    Ok(cx.step("step").tx(work).await?)
+                };
+                let job = Job::new("inner", 1).patience(3 * SHORT);
+                Ok(job.run(&inner, work).await.map(drop)?)
+            };
+            Ok(cx.step("step").run(run_another).await?)
+        };
+        let lock = async {
+            is_at_work.notified().await;
+            let sql = "begin; lock table batchwright_part in access exclusive mode; \
+                       select pg_sleep(1.5); commit";
+            sqlx::raw_sql(sql).execute(&db.pool).await
+        };
+        let job = Job::new("outer", 1).patience(100 * SHORT);
+        let (done, locked) = tokio::join!(job.run(&outer, work), lock);
+        locked.expect("it was not locked");
+        let _ = done.expect("the function was not called again");
+        assert!(tries.load(Relaxed) > 1, "the first try was good enough");
+        assert_eq!(db.rows().await, [1]);
+    });
+}
+
+/// Above `read committed` a function sees everything as it was when its transaction began, also whose part it is. If the next owner
+/// has written what is in its way, no item is to blame.
+#[test]
+fn r21_check_notices_another_owner_whatever_the_isolation_level() {
+    run(database(), async |db: &Postgres| {
+        let store = db.process().await;
+        let claim = own(&store).await;
+        for level in ["read committed", "repeatable read", "serializable"] {
+            for is_taken in [false, true] {
+                let mut tx = store.begin(&claim).await.expect("no transaction");
+                let choose = format!(
+                    "set transaction isolation level {level}; select from batchwright_lease"
+                );
+                let chosen = sqlx::raw_sql(AssertSqlSafe(choose)).execute(&mut *tx);
+                chosen.await.expect(level);
+                let give = "update batchwright_lease set owner = $2 where owner = $1";
+                let give = async |from: i64, to: i64| {
+                    let give = sqlx::query(give).bind(from).bind(to);
+                    give.execute(&db.pool).await.expect("it is not given away")
+                };
+                if is_taken {
+                    give(claim.owner, 1000).await;
+                }
+                let checked = store.check(&mut tx, &claim).await;
+                assert_eq!(
+                    matches!(checked, Err(CommitError::NotOwner)),
+                    is_taken,
+                    "{level}: {checked:?}"
+                );
+                assert_eq!(checked.is_ok(), !is_taken, "{level}: {checked:?}");
+                store.rollback(tx).await;
+                give(1000, claim.owner).await;
+            }
+        }
+    });
+}
+
+/// Each account comes several times in every statement. Each change is written, the last one at the end.
+#[test]
+fn r21_the_last_change_counts_if_a_row_comes_twice_in_an_upsert() {
+    run(database(), async |db: &Postgres| {
+        db.run("create table account (id bigint primary key, balance bigint not null)")
+            .await;
+        let store = db.process().await;
+        let work = async |cx: Cx<PgTx>| {
+            let changes = |after: Option<i64>| async move {
+                let first = after.map_or(0, |n| n + 1);
+                Ok((first..1000).collect::<Vec<_>>())
+            };
+            let load = cx
+                .step("load")
+                .read(pages("id", changes, |n| *n))
+                .chunks(250);
+            let write = async |tx: &mut PgTx, changes: &[i64]| {
+                let (ids, balances): (Vec<_>, Vec<_>) =
+                    changes.iter().map(|n| (n * 7 % 101, *n)).unzip();
+                let sql = "insert into account select * from unnest($1::bigint[], $2::bigint[])
+                    on conflict (id) do update set balance = excluded.balance";
+                sqlx::query(sql)
+                    .bind(ids)
+                    .bind(balances)
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(())
+            };
+            Ok(load.max_rejects(10).write(write).await?)
+        };
+        let done = Job::new("job", 1).run(&store, work).await;
+        let counts = done.expect("the job failed").value;
+        assert_eq!((counts.written, counts.rejected), (1000, 0));
+        let sql = "select id, balance from account order by id";
+        let read = sqlx::query_as(sql).fetch_all(&db.pool).await;
+        let read: Vec<(i64, i64)> = read.expect("no answer");
+        let last: BTreeMap<i64, i64> = (0..1000).map(|n| (n * 7 % 101, n)).collect();
+        assert_eq!(read, last.into_iter().collect::<Vec<_>>());
     });
 }

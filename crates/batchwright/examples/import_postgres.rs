@@ -1,4 +1,5 @@
-//! Loads a file of orders and sums them up. Kill it at any moment and start it again.
+//! Loads a file of orders and sums them up. Kill it at any moment and start it again. After a kill it waits for up to
+//! 30 seconds before it goes on, and after Ctrl-C it goes on at once.
 //!
 //! ```sh
 //! export DATABASE_URL=postgres://localhost/shop
@@ -54,8 +55,12 @@ async fn main() -> Result<()> {
 
     let report = Job::new("import-orders", day)
         .params(file)
+        .stop_on(async { drop(tokio::signal::ctrl_c().await) })
         .run(&store, async |cx| import(cx, file).await)
         .await?;
+    if report.already_completed {
+        println!("run {} was done before", report.run);
+    }
     for step in report.steps {
         println!("{step:?}");
     }

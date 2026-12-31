@@ -18,11 +18,12 @@ use std::iter::successors;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task::{LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, timeout};
 
@@ -2882,5 +2883,712 @@ async fn r15_a_start_ends_although_the_database_never_answers_again() {
         );
         let took = sim.elapsed();
         assert!(took < LEASE * 10, "from {first} on: {took:?}");
+    }
+}
+
+/// Works in a transaction for so many seconds. The database would end one of which it hears nothing.
+async fn works_for(tx: &mut SimTx, secs: u64) -> Result<()> {
+    for _ in 0..secs / 10 {
+        sleep(Duration::from_secs(10)).await;
+        tx.get("rows", 0).await?;
+    }
+    Ok(())
+}
+
+/// The database has room for the transactions of two functions, and each of the six takes 100 seconds. The last ones wait for
+/// longer than a start tries again, and with their work this is longer than a part may go without saving anything.
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_that_waits_for_room_does_not_fail() {
+    for writes in [false, true] {
+        let sim = Sim::new(1);
+        sim.set_rooms(2);
+        let program = async |p: Process| {
+            let each = async |part: Part<SimTx>, n: i64| {
+                let work = async |tx: &mut SimTx| {
+                    works_for(tx, 100).await?;
+                    tx.insert("rows", n, "").await
+                };
+                if writes {
+                    let write = part.read(records([n]));
+                    write.write(async |tx, _| work(tx).await).await?;
+                } else {
+                    part.tx(work).await?;
+                }
+                Ok(())
+            };
+            let work = async |cx: Cx<SimTx>| {
+                let long = cx.step("long").parts(async || Ok(vec![1, 2, 3, 4, 5, 6]));
+                long.each(6, each).await?;
+                Ok(())
+            };
+            let job = Job::new("job", "1").time_limit(Duration::from_secs(150));
+            p.job(job, work).await
+        };
+        sim.process("a").start(program).await.completed();
+        assert_eq!(sim.keys("rows").len(), 6, "writes: {writes}");
+        let took = sim.elapsed().as_secs();
+        assert!((300..310).contains(&took), "writes: {writes}, {took}");
+    }
+}
+
+/// The second part has used 80 of its 95 seconds when it begins to wait. The first one works until 90, and the third one until 180.
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_that_waits_for_room_keeps_the_time_it_has_left() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let program = async |p: Process| {
+        let each = async |part: Part<SimTx>, n: i64| {
+            let slow = async |n: i64| {
+                sleep(Duration::from_secs(if n == 2 { 80 } else { 0 })).await;
+                Ok(n)
+            };
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                works_for(tx, if items == [2] { 10 } else { 90 }).await?;
+                tx.insert("rows", items[0], "").await
+            };
+            part.read(records([n])).map(slow).write(write).await?;
+            Ok(())
+        };
+        let work = async |cx: Cx<SimTx>| {
+            let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
+            Ok(parts.each(3, each).await?)
+        };
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(95));
+        p.job(job, work).await
+    };
+    sim.process("a").start(program).await.completed();
+    assert_eq!(sim.keys("rows").last(), Some(&2));
+    assert_eq!(sim.elapsed().as_secs(), 190);
+}
+
+/// Something is saved shortly after the part has begun. So only a moment is left when the time is looked at again.
+#[tokio::test(start_paused = true)]
+async fn r15_the_time_limit_is_kept_to_the_moment() {
+    let sim = Sim::new(1);
+    let program = async |p: Process| {
+        let slow = async |n: i64| {
+            sleep(Duration::from_millis(if n == 1 { 200 } else { 100_400 })).await;
+            Ok(n)
+        };
+        let work = async |cx: Cx<SimTx>| {
+            let items = cx.step("step").read(records(1..=2)).chunks(1).map(slow);
+            items
+                .write(async |tx, items| tx.insert("rows", items[0], "").await)
+                .await?;
+            Ok(())
+        };
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(100));
+        p.job(job, work).await
+    };
+    let error = sim.process("a").start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(sim.keys("rows"), [1]);
+    let took = sim.elapsed();
+    assert!(took < Duration::from_millis(100_400), "{took:?}");
+}
+
+/// The second part has used 80 of its 95 seconds when it begins to wait for the two others, until 180. After that it works for 20.
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_has_no_more_time_because_it_has_waited_for_room() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let program = async |p: Process| {
+        let each = async |part: Part<SimTx>, n: i64| {
+            let slow = async |n: i64| {
+                sleep(Duration::from_secs(if n == 2 { 80 } else { 0 })).await;
+                Ok(n)
+            };
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                works_for(tx, if items == [2] { 20 } else { 90 }).await
+            };
+            part.read(records([n])).map(slow).write(write).await?;
+            Ok(())
+        };
+        let work = async |cx: Cx<SimTx>| {
+            let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
+            Ok(parts.each(3, each).await?)
+        };
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(95));
+        p.job(job, work).await
+    };
+    let error = sim.process("a").start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(sim.elapsed().as_secs(), 180 + 15);
+}
+
+/// Each of the three needs 100 of 150 seconds, and the last one waits for 200.
+#[tokio::test(start_paused = true)]
+async fn r15_that_a_step_waits_for_room_does_not_count_for_the_part_around_it() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let program = async |p: Process| {
+        let each = async |part: Part<SimTx>, n: i64| {
+            let work = async |tx: &mut SimTx| {
+                works_for(tx, 100).await?;
+                tx.insert("rows", n, "").await
+            };
+            Ok(part.step("inner").tx(work).await?)
+        };
+        let work = async |cx: Cx<SimTx>| {
+            let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
+            Ok(parts.each(3, each).await?)
+        };
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(150));
+        p.job(job, work).await
+    };
+    sim.process("a").start(program).await.completed();
+    assert_eq!(sim.keys("rows").len(), 3);
+    assert_eq!(sim.elapsed().as_secs(), 300);
+}
+
+/// A function has all the room there is, or waits for it, when the job puts it aside and never comes back to it. It has it for as long
+/// as it may go without saving anything.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_that_was_put_aside_does_not_keep_its_room_for_ever() {
+    for has_to_wait in [false, true] {
+        let sim = Sim::new(1);
+        sim.set_rooms(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let insert = async |tx: &mut SimTx| tx.insert("rows", 1, "").await;
+            let first = async {
+                match has_to_wait {
+                    true => {
+                        cx.step("first")
+                            .tx(async |tx| works_for(tx, 60).await)
+                            .await
+                    }
+                    false => Ok(()),
+                }
+            };
+            let aside = cx.step("aside").tx(async |tx| works_for(tx, 9000).await);
+            let rest = async {
+                sleep(Duration::from_secs(5)).await;
+                let mut aside = Box::pin(aside);
+                assert!(timeout(AT_ONCE, &mut aside).await.is_err());
+                let last = cx.step("last").tx(insert);
+                timeout(2 * HOUR, last).await.expect("it waits for ever")?;
+                Ok::<_, Error>(aside)
+            };
+            let ((), aside) = tokio::try_join!(first, rest)?;
+            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(error.kind(), ErrorKind::Unfinished, "{error}");
+        assert_eq!(sim.keys("rows"), [1]);
+        let took = sim.elapsed();
+        assert!(took > HOUR && took < HOUR + 3 * LEASE, "{took:?}");
+    }
+}
+
+/// On several threads a part can be given back while a function in it works. Here the function itself lets the one of the part
+/// around it go on, which has failed, and in one of the rounds the part is given back at that moment. The function has not
+/// heard of it when it asks for room, and the job does not come back to it.
+#[tokio::test(start_paused = true)]
+async fn r15_a_part_that_was_given_back_gets_no_room_any_more() {
+    let mut in_between = [false; 2];
+    let rounds = (0..12).flat_map(|polls| [(polls, false), (polls, true)]);
+    for (polls, has_to_wait) in rounds {
+        let sim = Sim::new(1);
+        sim.set_rooms(1);
+        let went_on = Cell::new(false);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let (handed_out, fails) = (RefCell::new(None), Notify::new());
+            let each = async |part: Part<SimTx>, _: i64| {
+                *handed_out.borrow_mut() = Some(part.step("inner"));
+                fails.notified().await;
+                Err("it gives up".into())
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            let files = RefCell::new(Box::pin(files.each(1, each).fuse()));
+            let go_on = || drop(files.borrow_mut().as_mut().now_or_never());
+            let tick = Duration::from_millis(1);
+            while handed_out.borrow().is_none() {
+                go_on();
+                sleep(tick).await;
+            }
+
+            let (is_at_work, goes_on) = (Cell::new(false), Notify::new());
+            let turn = async |n: i64| {
+                is_at_work.set(true);
+                goes_on.notified().await;
+                went_on.set(true);
+                go_on();
+                Ok(n)
+            };
+            let insert = async |tx: &mut SimTx, n: i64| tx.insert("rows", n, "").await;
+            let step = handed_out.take().expect("there is one");
+            let step = step.read(records([1])).map(turn);
+            let mut aside = Box::pin(step.write(async |tx, _| insert(tx, 1).await).fuse());
+            while !is_at_work.get() {
+                let _ = aside.as_mut().now_or_never();
+                sleep(tick).await;
+            }
+            let has_room = Notify::new();
+            let first = cx.step("first").tx(async |tx| {
+                has_room.notify_one();
+                works_for(tx, if has_to_wait { 10 } else { 0 }).await
+            });
+            let last = async {
+                if has_to_wait {
+                    has_room.notified().await;
+                }
+                fails.notify_one();
+                for _ in 0..polls {
+                    go_on();
+                    sleep(tick).await;
+                }
+                goes_on.notify_one();
+                let _ = aside.as_mut().now_or_never();
+                cx.step("last").tx(async |tx| insert(tx, 2).await).await
+            };
+            let both = async {
+                match has_to_wait {
+                    true => tokio::try_join!(first, last).map(drop),
+                    false => last.await,
+                }
+            };
+            timeout(2 * HOUR, both).await.expect("it waits for ever")?;
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(error.kind(), ErrorKind::Unfinished, "{error}");
+        assert_eq!(sim.keys("rows"), [2]);
+        in_between[usize::from(has_to_wait)] |= went_on.get() && sim.elapsed() < 2 * LEASE;
+    }
+    assert_eq!(
+        in_between, [true; 2],
+        "it was not given back at that moment"
+    );
+}
+
+/// The job puts a function aside that has the only room, and comes back to it when its hour is over. Another one has the room then.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_that_has_lost_its_room_does_not_go_on() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let went_on = Cell::new(false);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let go_on = Notify::new();
+        let slow = async |_: &mut SimTx| {
+            go_on.notified().await;
+            went_on.set(true);
+            Ok(())
+        };
+        let mut aside = Box::pin(cx.step("aside").tx(slow));
+        assert!(timeout(AT_ONCE, &mut aside).await.is_err());
+        let is_at_work = Cell::new(false);
+        let next = async |tx: &mut SimTx| {
+            is_at_work.set(true);
+            works_for(tx, 300).await?;
+            is_at_work.set(false);
+            Ok(())
+        };
+        let come_back = async {
+            sleep(HOUR + LEASE).await;
+            assert!(is_at_work.get(), "nobody else has the room");
+            go_on.notify_one();
+            aside.await
+        };
+        let (next, aside) = tokio::join!(cx.step("next").tx(next), come_back);
+        next?;
+        assert_eq!(aside.unwrap_err().kind(), ErrorKind::TimeLimit);
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.error();
+    assert!(!went_on.get(), "two functions were at work");
+}
+
+/// The job comes back to a function when its time is up, and before anybody else has looked at that.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_whose_time_is_up_does_not_go_on() {
+    for splits in [false, true] {
+        let sim = Sim::new(1);
+        let went_on = Cell::new(false);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let slow = async || {
+                sleep(Duration::from_secs(3)).await;
+                went_on.set(true);
+                Ok(())
+            };
+            let split = async || slow().await.map(|()| vec![1]);
+            let each = async |part: Part<SimTx>, _: i64| Ok(part.run(async |_| Ok(())).await?);
+            let mut aside = Box::pin(async {
+                match splits {
+                    true => {
+                        let parts = cx.step("aside").parts(split);
+                        parts.each(1, each).await.map(drop)
+                    }
+                    false => cx.step("aside").tx(async |_| slow().await).await,
+                }
+            });
+            assert!(timeout(AT_ONCE, &mut aside).await.is_err());
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+            Ok(())
+        };
+        let work = async |p: Process| {
+            let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+            p.job(job, async |cx| work(&p, &cx).await).await
+        };
+        sim.process("a").start(work).await.error();
+        assert!(!went_on.get(), "splits: {splits}");
+    }
+}
+
+/// The same if something has kept the thread until then, so that no timer had its turn.
+#[tokio::test]
+async fn r15_a_function_whose_time_is_up_does_not_go_on_before_a_late_timer() {
+    let sim = Sim::new(1);
+    let (at_work, went_on) = (Cell::new(0), Cell::new(0));
+    let (short, limit) = (Duration::from_millis(200), Duration::from_secs(2));
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let slow = async || {
+            at_work.set(at_work.get() + 1);
+            sleep(short).await;
+            went_on.set(went_on.get() + 1);
+        };
+        let split = async || {
+            slow().await;
+            Ok(vec![1])
+        };
+        let each = async |_: Part<SimTx>, _: i64| Ok(());
+        let mut parts = Box::pin(cx.step("parts").parts(split).each(1, each));
+        let mut step = Box::pin(cx.step("step").tx(async |_| {
+            slow().await;
+            Ok(())
+        }));
+        while at_work.get() < 2 {
+            assert!((&mut parts).now_or_never().is_none());
+            assert!((&mut step).now_or_never().is_none());
+            sleep(Duration::from_millis(1)).await;
+        }
+        // They have nothing to wait for any more, but nobody comes back to them.
+        sleep(2 * short).await;
+        std::thread::sleep(limit);
+        // Both before anything else gets the thread.
+        let (parts, step) = tokio::join!(biased; parts, step);
+        assert_eq!(parts.unwrap_err().kind(), ErrorKind::TimeLimit);
+        assert_eq!(step.unwrap_err().kind(), ErrorKind::TimeLimit);
+        Ok(())
+    };
+    let work = async |p: Process| {
+        let job = Job::new("job", "1").time_limit(limit);
+        p.job(job, async |cx| work(&p, &cx).await).await
+    };
+    sim.process("a").start(work).await.error();
+    assert_eq!((at_work.get(), went_on.get()), (2, 0));
+}
+
+/// The job puts the function of a part aside until its time is up. A step inside of the part goes on beside that and saves something,
+/// which is too late for the part.
+#[tokio::test(start_paused = true)]
+async fn r15_a_late_save_does_not_bring_back_a_part_whose_time_was_up() {
+    let sim = Sim::new(1);
+    let went_on = Cell::new(false);
+    let work = async |cx: Cx<SimTx>| {
+        let secs = async |n| sleep(Duration::from_secs(n)).await;
+        let inner = RefCell::new(None);
+        let each = async |part: Part<SimTx>, _: i64| {
+            secs(4).await;
+            let step = part.step("inner");
+            let slow = async move |_| {
+                secs(3).await;
+                Ok(())
+            };
+            *inner.borrow_mut() = Some(Box::pin(step.run(slow)));
+            secs(1).await;
+            went_on.set(true);
+            Ok(())
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let mut aside = Box::pin(files.each(1, each));
+        while inner.borrow().is_none() {
+            let step = timeout(Duration::from_millis(100), &mut aside).await;
+            assert!(step.is_err());
+        }
+        inner.take().expect("it is there").await?;
+        assert_eq!(sim.elapsed().as_secs(), 7);
+        secs(1).await;
+        assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+        Ok(())
+    };
+    let work = async |p: Process| {
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        p.job(job, work).await
+    };
+    sim.process("a").start(work).await.error();
+    assert!(!went_on.get());
+}
+
+/// The second save comes after three seconds. The process stands still right after that, for three more. Then the function has two
+/// seconds left, and not five.
+#[tokio::test(start_paused = true)]
+async fn r15_the_time_after_a_save_goes_by_while_the_process_stands_still() {
+    let sim = Sim::new(1);
+    let went_on = Cell::new(false);
+    let work = async |cx: Cx<SimTx>| {
+        let each = async |part: Part<SimTx>, _: i64| {
+            for (name, secs) in [("one", 2), ("two", 1)] {
+                sleep(Duration::from_secs(secs)).await;
+                let write = async |tx: &mut SimTx| tx.insert("rows", secs as i64, "").await;
+                part.step(name).tx(write).await?;
+            }
+            sleep(Duration::from_secs(3)).await;
+            went_on.set(true);
+            Ok(())
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let work = async |p: Process| {
+        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        p.job(job, work).await
+    };
+    let a = sim.process("a").on("commit", 2, Fault::FreezeAfter(3));
+    let error = a.start(work).await.error();
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error:?}");
+    assert!(!went_on.get(), "{}", sim.log());
+    assert_eq!(sim.keys("rows").len(), 2);
+}
+
+/// It cannot be cut off. Another run waits for the only room there is, and gets it when the time of the function is up.
+#[test]
+fn r15_a_function_that_keeps_its_thread_does_not_keep_its_room() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let run = |name: &str, work: fn(&mpsc::Receiver<()>), let_go: mpsc::Receiver<()>| {
+        let (process, name) = (sim.process(name), name.to_string());
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            let runtime = runtime.worker_threads(2).enable_time().build().unwrap();
+            let job = Job::new("job", name).lease(Duration::from_secs(1));
+            let job = job.time_limit(Duration::from_secs(1));
+            let work = async |cx: Cx<SimTx>| {
+                let work = async |_: &mut SimTx| {
+                    work(&let_go);
+                    Ok(())
+                };
+                Ok(cx.step("step").tx(work).await?)
+            };
+            runtime.block_on(job.run(&process, work)).map(drop)
+        })
+    };
+    let (lets_go, let_go) = mpsc::channel();
+    let keeps_its_thread = |let_go: &mpsc::Receiver<()>| {
+        let told = let_go.recv_timeout(Duration::from_secs(60));
+        told.expect("the other one did not come to its end");
+    };
+    let a = run("a", keeps_its_thread, let_go);
+    std::thread::sleep(Duration::from_millis(500));
+    let b = run("b", |_| {}, mpsc::channel().1);
+    b.join().unwrap().expect("it has room now");
+    lets_go.send(()).expect("it has let go already");
+    let _ = a.join().expect("it was told to let go");
+}
+
+/// It keeps the only room there is, and the step it waits for needs one.
+#[tokio::test(start_paused = true)]
+async fn r15_a_function_that_waits_for_a_step_and_keeps_its_room_ends_after_an_hour() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let waits = async |tx: &mut SimTx| {
+            let other = cx.step("other");
+            tokio::select! {
+                done = other.tx(async |tx| tx.insert("rows", 1, "").await) => Ok(done?),
+                done = works_for(tx, 9000) => done,
+            }
+        };
+        Ok(cx.step("step").tx(waits).await?)
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    let took = sim.elapsed();
+    assert!(took >= HOUR && took < HOUR + LEASE, "{took:?}");
+}
+
+/// The job puts the function of a step inside of a part aside, and the part ends without it. So the step is given back with the part,
+/// and with it the only room there is.
+#[tokio::test(start_paused = true)]
+async fn r15_a_step_that_was_left_behind_gives_its_room_back() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let left_behind = RefCell::new(None);
+        for is_first in [true, false] {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let mut own = Box::pin(async move {
+                    let secs = if is_first { 9000 } else { 10 };
+                    let work = async |tx: &mut SimTx| works_for(tx, secs).await;
+                    part.step("inner").tx(work).await
+                });
+                if is_first {
+                    let done = timeout(Duration::from_secs(5), &mut own).await;
+                    *left_behind.borrow_mut() = Some(own);
+                    done?
+                } else {
+                    own.await
+                }?;
+                Ok(())
+            };
+            let files = cx.step("files").parts(async || Ok(vec![1]));
+            assert_eq!(files.each(1, each).await.is_err(), is_first);
+        }
+        drop(left_behind);
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+    let took = sim.elapsed();
+    assert!(took < Duration::from_secs(15) + AT_ONCE, "{took:?}");
+}
+
+/// A function runs another job, which gives up because it had no answer, or because its transaction was gone. The function has more time
+/// than that job.
+#[tokio::test(start_paused = true)]
+async fn r19_what_another_job_has_given_up_can_work_the_next_time() {
+    for vanishes in [false, true] {
+        let sim = Sim::new(1);
+        let a = sim.process("a");
+        let a = match vanishes {
+            true => a,
+            false => (1..=2).fold(a, |a, nth| a.on("commit", nth, Fault::HangBefore)),
+        };
+        let tries = Cell::new(0);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let run_another = async |_| {
+                tries.set(tries.get() + 1);
+                let work = async |cx: Cx<SimTx>| {
+                    let work = async |tx: &mut SimTx| {
+                        if vanishes && tries.get() == 1 {
+                            vanish(&sim, tx).await?;
+                        }
+                        tx.insert("rows", 1, "").await
+                    };
+                    Ok(cx.step("step").tx(work).await?)
+                };
+                let another = Job::new("another", "1").patience(Duration::from_millis(1));
+                Ok(p.job(another, work).await.map(drop)?)
+            };
+            Ok(cx.step("step").run(run_another).await?)
+        };
+        start(&a, work).await.completed();
+        assert_eq!((tries.get(), sim.keys("rows")), (2, vec![1]), "{vanishes}");
+    }
+}
+
+/// Something passes before a function waits for longer than a start tries again, and once more after that.
+#[tokio::test(start_paused = true)]
+async fn r19_the_wait_for_room_is_no_time_in_which_something_was_tried() {
+    for writes in [false, true] {
+        let sim = Sim::new(1);
+        sim.set_rooms(1);
+        let (failed, is_over, once_more) = (Cell::new(0), Cell::new(false), Cell::new(true));
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let short = async |tx: &mut SimTx| {
+                if !is_over.get() || once_more.replace(false) {
+                    failed.set(failed.get() + 1);
+                    tx.fail(Cause::Passing).await?;
+                }
+                tx.insert("rows", 1, "").await
+            };
+            let first = async {
+                let step = cx.step("short");
+                if writes {
+                    let write = step.read(records([1]));
+                    write.write(async |tx, _| short(tx).await).await?;
+                } else {
+                    step.tx(short).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            let long = async |tx: &mut SimTx| {
+                assert!(failed.get() > 0, "it was not tried before");
+                works_for(tx, 600).await?;
+                is_over.set(true);
+                Ok(())
+            };
+            let second = async {
+                sleep(Duration::from_millis(100)).await;
+                cx.step("long").tx(long).await
+            };
+            tokio::try_join!(first, second)?;
+            Ok(())
+        };
+        start(&sim.process("a"), work).await.completed();
+        assert_eq!(sim.keys("rows"), [1], "{writes}");
+        assert!(!once_more.get(), "it was not tried again after that");
+    }
+}
+
+/// The function of another step has all the room there is. What goes out beside it is noted and saved all the same.
+#[tokio::test(start_paused = true)]
+async fn r15_what_was_sent_is_saved_although_functions_have_all_the_room() {
+    let sim = Sim::new(1);
+    sim.set_rooms(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let long = cx.step("long").tx(async |tx| works_for(tx, 600).await);
+        let mails = cx.step("mails").read(records(1..=3)).chunks(1);
+        let send = async |items: &[i64], again| {
+            assert!(sim.elapsed() < AT_ONCE, "it has waited for the function");
+            p.deliver(items, again).await
+        };
+        tokio::try_join!(long, mails.send(Doubt::Record, send))?;
+        Ok(())
+    };
+    start(&sim.process("a"), work).await.completed();
+    let sent: Vec<_> = sim
+        .sent()
+        .iter()
+        .map(|sent| (sent.item, sent.again))
+        .collect();
+    assert_eq!(sent, [(1, false), (2, false), (3, false)]);
+}
+
+/// Nothing is lost if the function does not begin any more.
+#[tokio::test(start_paused = true)]
+async fn r29_a_part_that_waits_for_room_ends_at_once_after_the_wish_to_stop() {
+    for writes in [false, true] {
+        let sim = Sim::new(1);
+        sim.set_rooms(1);
+        let first = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                cx.step("long")
+                    .tx(async |tx| works_for(tx, 600).await)
+                    .await?;
+                Ok(())
+            };
+            p.job(Job::new("other", "1"), work).await
+        };
+        let second = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                if writes {
+                    let write = cx.step("step").read(records([1]));
+                    write
+                        .write(async |tx, _| tx.insert("rows", 1, "").await)
+                        .await?;
+                } else {
+                    let insert = async |tx: &mut SimTx| tx.insert("rows", 1, "").await;
+                    cx.step("step").tx(insert).await?;
+                }
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let (a, b) = (sim.process("a"), sim.process("b"));
+        let waits = async {
+            sleep(AT_ONCE).await;
+            let asked = async {
+                sleep(LEASE).await;
+                b.stop();
+            };
+            let (end, ()) = tokio::join!(b.start(second), asked);
+            assert_eq!(end.error().kind(), ErrorKind::Stopped);
+            assert!(sim.elapsed() < LEASE + 2 * AT_ONCE, "{:?}", sim.elapsed());
+        };
+        tokio::join!(async { a.start(first).await.completed() }, waits);
+        sim.process("c").start(second).await.completed();
+        assert_eq!(sim.keys("rows"), [1]);
     }
 }

@@ -85,12 +85,12 @@ async fn r21_no_item_is_to_blame_when_the_part_was_lost() {
 /// writes it. Then a failover takes back what `b` has done, and also that the part belongs to `b`. If `a` has blamed an
 /// item by then, nothing in the database contradicts it.
 ///
-/// It is the first call that takes long, or the last one before the item is to blame: the third.
+/// It is the first call that takes long, or the last one before the item is to blame: the second.
 #[tokio::test(start_paused = true)]
 async fn r21_no_item_is_to_blame_for_a_row_that_a_failover_takes_back() {
     let mut wrong = vec![];
     for n in 0..360 {
-        let (seed, long, ms) = (n % 3, if n % 2 == 0 { 1 } else { 3 }, n / 6 + 30);
+        let (seed, long, ms) = (n % 3, 1 + n % 2, n / 6 + 30);
         let calls = Cell::new(0);
         let import = async |p: Process| {
             p.job(Job::new("import", "1"), async |cx| {

@@ -105,7 +105,7 @@
 
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Save, Settled, StepId, Store, Take,
+    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Room, Save, Settled, StepId, Store, Take,
     Unfinished,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
@@ -686,6 +686,14 @@ impl Store for Process {
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         let release = move |sim: Sim| async move { sim.release(owner).await };
         Box::pin(self.call("release", release))
+    }
+
+    fn room(&self, is_urgent: bool) -> Fut<'_, Room> {
+        Box::pin(async move {
+            let room = self.sim.room(is_urgent).await;
+            self.sim.awake().await;
+            room
+        })
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<SimTx>> {

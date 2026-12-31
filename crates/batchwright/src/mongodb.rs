@@ -25,18 +25,49 @@
 //! println!("{report:?}");
 //! # Ok(()) }
 //! ```
+//!
+//! # Pages of a collection
+//!
+//! The `_id`s of one collection can have several types. MongoDB sorts all of them, but `{ "_id": { "$gt": last } }`
+//! only finds those of the same type as `last`. So [`pages`](crate::pages) with this query end too early, and nobody
+//! notices. This one finds all of them:
+//!
+//! ```no_run
+//! use batchwright::pages;
+//! use futures_util::TryStreamExt;
+//! use mongodb::bson::{Bson, Document, doc};
+//!
+//! # fn source(orders: mongodb::Collection<Document>) -> impl batchwright::Source {
+//! let orders = pages("_id", move |last: Option<Bson>| {
+//!     let orders = orders.clone();
+//!     async move {
+//!         let after = match last {
+//!             Some(last) => doc! { "$expr": { "$gt": ["$_id", { "$literal": last }] } },
+//!             None => doc! {},
+//!         };
+//!         let page = orders.find(after).sort(doc! { "_id": 1 }).limit(1000).await?;
+//!         Ok(page.try_collect().await?)
+//!     }
+//! }, |order: &Document| order["_id"].clone());
+//! # orders }
+//! ```
+//!
+//! MongoDB 6.0 and newer go straight to the place in the index with it. 4.4 looks through all that comes before it, for
+//! each page. An `Int64` that fits into an `Int32` comes back from JSON as one, and such a key is refused. So make it
+//! one before that. MongoDB takes both for the same number.
 
 mod errors;
 
 use crate::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RunState, Save, Settled, StepId,
-    Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
+    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Room, Rooms, RunState, Save,
+    Settled, StepId, Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
+pub(crate) use errors::cause;
 use errors::{error, there_already};
 use futures_util::TryStreamExt;
 use futures_util::future::{join, join3};
-use mongodb::bson::{Bson, DateTime, Document, doc};
+use mongodb::bson::{DateTime, Document, doc};
 use mongodb::error::TRANSIENT_TRANSACTION_ERROR;
 use mongodb::options::{
     ClientOptions, CollectionOptions, IndexOptions, ReadConcern, ReadPreference, ReturnDocument,
@@ -59,6 +90,10 @@ const SOME: usize = 100;
 /// How many rows are written at once.
 const ROWS: usize = 1000;
 
+/// How many connections a client has beside those for the functions of the job. One of them is for what a function writes about
+/// items that were sent, if there is no other. So the engine always has one for its calls.
+const SPARE: u32 = 2;
+
 /// How many bytes the inputs of a split can have. A document can have 16 MB, and there is more in it.
 const LARGEST: usize = (16 << 20) - 100_000;
 
@@ -77,6 +112,8 @@ pub struct Mongo {
     own: Client,
     database: String,
     sessions: Arc<Mutex<Sessions>>,
+    /// For the transactions in which a function of the job works. None if nobody knows how many connections there are.
+    rooms: Option<Rooms>,
 }
 
 /// The sessions that our transactions were in. The lease of a part names the last one of its owner, so that others
@@ -228,9 +265,28 @@ fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// MongoDB ends a transaction that takes longer than a minute
 /// (`transactionLifetimeLimitSeconds`). It has begun when the function is called, so a function that
-/// waits for something slow does that before its step. MongoDB also ends one in which a statement fails, for example
-/// because a key is there already. A function that ignores such an error has lost its
-/// transaction, and everything it does after that fails.
+/// waits for something slow does that before its step.
+///
+/// MongoDB also ends one in which a statement fails, for example because a key is there already. A function that
+/// ignores such an error has lost its transaction, and everything it does after that fails. To the engine this looks
+/// like a transaction that the server has ended for a reason of its own. So the function is called again and again, for
+/// two minutes unless [set](crate::Job::patience), and then the step fails. This is how rows that are there already are
+/// left out:
+///
+/// ```no_run
+/// # use batchwright::{Result, mongodb::MongoTx};
+/// # use mongodb::bson::{Document, doc};
+/// # async fn write(orders: mongodb::Collection<Document>, tx: &mut MongoTx, items: &[Document]) -> Result<()> {
+/// for item in items {
+///     let id = item.get("_id").ok_or("a row without an `_id`")?;
+///     let new = doc! { "$setOnInsert": item.clone() };
+///     orders.update_one(doc! { "_id": id }, new).upsert(true).session(&mut **tx).await?;
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// Without the `_id` all of them would be the same row, and only the first one would be written. It is not quite an insert:
+/// MongoDB takes the name `a.b` for the field `b` inside of `a`, and puts the fields in the order of their names.
 ///
 /// The function that gets it must not end the transaction, and must not put another session in its place. One that
 /// commits it and begins another is not noticed. One that sends `abortTransaction` itself, and does not ask the driver
@@ -313,6 +369,22 @@ impl DerefMut for MongoTx {
 impl Mongo {
     /// Connects, and keeps the runs in this database.
     ///
+    /// The client for the job has as many connections as `maxPoolSize` says, or 10. The driver lets a call wait for one
+    /// without an end. So at most that many functions less two work in a transaction at the same time, but always one.
+    /// The others wait for their turn, however long that takes. A function counts until its transaction ends, also while
+    /// it waits for something else. So set `maxPoolSize` if more parts than that are worked on at the same time. The
+    /// heartbeat has a client of its own with up to 10 connections. Both only make those that they need.
+    ///
+    /// So a function that works in a transaction must not wait for another step or job with this store that needs one as
+    /// well. If all that work at the same time do this, none of them ends before its
+    /// [`time_limit`](crate::Job::time_limit) is over. That can be a single one if there are only three connections.
+    ///
+    /// The second function of a [`send_then`](crate::Reading::send_then) has a connection that nobody else gets, because its
+    /// items are sent already. So it only waits for others of its kind.
+    ///
+    /// Fails if `maxPoolSize` is less than 3, because there is one of each kind: for a function in a transaction, for such a second
+    /// function, and for the calls of the engine.
+    ///
     /// Fails if the address has `loadBalanced=true`. With it a transaction stays on one connection, and if one of
     /// its calls is cut off, the driver (3.11) takes the late answer for that of the next call, the answer to
     /// that one for the next again, and so on, also after the transaction. But every call of the engine has a
@@ -326,13 +398,22 @@ impl Mongo {
         // The driver waits without an end for a new connection that never gets an answer. With two
         // of them, which is what it allows unless set, it would make no others.
         options.max_connecting.get_or_insert(10);
+        let connections = *options.max_pool_size.get_or_insert(10);
+        let Some(rooms) = connections.checked_sub(SPARE).filter(|rooms| *rooms > 0) else {
+            let what = format!(
+                "`maxPoolSize={connections}` is not enough. A job needs 3 connections at least: for a function in a \
+                 transaction, for what is written about items that were sent, and for the calls of the engine"
+            );
+            return Err(misuse(what));
+        };
         let mut own = options.clone();
-        (own.max_pool_size, own.min_pool_size) = (Some(2), None);
-        Ok(Self::with_clients(
-            Client::with_options(options)?,
-            Client::with_options(own)?,
-            database,
-        ))
+        // All runs of the program renew their leases over these.
+        (own.max_pool_size, own.min_pool_size) = (Some(10), None);
+        let (client, own) = (Client::with_options(options)?, Client::with_options(own)?);
+        Ok(Mongo {
+            rooms: Some(Rooms::new(rooms as usize)),
+            ..Self::with_clients(client, own, database)
+        })
     }
 
     /// Keeps the runs in this database. The second client is for the heartbeat only, so that
@@ -340,12 +421,22 @@ impl Mongo {
     ///
     /// Neither may have `loadBalanced=true`, which [`connect`](Self::connect) refuses. A client does not tell, so
     /// nobody notices it here.
+    ///
+    /// It does not tell how many connections it has either, so nobody limits here how many functions work in a
+    /// transaction at the same time. If they are more than the first client has connections (`maxPoolSize`), and their
+    /// statements take long, a call of the engine waits for one longer than its time limit, as if the database did not
+    /// answer, and the step fails in the end. So let the pool have two more than parts are worked on at the same time.
+    ///
+    /// With `strict` in the `ServerApi` of the driver jobs work, but the server refuses to end the transaction that a
+    /// process has left open when it died or lost its connection, because the stable API has no `killSessions`. Others,
+    /// and [`abandon`](Store::abandon), can have to wait for it for a minute then, which is MongoDB's own limit.
     pub fn with_clients(client: Client, own: Client, database: &str) -> Self {
         Mongo {
             client,
             own,
             database: database.into(),
             sessions: Arc::default(),
+            rooms: None,
         }
     }
 
@@ -354,7 +445,8 @@ impl Mongo {
         &self.client
     }
 
-    /// Creates the collections and their indexes. Does nothing for those that are there.
+    /// Creates the collections and their indexes. Does nothing for those that are there. Fails if the server has no
+    /// transactions, because it is not in a replica set.
     pub async fn prepare(&self) -> Result<(), Error> {
         limited(self.prepare_all())
             .await
@@ -381,6 +473,7 @@ impl Mongo {
             ("lease", true, doc! { "owner": 1 }),
             ("reject", false, doc! { "run": 1, "step": 1, "part": 1 }),
         ];
+        self.has_transactions().await?;
         // Those of another version stay as they are.
         self.is_prepared().await?;
         // An index makes its collection, so that no transaction has to.
@@ -402,6 +495,20 @@ impl Mongo {
             .upsert(true)
             .await?;
         self.version().await
+    }
+
+    /// Refuses a server that stands alone (R30). All that it says about a transaction is that `retryWrites=false` is
+    /// missing, and that does not help.
+    async fn has_transactions(&self) -> Result<()> {
+        let admin = self.client.database("admin");
+        let hello = admin.run_command(doc! { "hello": 1 }).await?;
+        if hello.contains_key("setName") || is_text(&hello, "msg", "isdbgrid") {
+            return Ok(());
+        }
+        let what = "this server of MongoDB has no transactions, because it is neither in a replica set nor a router of a \
+                    sharded cluster. One server is enough for a replica set: start it with `--replSet rs`, and call \
+                    `rs.initiate()` once";
+        Err(misuse(what.into()))
     }
 
     /// Whether there are collections. Refuses those that this version does not know (R6).
@@ -516,7 +623,7 @@ impl Mongo {
     /// Not as new as it gets. Once this says no, what `left` finds after it must not be older.
     async fn is_open(&self, run: i64) -> Result<bool> {
         let run = self.of("run").find_one(doc! { "_id": run }).await?;
-        Ok(run.is_some_and(|run| run.get_str("state") == Ok("open")))
+        Ok(run.is_some_and(|run| is_text(&run, "state", "open")))
     }
 
     /// Whether the run knows this start, and it has not ended.
@@ -614,7 +721,10 @@ impl Mongo {
             // Somebody else was faster, so that a part can be done by now. Its lease was gone, and we
             // have made it again.
             let done = doc! { "run": run, "step": name, "done": true };
-            let done = self.of("part").distinct("_id", done).await?;
+            let parts = self.of("part");
+            let done = parts.find(done).projection(doc! { "_id": 1 });
+            let done: Vec<_> = done.await?.try_collect().await?;
+            let done: Vec<_> = done.iter().filter_map(|part| part.get("_id")).collect();
             let done = doc! { "_id": { "$in": done } };
             self.of("lease").delete_many(done).await?;
         }
@@ -647,7 +757,7 @@ impl Mongo {
         // Nobody has begun a step inside of the others.
         let taken = leases
             .iter()
-            .filter(|lease| lease.get_i32("taken") != Ok(0));
+            .filter(|lease| !lease.get_i32("taken").is_ok_and(|taken| taken == 0));
         let taken = taken.map(|lease| Ok((lease.get_i64("run")?, inside_of(lease)?)));
         let taken: Vec<_> = taken.collect::<Result<_>>()?;
         if taken.is_empty() {
@@ -688,7 +798,7 @@ impl Mongo {
         let mut found = vec![];
         for (lease, inside) in leases.into_iter().zip(inside) {
             let id = lease.get_str("_id")?;
-            let Some(part) = parts.iter().find(|part| part.get_str("_id") == Ok(id)) else {
+            let Some(part) = parts.iter().find(|part| is_text(part, "_id", id)) else {
                 continue;
             };
             if part.get_bool("done")? {
@@ -853,7 +963,7 @@ impl Mongo {
                 .find(doc! { "run": run, "step": { "$in": names } })
                 .projection(doc! { "run": 1, "step": 1, "created_at": 1 });
             let there: Vec<_> = there.await?.try_collect().await?;
-            let is = |step: &Document, name: &str| step.get_str("step") == Ok(name);
+            let is = |step: &Document, name: &str| is_text(step, "step", name);
             missing.retain(|name| !there.iter().any(|step| is(step, name)));
             let more = there
                 .into_iter()
@@ -865,7 +975,7 @@ impl Mongo {
             let at = step.get_datetime("created_at").copied().ok();
             (at, step.get_str("step").map(str::to_owned).ok())
         });
-        undone.dedup_by(|a, b| a.get_str("step") == b.get_str("step"));
+        undone.dedup_by(|a, b| a.get("step") == b.get("step"));
         let undone = undone
             .iter()
             .map(|step| step.get_str("step").map(Into::into));
@@ -880,18 +990,23 @@ impl Mongo {
         }
         // As new as it gets. Right after a failover the other reads can be older than what this start
         // has seen.
-        let (rows, parts) = (self.of("step"), self.of("part"));
+        let names = async |rows: &str, these: Document| -> Result<Vec<Document>> {
+            // The server looks at one entry of the index for each step, however many parts that has. The stable API has
+            // no `distinct`.
+            let names = [
+                doc! { "$match": these },
+                doc! { "$group": { "_id": "$step" } },
+            ];
+            let rows = self.of(rows);
+            let names = rows.aggregate(names).read_concern(ReadConcern::local());
+            Ok(names.await?.try_collect().await?)
+        };
         let made = doc! { "run": run, "step": { "$in": steps }, "ready": true };
-        let made = rows.distinct("step", made);
         let open = doc! { "run": run, "step": { "$in": steps }, "done": false };
-        let open = parts.distinct("step", open);
-        let (made, open) = join(
-            made.read_concern(ReadConcern::local()).into_future(),
-            open.read_concern(ReadConcern::local()).into_future(),
-        )
-        .await;
+        let (made, open) = join(names("step", made), names("part", open)).await;
         let (made, open) = (made?, open?);
-        let has = |names: &[Bson], step: &str| names.iter().any(|name| name.as_str() == Some(step));
+        let has =
+            |names: &[Document], step: &str| names.iter().any(|name| is_text(name, "_id", step));
         let lost = steps.iter();
         let lost = lost.filter(|step| !has(&made, step) || has(&open, step));
         Ok(lost.cloned().collect())
@@ -912,7 +1027,7 @@ impl Mongo {
         let done = doc! { "_id": { "$in": ids }, "done": true };
         let done = self.of("part").find(done).await?;
         let done: Vec<_> = done.try_collect().await?;
-        let is_done = |id: &String| done.iter().any(|part| part.get_str("_id") == Ok(id));
+        let is_done = |id: &String| done.iter().any(|part| is_text(part, "_id", id));
         let mut around = around.iter();
         steps.retain(|_| !around.next().is_some_and(|parts| parts.iter().any(is_done)));
         Ok(())
@@ -925,7 +1040,7 @@ impl Mongo {
             let found = runs.find_one(doc! { "_id": run }).await?;
             let found = found.unwrap_or_default();
             match found.get_str("state") {
-                Ok("completed") => return Ok(vec![]),
+                Ok("completed") => break,
                 Ok("open") => {}
                 _ => {
                     return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
@@ -942,11 +1057,12 @@ impl Mongo {
                 doc! { "$set": { "state": "completed", "value": value.to_string(), "ended_at": "$$NOW" } },
             ];
             if runs.update_one(as_found, done).await?.matched_count == 1 {
-                // Those of parts whose last owner did not come to it.
-                self.of("lease").delete_many(doc! { "run": run }).await?;
-                return Ok(vec![]);
+                break;
             }
         }
+        // Those of parts whose last owner did not come to it. Whoever has completed the run may not have come to this either.
+        self.of("lease").delete_many(doc! { "run": run }).await?;
+        Ok(vec![])
     }
 
     async fn take_part(
@@ -1052,7 +1168,7 @@ impl Mongo {
                 continue;
             };
             // One of ours is in use: another call with this number was quicker.
-            let is_ours = before.get_i64("by") == Ok(owner);
+            let is_ours = before.get_i64("by").is_ok_and(|by| by == owner);
             if let Some(session) = before.get_document("session").ok().filter(|_| !is_ours) {
                 // The transaction that the last owner may have left open, perhaps since we looked for a
                 // part. If this is not allowed, the next line waits until the server ends it.
@@ -1202,7 +1318,12 @@ fn beginning_with(within: &str) -> Document {
 }
 
 fn is_completed(run: Document) -> bool {
-    run.get_str("state") == Ok("completed")
+    is_text(&run, "state", "completed")
+}
+
+/// The errors of bson 3 cannot be compared, and a program can turn on the feature `bson-3` of the driver.
+fn is_text(row: &Document, name: &str, text: &str) -> bool {
+    row.get_str(name).is_ok_and(|is| is == text)
 }
 
 fn primary() -> SelectionCriteria {
@@ -1388,7 +1509,7 @@ impl Store for Mongo {
                 "$expr": { "$gte": ["$until", "$$NOW"] },
             };
             let owned: Vec<_> = self.of("lease").find(owned).await?.try_collect().await?;
-            let is_owned = |step: &str| owned.iter().any(|lease| lease.get_str("step") == Ok(step));
+            let is_owned = |step: &str| owned.iter().any(|lease| is_text(lease, "step", step));
             let steps = steps.into_iter().map(|step| Unfinished {
                 owned: is_owned(&step),
                 step,
@@ -1519,7 +1640,7 @@ impl Store for Mongo {
             let held: Vec<_> = held.await?.try_collect().await?;
             let is_held = |owner: &i64| {
                 held.iter()
-                    .any(|lease| lease.get_i64("owner") == Ok(*owner))
+                    .any(|lease| lease.get_i64("owner").is_ok_and(|is| is == *owner))
             };
             Ok(all.into_iter().filter(|owner| !is_held(owner)).collect())
         })
@@ -1538,6 +1659,15 @@ impl Store for Mongo {
             let lease = self.of("lease").find_one_and_update(mine, free).await?;
             let is_over = |session: &_| over.contains(session);
             lease.map_or(Ok(()), |lease| lock(&self.sessions).free(&lease, is_over))
+        })
+    }
+
+    fn room(&self, is_urgent: bool) -> Fut<'_, Room> {
+        Box::pin(async move {
+            match &self.rooms {
+                Some(rooms) => rooms.room(is_urgent).await,
+                None => Room::default(),
+            }
         })
     }
 

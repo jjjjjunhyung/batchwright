@@ -4,7 +4,7 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
-use crate::shared::{Shared, list, lock, names, pause, stopped};
+use crate::shared::{Clock, Shared, list, lock, names, pause, stopped};
 use crate::source::Source;
 use crate::steps::Entered;
 use crate::store::{Claim, Counts, Done, Inside, Save, StepId, Take, Unfinished, VANISHED_LIMIT};
@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 /// Between the name of a part and that of a step inside of it: `files[3] > load`.
 pub(crate) const INSIDE: &str = " > ";
@@ -156,6 +156,9 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// not change anything outside of it. It must not end it, either, and never let it wait for
     /// longer than the [`lease`](crate::Job::lease) between two statements. What a function
     /// commits itself stays, whatever becomes of the step.
+    ///
+    /// If a statement may fail, do it in a savepoint, such as `tx.begin()` of sqlx makes. After an error PostgreSQL does
+    /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on.
     pub async fn tx<T, W>(self, work: W) -> Result<T, Error>
     where
         T: Serialize + DeserializeOwned,
@@ -381,10 +384,16 @@ impl<Tx: Send + 'static> Begun<Tx> {
             return Err(stopped());
         }
         let limit = shared.settings.time_limit;
-        let inputs = timeout(limit, split).await.unwrap_or_else(|_| {
-            let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-            Err(self.error(ErrorKind::TimeLimit, what))
-        })?;
+        let clock = Clock::new(limit);
+        let inputs = tokio::select! {
+            biased;
+            // First, because the job can have put the function aside and come back to it later.
+            () = clock.over() => {
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
+                return Err(self.error(ErrorKind::TimeLimit, what));
+            }
+            inputs = split => inputs?,
+        };
         let around = self.around.as_ref().map(|around| &around.claim);
         let seen = shared.steps.seen_done(&self.within);
         // It can have taken long to find the parts, so this has all the time there is.
@@ -651,6 +660,7 @@ where
                 ..Save::default()
             };
             loop {
+                let room = held.room(false, &mut patience).await?;
                 let tried = match held.begin().await {
                     Err(tried) => tried,
                     Ok(tx) if held.shared.stop.is_set() => {
@@ -667,6 +677,8 @@ where
                         held.conclude(tx, worked, &save).await
                     }
                 };
+                // Others can have it while this waits before the next try.
+                drop(room);
                 match tried {
                     Tried::Saved => break,
                     Tried::Lost => return Err(lost()),
@@ -719,6 +731,9 @@ where
     ///
     /// A part that fails does not keep the others from being finished. After that the step fails
     /// and says why, and the next start works on the failed ones again.
+    ///
+    /// All parts of a process are one task, so their functions wait at the same time, but compute one after the other. For work
+    /// that computes start the job in more processes, or see [`at_once`](Reading::at_once).
     ///
     /// What the function does after the work of its part is not done again, because the part is
     /// done by then. If it fails there, the step returns this error once, and the next start goes

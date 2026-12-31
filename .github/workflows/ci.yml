@@ -34,6 +34,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Without the reader for files and the databases.
       - run: cargo clippy -p batchwright --all-targets --no-default-features -- -D warnings
+      # If a program turns this on, the types of the MongoDB driver are others.
+      - run: cargo clippy -p batchwright --all-targets --features mongodb,mongodb/bson-3 -- -D warnings
       - run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -58,6 +60,29 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: tools/databases.sh
       - run: cargo test --workspace --all-features
+
+  versions:
+    name: PostgreSQL ${{ matrix.postgres }} and MongoDB ${{ matrix.mongodb }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest that the README names. The others are in between.
+        include:
+          - { postgres: "13", mongodb: "7.0" }
+          - { postgres: "18", mongodb: "8.0" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
+      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: tools/databases.sh ${{ matrix.postgres }} ${{ matrix.mongodb }}
+      - run: cargo test -p batchwright --all-features --test postgres --test spawn --test mongodb
 
   msrv:
     name: ${{ matrix.features }} on Rust ${{ matrix.rust }}

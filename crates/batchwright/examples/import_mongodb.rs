@@ -1,4 +1,5 @@
-//! Loads a file of orders and sums them up. Kill it at any moment and start it again.
+//! Loads a file of orders and sums them up. Kill it at any moment and start it again. After a kill it waits for up to
+//! 30 seconds before it goes on, and after Ctrl-C it goes on at once.
 //!
 //! ```sh
 //! export MONGODB_URI='mongodb://localhost/?replicaSet=rs'
@@ -66,9 +67,13 @@ async fn main() -> Result<()> {
     let _ = shop.create_collection("totals").await;
 
     let job = Job::new("import-orders", day).params(file);
+    let job = job.stop_on(async { drop(tokio::signal::ctrl_c().await) });
     let report = job
         .run(&store, async |cx| import(cx, shop, file).await)
         .await?;
+    if report.already_completed {
+        println!("run {} was done before", report.run);
+    }
     for step in report.steps {
         println!("{step:?}");
     }

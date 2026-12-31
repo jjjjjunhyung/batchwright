@@ -83,6 +83,20 @@ mod step;
 mod steps;
 pub mod store;
 
+/// Whether the driver of one of the databases says that its error passes (R19). A function can use both, and only one of them
+/// keeps the history.
+fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
+    let judges: &[fn(&(dyn std::error::Error + 'static)) -> store::Cause] = &[
+        #[cfg(feature = "postgres")]
+        postgres::cause,
+        #[cfg(feature = "mongodb")]
+        mongodb::cause,
+    ];
+    judges
+        .iter()
+        .any(|judge| judge(error) == store::Cause::Passing)
+}
+
 pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
 #[cfg(feature = "csv")]
 pub use csv::{Csv, CsvPosition, CsvReader, csv};

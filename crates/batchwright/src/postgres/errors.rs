@@ -1,5 +1,6 @@
 //! What the errors of sqlx and PostgreSQL mean, and how to say it.
 
+use crate::shared::OfTheEngine;
 use crate::store::{Cause, causes};
 use crate::{BoxError, Error, ErrorKind};
 use sqlx::error::DatabaseError;
@@ -11,6 +12,17 @@ pub(crate) fn error(what: &str, error: BoxError) -> Error {
     match error.downcast::<Error>() {
         Ok(own) => *own,
         Err(other) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(other),
+    }
+}
+
+/// An error of a statement of the engine. The role can have a time limit for each statement, and one that waits for somebody
+/// else, such as a `vacuum full`, is over it before that has ended. That passes, but not for a function of the job, whose
+/// statement is just too slow.
+pub(crate) fn of_the_engine(error: BoxError) -> BoxError {
+    let its = error.downcast_ref::<sqlx::Error>().and_then(code);
+    match its.as_deref() {
+        Some("57014") => OfTheEngine(error).into(),
+        _ => error,
     }
 }
 

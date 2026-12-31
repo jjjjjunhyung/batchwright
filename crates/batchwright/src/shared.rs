@@ -3,14 +3,19 @@
 
 use crate::error::{BoxError, Error, ErrorKind, Passing, Result, causes, chain, has};
 use crate::steps::Steps;
-use crate::store::{Cause, Fut, StepId, Store, Take};
+use crate::store::{Cause, Fut, Room, StepId, Store, Take};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as _;
 use std::fmt;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::task::AbortHandle;
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout};
 
 /// A part, by the name of its step and its number.
@@ -62,13 +67,227 @@ pub(crate) struct Shared<Tx: Send + 'static> {
 /// What the heartbeat knows about a part.
 pub(crate) struct Ownership {
     pub lease: Duration,
-    /// The owner numbers of the parts around it.
-    pub around: Vec<i64>,
+    pub owner: i64,
+    /// The parts around it.
+    pub around: Vec<Arc<Ownership>>,
     pub lost: Flag,
-    /// When something was saved last.
-    pub moved: Mutex<Instant>,
+    /// How long nothing was saved.
+    pub still: Arc<Clock>,
     /// When the last call that renewed the lease began.
     pub renewed: Mutex<Option<Instant>>,
+    /// Kept here and not with the function that works in the transaction, because the job can put that aside and never come back
+    /// to it. Nobody else would get the room then.
+    place: Mutex<Place>,
+}
+
+/// Whether a part has room for a transaction in which a function works (R15).
+enum Place {
+    None,
+    /// The task that waits for it, and what stands still meanwhile.
+    Waits(AbortHandle, #[allow(dead_code)] Stopped),
+    #[allow(dead_code)] // It counts for as long as it is here.
+    Has(Room),
+    /// Nobody works on the part here any more. But a function that has not heard of it yet can still ask.
+    Never,
+}
+
+impl Ownership {
+    pub fn new(owner: i64, lease: Duration, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
+        Ownership {
+            lease,
+            owner,
+            around,
+            lost: Flag::default(),
+            still: Arc::new(Clock::new(limit)),
+            renewed: Mutex::default(),
+            place: Mutex::new(Place::None),
+        }
+    }
+
+    /// Nobody works on it here any more.
+    pub fn leave(&self) {
+        self.lost.set();
+        self.enter(Place::Never);
+    }
+
+    /// Takes this instead of what it has. Returns whether it can, because after [`Place::Never`] nothing comes.
+    fn enter(&self, next: Place) -> bool {
+        let mut place = lock(&self.place);
+        if let Place::Never = *place {
+            return false;
+        }
+        if let Place::Waits(task, _) = std::mem::replace(&mut *place, next) {
+            task.abort();
+        }
+        true
+    }
+
+    /// Takes the room, if somebody still works on the part.
+    pub fn has_room(&self, room: Room) -> bool {
+        self.enter(Place::Has(room))
+    }
+
+    /// Waits for room in a task of its own, and says when it is there. Nothing can be saved for the part until then, nor for
+    /// those around it, so their clocks stand still. `None` if nobody works on it any more.
+    pub fn wait_for_room<Tx: Send + 'static>(
+        self: &Arc<Self>,
+        store: Arc<dyn Store<Tx = Tx>>,
+        is_urgent: bool,
+    ) -> Option<Arc<Notify>> {
+        let parts = std::iter::once(self).chain(&self.around);
+        let stopped = Stopped::new(parts.map(|part| Arc::clone(&part.still)));
+        let there = Arc::new(Notify::new());
+        let (its, told) = (Arc::clone(self), Arc::clone(&there));
+        let mut place = lock(&self.place);
+        if let Place::Never = *place {
+            return None;
+        }
+        let waits = tokio::spawn(async move {
+            let room = store.room(is_urgent).await;
+            let mut place = lock(&its.place);
+            // If not, nobody wants it any more.
+            if matches!(*place, Place::Waits(..)) {
+                *place = Place::Has(room);
+                told.notify_one();
+            }
+        });
+        *place = Place::Waits(waits.abort_handle(), stopped);
+        Some(there)
+    }
+
+    /// Gives the room back, or does not wait for it any more.
+    pub fn leave_room(&self) {
+        self.enter(Place::None);
+    }
+}
+
+impl Ticking {
+    /// What the clock shows. It is behind the real time by all that it stood still.
+    fn now(&self) -> Instant {
+        let now = match self.stops {
+            0 => Instant::now(),
+            _ => self.stopped,
+        };
+        now - self.stood
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.now().saturating_duration_since(self.since)
+    }
+}
+
+/// These clocks stand still for as long as it lives.
+struct Stopped(Vec<Arc<Clock>>);
+
+impl Stopped {
+    fn new(clocks: impl Iterator<Item = Arc<Clock>>) -> Self {
+        let clocks: Vec<_> = clocks.collect();
+        clocks.iter().for_each(|clock| clock.stop());
+        Stopped(clocks)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|clock| clock.go_on());
+    }
+}
+
+/// How long it is since something happened, without the time in which it stood still. Once this was too long, it stays so.
+pub(crate) struct Clock {
+    limit: Duration,
+    now: Mutex<Ticking>,
+    goes_on: Notify,
+}
+
+struct Ticking {
+    /// What it showed when that happened.
+    since: Instant,
+    /// How many want it to stand still, and since when it does if there are any.
+    stops: usize,
+    stopped: Instant,
+    /// How long it has stood still before.
+    stood: Duration,
+}
+
+impl Clock {
+    pub fn new(limit: Duration) -> Self {
+        let now = Instant::now();
+        Clock {
+            limit,
+            now: Mutex::new(Ticking {
+                since: now,
+                stops: 0,
+                stopped: now,
+                stood: Duration::ZERO,
+            }),
+            goes_on: Notify::new(),
+        }
+    }
+
+    /// What it shows now, for [`reset`](Self::reset).
+    pub fn now(&self) -> Instant {
+        lock(&self.now).now()
+    }
+
+    /// Whether it was too long.
+    pub fn is_over(&self) -> bool {
+        lock(&self.now).elapsed() >= self.limit
+    }
+
+    /// Waits until this is so. Looks at the time whenever it is asked, because a timer is late if something has kept the thread.
+    pub async fn over(&self) {
+        loop {
+            // Before the look, so that nothing gets lost in between.
+            let goes_on = self.goes_on.notified();
+            let (elapsed, stands_still) = {
+                let its = lock(&self.now);
+                (its.elapsed(), its.stops > 0)
+            };
+            if elapsed >= self.limit {
+                return;
+            }
+            let mut waits = pin!(async {
+                match stands_still {
+                    true => goes_on.await,
+                    false => sleep(self.limit - elapsed).await,
+                }
+            });
+            poll_fn(|cx| match self.is_over() {
+                true => Poll::Ready(()),
+                false => waits.as_mut().poll(cx),
+            })
+            .await;
+        }
+    }
+
+    /// It has happened, and not before the clock showed `at`. This is not the time at which somebody comes to say so, because the
+    /// process can stand still in between. If that took too long, nothing changes: whoever comes back to a part whose time was
+    /// up has to hear of it, also if a step inside of it has saved something since then.
+    pub fn reset(&self, at: Instant) {
+        let mut its = lock(&self.now);
+        if its.elapsed() < self.limit {
+            its.since = its.since.max(at);
+        }
+    }
+
+    fn stop(&self) {
+        let mut its = lock(&self.now);
+        if its.stops == 0 {
+            its.stopped = Instant::now();
+        }
+        its.stops += 1;
+    }
+
+    fn go_on(&self) {
+        let mut its = lock(&self.now);
+        its.stops -= 1;
+        if its.stops == 0 {
+            let stood = its.stopped.elapsed();
+            its.stood += stood;
+            self.goes_on.notify_waiters();
+        }
+    }
 }
 
 /// Something that happens once, and when it did.
@@ -124,6 +343,22 @@ impl fmt::Display for NoAnswer {
 }
 
 impl std::error::Error for NoAnswer {}
+
+/// An error of a statement of the engine that passes, although it would not for one of a function.
+#[derive(Debug)]
+pub(crate) struct OfTheEngine(pub BoxError);
+
+impl fmt::Display for OfTheEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for OfTheEngine {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 /// The database does not know the transaction of a function any more.
 #[derive(Debug)]
@@ -181,15 +416,21 @@ impl<Tx: Send + 'static> Shared<Tx> {
         if has::<Passing>(&**error) {
             return Cause::Passing;
         }
+        // Also those that another job, which the function has run, has tried for as long as it could.
+        if has::<NoAnswer>(&**error) || has::<Gone>(&**error) || has::<OfTheEngine>(&**error) {
+            return Cause::Passing;
+        }
         match self.cause_in_database(error) {
-            Cause::Other if is_lost_connection(&**error) => Cause::Passing,
+            Cause::Other if got_no_answer(&**error) || crate::is_passing_elsewhere(&**error) => {
+                Cause::Passing
+            }
             cause => cause,
         }
     }
 
     /// The same, but only if the error is one of the database.
     fn cause_in_database(&self, error: &BoxError) -> Cause {
-        if error.is::<NoAnswer>() || error.is::<Gone>() {
+        if error.is::<NoAnswer>() || error.is::<Gone>() || error.is::<OfTheEngine>() {
             Cause::Passing
         } else {
             self.store.cause(&**error)
@@ -381,9 +622,10 @@ impl<Tx: Send + 'static> Shared<Tx> {
     pub fn leave(self: &Arc<Self>, around: Option<i64>) {
         let mut left = vec![];
         lock(&self.owned).retain(|owner, part| {
-            let stays = around.is_some_and(|around| !part.around.contains(&around));
+            let is_around = |around| part.around.iter().any(|part| part.owner == around);
+            let stays = around.is_some_and(|around| !is_around(around));
             if !stays {
-                part.lost.set();
+                part.leave();
                 left.push(*owner);
             }
             stays
@@ -576,8 +818,9 @@ pub(crate) fn refused(what: &str, error: BoxError) -> Error {
     }
 }
 
-/// Whether a connection was refused or lost, no matter to what.
-fn is_lost_connection(error: &(dyn std::error::Error + 'static)) -> bool {
+/// Whether a call got no answer, no matter to what: the connection was refused or lost, there was no way to the host, or it
+/// took too long.
+fn got_no_answer(error: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind::*;
     let lost = [
         ConnectionRefused,
@@ -587,11 +830,31 @@ fn is_lost_connection(error: &(dyn std::error::Error + 'static)) -> bool {
         BrokenPipe,
         TimedOut,
         UnexpectedEof,
+        HostUnreachable,
+        NetworkUnreachable,
+        NetworkDown,
     ];
-    causes(error)
-        .filter_map(|e| e.downcast_ref::<std::io::Error>())
-        .any(|e| lost.contains(&e.kind()))
+    causes(error).any(|e| match e.downcast_ref::<std::io::Error>() {
+        // The standard library has a kind for a name that cannot be looked up, but does not let anybody see it.
+        Some(e) => lost.contains(&e.kind()) || e.to_string().starts_with(NO_SUCH_NAME),
+        None => e.is::<Elapsed>() || NO_ANSWER.contains(&e.to_string().as_str()) && !is_text(e),
+    })
 }
+
+/// Whether an error is nothing but a text. So a function can say with `.map_err(|e| e.to_string())` that the item is to blame.
+fn is_text(error: &(dyn std::error::Error + 'static)) -> bool {
+    format!("{error:?}") == format!("{:?}", error.to_string())
+}
+
+/// How the standard library begins to say that the name of a host was not found.
+const NO_SUCH_NAME: &str = "failed to lookup address information";
+
+/// The same said by the HTTP clients, whose types are not known here: hyper if a server closes the connection before it
+/// has answered, and reqwest after its time limit.
+const NO_ANSWER: [&str; 2] = [
+    "connection closed before message completed",
+    "operation timed out",
+];
 
 /// The names of steps for an error, such as "`load`, `sum`".
 pub(crate) fn names<T: fmt::Display>(steps: impl IntoIterator<Item = T>) -> String {
@@ -625,6 +888,13 @@ impl Patience<'_> {
     /// The same, but the time began then, if it did.
     pub fn counted_from(self, since: Option<Instant>) -> Self {
         Patience { since, ..self }
+    }
+
+    /// This time does not count, because nothing was tried in it.
+    pub fn leave_out(&mut self, time: Duration) {
+        if let Some(since) = &mut self.since {
+            *since += time;
+        }
     }
 
     /// The same, but not for longer than this.
@@ -706,15 +976,20 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// Renews the leases of all parts, or of one.
     ///
     /// Not of a part whose time is up. A function that does not let go of its thread cannot be cut
-    /// off, but another process can have the part then (R15).
+    /// off, but another process can have the part then, and another function the room (R15).
     pub async fn renew(&self, only: Option<i64>) -> Result<()> {
-        let limit = self.settings.time_limit;
+        let is_wanted = |owner: i64, part: &Ownership| match only {
+            Some(only) => only == owner,
+            None if !part.still.is_over() => true,
+            None => {
+                // Its function would have been cut off by now, but it keeps its thread, or the job has put it aside.
+                part.leave_room();
+                false
+            }
+        };
         let owned: Vec<_> = lock(&self.owned)
             .iter()
-            .filter(|(owner, part)| match only {
-                Some(only) => only == **owner,
-                None => lock(&part.moved).elapsed() < limit,
-            })
+            .filter(|(owner, part)| is_wanted(**owner, part))
             .map(|(owner, part)| (*owner, Arc::clone(part)))
             .collect();
         let owners: Vec<_> = owned
@@ -743,6 +1018,50 @@ impl<Tx: Send + 'static> Shared<Tx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A function can also use the database that does not keep the history.
+    #[cfg(all(feature = "mongodb", feature = "postgres"))]
+    #[test]
+    fn r19_the_errors_of_both_databases_are_known() {
+        let lost = || std::io::Error::other("the server is gone");
+        let one = ::mongodb::error::Error::from(lost());
+        let other = sqlx::Error::PoolTimedOut;
+        assert!(!got_no_answer(&one) && !got_no_answer(&other));
+        assert!(crate::is_passing_elsewhere(&one));
+        assert!(crate::is_passing_elsewhere(&other));
+        assert!(!crate::is_passing_elsewhere(&sqlx::Error::RowNotFound));
+        assert!(!crate::is_passing_elsewhere(&lost()));
+    }
+
+    /// The process can stand still between a save and the moment at which this start comes to note it. That is time without a save. The
+    /// time in which the clock itself stands still is none.
+    #[tokio::test(start_paused = true)]
+    async fn r15_the_time_of_a_part_begins_with_its_last_save() {
+        let pass = async |tenths: u64| {
+            tokio::time::advance(Duration::from_millis(100 * tenths)).await;
+        };
+        for stands_still in [false, true] {
+            let clock = Clock::new(Duration::from_secs(5));
+            pass(20).await;
+            clock.reset(clock.now());
+            pass(10).await;
+            let saved = clock.now();
+            pass(10).await;
+            if stands_still {
+                clock.stop();
+                pass(1000).await;
+                clock.go_on();
+            }
+            pass(20).await;
+            clock.reset(saved);
+            pass(19).await;
+            assert!(!clock.is_over(), "after 4.9 seconds");
+            pass(2).await;
+            assert!(clock.is_over(), "after 5.1 seconds");
+            clock.reset(clock.now());
+            assert!(clock.is_over(), "it was too late");
+        }
+    }
 
     #[test]
     fn what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause() {

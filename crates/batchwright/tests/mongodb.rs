@@ -6,27 +6,32 @@
 
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take,
+    Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take, causes,
 };
-use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result};
+use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, new_name, run, server,
 };
 use batchwright_testkit::records::records;
 use futures_util::TryStreamExt;
-use futures_util::future::join;
-use mongodb::bson::{Bson, DateTime, Document, doc};
-use mongodb::error::{CommandError, Error};
+use futures_util::future::{join, join_all};
+use mongodb::bson::oid::ObjectId;
+use mongodb::bson::{Bson, DateTime, Document, bson, doc};
+use mongodb::error::{CommandError, Error, ErrorKind as ErrorKindOf, WriteFailure};
 use mongodb::options::{
-    Acknowledgment, ClientOptions, ServerAddress, ServerMonitoringMode, WriteConcern,
+    Acknowledgment, ClientOptions, Hint, ServerAddress, ServerApi, ServerApiVersion,
+    ServerMonitoringMode, UpdateModifications, WriteConcern,
 };
 use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::any::Any;
 use std::fmt::Debug;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::thread;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -196,7 +201,7 @@ impl Database for MongoDb {
             if let Some(number @ Bson::Int64(_)) = row.remove("_id") {
                 row.insert(name, number);
             }
-            Bson::Document(row).into_relaxed_extjson()
+            serde_json::to_value(row).expect("no JSON")
         });
         rows.collect()
     }
@@ -247,12 +252,12 @@ impl Remote for MongoDb {
 
     async fn busy(&self) -> (Mongo, Box<dyn Any>) {
         let and = if self.address.contains('?') { '&' } else { '?' };
-        let few = format!("{}{and}maxPoolSize=2", self.address);
+        let few = format!("{}{and}maxPoolSize=3", self.address);
         let store = Mongo::connect(&few, &self.name).await.expect("no store");
         let slow = store.client().database(&self.name).collection("slow");
         slow.insert_one(doc! {}).await.expect("no row");
         let mut used = JoinSet::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let slow = slow.clone();
             used.spawn(async move {
                 slow.find_one(doc! { "$where": "sleep(2500) || true" })
@@ -497,6 +502,240 @@ fn r21_errors_of_the_program_blame_nobody() {
                 rows.insert_many(Vec::<Document>::new()).await.unwrap_err(),
             ),
         ];
+        db.assert_causes(Cause::Other, errors).await;
+    });
+}
+
+/// What fits and what does not, for the ways in which the server says so: the name, what is in the field `f` of a
+/// document, once with a value that fits and once with one that does not, and a change to the document. If the value of
+/// the item does not fit, there is another change for that one.
+fn misfits() -> Vec<Bson> {
+    macro_rules! all {
+        ($([$($one:tt)*],)*) => { vec![$(bson!([$($one)*])),*] };
+    }
+    let far = format!("f{}", ".f".repeat(200));
+    let large = "x".repeat(9 << 20);
+    all![
+        ["`$push` to a text", [1], "a", { "$push": { "f": 1 } }],
+        ["`$addToSet` to a text", [1], "a", { "$addToSet": { "f": 1 } }],
+        ["`$pull` from a text", [1], "a", { "$pull": { "f": 1 } }],
+        ["`$pop` from a text", [1], "a", { "$pop": { "f": 1 } }],
+        ["all elements of a text", [1], "a", { "$set": { "f.$[]": 1 } }],
+        ["`$inc` of a text", 1, "a", { "$inc": { "f": 1 } }],
+        ["`$inc` past the largest number", 1, (i64::MAX), { "$inc": { "f": 1 } }],
+        ["`$mul` past the largest number", 1, (i64::MAX), { "$mul": { "f": 2 } }],
+        ["`$bit` of a text", 1, "a", { "$bit": { "f": { "and": 1 } } }],
+        ["a field inside of a number", { "a": 1 }, 1, { "$set": { "f.b": 1 } }],
+        ["a text in the place of several values", [1], [1], { "$push": { "f": { "$each": [1] } } }, { "$push": { "f": { "$each": "a" } } }],
+        ["a place far behind a list", [1], [1], { "$set": { "f.2": 1 } }, { "$set": { "f.9999999": 1 } }],
+        ["a field without a name", 1, 1, { "$set": { "a.b": 1 } }, { "$set": { "a.": 1 } }],
+        ["another `_id`", 1, 1, { "$set": { "f": 2 } }, { "$set": { "_id": 9 } }],
+        ["too deep a document", null, { "f": 1 }, { "$set": { "f": 1 } }, { "$set": { (far): 1 } }],
+        ["a place outside of a flat index", 1, 1, { "$set": { "flat": [1, 1] } }, { "$set": { "flat": [200, 1] } }],
+        ["one number for a flat index", 1, 1, { "$set": { "flat": [1, 1] } }, { "$set": { "flat": [1] } }],
+        ["texts in a flat index", 1, 1, { "$set": { "flat": [1, 1] } }, { "$set": { "flat": ["a", "b"] } }],
+        ["a language that nobody knows", 1, 1, { "$set": { "words": "a" } }, { "$set": { "words": "a", "language": "klingon" } }],
+        ["a language that is no text", 1, 1, { "$set": { "words": "a" } }, { "$set": { "words": "a", "language": 5 } }],
+        ["a list in a hashed index", 1, 1, { "$set": { "hash": 1 } }, { "$set": { "hash": [1] } }],
+        ["no document in the place of one", { "a": 1 }, 1, [{ "$replaceWith": "$f" }]],
+        ["a division by zero", 1, 0, [{ "$set": { "f": { "$divide": [1, "$f"] } } }]],
+        ["a remainder by zero", 1, 0, [{ "$set": { "f": { "$mod": [1, "$f"] } } }]],
+        ["a sum with a text", 1, "a", [{ "$set": { "f": { "$add": [1, "$f"] } } }]],
+        ["the root of a negative number", 1, (-1), [{ "$set": { "f": { "$sqrt": "$f" } } }]],
+        ["the logarithm of zero", 1, 0, [{ "$set": { "f": { "$ln": "$f" } } }]],
+        ["a number out of range", 1, 1e300, [{ "$set": { "f": { "$toInt": "$f" } } }]],
+        ["the size of a text", [1], "a", [{ "$set": { "f": { "$size": "$f" } } }]],
+        ["a number in a text", "a", 1, [{ "$set": { "f": { "$concat": ["a", "$f"] } } }]],
+        ["a text in a list", [1], "a", [{ "$set": { "f": { "$concatArrays": [[1], "$f"] } } }]],
+        ["an element of a text", [1], "a", [{ "$set": { "f": { "$arrayElemAt": ["$f", 0] } } }]],
+        ["a number that is split", "a", 1, [{ "$set": { "f": { "$split": ["$f", " "] } } }]],
+        ["the elements of a text", [1], "a", [{ "$set": { "f": { "$map": { "input": "$f", "in": 1 } } } }]],
+        ["the fields of a text", { "a": 1 }, "a", [{ "$set": { "f": { "$mergeObjects": ["$f", { "b": 1 }] } } }]],
+        ["the year of a text", (DateTime::now()), "a", [{ "$set": { "f": { "$year": "$f" } } }]],
+        ["a day after a text", (DateTime::now()), "a", [{ "$set": { "f": { "$dateToString": { "date": "$f" } } } }]],
+        ["a text that is no day", "2026-12-31", "a", [{ "$set": { "f": { "$toDate": "$f" } } }]],
+        ["no time zone", "Asia/Seoul", "nowhere", [{ "$set": { "f": { "$hour": { "date": "$$NOW", "timezone": "$f" } } } }]],
+        ["no pattern", "a", "(", [{ "$set": { "f": { "$regexMatch": { "input": "a", "regex": "$f" } } } }]],
+        ["no branch for a value", 1, 2, [{ "$set": { "f": { "$switch": { "branches": [{ "case": { "$eq": ["$f", 1] }, "then": 1 }] } } } }]],
+        ["a script that finds nothing", { "a": 1 }, null, [{ "$set": { "f": { "$function": { "body": "function(f) { return f.a; }", "args": ["$f"], "lang": "js" } } } }]],
+        ["a text that gets too large", "a", (large), [{ "$set": { "f": { "$concat": ["$f", "$f"] } } }]],
+    ]
+}
+
+/// Three items change a document each, and the second one or its document has a value that does not go together with
+/// the change. Then the others are written, and that one is set aside.
+#[test]
+fn r21_an_item_with_a_value_that_does_not_fit_is_set_aside() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.store_of(&db.client);
+        db.index("rows", doc! { "flat": "2d" }).await;
+        db.index("rows", doc! { "at": "2dsphere" }).await;
+        db.index("rows", doc! { "words": "text" }).await;
+        db.index("rows", doc! { "hash": "hashed" }).await;
+        let (rows, mut wrong) = (db.of("rows"), vec![]);
+        for (number, misfit) in misfits().iter().enumerate() {
+            let misfit = misfit.as_array().unwrap();
+            let (what, change) = (&misfit[0], misfit.last().unwrap());
+            let new = [1, 2, 1].iter().zip(1..);
+            let new = new.map(|(which, id)| doc! { "_id": id, "f": misfit[*which].clone() });
+            rows.delete_many(doc! {}).await.expect("the rows are there");
+            rows.insert_many(new).await.expect("no rows");
+            let write = async |tx: &mut MongoTx, items: &[i64]| {
+                for id in items {
+                    let change = if *id == 2 { change } else { &misfit[3] };
+                    let change = match change.as_array() {
+                        Some(stages) => {
+                            let stages = stages.iter().map(|stage| stage.as_document().unwrap());
+                            stages.cloned().collect::<Vec<_>>().into()
+                        }
+                        None => UpdateModifications::from(change.as_document().unwrap().clone()),
+                    };
+                    let change = rows.update_one(doc! { "_id": id }, change);
+                    let changed = change.session(&mut **tx).await?;
+                    assert_eq!(changed.matched_count, 1);
+                }
+                Ok(())
+            };
+            let job = Job::new("job", number).run(&store, async |cx: Cx<MongoTx>| {
+                let items = cx.step("change").read(records(1..=3)).max_rejects(1);
+                Ok(items.write(write).await?)
+            });
+            let run = match job.await {
+                Ok(report) => report.run,
+                Err(e) => {
+                    wrong.push(format!("{what}: {}", causes(&e).last().unwrap()));
+                    continue;
+                }
+            };
+            let rejects = db.of("batchwright_reject");
+            let rejects = rejects.find(doc! { "run": run }).await.expect("no rejects");
+            let rejects: Vec<_> = rejects.try_collect().await.expect("no rejects");
+            let found: Vec<_> = rejects.iter().map(|r| r.get_str("position").ok()).collect();
+            if found != [Some("2")] {
+                wrong.push(format!("{what}: {rejects:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "not set aside:\n{}", wrong.join("\n"));
+    });
+}
+
+/// A change that also returns the document fails as a command, and not as a write.
+#[test]
+fn r21_a_document_that_is_changed_and_returned_can_be_to_blame() {
+    run(database(), async |db: &MongoDb| {
+        let rows = db.of("rows");
+        rows.insert_one(doc! { "_id": 1, "f": "a" })
+            .await
+            .expect("no row");
+        let push = doc! { "$push": { "f": 1 } };
+        let push = rows.find_one_and_update(doc! { "_id": 1 }, push).await;
+        let errors = vec![("`$push` to a text", push.unwrap_err())];
+        db.assert_causes(Cause::Data, errors).await;
+    });
+}
+
+/// The server refuses a whole command with too deep a document in it, before it looks at what it is told to write. And the
+/// driver sends no name of a field with a zero in it. Both are only the fault of the second item.
+#[test]
+fn r21_an_item_that_does_not_get_as_far_as_the_collection_is_set_aside() {
+    let check = || {
+        run(database(), async |db: &MongoDb| {
+            let deep = (0..200).fold(doc! {}, |inside, _| doc! { "f": inside });
+            let (store, rows) = (db.store_of(&db.client), db.of("rows"));
+            for (name, wrong) in [("deep", deep), ("zero", doc! { "a\0b": 1 })] {
+                rows.delete_many(doc! {}).await.expect("no answer");
+                let write = async |tx: &mut MongoTx, items: &[i64]| {
+                    for id in items {
+                        let row = if *id == 2 {
+                            wrong.clone()
+                        } else {
+                            doc! { "f": 1 }
+                        };
+                        let new = rows.update_one(doc! { "_id": id }, doc! { "$setOnInsert": row });
+                        new.upsert(true).session(&mut **tx).await?;
+                    }
+                    Ok(())
+                };
+                let job = Job::new("job", name).run(&store, async |cx: Cx<MongoTx>| {
+                    let items = cx.step("load").read(records(1..=3)).max_rejects(1);
+                    Ok(items.write(write).await?)
+                });
+                let report = job.await.expect("one item stops all of them");
+                assert_eq!(report.steps[0].counts.rejected, 1, "{name}");
+                assert_eq!(db.rows().await, [1, 3], "{name}");
+            }
+        });
+    };
+    // The driver goes into the document level by level, and a test has only 2 MiB for that.
+    let checks = std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(check);
+    let checked = checks.expect("no thread").join();
+    checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// If these were held against the items, good ones would be set aside.
+#[test]
+fn r21_errors_that_say_nothing_about_a_document_blame_nobody() {
+    run(database(), async |db: &MongoDb| {
+        let rows = db.of("rows");
+        rows.insert_one(doc! { "_id": 1, "f": 1 })
+            .await
+            .expect("no row");
+        let update = async |update: UpdateModifications| {
+            let updated = rows.update_one(doc! { "_id": 1 }, update).await;
+            updated.unwrap_err()
+        };
+        let set = |expression: Document| vec![doc! { "$set": { "f": expression } }].into();
+        let no_index = rows.find_one(doc! {}).hint(Hint::Name("nothing".into()));
+        let mut session = db.begin().await;
+        let names = db.client.database(&db.name);
+        let names = names.run_command(doc! { "listCollections": 1 });
+        let names = names.session(&mut session).await;
+        let refused = |code: i32| {
+            let refused = json!({ "code": code, "codeName": "", "errmsg": "" });
+            serde_json::from_value::<CommandError>(refused).expect("no such error")
+        };
+        let concern = json!({ "code": 2, "codeName": "", "errmsg": "", "errInfo": null });
+        let concern = serde_json::from_value(concern).expect("no such error");
+        let mut errors = vec![
+            (
+                "two operators for one field",
+                update(doc! { "$set": { "f": 1 }, "$inc": { "f": 1 } }.into()).await,
+            ),
+            (
+                "no such stage",
+                update(vec![doc! { "$nothing": {} }].into()).await,
+            ),
+            (
+                "a stage that changes nothing",
+                update(vec![doc! { "$match": {} }].into()).await,
+            ),
+            (
+                "no such expression",
+                update(set(doc! { "$nothing": 1 })).await,
+            ),
+            (
+                "too few arguments",
+                update(set(doc! { "$divide": [1] })).await,
+            ),
+            ("no such index", no_index.await.unwrap_err()),
+            ("not in a transaction", names.unwrap_err()),
+            (
+                "a wrong write concern",
+                ErrorKindOf::Write(WriteFailure::WriteConcernError(concern)).into(),
+            ),
+        ];
+        // The last one is from Atlas, for a quota.
+        for (what, code) in [
+            ("an internal error", 1),
+            ("an unknown error", 8),
+            ("no right", 13),
+            ("a full disk", 14_031),
+            ("a quota", 8000),
+        ] {
+            errors.push((what, ErrorKindOf::Command(refused(code)).into()));
+        }
         db.assert_causes(Cause::Other, errors).await;
     });
 }
@@ -874,7 +1113,7 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
         let (start, owner) = (number(), number());
         let is_his = async || {
             let lease = lease().await;
-            lease.is_some_and(|lease| lease.get_i64("owner") == Ok(owner))
+            lease.is_some_and(|lease| lease.get_i64("owner").ok() == Some(owner))
         };
         let opened = maker.open("job", "key", &Value::Null, start).await;
         let run = opened.expect("no run").run;
@@ -993,7 +1232,7 @@ fn r5_a_late_call_does_not_bring_an_owner_back() {
         let mut claim = own(&old, &at, start, LONG).await;
         let saved = save(db, &old, &mut claim, 1).await;
         saved.expect("the owner cannot save");
-        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn"));
+        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn").ok());
 
         // This one has seen that the run is open, and comes as far as the lease.
         let words = ["batchwright_step", on!("findAndModify", part)];
@@ -1011,11 +1250,11 @@ fn r5_a_late_call_does_not_bring_an_owner_back() {
         look.hold();
         kill.hold();
         let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
-        while db.lease().await.get_i64("owner") == Ok(owner) {
+        while db.lease().await.get_i64("owner").ok() == Some(owner) {
             sleep(SHORT / 10).await;
         }
         step.go();
-        while db.lease().await.get_i64("turn") == turn {
+        while db.lease().await.get_i64("turn").ok() == turn {
             sleep(SHORT / 10).await;
         }
         late.abort();
@@ -1050,13 +1289,13 @@ fn r5_a_late_call_hides_no_transaction() {
         let claim = own(&old, &at, start, LONG).await;
         let mut tx = old.begin(&claim).await.expect("no transaction");
         db.lock_part(&mut tx).await;
-        let turn = db.lease().await.get_i64("turn");
+        let turn = db.lease().await.get_i64("turn").ok();
 
         let (client, part) = db.line(on!("findAndModify", part)).await;
         let (slow, owner) = (db.store_of(&client), claim.owner);
         part.hold();
         let late = tokio::spawn(async move { slow.take(&at, start, owner, LONG, &[], &[]).await });
-        while db.lease().await.get_i64("turn") == turn {
+        while db.lease().await.get_i64("turn").ok() == turn {
             sleep(SHORT / 10).await;
         }
         let (client, leases) = db.line(on!("update", lease)).await;
@@ -1094,7 +1333,7 @@ fn r5_a_late_call_that_goes_on_hides_no_transaction() {
         let claim = own(&old, &at, start, LONG).await;
         let mut tx = old.begin(&claim).await.expect("no transaction");
         db.lock_part(&mut tx).await;
-        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn"));
+        let (owner, turn) = (claim.owner, db.lease().await.get_i64("turn").ok());
 
         let words = ["batchwright_step", on!("findAndModify", part)];
         let (client, [step, part]) = db.lines(words).await;
@@ -1107,11 +1346,11 @@ fn r5_a_late_call_that_goes_on_hides_no_transaction() {
         let far = db.store_of(&client);
         look.hold();
         let given_up = tokio::spawn(async move { far.abandon("job", "key").await });
-        while db.lease().await.get_i64("owner") == Ok(owner) {
+        while db.lease().await.get_i64("owner").ok() == Some(owner) {
             sleep(SHORT / 10).await;
         }
         step.go();
-        while db.lease().await.get_i64("turn") == turn {
+        while db.lease().await.get_i64("turn").ok() == turn {
             sleep(SHORT / 10).await;
         }
         look.go();
@@ -1715,12 +1954,50 @@ async fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
     }
 }
 
+/// No server is needed to see that. With two, a function in a transaction and one that writes about what was sent would leave the
+/// engine none.
+#[tokio::test]
+async fn r30_a_pool_that_is_too_small_is_refused() {
+    for few in [1, 2, 3, 10] {
+        let address = format!("mongodb://localhost/?maxPoolSize={few}");
+        let connected = Mongo::connect(&address, "shop").await;
+        let refused = connected.err().map(|e| e.to_string());
+        assert_eq!(refused.is_some(), few < 3, "{few}: {refused:?}");
+        let says_why = refused.is_none_or(|e| e.contains(&format!("maxPoolSize={few}")));
+        assert!(says_why, "{few}");
+    }
+}
+
 /// No server is needed to see that.
 #[tokio::test]
 async fn r30_an_address_with_a_load_balancer_is_refused() {
     let refused = Mongo::connect("mongodb://localhost/?loadBalanced=true", "shop").await;
     let refused = refused.expect_err("nobody said a word").to_string();
     assert!(refused.contains("loadBalanced"), "{refused}");
+}
+
+/// Whoever completes the run takes away the leases that are left. If it does not come to that, for example because another server
+/// takes over, it hears at its next try that the run is completed.
+#[test]
+fn r7_no_lease_is_left_of_a_completed_run() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let leases = db.of("batchwright_lease");
+        let left = leases.find_one(doc! {}).await.expect("no answer");
+        let left = left.expect("there is no lease");
+        let saved = save_and(db, &store, &mut claim, 1, true).await;
+        saved.expect("it was not saved");
+        for call in 1..=2 {
+            leases.insert_one(&left).await.expect("it is not back");
+            let end = Ending::Completed(json!(1));
+            let undone = store.finish(at.run, start, &end, &[]).await;
+            assert_eq!(undone.expect("the run is not completed"), [""; 0]);
+            let left = leases.count_documents(doc! {}).await.expect("no answer");
+            assert_eq!(left, 0, "after {call} calls");
+        }
+    });
 }
 
 /// An owner begins a transaction and freezes, and its part gets another owner. When it wakes up, its first
@@ -2121,5 +2398,310 @@ fn r15_a_server_that_ends_no_session_stops_nobody() {
         assert_eq!(settled.expect("no answer"), Settled::NotSaved);
         let given_up = new.abandon("job", "key").await;
         given_up.expect("the run cannot be given up");
+    });
+}
+
+/// A server that answers every command with what this returns for it. Returns its address.
+fn server_that(answers: impl Fn(&Document) -> Document + Clone + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("no free port");
+    let address = listener.local_addr().expect("no address");
+    thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let answers = answers.clone();
+            thread::spawn(move || -> std::io::Result<()> {
+                loop {
+                    // The length of all, two numbers, what it is, the flags and the kind of what follows.
+                    let mut head = [0; 21];
+                    client.read_exact(&mut head)?;
+                    let length = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+                    let mut body = vec![0; length(&head[..4]) as usize - head.len()];
+                    client.read_exact(&mut body)?;
+                    let command = Document::from_reader(&*body).expect("no command");
+                    let mut answer = vec![];
+                    let answered = answers(&command).to_writer(&mut answer);
+                    answered.expect("no answer");
+                    let length = (head.len() + answer.len()) as u32;
+                    let mut reply = length.to_le_bytes().to_vec();
+                    reply.extend([0; 4]);
+                    reply.extend(&head[4..8]);
+                    reply.extend(&head[12..16]);
+                    reply.extend([0; 5]);
+                    reply.extend(answer);
+                    client.write_all(&reply)?;
+                }
+            });
+        }
+    });
+    address.to_string()
+}
+
+/// What a server says about itself that stands alone.
+fn alone() -> Document {
+    doc! {
+        "ok": 1, "isWritablePrimary": true, "ismaster": true, "helloOk": true, "minWireVersion": 0, "maxWireVersion": 17,
+        "maxBsonObjectSize": 16 << 20, "maxMessageSizeBytes": 48_000_000, "maxWriteBatchSize": 100_000,
+    }
+}
+
+/// Every step would fail there, and the server gives an advice that does not help.
+#[tokio::test]
+async fn r30_a_server_without_transactions_is_refused() {
+    let address = server_that(|_| alone());
+    let store = Mongo::connect(&format!("mongodb://{address}"), "shop").await;
+    let refused = store.expect("no store").prepare().await;
+    let refused = refused.expect_err("nobody said a word");
+    assert_eq!(refused.kind(), ErrorKind::Misuse, "{refused}");
+    assert!(refused.to_string().contains("replica set"), "{refused}");
+}
+
+/// A router says so in another way.
+#[tokio::test]
+async fn r30_a_router_has_transactions() {
+    let address = server_that(|_| {
+        let mut router = alone();
+        router.insert("msg", "isdbgrid");
+        router
+    });
+    let store = Mongo::connect(&format!("mongodb://{address}"), "shop").await;
+    let failed = store.expect("no store").prepare().await;
+    // It can do nothing else.
+    let failed = failed.expect_err("there are no collections");
+    assert_ne!(failed.kind(), ErrorKind::Misuse, "{failed}");
+}
+
+/// A server that ends while a connection logs in. The driver says that the login has failed, and only the cause of that
+/// is what the server has said.
+#[tokio::test]
+async fn r19_a_server_that_ends_during_a_login_is_passing() {
+    for (code, cause) in [
+        (11_600, Cause::Passing),
+        (91, Cause::Passing),
+        (18, Cause::Other),
+    ] {
+        let address = server_that(move |command| match command.contains_key("saslStart") {
+            true => doc! { "ok": 0, "code": code, "codeName": "", "errmsg": "no login" },
+            false => alone(),
+        });
+        let uri = format!("mongodb://me:secret@{address}/?authMechanism=SCRAM-SHA-256");
+        let store = Mongo::connect(&uri, "shop").await.expect("no store");
+        let error = store.client().list_database_names().await.unwrap_err();
+        let kind = &*error.kind;
+        assert!(
+            matches!(kind, ErrorKindOf::Authentication { .. }),
+            "{error}"
+        );
+        assert_eq!(store.cause(&error), cause, "{code}: {error}");
+    }
+}
+
+/// The server has a code for that, but newer ones can have others. The labels stay.
+#[tokio::test]
+async fn r19_what_the_server_calls_passing_is_passing() {
+    for (label, cause) in [
+        ("RetryableError", Cause::Passing),
+        ("SystemOverloadedError", Cause::Passing),
+        ("RetryableWriteError", Cause::Passing),
+        ("NoWritesPerformed", Cause::Other),
+    ] {
+        let address = server_that(move |command| match command.contains_key("insert") {
+            true => {
+                doc! { "ok": 0, "code": 462, "codeName": "", "errmsg": "too much", "errorLabels": [label] }
+            }
+            false => alone(),
+        });
+        let store = Mongo::connect(&format!("mongodb://{address}"), "shop").await;
+        let store = store.expect("no store");
+        let rows = store.client().database("shop").collection("rows");
+        let error = rows.insert_one(doc! {}).await.unwrap_err();
+        assert_eq!(store.cause(&error), cause, "{label}: {error}");
+    }
+}
+
+/// Many runs renew their leases at the same time, and the answers to some of them take long. The others get through.
+#[test]
+fn r11_a_lease_is_renewed_while_others_wait_for_their_answers() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (_, slow) = one_part(&store).await;
+        let (_, quick) = one_part(&store).await;
+        let mut lock = db.begin().await;
+        let starts = db.of("batchwright_start");
+        let change = starts.update_one(doc! { "_id": slow }, doc! { "$set": { "host": "" } });
+        change.session(&mut lock).await.expect("no start");
+        let slow = join_all((0..5).map(|_| store.beat(slow, &[])));
+        let others = async {
+            sleep(SHORT).await;
+            let beat = timeout(SOON, store.beat(quick, &[])).await;
+            let ended = lock.abort_transaction().await;
+            ended.expect("the transaction cannot be ended");
+            beat
+        };
+        let (slow, quick) = join(slow, others).await;
+        let quick = quick.expect("it waits for the leases of others");
+        quick.expect("no answer");
+        for slow in slow {
+            slow.expect("no answer");
+        }
+    });
+}
+
+/// There are twice as many parts as connections, and their statements take longer than the engine waits for an answer. A
+/// part that has to wait for its turn does not mean that the database is silent. Two connections are left for the engine.
+#[test]
+fn r15_a_part_waits_for_its_turn_if_all_connections_are_in_use() {
+    run(database(), async |db: &MongoDb| {
+        let and = if db.address.contains('?') { '&' } else { '?' };
+        let few = format!("{}{and}maxPoolSize=4", db.address);
+        let store = Mongo::connect(&few, &db.name).await.expect("no store");
+        let rows = store.client().database(&db.name);
+        let rows = rows.collection::<Document>("rows");
+        rows.insert_one(doc! { "_id": 0_i64 })
+            .await
+            .expect("no row");
+        let (now, most) = (AtomicI64::new(0), AtomicI64::new(0));
+        let job = Job::new("job", "key").lease(Duration::from_secs(1));
+        let job = job.patience(Duration::from_millis(300));
+        let job = job.run(&store, async |cx: Cx<MongoTx>| {
+            let step = cx.step("load").parts(async || Ok((1..=8).collect()));
+            let load = async |part: Part<MongoTx>, row: i64| {
+                let write = async |tx: &mut MongoTx, _: &[i64]| {
+                    most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                    let slow = doc! { "$where": "sleep(1600) || true" };
+                    rows.find_one(slow).session(&mut **tx).await?;
+                    now.fetch_sub(1, Relaxed);
+                    db.put(tx, row).await
+                };
+                part.read(records([row])).write(write).await?;
+                Ok(())
+            };
+            step.each(8, load).await?;
+            Ok(())
+        });
+        let report = job.await.expect("a part did not wait for its turn");
+        assert_eq!(report.steps[0].counts.written, 8);
+        assert_eq!(db.rows().await, (0..=8).collect::<Vec<_>>());
+        assert_eq!(most.into_inner(), 2);
+    });
+}
+
+/// The server refuses every command there that is not in the stable API.
+#[test]
+fn r12_a_client_with_only_the_stable_api_is_enough() {
+    run(database(), async |db: &MongoDb| {
+        let mut options = ClientOptions::parse(&db.address).await.expect("no address");
+        let api = ServerApi::builder().version(ServerApiVersion::V1);
+        options.server_api = Some(api.strict(true).build());
+        let client = Client::with_options(options).expect("no client");
+        let store = db.store_of(&client);
+        store
+            .prepare()
+            .await
+            .expect("the collections cannot be made");
+        let job = Job::new("job", "key").run(&store, async |cx: Cx<MongoTx>| {
+            let first = async |tx: &mut MongoTx| db.put(tx, 1).await;
+            cx.step("first").tx(first).await?;
+            let step = cx.step("load").parts(async || Ok(vec![2, 3]));
+            let load = async |part: Part<MongoTx>, row: i64| {
+                let write = async |tx: &mut MongoTx, _: &[i64]| db.put(tx, row).await;
+                part.read(records([row])).write(write).await?;
+                Ok(())
+            };
+            step.each(2, load).await?;
+            Ok(())
+        });
+        let report = job.await.expect("a command is not in the stable API");
+        assert_eq!(report.steps[1].counts.written, 2);
+        assert_eq!(db.rows().await, [1, 2, 3]);
+    });
+}
+
+/// The query in the documentation of `batchwright::mongodb`. With `$gt` alone the numbers would be all.
+#[test]
+fn r27_pages_with_keys_of_several_types_come_to_the_end() {
+    run(database(), async |db: &MongoDb| {
+        let (from, to) = (db.of("from"), db.of("rows"));
+        let ids = |n: i32| -> [Bson; 5] {
+            let day = DateTime::from_millis(n.into());
+            [
+                n.into(),
+                (f64::from(n) + 0.5).into(),
+                format!("$a{n}").into(),
+                ObjectId::new().into(),
+                day.into(),
+            ]
+        };
+        let new = (0..4).flat_map(ids).map(|id| doc! { "_id": id });
+        from.insert_many(new).await.expect("no rows");
+        let store = db.store_of(&db.client);
+        let source = pages(
+            "_id",
+            |last: Option<Bson>| {
+                let from = from.clone();
+                async move {
+                    let after = match last {
+                        Some(last) => doc! { "$expr": { "$gt": ["$_id", { "$literal": last }] } },
+                        None => doc! {},
+                    };
+                    let page = from.find(after).sort(doc! { "_id": 1 }).limit(3).await?;
+                    Ok(page.try_collect().await?)
+                }
+            },
+            |row: &Document| row["_id"].clone(),
+        );
+        let start = async |last: usize| {
+            let rows = AtomicI64::new(0);
+            let job = Job::new("job", "key").run(&store, async |cx: Cx<MongoTx>| {
+                let write = async |tx: &mut MongoTx, items: &[Document]| {
+                    if rows.fetch_add(items.len() as i64, Relaxed) >= last as i64 {
+                        return Err("it dies".into());
+                    }
+                    to.insert_many(items).session(&mut **tx).await?;
+                    Ok(())
+                };
+                let items = cx.step("copy").read(source.clone()).chunks(2);
+                Ok(items.write(write).await?)
+            });
+            job.await
+        };
+        // So that it also goes on after a key that was stored.
+        for last in [6, 6] {
+            start(last).await.expect_err("it goes on after its death");
+        }
+        let report = start(100).await.expect("not all rows can be copied");
+        assert_eq!(report.steps[0].counts.written, 20);
+        let copied = to.count_documents(doc! {}).await.expect("no number");
+        assert_eq!(copied, 20);
+    });
+}
+
+/// The statement in the documentation of `MongoTx`. An insert that fails would end the transaction.
+#[test]
+fn r19_a_row_that_is_there_is_left_out_without_an_error() {
+    run(database(), async |db: &MongoDb| {
+        let rows = db.of("rows");
+        rows.insert_one(doc! { "_id": 2_i64, "is": "old" })
+            .await
+            .expect("no row");
+        let calls = AtomicI64::new(0);
+        let store = db.store_of(&db.client);
+        let job = Job::new("job", "key").run(&store, async |cx: Cx<MongoTx>| {
+            let write = async |tx: &mut MongoTx, items: &[i64]| {
+                calls.fetch_add(1, Relaxed);
+                for id in items {
+                    let new = doc! { "$setOnInsert": { "_id": id, "is": "new" } };
+                    let new = rows.update_one(doc! { "_id": id }, new).upsert(true);
+                    new.session(&mut **tx).await?;
+                }
+                Ok(())
+            };
+            let items = cx.step("load").read(records(1..=3));
+            Ok(items.write(write).await?)
+        });
+        let report = job.await.expect("a row is in the way");
+        assert_eq!(report.steps[0].counts.written, 3);
+        assert_eq!(calls.into_inner(), 1);
+        assert_eq!(db.rows().await, [1, 2, 3]);
+        let old = rows.find_one(doc! { "_id": 2_i64, "is": "old" }).await;
+        assert!(old.expect("no answer").is_some(), "the row was changed");
     });
 }

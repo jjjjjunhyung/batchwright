@@ -1,7 +1,10 @@
 # Tables
 
-Version 1. The names of the tables are the same in every database. In MongoDB they are collections, and
-the few things that are different there are [below](#in-mongodb).
+Version 2 in PostgreSQL. The names of the tables are the same in every database. In MongoDB they are collections, and
+the few things that are different there are [below](#in-mongodb). They still have version 1.
+
+`prepare` creates the tables, and brings those of an older version up to date (R6). For a database that is changed by
+migrations only, the statements are in the constants `SCHEMA` and `UPGRADES` of the module `postgres`.
 
 `batchwright_version`: one row.
 
@@ -59,7 +62,9 @@ the few things that are different there are [below](#in-mongodb).
 | saved_at | time, empty | when something was saved last |
 
 `batchwright_lease`: one row per part that is not done. It goes away when the part is done. It is a row of
-its own so that renewing a lease never waits for the transaction of a chunk, and never disturbs one.
+its own so that renewing a lease never waits for the transaction of a chunk, and never disturbs one. If a function
+has chosen the isolation level `repeatable read` or `serializable`, or if the process dies in MongoDB at the wrong
+moment, the row can stay for a while. The lease of a part that is done means nothing.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -80,6 +85,7 @@ its own so that renewing a lease never waits for the transaction of a chunk, and
 | kind | text | `read`, `work`, `write` or `doubt` (R21, R22) |
 | reason | text | the error, at most 4,000 characters. It can contain data of the item |
 | created_at | time | |
+| id | bigint, key | |
 
 ## In MongoDB
 
@@ -140,7 +146,7 @@ join batchwright_part p using (run, step, part)
 join batchwright_step t using (run, step)
 join batchwright_run r using (run)
 join batchwright_start s on s.start = l.start
-where l.owner <> 0 and l.until > now()
+where l.owner <> 0 and l.until > now() and not p.done
     and coalesce(p.saved_at, t.created_at) < now() - interval '10 minutes';
 ```
 

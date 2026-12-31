@@ -1,8 +1,9 @@
 //! The connections of the engine.
 
+use super::statements::ABOUT;
 use crate::Result;
-use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use crate::store::{Room, Rooms};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,14 +13,26 @@ use tokio::time::{Instant, timeout};
 /// How long a connection that was there before has for its first answer.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(5);
 
-/// Connections that only the engine uses, as many at the same time as the pool may have and two more.
+/// How long it takes at most to find out that there is no way to the server. It is less than the usual lease, so that the
+/// reason is known before the engine gives the call up.
+const CONNECT: Duration = Duration::from_secs(20);
+
+/// How many connections there are beside those for the functions of the job. One of them is for what a function writes about
+/// items that were sent, if there is no other. So the engine always has one for its calls.
+const OWN: usize = 2;
+
+/// Connections that only the engine uses.
 ///
 /// They do not come from the pool, because it waits without an end for a connection that goes silent
 /// while it comes back, and its place stays taken for as long (R15). A job can also use up the pool.
 #[derive(Debug)]
 pub(crate) struct Connections {
     pool: PgPool,
+    /// For everything that takes a connection from here. No call of the engine keeps one for long.
     places: Arc<Semaphore>,
+    /// For the transactions in which a function of the job works, as many as the pool may have. One can take hours, so there
+    /// are fewer of these than places. Otherwise nothing could be saved or given back until one of them ends (R15).
+    rooms: Rooms,
     /// Those that nobody uses, the last one that was used at the end.
     idle: Mutex<Vec<Idle>>,
     /// For the heartbeat, because the parts can use up the others.
@@ -35,8 +48,30 @@ pub(crate) struct Own(tokio::sync::Mutex<Option<PgConnection>>);
 #[derive(Debug)]
 struct Idle {
     connection: PgConnection,
-    made: Instant,
+    made: Made,
     since: Instant,
+}
+
+/// What is known about a connection from its beginning.
+#[derive(Debug)]
+struct Made {
+    at: Instant,
+    /// The settings of its session.
+    settings: String,
+}
+
+/// What a connection says about itself.
+struct About {
+    process: Process,
+    settings: String,
+}
+
+/// The process of the server that works for a connection. Another one can have its number later, but hardly after
+/// the same start of the server.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Process {
+    pub number: i32,
+    pub server: i64,
 }
 
 /// The connection of such a place. Like the others it goes [`back`](InUse::back) after the last answer.
@@ -50,33 +85,36 @@ pub(crate) struct InUse<'a> {
 #[derive(Debug)]
 pub(crate) struct Lent {
     connection: PgConnection,
-    made: Instant,
+    made: Made,
     owner: Arc<Connections>,
     _place: OwnedSemaphorePermit,
 }
 
 impl Connections {
     pub fn new(pool: PgPool) -> Self {
-        let places = pool.options().get_max_connections().max(1);
+        let rooms = pool.options().get_max_connections().max(1) as usize;
         Connections {
             pool,
-            places: Arc::new(Semaphore::new(places as usize)),
+            places: Arc::new(Semaphore::new(rooms + OWN)),
+            rooms: Rooms::new(rooms),
             idle: Mutex::default(),
             beats: Own::default(),
             questions: Own::default(),
         }
     }
 
-    /// Lends a connection that gives a sign of life. If it is for a transaction, this is the answer to
-    /// `begin`, which comes back with its first row.
+    /// Room for one more transaction in which a function of the job works.
+    pub async fn room(&self, is_urgent: bool) -> Room {
+        self.rooms.room(is_urgent).await
+    }
+
+    /// Lends a connection that gives a sign of life. If it is for a transaction, this is the answer to `begin`.
     pub async fn lend(
         self: &Arc<Self>,
         begin: Option<&str>,
-    ) -> Result<(Lent, Option<PgRow>), sqlx::Error> {
-        let place = Arc::clone(&self.places).acquire_owned();
-        let place = timeout(self.pool.options().get_acquire_timeout(), place).await;
-        let place = place.map_err(|_| sqlx::Error::PoolTimedOut)?;
-        let place = place.map_err(|_| sqlx::Error::PoolClosed)?;
+    ) -> Result<(Lent, Process), sqlx::Error> {
+        let place = Arc::clone(&self.places).acquire_owned().await;
+        let place = place.expect("nobody closes it");
         while let Some(Idle {
             mut connection,
             made,
@@ -87,20 +125,28 @@ impl Connections {
             let silent = Silent(self);
             if let Ok(answer) = timeout(SIGN_OF_LIFE, ask(&mut connection, begin)).await {
                 std::mem::forget(silent);
-                if let Ok(row) = answer {
-                    return Ok((self.lent(connection, made, place), row));
+                match answer {
+                    Ok(about) if about.settings == made.settings => {
+                        return Ok((self.lent(connection, made, place), about.process));
+                    }
+                    // A function has changed a setting for the whole session. Nobody else must get to feel it.
+                    Ok(_) => {
+                        let _ = connection.close().await;
+                    }
+                    Err(_) => {}
                 }
             }
         }
         let mut connection = self.connect().await?;
-        let made = Instant::now();
+        let at = Instant::now();
         // The transactions of the engine are begun and ended without sqlx, which only hands out those of its
         // pool. From now on it takes the connection for one with a transaction, and makes a savepoint
         // of another one that a function of the job begins.
         std::mem::forget(connection.begin().await?);
         sqlx::raw_sql("rollback").execute(&mut connection).await?;
-        let row = ask(&mut connection, begin).await?;
-        Ok((self.lent(connection, made, place), row))
+        let About { process, settings } = ask(&mut connection, begin).await?;
+        let made = Made { at, settings };
+        Ok((self.lent(connection, made, place), process))
     }
 
     /// One of the two that are not lent, after a sign of life.
@@ -117,16 +163,28 @@ impl Connections {
 
     /// What the pool does with a new connection is done with this one, too.
     async fn connect(&self) -> Result<PgConnection, sqlx::Error> {
+        let address = (*self.pool.connect_options()).clone();
         let options = self.pool.options().clone();
+        let limit = options.get_acquire_timeout().min(CONNECT);
         let options = options.min_connections(0).max_connections(1);
-        let pool = options.connect_lazy_with((*self.pool.connect_options()).clone());
-        Ok(pool.acquire().await?.detach())
+        let pool = options
+            .acquire_timeout(limit)
+            .connect_lazy_with(address.clone());
+        match pool.acquire().await {
+            // A pool tries again if the server refuses it, and does not say so in the end.
+            Err(sqlx::Error::PoolTimedOut) => {
+                let once_more = timeout(SIGN_OF_LIFE, PgConnection::connect_with(&address));
+                let refused = once_more.await.ok().and_then(Result::err);
+                Err(refused.unwrap_or(sqlx::Error::PoolTimedOut))
+            }
+            connection => Ok(connection?.detach()),
+        }
     }
 
     fn lent(
         self: &Arc<Self>,
         connection: PgConnection,
-        made: Instant,
+        made: Made,
         place: OwnedSemaphorePermit,
     ) -> Lent {
         Lent {
@@ -145,7 +203,7 @@ impl Connections {
         };
         let mut idle = self.idle();
         idle.retain(|one| {
-            is_within(one.made, options.get_max_lifetime())
+            is_within(one.made.at, options.get_max_lifetime())
                 && is_within(one.since, options.get_idle_timeout())
         });
         idle.pop()
@@ -166,18 +224,22 @@ impl Drop for Silent<'_> {
     }
 }
 
-async fn ask(
-    connection: &mut PgConnection,
-    begin: Option<&str>,
-) -> Result<Option<PgRow>, sqlx::Error> {
-    match begin {
-        Some(sql) => {
-            sqlx::raw_sql(AssertSqlSafe(sql))
-                .fetch_optional(connection)
-                .await
-        }
-        None => connection.ping().await.map(|()| None),
-    }
+/// Begins a transaction in the same message, if there is one to begin. The question is one of its own, because after a query a
+/// function could not choose the isolation level any more.
+async fn ask(connection: &mut PgConnection, begin: Option<&str>) -> Result<About, sqlx::Error> {
+    let sql = match begin {
+        Some(begin) => format!("begin; {ABOUT}; commit; {begin}"),
+        None => ABOUT.into(),
+    };
+    let row = sqlx::raw_sql(AssertSqlSafe(sql));
+    let row = row.fetch_one(connection).await?;
+    Ok(About {
+        process: Process {
+            number: row.try_get(0)?,
+            server: row.try_get(1)?,
+        },
+        settings: row.try_get(2)?,
+    })
 }
 
 impl Lent {
