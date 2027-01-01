@@ -129,8 +129,8 @@ test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
 rule = 'R6'
 what = 'a file goes on a line behind the position of 0.1.0'
 file = 'crates/batchwright/src/files/csv.rs'
-find = '.set_line(next.line)'
-replace = '.set_line(next.line + 1)'
+find = 'position.set_byte(byte).set_line(line).set_record(record);'
+replace = 'position.set_byte(byte).set_line(line + 1).set_record(record);'
 test = 'batchwright-testkit::forms::r26_reading_goes_on_after_a_position_of_0_1_0'
 
 [[change]]
@@ -196,3 +196,120 @@ file = 'crates/batchwright/src/chunk/flow.rs'
 find = 'let maybe = note.get("maybe").and_then(Value::as_array);'
 replace = 'let maybe = note.get("sent").and_then(Value::as_array);'
 test = 'batchwright-testkit::forms::r22_a_note_of_0_1_0_is_read'
+
+[[change]]
+rule = 'R6'
+what = 'the position of a line says under another name where the next one is'
+file = 'crates/batchwright/src/files/lines.rs'
+find = '''
+pub struct LinePosition {
+    line: u64,
+    next: Place,
+}
+'''
+replace = '''
+pub struct LinePosition {
+    line: u64,
+    #[serde(rename = "goes_on")]
+    next: Place,
+}
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'the position in an array says under another name which element it is'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '''
+pub struct JsonArrayPosition {
+    element: u64,
+'''
+replace = '''
+pub struct JsonArrayPosition {
+    #[serde(rename = "number")]
+    element: u64,
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'the position in several files says under another name where it is'
+file = 'crates/batchwright/src/files/many.rs'
+find = '''
+    file: u64,
+    at: P,
+}
+'''
+replace = '''
+    file: u64,
+    #[serde(rename = "position")]
+    at: P,
+}
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'several files say under another name what they are'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'json!({ "files": all })'
+replace = 'json!({ "all": all })'
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of lines describes itself under another name'
+file = 'crates/batchwright/src/files/lines.rs'
+find = 'SourceFile::new(path, "file")'
+replace = 'SourceFile::new(path, "text")'
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file says under another name that it is unpacked'
+file = 'crates/batchwright/src/files.rs'
+find = 'of_format["unpack"] ='
+replace = 'of_format["packed"] ='
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of `csv` says under another name what is between its fields'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '"delimiter": char::from(self.delimiter),'
+replace = '"between": char::from(self.delimiter),'
+test = 'batchwright-testkit::forms::r6_the_settings_of_csv_keep_their_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of `csv` does not say which byte is its quote if that is the usual one'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '''letter(self.quotes.then_some(self.quote.unwrap_or(b'"')))'''
+replace = 'letter(self.quote)'
+test = 'batchwright-testkit::forms::r6_the_settings_of_csv_keep_their_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a piece of a file says under another name where it begins'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = '''
+    pub(super) from: Option<Cut>,
+'''
+replace = '''
+    #[serde(rename = "after")]
+    pub(super) from: Option<Cut>,
+'''
+test = 'batchwright-testkit::forms::r6_a_piece_of_a_file_keeps_its_form'
+
+[[change]]
+rule = 'R6'
+what = 'a piece of a later version is read as if it were one of this'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = '''
+#[serde(deny_unknown_fields)]
+pub struct Piece {
+'''
+replace = '''
+pub struct Piece {
+'''
+test = 'batchwright-testkit::forms::r6_a_piece_of_a_file_keeps_its_form'
