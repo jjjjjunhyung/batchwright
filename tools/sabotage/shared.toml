@@ -732,8 +732,8 @@ test = 'batchwright-testkit::events::r32_a_start_with_a_short_lease_says_earlier
 rule = 'R32'
 what = 'a call that waits for another transaction looks like one to a database that is away'
 file = 'crates/batchwright/src/shared.rs'
-find = 'match WAITING.contains(&what) {'
-replace = 'match WAITING.is_empty() {'
+find = 'if WAITING.contains(&what) {'
+replace = 'if false {'
 test = 'batchwright-testkit::events::r32_a_start_says_that_it_waits_for_another_transaction'
 
 [[change]]
@@ -764,7 +764,7 @@ test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_re
 rule = 'R32'
 what = 'a start says twice that the database is away'
 file = 'crates/batchwright/src/shared.rs'
-find = 'if lock(&shared.slow).is_none_or(|slow| slow < answered) {'
+find = 'if lock(&shared.silent).is_none_or(|said| said < answered) {'
 replace = 'if true {'
 test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
 
@@ -791,6 +791,19 @@ file = 'crates/batchwright/src/shared.rs'
 find = '        let renewed_now = match has_failed {'
 replace = '        let renewed_now = match false {'
 test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database is away if the start waits for another transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            warn!(what, after_ms, "waits for another transaction to end");
+'''
+replace = '''
+            warn!(what, after_ms, "waits for another transaction to end");
+            *lock(&self.silent) = Some(Instant::now());
+'''
+test = 'batchwright-testkit::events::r32_a_start_that_waits_for_a_transaction_says_that_the_database_is_away'
 
 [[change]]
 rule = 'R38'

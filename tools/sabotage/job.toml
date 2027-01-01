@@ -393,6 +393,16 @@ replace = '''
 test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'
 
 [[change]]
+rule = 'R38'
+what = 'a step that was cut off has failed in the history'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                    shared.steps.leave("stopped");
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_a_step_that_was_cut_off_was_stopped'
+
+[[change]]
 rule = 'R31'
 what = 'the log shows the key that nobody should see'
 file = 'crates/batchwright/src/job.rs'

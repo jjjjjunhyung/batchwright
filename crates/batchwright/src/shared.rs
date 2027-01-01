@@ -83,8 +83,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub active: Mutex<Vec<Active>>,
     /// Since when no call has come through, if the last one did not.
     away: Mutex<Option<Instant>>,
-    /// When somebody has heard last that a call takes long (R32).
-    slow: Mutex<Option<Instant>>,
+    /// When somebody has heard last that the database does not answer (R32).
+    silent: Mutex<Option<Instant>>,
     /// The first thing the program asked for that cannot be done.
     misused: Mutex<Option<String>>,
     pub steps: Arc<Steps>,
@@ -478,7 +478,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             never_again: Mutex::default(),
             active: Mutex::default(),
             away: Mutex::default(),
-            slow: Mutex::default(),
+            silent: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
             owned: Mutex::default(),
@@ -788,12 +788,13 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     fn says_it_is_slow(&self, what: &str, asked: Instant) {
-        let message = match WAITING.contains(&what) {
-            true => "waits for another transaction to end",
-            false => "the database does not answer",
-        };
-        warn!(what, after_ms = millis(asked.elapsed()), "{message}");
-        *lock(&self.slow) = Some(Instant::now());
+        let after_ms = millis(asked.elapsed());
+        if WAITING.contains(&what) {
+            warn!(what, after_ms, "waits for another transaction to end");
+        } else {
+            warn!(what, after_ms, "the database does not answer");
+            *lock(&self.silent) = Some(Instant::now());
+        }
     }
 
     /// Since when the database has been away, if the last call did not come through.
@@ -1341,7 +1342,7 @@ pub(crate) async fn asks<Tx: Send + 'static>(shared: Weak<Shared<Tx>>) {
         let mut answers = pin!(answers);
         if waits_for(LONG_FOR_A_CALL, answers.as_mut()).await.is_none() {
             // A call that waits for its answer meanwhile has said the same.
-            if lock(&shared.slow).is_none_or(|slow| slow < answered) {
+            if lock(&shared.silent).is_none_or(|said| said < answered) {
                 shared.says_it_is_slow("ask for a sign of life", asked);
             }
             answers.await;

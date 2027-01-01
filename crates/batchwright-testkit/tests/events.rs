@@ -635,6 +635,34 @@ async fn r32_a_start_says_that_it_waits_for_another_transaction() {
     assert_eq!(events.with("does not answer"), [""; 0]);
 }
 
+/// The same, and then the database goes away. Whoever reads that it waits for another transaction does not know that yet.
+#[tokio::test(start_paused = true)]
+async fn r32_a_start_that_waits_for_a_transaction_says_that_the_database_is_away() {
+    let (events, sim) = (Events::new(), Sim::new(1));
+    let in_flight = Fault::InFlight {
+        secs: 20,
+        lands: true,
+        error: true,
+    };
+    let a = sim.process("a").on("commit", 1, in_flight);
+    let store = Around::new(a, Silence::default());
+    let away = async {
+        sleep(Duration::from_secs(1)).await;
+        store.hook.begin();
+        sleep(Duration::from_secs(20)).await;
+        store.hook.end();
+    };
+    let work = async |cx: Cx<SimTx>| Ok(cx.step("one").tx(async |_| Ok(())).await?);
+    let (ended, ()) = tokio::join!(Job::new("job", 1).run(&store, work), away);
+    assert!(ended.is_ok(), "it is back: {ended:?}");
+    let waits = events.when("waits for another transaction to end");
+    let silent = events.when("the database does not answer what=ask for a sign of life");
+    assert!(
+        waits[0] < silent[0] && silent[0] < 11_000,
+        "{waits:?}, {silent:?}"
+    );
+}
+
 /// The heart stands still for a while. Others can take the start for dead after that, so whoever watches it has to know, but one line is
 /// enough. A function that works for half an hour hears nothing of it.
 #[tokio::test(start_paused = true)]

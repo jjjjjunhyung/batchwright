@@ -632,7 +632,12 @@ impl Job {
                 Some(ended) => {
                     ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e))
                 }
-                None => Err(shared.cut_off()),
+                None => {
+                    let error = shared.cut_off();
+                    // Before the function goes away, or they would look as if the job had dropped them.
+                    shared.steps.leave("stopped");
+                    Err(error)
+                }
             }
         };
         shared.over(ended).await

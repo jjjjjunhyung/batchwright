@@ -558,6 +558,28 @@ async fn r38_a_step_that_was_left_has_an_end_in_the_history() {
     }
 }
 
+/// The time after the wish to stop is over, and the step goes away with the function of the job.
+#[tokio::test(start_paused = true)]
+async fn r38_a_step_that_was_cut_off_was_stopped() {
+    let sim = Sim::new(1);
+    let store = Around::new(sim.process("a"), Notes::default());
+    let work = async |cx: Cx<SimTx>| {
+        cx.step("quick").run(async |_| Ok(())).await?;
+        let slow = async |_| {
+            sleep(100 * SECOND).await;
+            Ok(())
+        };
+        Ok(cx.step("slow").run(slow).await?)
+    };
+    let job = Job::new("job", "1").stop_within(5 * SECOND);
+    let job = job.stop_on(async { sleep(SECOND).await });
+    let error = job.run(&store, work).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Stopped);
+    let rows = store.hook.rows();
+    let endings = ["quick", "slow"].map(|step| rows[step].ending);
+    assert_eq!(endings, [Some("completed"), Some("stopped")]);
+}
+
 /// The role has no right to the table, or the database does not answer. One line in the log is enough, the heart goes on beating, and the run
 /// is completed.
 #[tokio::test(start_paused = true)]
