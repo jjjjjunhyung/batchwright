@@ -3,9 +3,9 @@
 //! What was read stands in a [`Line`], in the order of reading, until it goes out. The functions come to their end in any order, but a
 //! chunk only takes what is ready at the front of the line. So everything is judged in the order of reading.
 //!
-//! This goes in rounds. In a round reading goes on, and every item that waits for its functions is given to them once. If they fail with an
-//! error that passes, the item is gone, because they have taken it. So after a pause another reader reads it once more, and it comes along
-//! in the next round. The first reader stays where it is, behind the last record of the line.
+//! This goes in rounds. In a round reading goes on, and every item that waits for its functions is given to them once. If they
+//! fail with an error that passes, the item is gone, because they have taken it. So after a pause another reader reads it once
+//! more, and it comes along in the next round. The first reader stays where it is, behind the last record of the line.
 
 use super::flow::{Flow, Foreseen, ends_the_step, in_doubt, is_fatal};
 use super::piece::{Chunk, Row, State};
@@ -62,8 +62,9 @@ type ChunkOf<S, P> = Chunk<<P as Process<<S as Source>::Item>>::Out, <S as Sourc
 /// The records that were read and have not gone out yet, in the order of reading.
 struct Line<S: Source, P: Process<S::Item>> {
     all: VecDeque<RowOf<S, P>>,
-    /// How many of them belong to the chunk that comes about. Behind these can be some of the next one: the record that is looked at before
-    /// this one is saved (R26), one that is in doubt if these are not (R22), and those behind one that was not ready in time.
+    /// How many of them belong to the chunk that comes about. Behind these can be some of the next one: the record that is
+    /// looked at before this one is saved (R26), one that is in doubt if these are not (R22), and those behind one that was not
+    /// ready in time.
     rows: usize,
     /// Whether those of the chunk may have been sent before, once there is one with which something is to be done.
     again: Option<bool>,
@@ -79,8 +80,8 @@ enum Halt {
     Again(Error),
     /// Because of another error. What was read before it counts.
     End(Error),
-    /// Nothing counts that was not saved before, so that every start ends like this: the source is another one now, it gives a position
-    /// twice, or it has fewer records than it should.
+    /// Nothing counts that was not saved before, so that every start ends like this: the source is another one now, it gives a
+    /// position twice, or it has fewer records than it should.
     Nothing(Error),
 }
 
@@ -123,8 +124,8 @@ impl<'a, S: Source, P: Process<S::Item>> Intake<'a, S, P> {
         !self.ended && self.broken.is_none() && self.line.needs_more(chunk.places.len(), sizes)
     }
 
-    /// Tells the reader that everything up to this position is saved. If that fails, it is as if the next record could not be read, unless
-    /// there is none any more.
+    /// Tells the reader that everything up to this position is saved. If that fails, it is as if the next record could not be
+    /// read, unless there is none any more.
     pub(super) async fn saved<Tx: Send + 'static>(
         &mut self,
         flow: &Flow<'_, Tx>,
@@ -199,8 +200,9 @@ impl<S: Source, P: Process<S::Item>> Line<S, P> {
         true
     }
 
-    /// Whether another record has to be read. Also the one behind the chunk, which could have the same position as the last one of it. Not
-    /// of a source that sees to this by itself: a query for what is not done yet gives other rows once these are saved (R26).
+    /// Whether another record has to be read. Also the one behind the chunk, which could have the same position as the last one
+    /// of it. Not of a source that sees to this by itself: a query for what is not done yet gives other rows once these are
+    /// saved (R26).
     fn needs_more(&self, judged: usize, sizes: &Sizes) -> bool {
         self.all.len() == self.rows && (judged + self.rows < sizes.chunk() || !S::SURE)
     }
@@ -262,7 +264,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         self.look_at_settings(settings)
     }
 
-    /// The same for how it reads that. What only one of the two has said is no reason to stop: a newer version of the source can say more.
+    /// The same for how it reads that. What only one of the two has said is no reason to stop: a newer version of the source
+    /// can say more.
     fn look_at_settings(&mut self, now: Value) -> Result<(), Halt> {
         json::check(&now).map_err(|e| {
             let what = "the settings of the source cannot be kept as JSON";
@@ -422,8 +425,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    /// Reads one chunk, and has the functions of the job work on it. After a passing error reading begins again behind what was read, and
-    /// functions that have failed are called once more (R19).
+    /// Reads one chunk, and has the functions of the job work on it. After a passing error reading begins again behind what was
+    /// read, and functions that have failed are called once more (R19).
     ///
     /// Any other error comes back with what was read before it, which is to be saved first (R16).
     pub(super) async fn collect<S, P>(
@@ -547,7 +550,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    /// Whether the time of the chunk ends in the pause before the next round. Nothing gets ready in there, so the chunk goes out without it.
+    /// Whether the time of the chunk ends in the pause before the next round. Nothing gets ready in there, so the chunk goes
+    /// out without it.
     fn is_over_before<S, P>(&self, intake: &Intake<'_, S, P>, reading: &Patience<'_>) -> bool
     where
         S: Source,
@@ -618,8 +622,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         self.judge(chunk, intake, doubt).await
     }
 
-    /// Reads as many records as the part has to have, if the first chunk does not show that they are there. Nothing is done with them, so
-    /// a file that is too short has no effect at all.
+    /// Reads as many records as the part has to have, if the first chunk does not show that they are there. Nothing is done
+    /// with them, so a file that is too short has no effect at all.
     async fn has_enough<S, P>(&mut self, intake: &mut Intake<'_, S, P>) -> Result<(), Halt>
     where
         S: Source,
@@ -670,8 +674,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Halt::Nothing(self.error(ErrorKind::Function, what))
     }
 
-    /// Reads the items once more that are gone because a function has failed with them, if somebody has waited since. This needs a reader of
-    /// its own, and the one of the intake stays where it is, with all that it has read ahead.
+    /// Reads the items once more that are gone because a function has failed with them, if somebody has waited since. This
+    /// needs a reader of its own, and the one of the intake stays where it is, with all that it has read ahead.
     async fn read_again<S, P>(
         &mut self,
         chunk: &ChunkOf<S, P>,
@@ -731,9 +735,9 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(())
     }
 
-    /// One round: reads what the chunk still needs, and gives each item that waits to its functions. Comes back when nothing is left that can
-    /// be done now. No function is under way then (R17). Returns the record in front of which the step ends, if it was read, so that no other one
-    /// is needed.
+    /// One round: reads what the chunk still needs, and gives each item that waits to its functions. Comes back when nothing is
+    /// left that can be done now. No function is under way then (R17). Returns the record in front of which the step ends, if
+    /// it was read, so that no other one is needed.
     async fn round<S, P>(
         &mut self,
         chunk: &ChunkOf<S, P>,
@@ -984,8 +988,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(())
     }
 
-    /// Takes what is ready at the front of the line into the chunk, in the order of reading (R17, R21). Says why if the step ends at one of
-    /// them, or if it is no use to go on.
+    /// Takes what is ready at the front of the line into the chunk, in the order of reading (R17, R21). Says why if the step
+    /// ends at one of them, or if it is no use to go on.
     async fn judge<S, P>(
         &self,
         chunk: &mut ChunkOf<S, P>,
@@ -1028,8 +1032,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     let position = self.json(&place)?;
                     let what =
                         || format!("the item at {} failed", self.held.shared.shown(&position));
-                    // One of the engine's own says nothing about the item. It can come from a step inside of the function, and then the
-                    // run cannot end without that one (R4). Nor does a panic, or one of which the job says so.
+                    // One of the engine's own says nothing about the item. It can come from a step inside of the function, and
+                    // then the run cannot end without that one (R4). Nor does a panic, or one of which the job says so.
                     if ends_the_step(&e) {
                         return Err(self.ends_here(line, self.failed(what(), e)));
                     }
@@ -1091,7 +1095,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    /// Whether one of the records of the chunk that are not in it yet has an error with which it is no use to go on, or to wait for others.
+    /// Whether one of the records of the chunk that are not in it yet has an error with which it is no use to go on, or to wait
+    /// for others.
     fn no_use<S: Source, P: Process<S::Item>>(&self, line: &mut Line<S, P>) -> Option<Error> {
         let mut rows = line.all.iter_mut().take(line.rows);
         let row = rows.find(|row| matches!(&row.state, State::Bad(_, e) if is_fatal(e)))?;

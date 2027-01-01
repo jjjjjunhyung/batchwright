@@ -19,8 +19,8 @@ pub struct Faulty {
 impl Faulty {
     /// The seed is for the time that everything takes, and for the faults.
     pub fn new(seed: u64, can_freeze: bool) -> Self {
-        // A failover can take back what was done, and no rule promises anything then. And who is frozen in the middle of sending goes on when it
-        // wakes up, although others may have sent the same.
+        // A failover can take back what was done, and no rule promises anything then. And who is frozen in the middle of
+        // sending goes on when it wakes up, although others may have sent the same.
         let can_happen = |fault: &Fault| match fault {
             Fault::Failover(_) => false,
             Fault::FreezeBefore(_) | Fault::FreezeAfter(_) => can_freeze,

@@ -1,5 +1,5 @@
-//! What the settings of a step do with its chunks and with bad items: `or_after` (R17), `at_least` (R28), the limits and `keep_rejected`
-//! (R21), and what is refused (R30) of docs/rules.md.
+//! What the settings of a step do with its chunks and with bad items: `or_after` (R17), `at_least` (R28), the limits and
+//! `keep_rejected` (R21), and what is refused (R30) of docs/rules.md.
 
 use batchwright::store::Cause;
 use batchwright::{
@@ -138,8 +138,8 @@ impl Reader for SlowReader {
     }
 }
 
-/// A record comes every second, and nobody wants to wait until there are a thousand of them. Returns how many items were written together, and
-/// how often the source was opened.
+/// A record comes every second, and nobody wants to wait until there are a thousand of them. Returns how many items were
+/// written together, and how often the source was opened.
 async fn every_second<const LETS_GO: bool>() -> (Vec<usize>, usize) {
     let sim = Sim::new(1);
     let slow = Slow::<LETS_GO>::new(1..=20, |_| secs(1));
@@ -164,8 +164,8 @@ async fn r17_a_chunk_ends_after_its_time_with_what_was_read() {
     assert_eq!(every_second::<false>().await, (vec![5; 4], 1));
 }
 
-/// 3 takes ten seconds. The time of the chunk ends meanwhile, so no other function begins, and the chunk waits for this one. What the others
-/// have made goes along with it, and none is called twice.
+/// 3 takes ten seconds. The time of the chunk ends meanwhile, so no other function begins, and the chunk waits for this one.
+/// What the others have made goes along with it, and none is called twice.
 #[tokio::test(start_paused = true)]
 async fn r17_a_function_that_is_under_way_comes_to_its_end() {
     let sim = Sim::new(1);
@@ -197,8 +197,9 @@ async fn r17_a_function_that_is_under_way_comes_to_its_end() {
     assert_eq!(begun.len(), 100);
 }
 
-/// 3 is busy for four seconds. After its time the chunk is what is ready in front of it, and nobody waits for the end of a pause in which nothing
-/// can get ready. 3 is the first one of the next chunk, and has all its tries. What is ready behind it is not worked on again.
+/// 3 is busy for four seconds. After its time the chunk is what is ready in front of it, and nobody waits for the end of a
+/// pause in which nothing can get ready. 3 is the first one of the next chunk, and has all its tries. What is ready behind it
+/// is not worked on again.
 #[tokio::test(start_paused = true)]
 async fn r17_what_is_ready_behind_one_that_is_not_waits_for_the_next_chunk() {
     for tries in [None, Some(5)] {
@@ -260,8 +261,8 @@ async fn r17_the_answer_to_something_that_was_sent_is_waited_for() {
     assert_eq!((calls.get(), counts(&sim)), (10, [10, 10, 0, 0]));
 }
 
-/// The time of the chunks is as long as a few calls of the database, so they end anywhere. 4 is busy once in every start, and 6 is a bad one.
-/// Each of the others is written once all the same, in the order of reading, whatever happens.
+/// The time of the chunks is as long as a few calls of the database, so they end anywhere. 4 is busy once in every start, and 6
+/// is a bad one. Each of the others is written once all the same, in the order of reading, whatever happens.
 #[test]
 fn r17_every_item_is_written_once_if_chunks_end_after_their_time() {
     for time in [1, 5, 20] {
@@ -298,8 +299,8 @@ fn r17_every_item_is_written_once_if_chunks_end_after_their_time() {
 
 // ----- at_least (R28) -----
 
-/// One record is missing, and one cannot be read. Nothing is done with the others, and nothing is saved. The next start finds the whole input. If
-/// the first chunk cannot show that there are enough, they are counted before.
+/// One record is missing, and one cannot be read. Nothing is done with the others, and nothing is saved. The next start finds
+/// the whole input. If the first chunk cannot show that there are enough, they are counted before.
 #[tokio::test(start_paused = true)]
 async fn r28_an_input_with_too_few_records_leaves_nothing_behind() {
     for (least, chunks) in [(1, 1000), (5, 1000), (5, 6), (5, 5), (5, 4), (5, 1)] {
@@ -346,8 +347,8 @@ async fn r28_an_input_with_too_few_records_leaves_nothing_behind() {
     }
 }
 
-/// The first start dies behind the first chunk of two. The input has fewer records by then than it should, but the part is bound to what it
-/// has read, and comes to the end of that.
+/// The first start dies behind the first chunk of two. The input has fewer records by then than it should, but the part is
+/// bound to what it has read, and comes to the end of that.
 #[tokio::test(start_paused = true)]
 async fn r28_nobody_asks_for_the_number_of_records_once_something_was_saved() {
     let sim = Sim::new(1);
@@ -453,8 +454,8 @@ impl Reader for FailingReader<'_> {
     }
 }
 
-/// The source fails behind the third record, and five have to be there. As long as nobody knows that, nothing is saved. If the error passes, the
-/// source is read again in the same start.
+/// The source fails behind the third record, and five have to be there. As long as nobody knows that, nothing is saved. If the
+/// error passes, the source is read again in the same start.
 #[tokio::test(start_paused = true)]
 async fn r28_a_source_that_fails_before_there_are_enough_records_saves_nothing() {
     for chunks in [1000, 2] {
@@ -602,8 +603,9 @@ const FIRST: [i64; 29] = {
     all
 };
 
-/// The step ends in front of the record with which too many would be set aside. That is asked at the first number of the setting, at each bad
-/// record behind it, and at the end. Every start ends at the same record, however large the chunks are and whoever finds the bad ones.
+/// The step ends in front of the record with which too many would be set aside. That is asked at the first number of the
+/// setting, at each bad record behind it, and at the end. Every start ends at the same record, however large the chunks are and
+/// whoever finds the bad ones.
 #[tokio::test(start_paused = true)]
 async fn r21_no_more_than_a_share_of_the_records_is_set_aside() {
     // The bad ones, the last record, the share and its first number. Then how many records are saved, or nothing if it is all of them.
@@ -657,8 +659,8 @@ async fn r21_no_more_than_a_share_of_the_records_is_set_aside() {
                     assert_eq!((part.position, part.done), (position, false), "{text}");
                     let aside = bad.iter().filter(|n| **n <= saved).count();
                     assert_eq!(rejects(&sim).len(), aside, "{text}");
-                    // With one call for all of them, those behind this record went out as well. So did the last one, if only the end shows
-                    // that there are too many.
+                    // With one call for all of them, those behind this record went out as well. So did the last one, if only
+                    // the end shows that there are too many.
                     let goes_out = kind == "send" || kind == "send one" && last as u64 <= share.1;
                     let read = counts(&sim)[0] as i64;
                     assert!(read == saved || goes_out && read > saved, "{text}: {read}");
@@ -677,8 +679,9 @@ async fn r21_no_more_than_a_share_of_the_records_is_set_aside() {
     }
 }
 
-/// Whatever happens, the limits count over all starts, and each item that is set aside has its text. With a share of a quarter the first two bad
-/// ones are fine, and with a third one every start ends in front of it. Then nothing behind that is ever saved.
+/// Whatever happens, the limits count over all starts, and each item that is set aside has its text. With a share of a quarter
+/// the first two bad ones are fine, and with a third one every start ends in front of it. Then nothing behind that is ever
+/// saved.
 #[test]
 fn r21_every_start_ends_at_the_same_item_whatever_happens() {
     for (bad, ends) in [(vec![4, 9], false), (vec![4, 7], true)] {
@@ -864,8 +867,8 @@ fn texts(sim: &Sim) -> BTreeMap<u64, Option<String>> {
     texts.collect()
 }
 
-/// An item is set aside because it cannot be read, turned, written or sent, or because there is no answer. Its text is stored in all of these cases,
-/// as it was read, and not as one of the functions has made it.
+/// An item is set aside because it cannot be read, turned, written or sent, or because there is no answer. Its text is stored
+/// in all of these cases, as it was read, and not as one of the functions has made it.
 #[tokio::test(start_paused = true)]
 async fn r21_the_text_of_an_item_that_is_set_aside_is_stored() {
     let lines = ["7", "many", "", "4", "8", "9"].map(String::from).to_vec();
@@ -924,8 +927,8 @@ async fn r21_the_text_of_an_item_that_is_set_aside_is_stored() {
     }
 }
 
-/// The first start dies while 1 to 3 are on their way. The next one reads them, so it knows their texts. 3 is gone by then, and nobody knows that
-/// one any more.
+/// The first start dies while 1 to 3 are on their way. The next one reads them, so it knows their texts. 3 is gone by then, and
+/// nobody knows that one any more.
 #[tokio::test(start_paused = true)]
 async fn r21_an_item_in_doubt_has_its_text_if_it_was_read_again() {
     let sim = Sim::new(1);
@@ -967,7 +970,8 @@ async fn r21_the_text_of_an_item_has_at_most_4000_characters() {
     assert_eq!(texts[1], format!("\u{fffd}{}", "가".repeat(3999)));
 }
 
-/// Behind `with_position` the function gets the item together with that. In front of it the setting would be about other items, so it is refused.
+/// Behind `with_position` the function gets the item together with that. In front of it the setting would be about other items,
+/// so it is refused.
 #[tokio::test(start_paused = true)]
 async fn r30_the_text_of_an_item_is_made_behind_what_changes_the_items() {
     let sim = Sim::new(1);

@@ -92,8 +92,8 @@ impl Failures {
     }
 }
 
-/// What has failed in a round and is tried again. For each way to wait there is the first error, how often one of the items was tried, and
-/// since when one of them fails.
+/// What has failed in a round and is tried again. For each way to wait there is the first error, how often one of the items was
+/// tried, and since when one of them fails.
 #[derive(Default)]
 pub(super) struct Failed([Option<(Error, u32, Instant)>; 3]);
 

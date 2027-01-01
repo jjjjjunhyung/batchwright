@@ -1,5 +1,5 @@
-//! Random steps that send. The receiver remembers what it got, and looks at what the function is told. Every item has the one end that it should
-//! have, and that is the one which the receiver knows of.
+//! Random steps that send. The receiver remembers what it got, and looks at what the function is told. Every item has the one
+//! end that it should have, and that is the one which the receiver knows of.
 
 use super::{
     Common, Ended, Model, Plan, Random, Script, Seen, Setting, Times, What, Wrong, lock, run_all,
@@ -54,7 +54,8 @@ pub(crate) struct Sends {
     then_fails: Times,
     got: Mutex<BTreeMap<(usize, i64), Got>>,
     wrong: Mutex<Option<Wrong>>,
-    /// Whether a start can have ended between the note about some items and the call that sends them. Then they are in doubt, and never went out.
+    /// Whether a start can have ended between the note about some items and the call that sends them. Then they are in doubt,
+    /// and never went out.
     is_cut_off: AtomicBool,
 }
 
@@ -346,7 +347,8 @@ impl Model for Sends {
         }
     }
 
-    /// What was set aside had a reason. Items that got no answer are recorded at once, and the start ends if these are more than the plan allows.
+    /// What was set aside had a reason. Items that got no answer are recorded at once, and the start ends if these are more
+    /// than the plan allows.
     fn look_at_start(
         &self,
         plan: &Plan,

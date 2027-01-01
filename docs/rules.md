@@ -258,8 +258,8 @@ no answer, whatever it goes to, and what the job marks with `passing`. It does n
 - If it comes from `map_chunk` itself, all items it got are read once more, and the functions in front of it are called again
   for them. No item is to blame then, however often this happens. An error in its list is one of that item, and only the items
   that have failed are given to it again.
-- If it comes from reading, reading begins again behind what was read. If a single record cannot be read because of it, the same is
-  done as for an item whose function has failed.
+- If it comes from reading, reading begins again behind what was read. If a single record cannot be read because of it, the
+  same is done as for an item whose function has failed.
 - The two minutes begin anew with every item that got further, so a source that fails now and then is still read to its end.
 - The second function of `send_then` and `send_each_then` is tried for as long as the step says. If it is the
   database that stays away then, the time of the job counts, because without the note the items would be in doubt.
@@ -316,12 +316,13 @@ one can hold for all parts of a step together, and then each part needs none of 
 sets something aside, so parts that do this at the same moment can each pass it by the items of one chunk. It counts what
 the parts read themselves, so a step inside of a part cannot set anything aside then (R30).
 
-`max_reject_share(0.01, 1000)` is a limit that grows with the input: no more than one in a hundred of the records may be set aside. This
-is asked for the record number 1000, for every bad one behind it, and for the last one of the part, whatever its number is. All records
-of the part up to there count, over all starts. If there are too many, the step ends in front of this record, and what is
-before it is saved. So every start ends at the same one, however large the chunks are, and whoever finds the bad ones. The last record
-can be saved already when the source says that there is no other one. Then every start ends behind it, and the part is not done. Without
-`max_rejects` there is no other limit then. If there are several, all of them hold.
+`max_reject_share(0.01, 1000)` is a limit that grows with the input: no more than one in a hundred of the records may be set
+aside. This is asked for the record number 1000, for every bad one behind it, and for the last one of the part, whatever its
+number is. All records of the part up to there count, over all starts. If there are too many, the step ends in front of this
+record, and what is before it is saved. So every start ends at the same one, however large the chunks are, and whoever finds
+the bad ones. The last record can be saved already when the source says that there is no other one. Then every start ends
+behind it, and the part is not done. Without `max_rejects` there is no other limit then. If there are several, all of them
+hold.
 
 To blame are: a record that cannot be read, an item whose
 own function returned an error, and an item the database refuses because of its data. For the last kind the engine looks
@@ -359,10 +360,10 @@ function of the step. It is an error of that function, and nobody calls it again
 item set aside is recorded with its position, the kind and the reason, in the transaction that saves a position
 behind it.
 
-With `keep_rejected` the text of the item is recorded as well, as the function of the job makes it from what the source has given.
-It is called before any other function of the step gets the item. Of a record that cannot be read it is the text that the error has
-(`raw`), and there is none if the source does not say it. An item in doubt (R22) has its text if the start that records
-it has read it. A text has 4,000 characters at most. The character 0, which no database stores, becomes U+FFFD.
+With `keep_rejected` the text of the item is recorded as well, as the function of the job makes it from what the source has
+given. It is called before any other function of the step gets the item. Of a record that cannot be read it is the text that
+the error has (`raw`), and there is none if the source does not say it. An item in doubt (R22) has its text if the start
+that records it has read it. A text has 4,000 characters at most. The character 0, which no database stores, becomes U+FFFD.
 
 ## Sending
 
@@ -468,11 +469,11 @@ A source can also say how it reads that (`settings`): the delimiter of a file, o
 description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
 source can say more about itself, and go on with what an older one has begun.
 
-With `at_least` a part has to have so many records. If there are fewer, the step ends with an error, no function is called, and
-nothing is saved, also not what the source is. So the next start can read another one, such as the whole file. The records are
-counted before anything else is done: in the first chunk if that is large enough, and else by reading so many of them once more than
-the others. If the source fails meanwhile, nothing is saved either. A part for which something was saved is not asked again,
-and a step that is split into no parts is not asked at all.
+With `at_least` a part has to have so many records. If there are fewer, the step ends with an error, no function is called,
+and nothing is saved, also not what the source is. So the next start can read another one, such as the whole file. The
+records are counted before anything else is done: in the first chunk if that is large enough, and else by reading so many of
+them once more than the others. If the source fails meanwhile, nothing is saved either. A part for which something was saved
+is not asked again, and a step that is split into no parts is not asked at all.
 
 What can be read only once, such as standard input or a pipe, is refused before a row of it is read, because
 whoever goes on has to read once more from the middle. If a file ends somewhere else than it did for its

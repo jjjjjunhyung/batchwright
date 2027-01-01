@@ -62,8 +62,8 @@ fn all_good(items: Vec<i64>) -> Result<Vec<Result<i64>>> {
     Ok(items.into_iter().map(Ok).collect())
 }
 
-/// 3 is left out, and 6 is not wanted. So the function for the chunk does not get these, and it is called once for what is left of each chunk.
-/// It does not like 8, and that one is set aside.
+/// 3 is left out, and 6 is not wanted. So the function for the chunk does not get these, and it is called once for what is left
+/// of each chunk. It does not like 8, and that one is set aside.
 #[tokio::test(start_paused = true)]
 async fn r17_the_function_for_a_chunk_gets_what_the_others_have_made() {
     let sim = Sim::new(1);
@@ -105,7 +105,8 @@ async fn r17_the_function_for_a_chunk_gets_what_the_others_have_made() {
     assert_eq!(counts(&sim), [13, 10, 2, 0]);
 }
 
-/// The service has no time for 2 and 5, twice. So only these two are asked about again, and only for them the function in front is called again.
+/// The service has no time for 2 and 5, twice. So only these two are asked about again, and only for them the function in front
+/// is called again.
 #[tokio::test(start_paused = true)]
 async fn r19_only_the_items_that_were_busy_are_given_to_the_function_again() {
     let sim = Sim::new(1);
@@ -137,8 +138,8 @@ async fn r19_only_the_items_that_were_busy_are_given_to_the_function_again() {
     assert_eq!(sim.keys("rows"), (1..=6).collect::<Vec<_>>());
 }
 
-/// 2 is always busy. With so many tries it is set aside, and the function for the chunk is called so often for it. An error of the function itself
-/// is none of the tries: it says nothing about an item.
+/// 2 is always busy. With so many tries it is set aside, and the function for the chunk is called so often for it. An error of
+/// the function itself is none of the tries: it says nothing about an item.
 #[tokio::test(start_paused = true)]
 async fn r21_an_item_of_a_chunk_has_so_many_tries() {
     for failing in [0, 4] {
@@ -167,8 +168,8 @@ async fn r21_an_item_of_a_chunk_has_so_many_tries() {
     }
 }
 
-/// The function itself fails. That is about the whole chunk, so no item is set aside, whatever the limits say. What was done before is saved, and the
-/// next start goes on there.
+/// The function itself fails. That is about the whole chunk, so no item is set aside, whatever the limits say. What was done
+/// before is saved, and the next start goes on there.
 #[tokio::test(start_paused = true)]
 async fn r21_an_error_for_the_whole_chunk_blames_no_item() {
     for passes in [false, true] {
@@ -216,8 +217,8 @@ async fn r21_an_error_for_the_whole_chunk_blames_no_item() {
     }
 }
 
-/// 7 ends the step, because no item may be set aside. What is in front of it still goes through the function for the chunk, and is saved.
-/// The same is true for a fatal error, which nobody waits for.
+/// 7 ends the step, because no item may be set aside. What is in front of it still goes through the function for the chunk, and
+/// is saved. The same is true for a fatal error, which nobody waits for.
 #[tokio::test(start_paused = true)]
 async fn r19_what_is_in_front_of_the_end_of_the_step_is_saved() {
     for is_fatal in [false, true] {
@@ -317,8 +318,8 @@ async fn r30_the_function_for_a_chunk_has_to_return_one_result_for_each_item() {
     }
 }
 
-/// There is one call for a chunk, so nothing could work at the same time. With a function for single items in front of it, or behind it one that
-/// sends them, this is about those.
+/// There is one call for a chunk, so nothing could work at the same time. With a function for single items in front of it, or
+/// behind it one that sends them, this is about those.
 #[tokio::test(start_paused = true)]
 async fn r30_at_once_is_refused_if_the_only_function_is_for_the_chunk() {
     for way in 0..4 {
@@ -361,7 +362,8 @@ async fn r30_at_once_is_refused_if_the_only_function_is_for_the_chunk() {
     }
 }
 
-/// The first start dies while 1 to 4 are on their way. So the next one begins with a chunk of these, and the function works on them again.
+/// The first start dies while 1 to 4 are on their way. So the next one begins with a chunk of these, and the function works on
+/// them again.
 #[tokio::test(start_paused = true)]
 async fn r22_the_function_for_a_chunk_works_on_items_in_doubt_again() {
     for doubt in [Doubt::Resend, Doubt::Record] {
@@ -415,8 +417,8 @@ async fn r22_the_function_for_a_chunk_works_on_items_in_doubt_again() {
     }
 }
 
-/// The service for the chunk can fail as a whole, and is busy for 3 and 10 once in every start. 5 is a bad one. Whatever happens, each of the others
-/// is written once.
+/// The service for the chunk can fail as a whole, and is busy for 3 and 10 once in every start. 5 is a bad one. Whatever
+/// happens, each of the others is written once.
 #[test]
 fn r19_every_item_of_a_chunk_has_one_end_whatever_happens() {
     for (at_once, time) in [(1, None), (3, None), (3, Some(10))] {
@@ -461,7 +463,8 @@ fn r19_every_item_of_a_chunk_has_one_end_whatever_happens() {
     }
 }
 
-/// The database refuses one of the items that the function has made. It is looked for as always, and the function is not called again for that.
+/// The database refuses one of the items that the function has made. It is looked for as always, and the function is not called
+/// again for that.
 #[tokio::test(start_paused = true)]
 async fn r21_a_bad_item_is_looked_for_without_calling_the_function_again() {
     let sim = Sim::new(1);

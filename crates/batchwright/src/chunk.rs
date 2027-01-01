@@ -357,8 +357,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 
     /// A chunk also ends this long after its first record was read, with what is ready then.
     ///
-    /// Otherwise it only ends once it has all of its [`chunks`](Self::chunks) items. If the source or a function is slow, nothing is saved
-    /// for a long time, and after a crash all of it is done once more. So set both, the number for the fast times and this for the slow ones:
+    /// Otherwise it only ends once it has all of its [`chunks`](Self::chunks) items. If the source or a function is slow,
+    /// nothing is saved for a long time, and after a crash all of it is done once more. So set both, the number for the fast
+    /// times and this for the slow ones:
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv};
@@ -372,21 +373,21 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// When the time is over, no other record is read for the chunk, and no function begins with one of its items. Those under way come to
-    /// their end. The chunk is what is ready then, from its first item on without a gap. That one is waited for, with all its
-    /// tries, so a chunk has one item at least. What is ready behind the gap is kept for the next chunk, and is not worked on again. If all that
-    /// is missing waits for a try that comes later than this, the chunk ends at once.
+    /// When the time is over, no other record is read for the chunk, and no function begins with one of its items. Those under
+    /// way come to their end. The chunk is what is ready then, from its first item on without a gap. That one is waited for,
+    /// with all its tries, so a chunk has one item at least. What is ready behind the gap is kept for the next chunk, and is
+    /// not worked on again. If all that is missing waits for a try that comes later than this, the chunk ends at once.
     ///
-    /// A source that waits for its next record holds the chunk up, unless it is read `ahead`. The time is about the chunk before it goes out:
-    /// the answer to something that was sent is always waited for.
+    /// A source that waits for its next record holds the chunk up, unless it is read `ahead`. The time is about the chunk
+    /// before it goes out: the answer to something that was sent is always waited for.
     pub fn or_after(mut self, time: Duration) -> Self {
         self.sizes.or_after = Some(time);
         self
     }
 
-    /// How many items of a chunk go through [`map`](Self::map) and
-    /// [`filter_map`](Self::filter_map) at the same time, and how many calls of [`send_one`](Self::send_one) are under way, in this process
-    /// and part. 1 unless set. Whichever is done first makes room for the next one, and they are still written in the order they were read.
+    /// How many items of a chunk go through [`map`](Self::map) and [`filter_map`](Self::filter_map) at the same time, and how
+    /// many calls of [`send_one`](Self::send_one) are under way, in this process and part. 1 unless set. Whichever is done
+    /// first makes room for the next one, and they are still written in the order they were read.
     ///
     /// This is for functions that wait, such as for a service. All of them are one task, so they compute one after the
     /// other, on one core. A function that computes for long hands that to another thread:
@@ -413,7 +414,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 
     /// How many records the source has to have at least. With fewer of them the step ends with an error before anything is saved.
     ///
-    /// An empty file is mostly a mistake of whoever has written it. Without this the step is done then, and the run never reads the right one:
+    /// An empty file is mostly a mistake of whoever has written it. Without this the step is done then, and the run never reads
+    /// the right one:
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv};
@@ -424,11 +426,12 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// Nothing is bound to the source after this error, so the next start can read another one under the same name, such as the whole file.
+    /// Nothing is bound to the source after this error, so the next start can read another one under the same name, such as the
+    /// whole file.
     ///
-    /// Nothing is done with any item before so many records are there. If the first chunk does not have them all, they are read once
-    /// more than the others, just to count them. Records that cannot be read count as well. This is asked for each part, as long as nothing was
-    /// saved for it. A step whose split returns no parts reads nothing, and is not asked.
+    /// Nothing is done with any item before so many records are there. If the first chunk does not have them all, they are read
+    /// once more than the others, just to count them. Records that cannot be read count as well. This is asked for each part,
+    /// as long as nothing was saved for it. A step whose split returns no parts reads nothing, and is not asked.
     pub fn at_least(mut self, records: u64) -> Self {
         self.sizes.at_least = records;
         self
@@ -446,8 +449,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// function has to say so, with [`passing`](crate::passing). For example, give it all errors of an HTTP
     /// client: `.map_err(passing)`. Otherwise good items are set aside while the service is away.
     ///
-    /// For a limit that grows with the input there is [`max_reject_share`](Self::max_reject_share), and for one that holds for all parts
-    /// of a step together [`Parts::max_rejects`](crate::Parts::max_rejects).
+    /// For a limit that grows with the input there is [`max_reject_share`](Self::max_reject_share), and for one that holds for
+    /// all parts of a step together [`Parts::max_rejects`](crate::Parts::max_rejects).
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.sizes.max_rejects = Some(items);
         self
@@ -456,8 +459,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// Which share of the records of a part may be set aside before the step fails, from 0.0 to 1.0. What is bad says
     /// [`max_rejects`](Self::max_rejects).
     ///
-    /// The second number is the record from which on this is asked. Among the first ten records a single bad one would be a tenth, which
-    /// says nothing about the input:
+    /// The second number is the record from which on this is asked. Among the first ten records a single bad one would be a
+    /// tenth, which says nothing about the input:
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv};
@@ -469,9 +472,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// It is asked at that record itself, at every bad one behind it, and at the end of the part, however many records that has. All records of the part up
-    /// to there count, over all starts. If too many of them would be set aside, the step ends in front of this record. What was read before it is
-    /// saved, so every later start ends at the same one.
+    /// It is asked at that record itself, at every bad one behind it, and at the end of the part, however many records that
+    /// has. All records of the part up to there count, over all starts. If too many of them would be set aside, the step ends
+    /// in front of this record. What was read before it is saved, so every later start ends at the same one.
     ///
     /// Without `max_rejects` there is no other limit then. If both are set, both hold.
     pub fn max_reject_share(mut self, share: f64, from: u64) -> Self {
@@ -479,8 +482,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         self
     }
 
-    /// Stores the text of an item that is set aside, so that somebody can look at it or repair it. Otherwise the table `batchwright_reject` only
-    /// has its position and the reason.
+    /// Stores the text of an item that is set aside, so that somebody can look at it or repair it. Otherwise the table
+    /// `batchwright_reject` only has its position and the reason.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, as_json, csv};
@@ -492,12 +495,13 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// The function gets the item as the source has given it, before any other function of the step. [`as_json`](crate::as_json) makes JSON of all of
-    /// it. One of your own can leave out what nobody may see there, such as `|order| format!("order {}", order.id)`. It is called for every item, also for
-    /// the good ones, because the next function takes the item away.
+    /// The function gets the item as the source has given it, before any other function of the step.
+    /// [`as_json`](crate::as_json) makes JSON of all of it. One of your own can leave out what nobody may see there, such as
+    /// `|order| format!("order {}", order.id)`. It is called for every item, also for the good ones, because the next function
+    /// takes the item away.
     ///
-    /// Of a record that cannot be read the text of the record is stored, if the source gives that ([`raw`](crate::raw)). An item that stays in
-    /// doubt has its text if the start that records it has read it. A text has at most 4,000 characters.
+    /// Of a record that cannot be read the text of the record is stored, if the source gives that ([`raw`](crate::raw)). An
+    /// item that stays in doubt has its text if the start that records it has read it. A text has at most 4,000 characters.
     ///
     /// This comes behind [`with_position`](Self::with_position), which makes another item of it, and is refused in front of that.
     pub fn keep_rejected(mut self, text: fn(&S::Item) -> String) -> Self {
@@ -523,8 +527,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// ```
     ///
     /// This is about functions that have a result for each item: those of [`map`](Self::map), [`filter_map`](Self::filter_map),
-    /// [`map_chunk`](Self::map_chunk), [`send_one`](Self::send_one) and [`send_each`](Self::send_each). There has to be one of them. Then it is
-    /// also about a record that cannot be read because of such an error. Reading, turning and sending an item are each counted by themselves.
+    /// [`map_chunk`](Self::map_chunk), [`send_one`](Self::send_one) and [`send_each`](Self::send_each). There has to be one of
+    /// them. Then it is also about a record that cannot be read because of such an error. Reading, turning and sending an item
+    /// are each counted by themselves.
     ///
     /// The pauses between the tries are 0.2, 0.8, 3.2 and 12.8 seconds, and then 30 seconds, unless
     /// [`pauses`](crate::Job::pauses) says something else. If a service is away for longer than all of them, good items are set
@@ -541,9 +546,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// For items that are sent with [`Doubt::Record`]: how many of a part may stay without an answer before the step ends. 0 unless
     /// set.
     ///
-    /// Such an item may have arrived or not, and does not go out again. It is recorded at once in the table `batchwright_reject`, with
-    /// the error as its reason, so that somebody can look into it. Then the step ends, unless this allows one more. The next start goes
-    /// on behind it.
+    /// Such an item may have arrived or not, and does not go out again. It is recorded at once in the table
+    /// `batchwright_reject`, with the error as its reason, so that somebody can look into it. Then the step ends, unless this
+    /// allows one more. The next start goes on behind it.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Doubt, Result, csv, passing};
@@ -558,8 +563,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// All items of the part that are in doubt count, over all starts, also those that a crash has left. But a crash never ends the step
-    /// because of them: this is only asked when an answer is missing. Refused with [`Doubt::Resend`], and in a step that sends nothing.
+    /// All items of the part that are in doubt count, over all starts, also those that a crash has left. But a crash never ends
+    /// the step because of them: this is only asked when an answer is missing. Refused with [`Doubt::Resend`], and in a step
+    /// that sends nothing.
     pub fn max_in_doubt(mut self, items: u64) -> Self {
         self.sizes.max_in_doubt = Some(items);
         self
@@ -592,8 +598,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         self.with_process(|process| FilterMap(process, f))
     }
 
-    /// Works on all items of a chunk with one call, and turns each of them into another one. This is for a service or a query that takes many
-    /// at once.
+    /// Works on all items of a chunk with one call, and turns each of them into another one. This is for a service or a query
+    /// that takes many at once.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv, passing};
@@ -609,16 +615,16 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// The function returns one result for each item, in the same order. An error there is about this item, as one of [`map`](Self::map): it is
-    /// set aside, and after a [`passing`](crate::passing) error it is tried again, together with the others of which this is true. If the function itself
-    /// returns an error, no item is to blame. After a passing one it is called again, for as long as the
-    /// [`patience`](crate::Job::patience) says, and any other one ends the step.
+    /// The function returns one result for each item, in the same order. An error there is about this item, as one of
+    /// [`map`](Self::map): it is set aside, and after a [`passing`](crate::passing) error it is tried again, together with the
+    /// others of which this is true. If the function itself returns an error, no item is to blame. After a passing one it is
+    /// called again, for as long as the [`patience`](crate::Job::patience) says, and any other one ends the step.
     ///
-    /// Items that were set aside or left out before are not among those that it gets, and the last chunk has fewer of them. It has taken the items,
-    /// so for another try they are read again, and the functions in front of it are called again for them.
+    /// Items that were set aside or left out before are not among those that it gets, and the last chunk has fewer of them. It
+    /// has taken the items, so for another try they are read again, and the functions in front of it are called again for them.
     ///
-    /// It comes behind [`map`](Self::map) and [`filter_map`](Self::filter_map), and no other function for items comes behind it. There is one call
-    /// at a time, so [`at_once`](Self::at_once) is only about the functions in front of it.
+    /// It comes behind [`map`](Self::map) and [`filter_map`](Self::filter_map), and no other function for items comes behind
+    /// it. There is one call at a time, so [`at_once`](Self::at_once) is only about the functions in front of it.
     pub fn map_chunk<O, F>(self, f: F) -> Reading<Tx, S, MapChunk<P, F>>
     where
         P: Process<S::Item> + Single,
@@ -856,13 +862,14 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// What becomes of an item is the same as with a result of [`send_each`](Self::send_each), and the function is told whether its item
-    /// may have been sent before.
+    /// What becomes of an item is the same as with a result of [`send_each`](Self::send_each), and the function is told whether
+    /// its item may have been sent before.
     ///
-    /// Before the calls of a chunk begin there is a note about all of its items, so after a crash all of them are in doubt, also those
-    /// that were not begun. So unless [`chunks`](Self::chunks) is set, a chunk has as many items as go out at the same time. But then
-    /// it waits for its slowest call, and the places of the others are free meanwhile. With `.at_once(20).chunks(200)` they are not, and
-    /// if some calls take long this is several times faster. After a crash up to 200 items are in doubt then.
+    /// Before the calls of a chunk begin there is a note about all of its items, so after a crash all of them are in doubt,
+    /// also those that were not begun. So unless [`chunks`](Self::chunks) is set, a chunk has as many items as go out at the
+    /// same time. But then it waits for its slowest call, and the places of the others are free meanwhile. With
+    /// `.at_once(20).chunks(200)` they are not, and if some calls take long this is several times faster. After a crash up to
+    /// 200 items are in doubt then.
     pub async fn send_one<A, W>(self, doubt: Doubt, send: W) -> Result<Counts, Error>
     where
         P: Process<S::Item>,
@@ -874,8 +881,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 
     /// The same as [`send_one`](Self::send_one), and writes something about the items to the database.
     ///
-    /// `then` works in the transaction that notes them as sent. It gets some of them together, each with what `send` returned for it, or
-    /// with `None` if it is in doubt and [`Doubt::Record`] leaves it out. Items that were set aside are not among them.
+    /// `then` works in the transaction that notes them as sent. It gets some of them together, each with what `send` returned
+    /// for it, or with `None` if it is in doubt and [`Doubt::Record`] leaves it out. Items that were set aside are not among
+    /// them.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Doubt, Result, csv, passing};

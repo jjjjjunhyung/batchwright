@@ -147,7 +147,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    /// How many items may still be set aside after those that are saved, by the limit of the part, by that of the step and by the share.
+    /// How many items may still be set aside after those that are saved, by the limit of the part, by that of the step and by
+    /// the share.
     pub(super) async fn limit(&self, patience: Patience<'_>) -> Result<Limit, Error> {
         let known = self.known_limit();
         let Some(most) = self.held.most_rejects else {
@@ -186,8 +187,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         shared.stored(&format!("it may have been sent: {}", shared.text(error)))
     }
 
-    /// The end of the step in front of a record, because too many are set aside by then. `bad` is what was wrong with this one, if it is
-    /// one of them.
+    /// The end of the step in front of a record, because too many are set aside by then. `bad` is what was wrong with this one,
+    /// if it is one of them.
     pub(super) fn too_many(
         &self,
         why: TooMany,
@@ -423,8 +424,8 @@ impl Limit {
         }
     }
 
-    /// Whether the step has to end in front of this record of the chunk, if so many of its records up to there are set aside. Others are
-    /// only looked at if it `is_bad` itself, or the one with which the share begins to count.
+    /// Whether the step has to end in front of this record of the chunk, if so many of its records up to there are set aside.
+    /// Others are only looked at if it `is_bad` itself, or the one with which the share begins to count.
     pub(super) fn is_over(&self, at: usize, aside: usize, is_bad: bool) -> Option<TooMany> {
         let (number, aside) = (self.passed + at as u64 + 1, aside as u64);
         if is_bad && aside > self.more {
@@ -448,8 +449,8 @@ impl Limit {
         self.share_of(number, aside as u64, most)
     }
 
-    /// The first record of a chunk in front of which the step has to end. `bad` are those that would be set aside, in the order of reading,
-    /// and the first ones of them were looked at before.
+    /// The first record of a chunk in front of which the step has to end. `bad` are those that would be set aside, in the order
+    /// of reading, and the first ones of them were looked at before.
     pub(super) fn first_over(&self, bad: &[usize], known: usize) -> Option<(usize, TooMany)> {
         let over = (known..bad.len()).find_map(|nth| {
             let at = bad[nth];
@@ -485,7 +486,8 @@ impl Limit {
     }
 }
 
-/// Where the step ends, as far as this is known before everything in front of it is done. Nothing is begun with a record there, or behind it.
+/// Where the step ends, as far as this is known before everything in front of it is done. Nothing is begun with a record there,
+/// or behind it.
 pub(super) struct Foreseen {
     limit: Limit,
     /// The records of the chunk that are to blame, in the order of reading.

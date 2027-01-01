@@ -1,5 +1,5 @@
-//! Random steps that write. Every item has the one end that it should have: a row, a record of why it was set aside, or none if its function
-//! leaves it out.
+//! Random steps that write. Every item has the one end that it should have: a row, a record of why it was set aside, or none if
+//! its function leaves it out.
 
 use super::{
     Common, Ended, Model, Plan, Random, Script, Seen, Setting, TAKEN, What, Wrong, run_all,
@@ -137,8 +137,8 @@ impl Model for Writes {
         }
     }
 
-    /// In each part everything in front of the first item without an end has one, and nothing behind it. The limits were kept. If the start has failed
-    /// there is a reason for that.
+    /// In each part everything in front of the first item without an end has one, and nothing behind it. The limits were kept.
+    /// If the start has failed there is a reason for that.
     fn look_at_start(
         &self,
         plan: &Plan,
@@ -169,7 +169,8 @@ impl Model for Writes {
                     ));
                 }
             }
-            // At this record the share is asked whatever that is. An earlier start with another one can have gone past it, if nothing shows that.
+            // At this record the share is asked whatever that is. An earlier start with another one can have gone past it, if
+            // nothing shows that.
             if let Some((_, from)) = plan.share {
                 let from = usize::try_from(from).unwrap_or(usize::MAX);
                 let is_passed = (from..=last).contains(&from) && from > first;

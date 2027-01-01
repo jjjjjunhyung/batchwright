@@ -87,8 +87,8 @@ async fn r17_an_item_that_takes_long_does_not_hold_up_the_others() {
     );
 }
 
-/// Each item of a chunk takes another time, so they are done in any order. None of them is under way while the chunk is written, and none
-/// of the next one is begun before that is saved.
+/// Each item of a chunk takes another time, so they are done in any order. None of them is under way while the chunk is
+/// written, and none of the next one is begun before that is saved.
 #[tokio::test(start_paused = true)]
 async fn r17_no_function_is_under_way_while_a_chunk_is_written() {
     for at_once in [1, 2, 5, 50] {
@@ -163,8 +163,8 @@ impl Counted {
     }
 }
 
-/// One call in ten finds that the service is busy, and works the next time. The goal of the plan: 32 seconds and 30 queries at most, where
-/// it was 47 seconds and 557 queries.
+/// One call in ten finds that the service is busy, and works the next time. The goal of the plan: 32 seconds and 30 queries at
+/// most, where it was 47 seconds and 557 queries.
 #[tokio::test(start_paused = true)]
 async fn r19_items_that_were_busy_are_tried_again_together() {
     for tries in [None, Some(5)] {
@@ -208,7 +208,8 @@ async fn r19_items_that_were_busy_are_tried_again_together() {
     }
 }
 
-/// 3 is busy twice, and 5 once. The others are called all the same, each once, and only then those two together, and then the last one.
+/// 3 is busy twice, and 5 once. The others are called all the same, each once, and only then those two together, and then the
+/// last one.
 #[tokio::test(start_paused = true)]
 async fn r19_the_others_are_called_before_a_busy_one_is_tried_again() {
     let sim = Sim::new(1);
@@ -233,8 +234,8 @@ async fn r19_the_others_are_called_before_a_busy_one_is_tried_again() {
     assert_eq!(calls[8..], [3, 5, 3, 9, 10, 11, 12]);
 }
 
-/// The service is away for ten seconds. In each round it is asked once for each item that may be worked on at the same time. No item has
-/// five tries in that time, so none is set aside.
+/// The service is away for ten seconds. In each round it is asked once for each item that may be worked on at the same time. No
+/// item has five tries in that time, so none is set aside.
 #[tokio::test(start_paused = true)]
 async fn r19_a_service_that_is_away_for_ten_seconds_costs_no_good_item() {
     for (at_once, sends) in [(1, false), (20, false), (1, true), (20, true)] {
@@ -287,8 +288,8 @@ fn are_the_pauses(tried: &[Duration], expected: &[u64], text: &str) {
     }
 }
 
-/// Every function of a job is called again after the same pauses, and they can be set for the job and for the step. What the database says
-/// passes does not wait as long.
+/// Every function of a job is called again after the same pauses, and they can be set for the job and for the step. What the
+/// database says passes does not wait as long.
 #[tokio::test(start_paused = true)]
 async fn r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step() {
     type Set = Option<RangeInclusive<Duration>>;
@@ -453,8 +454,8 @@ async fn r30_pauses_that_cannot_be_followed_are_refused() {
     }
 }
 
-/// All pauses between the tries have to fit into the time that a part may go on without saving anything, or an item would never have the
-/// last of them. With the usual settings a hundred fit.
+/// All pauses between the tries have to fit into the time that a part may go on without saving anything, or an item would never
+/// have the last of them. With the usual settings a hundred fit.
 #[tokio::test(start_paused = true)]
 async fn r30_tries_that_do_not_fit_into_the_stall_limit_are_refused() {
     let hour = Duration::from_secs(3600);
@@ -571,8 +572,8 @@ impl Reader for WatchedReader<'_> {
     }
 }
 
-/// Another reader gets the items once more that are gone because their functions have failed, from the first to the last of them. The first
-/// reader goes on where it was. If that was the end already, the other one looks whether it still is.
+/// Another reader gets the items once more that are gone because their functions have failed, from the first to the last of
+/// them. The first reader goes on where it was. If that was the end already, the other one looks whether it still is.
 #[tokio::test(start_paused = true)]
 async fn r19_only_the_records_up_to_the_failed_ones_are_read_once_more() {
     let sim = Sim::new(1);
@@ -597,8 +598,8 @@ async fn r19_only_the_records_up_to_the_failed_ones_are_read_once_more() {
     assert_eq!(source.by_reader(), expected);
 }
 
-/// A record cannot be read for a moment. It is read again after a pause like an item whose function has failed, also in a step that has no
-/// function for its items. The others are not read for that, unless they are between two of these.
+/// A record cannot be read for a moment. It is read again after a pause like an item whose function has failed, also in a step
+/// that has no function for its items. The others are not read for that, unless they are between two of these.
 #[tokio::test(start_paused = true)]
 async fn r19_a_record_that_cannot_be_read_for_a_moment_is_read_again() {
     for (way, readers) in [(0, 3), (1, 3), (2, 3), (3, 2)] {
@@ -672,9 +673,9 @@ async fn r19_an_error_of_the_database_is_no_try_of_an_item() {
     }
 }
 
-/// Five items are worked on at the same time, and 3 is the first that ends the step: it is a bad one and none may be set aside, or it is no
-/// use to go on, or a step inside of the function has failed. Those that are under way come to their end, because somebody may have to pay
-/// for them. None is begun after that, and what comes before 3 is saved.
+/// Five items are worked on at the same time, and 3 is the first that ends the step: it is a bad one and none may be set aside,
+/// or it is no use to go on, or a step inside of the function has failed. Those that are under way come to their end, because
+/// somebody may have to pay for them. None is begun after that, and what comes before 3 is saved.
 #[tokio::test(start_paused = true)]
 async fn r19_no_item_is_begun_behind_the_one_that_ends_the_step() {
     for why in [
@@ -727,8 +728,8 @@ async fn r19_no_item_is_begun_behind_the_one_that_ends_the_step() {
     }
 }
 
-/// 2 is busy twice, and 3 is a bad one, which is known long before 2 is done. What is read before 3 is saved all the same, and behind it
-/// nothing is begun.
+/// 2 is busy twice, and 3 is a bad one, which is known long before 2 is done. What is read before 3 is saved all the same, and
+/// behind it nothing is begun.
 #[tokio::test(start_paused = true)]
 async fn r19_an_item_before_the_end_of_the_step_still_has_its_tries() {
     let sim = Sim::new(1);
@@ -904,8 +905,8 @@ impl Way {
     }
 }
 
-/// The source of a service that gives ten rows on each page, and says which page a row is on. Whoever goes on after the first row of a page
-/// passes over the others. Every start says so, and none of them saves anything.
+/// The source of a service that gives ten rows on each page, and says which page a row is on. Whoever goes on after the first
+/// row of a page passes over the others. Every start says so, and none of them saves anything.
 #[tokio::test(start_paused = true)]
 async fn r26_a_source_that_gives_the_same_position_twice_ends_every_start() {
     let source = Placed::new(40, |n| (n - 1) / 10);
@@ -927,8 +928,8 @@ async fn r26_a_source_that_gives_the_same_position_twice_ends_every_start() {
     }
 }
 
-/// Only one pair has the same position, at every place there is, also as the last record of one chunk and the first one of the next. What
-/// is saved are the chunks in front of the one with the first of them.
+/// Only one pair has the same position, at every place there is, also as the last record of one chunk and the first one of the
+/// next. What is saved are the chunks in front of the one with the first of them.
 #[tokio::test(start_paused = true)]
 async fn r26_one_pair_with_the_same_position_ends_every_start_wherever_it_is() {
     for way in WAYS {
@@ -954,8 +955,8 @@ async fn r26_one_pair_with_the_same_position_ends_every_start_wherever_it_is() {
     }
 }
 
-/// The source begins at the position that it gets, and not behind it. So a start that goes on after 3 would get that one once more, and
-/// write it twice.
+/// The source begins at the position that it gets, and not behind it. So a start that goes on after 3 would get that one once
+/// more, and write it twice.
 #[tokio::test(start_paused = true)]
 async fn r26_a_source_that_gives_the_last_record_again_ends_every_start() {
     let mut source = Placed::new(9, |n| n);
@@ -982,7 +983,8 @@ async fn r26_a_source_that_gives_the_last_record_again_ends_every_start() {
     }
 }
 
-/// Three files, and the second one has a record twice. The others are written, by one process or by two, and every start names the second.
+/// Three files, and the second one has a record twice. The others are written, by one process or by two, and every start names
+/// the second.
 #[tokio::test(start_paused = true)]
 async fn r26_the_other_parts_are_done_if_one_gives_a_position_twice() {
     let program = async |p: Process| {
@@ -1039,8 +1041,8 @@ fn r26_no_start_gets_past_a_position_that_comes_twice_whatever_happens() {
     Explorer::new(program, check).processes(2).fails().run();
 }
 
-/// A query for what is not done yet does not look at the key. The next page has other rows only once those of the last one are saved, so
-/// nothing may be read behind a chunk before that.
+/// A query for what is not done yet does not look at the key. The next page has other rows only once those of the last one are
+/// saved, so nothing may be read behind a chunk before that.
 #[tokio::test(start_paused = true)]
 async fn r26_a_query_for_what_is_not_done_yet_comes_to_its_end() {
     for (page, chunks) in [(1, 1), (4, 4), (4, 2), (4, 1), (20, 1000)] {

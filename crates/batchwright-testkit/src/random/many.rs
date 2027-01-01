@@ -1,5 +1,6 @@
-//! Several processes at once. [`many`] gives each of them a thread and a runtime of its own, so it can stand still with everything that it has
-//! begun. [`side_by_side`] has all of them on one thread, where the clock goes on by itself and the same seed always does the same.
+//! Several processes at once. [`many`] gives each of them a thread and a runtime of its own, so it can stand still with
+//! everything that it has begun. [`side_by_side`] has all of them on one thread, where the clock goes on by itself and the same
+//! seed always does the same.
 
 use super::send::Sends;
 use super::write::Writes;
@@ -21,8 +22,8 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// How many cases one database is for.
 const CASES: u64 = 500;
 
-/// Runs cases that write and cases that send, by turns, and at most so many of them at the same time. Does nothing if there is no database.
-/// `database` makes a new one now and then, so that there are never too many runs in it.
+/// Runs cases that write and cases that send, by turns, and at most so many of them at the same time. Does nothing if there is
+/// no database. `database` makes a new one now and then, so that there are never too many runs in it.
 pub fn many<D: Database + Sync>(
     seeds: Range<u64>,
     at_once: u64,
@@ -55,7 +56,8 @@ fn run_some<D: Database + Sync>(
     database: (&D, &Handle),
 ) -> Result<usize, Wrong> {
     let at_once = at_once.min(seeds.end - seeds.start);
-    // A process with a lease of a second can lose its part at any moment, also between the note about some items and the call for them.
+    // A process with a lease of a second can lose its part at any moment, also between the note about some items and the call
+    // for them.
     let setting = Setting {
         has_faults: true,
         ..Setting::in_real_time()

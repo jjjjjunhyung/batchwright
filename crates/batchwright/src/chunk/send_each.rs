@@ -22,7 +22,8 @@ use std::mem;
 pub(super) trait Sends<O, A> {
     /// Whether there is one call for each of them.
     const ONE: bool;
-    /// Sends these items. Returns what it has heard of each, and nothing of one that did not go out at all. An error is about all of them.
+    /// Sends these items. Returns what it has heard of each, and nothing of one that did not go out at all. An error is about
+    /// all of them.
     async fn send<Tx: Send + 'static>(
         &self,
         call: Call<'_, '_, Tx>,
@@ -420,7 +421,8 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         let (is_back, is_over) = (is_back(&error), shared.may_be_stopping());
         let passes = shared.cause(&error) == Cause::Passing;
         let ends = ends_the_step(&error) && !passes || is_over;
-        // It may have arrived, unless the function says something else. An error that does not pass is an answer, if it is about the item.
+        // It may have arrived, unless the function says something else. An error that does not pass is an answer, if it is
+        // about the item.
         if !is_back && doubt == Doubt::Record && (passes || ends) {
             posting.is_in_doubt(at, item, &self.lost_reason(&*error));
             round.is_progress = true;
@@ -495,8 +497,8 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         self.maybe.insert(json::key(place), place.clone());
     }
 
-    /// What is saved after a round. The position moves to the first record with which something is still to be done. A bad item is recorded
-    /// when the position comes to it, because the limit counts in the order of reading (R21).
+    /// What is saved after a round. The position moves to the first record with which something is still to be done. A bad item
+    /// is recorded when the position comes to it, because the limit counts in the order of reading (R21).
     async fn save_posting<O, K, A>(
         &mut self,
         posting: &mut Posting<O, K, A>,

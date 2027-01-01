@@ -73,8 +73,8 @@ fn noted(sim: &Sim) -> usize {
 
 // ----- one call for each item -----
 
-/// Unless `chunks` says something else, a chunk has as many items as go out at the same time. So after a crash no more than these are in
-/// doubt, and all items go out with calls that never are more than `at_once`.
+/// Unless `chunks` says something else, a chunk has as many items as go out at the same time. So after a crash no more than
+/// these are in doubt, and all items go out with calls that never are more than `at_once`.
 #[tokio::test(start_paused = true)]
 async fn r22_a_crash_leaves_no_more_in_doubt_than_what_goes_out_at_once() {
     for (chunks, in_doubt) in [(None, 5), (Some(12), 12)] {
@@ -115,8 +115,8 @@ async fn r22_a_crash_leaves_no_more_in_doubt_than_what_goes_out_at_once() {
     }
 }
 
-/// One in twenty calls takes 200 ms and the others 5. In a chunk of 20 all of them wait for that one. In one of 400 the places are free again
-/// as soon as a call has its answer.
+/// One in twenty calls takes 200 ms and the others 5. In a chunk of 20 all of them wait for that one. In one of 400 the places
+/// are free again as soon as a call has its answer.
 #[tokio::test(start_paused = true)]
 async fn r17_a_place_is_free_again_as_soon_as_its_call_has_an_answer() {
     let mut times = vec![];
@@ -138,7 +138,8 @@ async fn r17_a_place_is_free_again_as_soon_as_its_call_has_an_answer() {
     assert!(times[1] < 500, "{times:?}");
 }
 
-/// The service is away for three seconds. Once as many calls in a row have failed as go out at the same time, the others are left alone.
+/// The service is away for three seconds. Once as many calls in a row have failed as go out at the same time, the others are
+/// left alone.
 #[tokio::test(start_paused = true)]
 async fn r19_no_other_item_goes_out_while_the_service_is_away() {
     let sim = Sim::new(1);
@@ -159,14 +160,16 @@ async fn r19_no_other_item_goes_out_while_the_service_is_away() {
     end.await.completed();
     let calls = calls.into_inner();
     assert_eq!(calls.len(), 100);
-    // There are three rounds while it is away. In each of them five calls have failed before the last four end that were begun meanwhile.
+    // There are three rounds while it is away. In each of them five calls have failed before the last four end that were begun
+    // meanwhile.
     let more: u32 = calls.values().map(|calls| calls - 1).sum();
     assert!(more <= 3 * 9, "{more}");
     assert!(calls.range(10..).all(|(_, calls)| *calls == 1), "{calls:?}");
     assert_eq!(counts(&sim), [100, 100, 0, 0]);
 }
 
-/// 6 has no address, and no item may be set aside. 3 is busy twice. So what is behind 6 does not go out, also not while 3 is tried again.
+/// 6 has no address, and no item may be set aside. 3 is busy twice. So what is behind 6 does not go out, also not while 3 is
+/// tried again.
 #[tokio::test(start_paused = true)]
 async fn r19_behind_an_item_that_ends_the_step_no_other_one_goes_out() {
     let sim = Sim::new(1);
@@ -201,8 +204,8 @@ async fn r19_behind_an_item_that_ends_the_step_no_other_one_goes_out() {
     assert_eq!(counts(&sim), [20, 20, 0, 0]);
 }
 
-/// The functions of items work in front of the calls, and `at_once` is the number for both. 4 is left out, 5 is not wanted, and 7 has no
-/// address.
+/// The functions of items work in front of the calls, and `at_once` is the number for both. 4 is left out, 5 is not wanted, and
+/// 7 has no address.
 #[tokio::test(start_paused = true)]
 async fn r17_functions_and_calls_share_the_number_of_what_works_at_once() {
     let sim = Sim::new(1);
@@ -257,8 +260,8 @@ async fn r17_functions_and_calls_share_the_number_of_what_works_at_once() {
 
 // ----- items without an answer -----
 
-/// Sends the numbers 1 to 20 with one call for each, five at the same time. There is no answer for the `silent` ones, and every start may
-/// have so many of these. What is known of each item is written down.
+/// Sends the numbers 1 to 20 with one call for each, five at the same time. There is no answer for the `silent` ones, and every
+/// start may have so many of these. What is known of each item is written down.
 #[derive(Debug, Clone)]
 struct Mail {
     silent: Vec<i64>,
@@ -337,8 +340,8 @@ async fn r23_so_many_items_may_stay_without_an_answer() {
     }
 }
 
-/// 11 is the third one, and only two are allowed. So each item without an answer ends the start from there on, and the next one goes on behind
-/// it. What went out beside it counts.
+/// 11 is the third one, and only two are allowed. So each item without an answer ends the start from there on, and the next one
+/// goes on behind it. What went out beside it counts.
 #[tokio::test(start_paused = true)]
 async fn r23_one_item_too_many_in_doubt_ends_each_start() {
     let sim = Sim::new(1);
@@ -419,8 +422,8 @@ async fn r23_unless_it_is_allowed_no_item_may_stay_without_an_answer() {
     }
 }
 
-/// The first start dies while five items are on their way. None may stay without an answer, but these were not asked about. So the next start
-/// records them and comes to the end. If one more gets no answer, they count.
+/// The first start dies while five items are on their way. None may stay without an answer, but these were not asked about. So
+/// the next start records them and comes to the end. If one more gets no answer, they count.
 #[tokio::test(start_paused = true)]
 async fn r23_items_that_a_crash_has_left_in_doubt_end_no_start() {
     for (silent, max) in [(vec![], None), (vec![12], Some(6)), (vec![12], Some(5))] {
@@ -537,8 +540,8 @@ async fn r29_an_item_that_was_given_up_because_of_a_stop_is_recorded() {
     assert_eq!(sent_by(&sim, "b"), [7, 8, 9]);
 }
 
-/// What the second function writes is refused once. So nothing of the round is saved, and the items stay in doubt as after a crash, with the
-/// answers they had. The next start records all of them.
+/// What the second function writes is refused once. So nothing of the round is saved, and the items stay in doubt as after a
+/// crash, with the answers they had. The next start records all of them.
 #[tokio::test(start_paused = true)]
 async fn r24_what_cannot_be_written_about_items_without_an_answer_leaves_all_in_doubt() {
     let sim = Sim::new(1);
@@ -618,8 +621,8 @@ fn without_failover() -> impl Iterator<Item = Fault> {
     all.filter(|fault| !matches!(fault, Fault::Failover(_)))
 }
 
-/// Whatever happens: no item goes out twice, each has one end, and that is the one which was written. All of it is known in the end, also with
-/// two processes, and if one item more than allowed gets no answer in the first start.
+/// Whatever happens: no item goes out twice, each has one end, and that is the one which was written. All of it is known in the
+/// end, also with two processes, and if one item more than allowed gets no answer in the first start.
 #[test]
 fn r22_every_item_has_one_end_with_one_call_for_each_whatever_happens() {
     for (processes, silent, max, chunks) in [

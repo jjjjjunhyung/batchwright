@@ -1,22 +1,22 @@
 //! Random jobs, with a model of what has to come out.
 //!
-//! The [explorer](crate::explore) tries every fault at every point of one job. This goes the other way round: each case is another job,
-//! with other items, settings and errors. Each of its starts has settings of its own, and some are dropped in the middle or asked to stop.
-//! After each of them, and at the end, the model looks at every item.
+//! The [explorer](crate::explore) tries every fault at every point of one job. This goes the other way round: each case is
+//! another job, with other items, settings and errors. Each of its starts has settings of its own, and some are dropped in the
+//! middle or asked to stop. After each of them, and at the end, the model looks at every item.
 //! - [`mod@write`] is about steps that write.
 //! - [`mod@send`] is about steps that send, with a receiver that remembers what it got.
 //! - [`mod@many`] has several processes at once for both.
 //! - [`mod@faulty`] is a database whose processes have bad luck.
 //!
-//! The tests run some cases that are always the same ones. For more of them there are two variables of the environment: `BATCHWRIGHT_CASES` says
-//! how many, and `BATCHWRIGHT_SEED` with which one to begin.
+//! The tests run some cases that are always the same ones. For more of them there are two variables of the environment:
+//! `BATCHWRIGHT_CASES` says how many, and `BATCHWRIGHT_SEED` with which one to begin.
 //!
 //! ```sh
 //! BATCHWRIGHT_CASES=100000 cargo test --release -p batchwright-testkit random
 //! ```
 //!
-//! A test that fails names the seed of the first case that went wrong. To see what happens in this one, run it alone, with its seed and with
-//! `BATCHWRIGHT_CASES=1`. Then everything about it is printed.
+//! A test that fails names the seed of the first case that went wrong. To see what happens in this one, run it alone, with its
+//! seed and with `BATCHWRIGHT_CASES=1`. Then everything about it is printed.
 
 pub mod faulty;
 pub mod many;
@@ -176,8 +176,8 @@ pub(crate) trait Model: Sized + Send + Sync + 'static {
     }
 }
 
-/// Runs cases, one after the other. Panics at the first one that goes wrong. `database` makes one for the case with this seed and some after it,
-/// so that there are never too many runs in it.
+/// Runs cases, one after the other. Panics at the first one that goes wrong. `database` makes one for the case with this seed
+/// and some after it, so that there are never too many runs in it.
 pub(crate) async fn run_all<M: Model, D: Database>(
     name: &str,
     seeds: Range<u64>,
@@ -539,8 +539,8 @@ impl Script {
     }
 }
 
-/// Reads the items of a script. With `OURS` it is like a source of the crate, which sees by itself to positions that come twice, and lets go of
-/// a record that nobody waits for any more.
+/// Reads the items of a script. With `OURS` it is like a source of the crate, which sees by itself to positions that come
+/// twice, and lets go of a record that nobody waits for any more.
 #[derive(Debug, Clone)]
 struct Scripted<const OURS: bool>(Arc<Script>);
 
@@ -686,8 +686,8 @@ impl Plan {
         }
     }
 
-    /// Whether the step ends in front of the record with this number, counted from 0, if so many are set aside then. `is_bad` is whether this
-    /// one is among them, and `is_last` whether the part has no more.
+    /// Whether the step ends in front of the record with this number, counted from 0, if so many are set aside then. `is_bad`
+    /// is whether this one is among them, and `is_last` whether the part has no more.
     fn is_too_many(&self, at: usize, aside: u64, is_bad: bool, is_last: bool) -> bool {
         // Without any limit nothing can be set aside, and a share or the limit of all parts is one.
         let none = if self.share.is_some() || self.of_all.is_some() {
@@ -911,8 +911,8 @@ impl Common {
         its.what == What::LeftOut || its.left_out_later && is_later
     }
 
-    /// Whether everything that was set aside in the last start could be: each item for a reason, with the right text, and not more of them than
-    /// the plan allows.
+    /// Whether everything that was set aside in the last start could be: each item for a reason, with the right text, and not
+    /// more of them than the plan allows.
     fn look_at_rejects(&self, plan: &Plan, before: &Seen, now: &Seen) -> Result<(), Wrong> {
         for ((part, item), reject) in &now.gone {
             if before.gone.contains_key(&(*part, *item)) {

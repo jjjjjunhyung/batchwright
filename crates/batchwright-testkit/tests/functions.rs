@@ -1,5 +1,5 @@
-//! What the engine does around the functions of a step for items: one that panics (R13, R14, R19, R21), a part that saves nothing for too long
-//! (R15), and a reader that hears what is saved (R26). See docs/rules.md.
+//! What the engine does around the functions of a step for items: one that panics (R13, R14, R19, R21), a part that saves
+//! nothing for too long (R15), and a reader that hears what is saved (R26). See docs/rules.md.
 
 use batchwright::store::Cause;
 use batchwright::{
@@ -58,7 +58,8 @@ fn rejects(sim: &Sim) -> Vec<(i64, &'static str)> {
 
 // ----- panics -----
 
-/// The panic of a function, which was an error first. A start that ends with that error lets the panic go on once it has noted its end.
+/// The panic of a function, which was an error first. A start that ends with that error lets the panic go on once it has noted
+/// its end.
 fn said(panic: &(dyn Any + Send)) -> String {
     let text = panic.downcast_ref::<String>().cloned();
     text.or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
@@ -256,8 +257,9 @@ async fn load(p: &Process, step: Step<SimTx>, source: &Panics<'_>) -> Result<Cou
     }
 }
 
-/// Whatever function panics, the step fails once, with the text of the panic. No item is set aside for it, and nobody tries again, although
-/// others may have up to three tries. What was done before is saved, and the next start goes on there. Every item has its effect once.
+/// Whatever function panics, the step fails once, with the text of the panic. No item is set aside for it, and nobody tries
+/// again, although others may have up to three tries. What was done before is saved, and the next start goes on there. Every
+/// item has its effect once.
 #[tokio::test(start_paused = true)]
 async fn r21_no_item_is_to_blame_for_a_panic() {
     for place in FUNCTIONS {
@@ -350,8 +352,8 @@ async fn r14_the_other_parts_are_finished_if_a_function_of_one_panics() {
     }
 }
 
-/// The writer has committed its transaction itself before it panics. The database is asked about that, as after an error. So the function is
-/// not called again for this part, and somebody hears why.
+/// The writer has committed its transaction itself before it panics. The database is asked about that, as after an error. So
+/// the function is not called again for this part, and somebody hears why.
 #[tokio::test(start_paused = true)]
 async fn r20_a_writer_that_panics_behind_its_own_commit_is_not_called_again() {
     for commits in [true, false] {
@@ -403,8 +405,8 @@ async fn r20_a_writer_that_panics_behind_its_own_commit_is_not_called_again() {
     }
 }
 
-/// Five calls are under way, and the one of 3 panics. The others come to their end, and what they have got as an answer counts. With `Record`
-/// the item is in doubt and recorded, because it may have arrived.
+/// Five calls are under way, and the one of 3 panics. The others come to their end, and what they have got as an answer counts.
+/// With `Record` the item is in doubt and recorded, because it may have arrived.
 #[tokio::test(start_paused = true)]
 async fn r23_an_item_whose_call_panics_may_have_arrived() {
     for (doubt, max) in [
@@ -459,8 +461,8 @@ async fn r23_an_item_whose_call_panics_may_have_arrived() {
 
 // ----- a part that saves nothing (R15) -----
 
-/// Nothing is saved for an hour, because each item takes 50 seconds, or because the writer does not come back. Whoever reads the error learns how
-/// far the chunk was, and what to do about that.
+/// Nothing is saved for an hour, because each item takes 50 seconds, or because the writer does not come back. Whoever reads
+/// the error learns how far the chunk was, and what to do about that.
 #[tokio::test(start_paused = true)]
 async fn r15_the_error_of_a_part_that_saves_nothing_says_what_to_do() {
     for (writes, ready) in [(false, 71), (true, 500)] {
@@ -493,8 +495,8 @@ async fn r15_the_error_of_a_part_that_saves_nothing_says_what_to_do() {
     }
 }
 
-/// The service is busy now and then, but never for two minutes, so nobody gives up. After an hour the part has saved nothing, and the last of these
-/// errors is the cause of that.
+/// The service is busy now and then, but never for two minutes, so nobody gives up. After an hour the part has saved nothing,
+/// and the last of these errors is the cause of that.
 #[tokio::test(start_paused = true)]
 async fn r15_the_last_error_that_passes_is_the_cause_of_a_part_that_saves_nothing() {
     let sim = Sim::new(1);
@@ -523,8 +525,8 @@ async fn r15_the_last_error_that_passes_is_the_cause_of_a_part_that_saves_nothin
 
 // ----- a reader that hears what is saved (R26) -----
 
-/// Numbers from 1 on, such as the messages of a queue. It keeps what its readers have done: `n` is the number that was given, and `-n` is
-/// the one up to which all was said to be saved.
+/// Numbers from 1 on, such as the messages of a queue. It keeps what its readers have done: `n` is the number that was given,
+/// and `-n` is the one up to which all was said to be saved.
 struct Heard {
     last: i64,
     log: Mutex<Vec<(usize, i64)>>,
@@ -622,8 +624,8 @@ impl Reader for HeardReader<'_> {
     }
 }
 
-/// Each time something is saved the reader hears up to where, before it is asked for the next record. This is so for every function that writes or
-/// sends, for the last chunk, and for each piece of a chunk in which a bad item is looked for.
+/// Each time something is saved the reader hears up to where, before it is asked for the next record. This is so for every
+/// function that writes or sends, for the last chunk, and for each piece of a chunk in which a bad item is looked for.
 #[tokio::test(start_paused = true)]
 async fn r26_a_reader_hears_what_is_saved() {
     for way in ["write", "send", "send each", "send one"] {
@@ -665,7 +667,8 @@ async fn r26_a_reader_hears_what_is_saved() {
     assert_eq!(source.saved(), [4, 5, 8]);
 }
 
-/// An error of this call is one of reading. If it passes, another reader begins behind what was read. If not, the step ends, and what was saved stays.
+/// An error of this call is one of reading. If it passes, another reader begins behind what was read. If not, the step ends,
+/// and what was saved stays.
 #[tokio::test(start_paused = true)]
 async fn r26_an_error_about_what_is_saved_is_one_of_reading() {
     for cause in [Cause::Passing, Cause::Other] {

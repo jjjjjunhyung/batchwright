@@ -74,7 +74,8 @@ enum Sent<A> {
     Bad(Reject),
     /// An earlier start may have sent it, and it does not go out again.
     Before,
-    /// There is no answer, and it does not go out again. This is what is recorded, the error, and whether the step ends with it in any case.
+    /// There is no answer, and it does not go out again. This is what is recorded, the error, and whether the step ends with it
+    /// in any case.
     Lost(String, Error, bool),
 }
 

@@ -97,8 +97,8 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         }
     }
 
-    /// Writes the items and saves the position, in one transaction (R16). Returns the position, if it is a new one, and whether this was
-    /// the end.
+    /// Writes the items and saves the position, in one transaction (R16). Returns the position, if it is a new one, and whether
+    /// this was the end.
     ///
     /// If the database refuses the data, this writes the first half of them, and the others go to `later`. So whatever
     /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21).
@@ -207,8 +207,8 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         }
     }
 
-    /// Records the items that the function could not write, so that the others are saved with them (R21). Returns what the database has
-    /// said about the first of them that it has refused.
+    /// Records the items that the function could not write, so that the others are saved with them (R21). Returns what the
+    /// database has said about the first of them that it has refused.
     async fn leave_out<O, K: Serialize>(
         &self,
         chunk: &Chunk<O, K>,

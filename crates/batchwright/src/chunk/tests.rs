@@ -351,8 +351,9 @@ async fn load(
     }
 }
 
-/// The position of an item can be the name of a customer. What the engine says about it, in an error or in the table of what was set aside,
-/// has what the job makes of it. What is needed to go on stays as it is, and so does the text that the job has made for an item.
+/// The position of an item can be the name of a customer. What the engine says about it, in an error or in the table of what
+/// was set aside, has what the job makes of it. What is needed to go on stays as it is, and so does the text that the job has
+/// made for an item.
 #[tokio::test(start_paused = true)]
 async fn nobody_sees_the_position_of_an_item() {
     let ways = [
