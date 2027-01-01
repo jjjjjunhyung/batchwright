@@ -100,10 +100,11 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
-pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing};
+pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
 pub use job::{Job, Report, Spawned};
+pub use json::as_json;
 pub use progress::{Progress, Times};
 pub use source::{Pages, PagesReader, Reader, Record, Source, WithPosition, pages};
 pub use step::{Cx, Part, Parts, Step};

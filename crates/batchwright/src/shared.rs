@@ -1,13 +1,19 @@
 //! What everything in one start has in common: the database, the leases, the names of the
 //! steps, and the wish to stop.
 
-use crate::error::{BoxError, Error, ErrorKind, Result, Said, causes, chain, find, find_own, has};
+use crate::error::{
+    BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
+};
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
+use futures_util::FutureExt;
+use serde_json::Value;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as _;
 use std::fmt;
 use std::future::poll_fn;
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -43,6 +49,10 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub start: i64,
     pub settings: Settings,
     pub mask: Option<Mask>,
+    /// The same for what shows the data itself: the position of an item, and the key of the run.
+    pub mask_data: Option<Mask>,
+    /// The first panic of a function of the job. It goes on once the start has noted its end (R20).
+    pub panic: Mutex<Option<Box<dyn Any + Send>>>,
     pub stop: Arc<Flag>,
     /// The steps that ended because of the wish to stop, and when the first one did.
     obeyed: Mutex<Option<(Instant, BTreeSet<Arc<str>>)>>,
@@ -399,6 +409,8 @@ impl<Tx: Send + 'static> Shared<Tx> {
             start: random(),
             settings,
             mask: None,
+            mask_data: None,
+            panic: Mutex::default(),
             stop: Arc::default(),
             obeyed: Mutex::default(),
             told: AtomicBool::new(false),
@@ -489,6 +501,28 @@ impl<Tx: Send + 'static> Shared<Tx> {
             Some(mask) => short(&mask(text)),
             None => short(text),
         }
+    }
+
+    /// The position of an item as others may see it, in a log and in the table of what was set aside.
+    #[expect(dead_code, reason = "no job can set it yet")]
+    pub fn shown(&self, position: &Value) -> Value {
+        let Some(mask) = &self.mask_data else {
+            return position.clone();
+        };
+        let shown = mask(&position.to_string());
+        serde_json::from_str(&shown).unwrap_or(Value::String(shown))
+    }
+
+    /// Calls a function of the job. If it panics, that is an error of the function, and the panic is kept for the end of the start. Around
+    /// each function, and not around the whole part, so that the engine can still ask what became of its transaction (R20).
+    #[expect(dead_code, reason = "no function is called through it yet")]
+    pub async fn guard<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let worked = AssertUnwindSafe(work).catch_unwind().await;
+        worked.unwrap_or_else(|panic| {
+            let error = Panicked::new(&*panic);
+            lock(&self.panic).get_or_insert(panic);
+            Err(error.into())
+        })
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen

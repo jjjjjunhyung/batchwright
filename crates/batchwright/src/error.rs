@@ -2,6 +2,7 @@
 
 use crate::steps::StepReport;
 use crate::store::{Cause, StepId};
+use std::any::Any;
 use std::error::Error as StdError;
 use std::{fmt, io};
 
@@ -427,6 +428,81 @@ impl StdError for Said {
         Some(&*self.error)
     }
 }
+
+/// An error about a record, together with the text that the source has read for it. For a source that reads texts: if the step keeps
+/// the items that are set aside (`keep_rejected`), this text is stored with the error.
+///
+/// ```
+/// # use batchwright::{Result, raw};
+/// fn parse(line: &str) -> Result<i64> {
+///     line.trim().parse::<i64>().map_err(|e| raw(line, e))
+/// }
+/// let error = parse("a lot").unwrap_err();
+/// assert_eq!(error.to_string(), "invalid digit found in string");
+/// ```
+pub fn raw(text: impl Into<String>, error: impl Into<BoxError>) -> BoxError {
+    let (text, error) = (text.into(), error.into());
+    Box::new(Raw { text, error })
+}
+
+/// Made by [`raw`].
+#[derive(Debug)]
+pub(crate) struct Raw {
+    #[expect(dead_code, reason = "nobody stores it yet")]
+    pub text: String,
+    error: BoxError,
+}
+
+impl fmt::Display for Raw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl StdError for Raw {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.error)
+    }
+}
+
+/// An error of a function that works on an item while it is read, such as the one of `compute`. The engine gets it from the source, but
+/// the record could be read.
+#[derive(Debug)]
+#[expect(dead_code, reason = "no source has such a function yet")]
+pub(crate) struct OfWork(pub BoxError);
+
+impl fmt::Display for OfWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for OfWork {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// A function of the job has panicked. The panic itself is kept for the end of the start.
+#[derive(Debug)]
+pub(crate) struct Panicked(String);
+
+impl Panicked {
+    /// With the words of the panic, if it has some.
+    pub fn new(panic: &(dyn Any + Send)) -> Self {
+        let text = panic.downcast_ref::<String>().map(String::as_str);
+        let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+        Panicked(text.unwrap_or("without a text").into())
+    }
+}
+
+impl fmt::Display for Panicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the function panicked: {}", self.0)
+    }
+}
+
+impl StdError for Panicked {}
 
 /// This error, or the first one among its causes, that is of this type.
 pub(crate) fn find<'a, E: StdError + 'static>(

@@ -27,6 +27,18 @@ where
     }
 }
 
+/// An item as JSON text, for `keep_rejected`. If it cannot be written as JSON, this says why.
+///
+/// ```
+/// # use batchwright::as_json;
+/// #[derive(serde::Serialize)]
+/// struct Order { id: i64, amount: i64 }
+/// assert_eq!(as_json(&Order { id: 7, amount: -1 }), r#"{"id":7,"amount":-1}"#);
+/// ```
+pub fn as_json<T: Serialize>(item: &T) -> String {
+    serde_json::to_string(item).unwrap_or_else(|e| format!("it cannot be written as JSON: {e}"))
+}
+
 /// What is stored for a value, and what the next start makes of it. It has a [`Value`], which some types do not read,
 /// or read as something else, although they can read the text.
 fn there_and_back<T: Serialize + DeserializeOwned>(value: &T) -> Result<(Value, T), Error> {
