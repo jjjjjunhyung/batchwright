@@ -14,7 +14,7 @@ use crate::source::{Source, WithPosition};
 use crate::step::{Target, Work};
 use crate::store::Counts;
 use send::nothing;
-use send_each::nothing_of_each;
+use send_each::{Each, One, nothing_of_each};
 use std::fmt;
 use std::time::Duration;
 
@@ -32,6 +32,9 @@ pub trait Process<I>: sealed::Sealed {
     /// Whether there is one for the whole chunk.
     #[doc(hidden)]
     const TOGETHER: bool = false;
+    /// Whether one of them has a result for each item. If not, [`tries`](Reading::tries) is refused.
+    #[doc(hidden)]
+    const SAYS: bool = true;
     /// Turns one item into another, or leaves it out.
     #[doc(hidden)]
     #[allow(async_fn_in_trait)]
@@ -69,6 +72,7 @@ impl<I> Process<I> for Keep {
     type Out = I;
     type One = I;
     const WORKS: bool = false;
+    const SAYS: bool = false;
     async fn turn(&self, item: I) -> Result<Option<I>> {
         Ok(Some(item))
     }
@@ -212,6 +216,17 @@ struct Sizes {
     tries: Option<u32>,
     /// Whether something has come between the items and the setting that keeps their texts.
     lost_texts: bool,
+}
+
+/// What a step does with its items, for the settings that are only for some of it.
+#[derive(Debug, Clone, Copy)]
+struct Uses {
+    /// Whether a function gets each item by itself.
+    one: bool,
+    /// Whether a function has a result for each item.
+    each: bool,
+    /// What becomes of items in doubt, if it sends them.
+    sends: Option<Doubt>,
 }
 
 /// How large a part of the records may be set aside, and from which record on that is asked.
@@ -404,6 +419,33 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         self
     }
 
+    /// For items that are sent with [`Doubt::Record`]: how many of a part may stay without an answer before the step ends. 0 unless
+    /// set.
+    ///
+    /// Such an item may have arrived or not, and does not go out again. It is recorded at once in the table `batchwright_reject`, with
+    /// the error as its reason, so that somebody can look into it. Then the step ends, unless this allows one more. The next start goes
+    /// on behind it.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Doubt, Result, csv, passing};
+    /// # #[derive(serde::Deserialize)] struct Mail { to: String }
+    /// # async fn post(mail: &Mail) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let mails = cx.step("mails").read(csv::<Mail>("mails.csv")).at_once(20).max_in_doubt(50);
+    /// let sent = mails.send_one(Doubt::Record, async |mail, _| post(mail).await.map_err(passing)).await?;
+    /// if sent.in_doubt > 0 {
+    ///     println!("{} mails may have arrived or not", sent.in_doubt);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// All items of the part that are in doubt count, over all starts, also those that a crash has left. But a crash never ends the step
+    /// because of them: this is only asked when an answer is missing. Refused with [`Doubt::Resend`], and in a step that sends nothing.
+    pub fn max_in_doubt(mut self, items: u64) -> Self {
+        self.sizes.max_in_doubt = Some(items);
+        self
+    }
+
     /// Turns every item into another one.
     ///
     /// The function is called when everything before the chunk is saved, as soon as the item is read and one of the
@@ -542,14 +584,13 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// noted it. Then exactly the items of this chunk are in doubt, and `doubt` says what
     /// happens to them. The function is told whether its items may have been sent before.
     ///
-    /// If it returns an error, the whole chunk stays in doubt, and the step ends. The next start
-    /// goes on after it, or this one, if it comes to the same step once more. If nothing went
-    /// out for certain, say so with [`not_sent`](crate::not_sent), and if the same can work the
-    /// next time, with [`passing`](crate::passing).
+    /// If it returns an error, nobody knows what has become of the chunk. With [`Doubt::Record`] its items are recorded at once, with
+    /// this error as the reason, and the step ends, unless [`max_in_doubt`](Self::max_in_doubt) allows more of them. With
+    /// [`Doubt::Resend`] they stay in doubt, and go out again with the next start. If nothing went out for certain, say so with
+    /// [`not_sent`](crate::not_sent), and if the same can work the next time, with [`passing`](crate::passing).
     ///
-    /// Everything here is about the chunk. A function that makes one call for each item should
-    /// get one item at a time, with [`chunks(1)`](Self::chunks). Otherwise one call without an
-    /// answer puts all of them in doubt. To send faster, split the step into
+    /// Everything here is about the chunk. For one call for each item there is [`send_one`](Self::send_one), and for a call that
+    /// has an answer for each of its items [`send_each`](Self::send_each). To send faster, split the step into
     /// [`parts`](crate::Step::parts).
     ///
     /// Alone in its chunk, an item can also be set aside, up to the [limit](Self::max_rejects): with an error that is
@@ -579,24 +620,27 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 
     /// Sends the items, chunk by chunk, with a function that says of each item what became of it.
     ///
-    /// This is for a call that takes many items and has an answer for each, such as one for a batch of messages, or for one
-    /// call for each item, many of them at the same time:
+    /// This is for a call that takes many items and has an answer for each, such as one for a batch of messages. For one call for each
+    /// item see [`send_one`](Self::send_one).
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Doubt, Result, csv, not_sent, passing};
-    /// # use futures_util::future::join_all;
     /// # #[derive(serde::Deserialize)] struct Mail { to: String }
-    /// # async fn post(mail: &Mail) -> Result<u16> { Ok(200) }
+    /// /// What the service says to each mail of a batch.
+    /// enum Said { Taken, Busy, Refused(String) }
+    /// # async fn post(mails: &[Mail]) -> Result<Vec<Said>> { Ok(vec![]) }
     /// # async fn job(cx: Cx<()>) -> Result<()> {
-    /// async fn send(mail: &Mail) -> Result<()> {
-    ///     match post(mail).await.map_err(passing)? {
-    ///         200 => Ok(()),
-    ///         503 => Err(passing(not_sent("the service is busy"))),
-    ///         status => Err(not_sent(format!("status {status}"))), // this one cannot be sent
-    ///     }
-    /// }
-    /// let mails = cx.step("mails").read(csv::<Mail>("mails.csv")).chunks(20).max_rejects(100);
-    /// mails.send_each(Doubt::Record, async |mails, _again| Ok(join_all(mails.iter().map(send)).await)).await?;
+    /// let send = async |mails: &[Mail], _again| {
+    ///     let said = post(mails).await.map_err(passing)?; // without an answer all of them are in doubt
+    ///     let results = said.into_iter().map(|said| match said {
+    ///         Said::Taken => Ok(()),
+    ///         Said::Busy => Err(passing(not_sent("the service is busy"))),
+    ///         Said::Refused(why) => Err(not_sent(why)), // this one cannot be sent
+    ///     });
+    ///     Ok(results.collect())
+    /// };
+    /// let mails = cx.step("mails").read(csv::<Mail>("mails.csv")).chunks(100).max_rejects(100);
+    /// mails.send_each(Doubt::Record, send).await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -606,19 +650,20 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// |---|---|
     /// | `Ok(..)` | it was sent |
     /// | an error | it is a bad item, and set aside up to the [limit](Self::max_rejects) |
-    /// | a [`passing`](crate::passing) error | it goes out again with the others of which this is true, if it was [`not_sent`](crate::not_sent) or may be sent twice ([`Doubt::Resend`]). Otherwise it is in doubt, and the step ends |
+    /// | a [`passing`](crate::passing) error that is [`not_sent`](crate::not_sent) | it goes out again, after a [pause](crate::Job::pauses) and with the others of which this is true |
+    /// | any other `passing` error, with [`Doubt::Resend`] | the same, and the function is told that it may have been sent before |
+    /// | any other `passing` error, with [`Doubt::Record`] | it is recorded as in doubt, and the step ends, unless [`max_in_doubt`](Self::max_in_doubt) allows more |
     /// | a [`fatal`](crate::fatal) error | the step ends |
     ///
-    /// If the step ends, the items that were sent are noted. In doubt are only those with an error that is not one of
-    /// `not_sent`, and what happens to these in the next start is up to `doubt`. If the function itself returns an error, it
+    /// If the step ends, the items that were sent are noted, and do not go out again. If the function itself returns an error, it
     /// is about all of them, as with [`send`](Self::send).
     pub async fn send_each<A, W>(self, doubt: Doubt, send: W) -> Result<Counts, Error>
     where
         P: Process<S::Item>,
         W: AsyncFn(&[P::Out], bool) -> Result<Vec<Result<A>>>,
     {
-        self.send_each_and(doubt, send, nothing_of_each::<Tx, P::Out, A>, false)
-            .await
+        let then = nothing_of_each::<Tx, P::Out, A>;
+        self.send_each_and(doubt, Each(send), then, false).await
     }
 
     /// The same as [`send_each`](Self::send_each), and writes something about the items to the database.
@@ -637,7 +682,79 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         W: AsyncFn(&[P::Out], bool) -> Result<Vec<Result<A>>>,
         T: AsyncFn(&mut Tx, &[(P::Out, Option<A>)]) -> Result<()>,
     {
-        self.send_each_and(doubt, send, then, true).await
+        self.send_each_and(doubt, Each(send), then, true).await
+    }
+
+    /// Sends the items with one call for each of them, [`at_once`](Self::at_once) of these at the same time.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Doubt, Result, csv, not_sent, passing};
+    /// # #[derive(serde::Deserialize)] struct Mail { to: String }
+    /// # async fn post(mail: &Mail) -> Result<u16> { Ok(200) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let mails = cx.step("mails").read(csv::<Mail>("mails.csv")).at_once(20);
+    /// let mails = mails.max_rejects(100).max_in_doubt(10);
+    /// mails.send_one(Doubt::Record, async |mail, _again| match post(mail).await.map_err(passing)? {
+    ///     200 => Ok(()),
+    ///     429 | 503 => Err(passing(not_sent("the service is busy"))), // it goes out again
+    ///     status => Err(not_sent(format!("status {status}"))), // this one cannot be sent
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// What becomes of an item is the same as with a result of [`send_each`](Self::send_each), and the function is told whether its item
+    /// may have been sent before.
+    ///
+    /// Before the calls of a chunk begin there is a note about all of its items, so after a crash all of them are in doubt, also those
+    /// that were not begun. So unless [`chunks`](Self::chunks) is set, a chunk has as many items as go out at the same time. But then
+    /// it waits for its slowest call, and the places of the others are free meanwhile. With `.at_once(20).chunks(200)` they are not, and
+    /// if some calls take long this is several times faster. After a crash up to 200 items are in doubt then.
+    pub async fn send_one<A, W>(self, doubt: Doubt, send: W) -> Result<Counts, Error>
+    where
+        P: Process<S::Item>,
+        W: AsyncFn(&P::Out, bool) -> Result<A>,
+    {
+        let then = nothing_of_each::<Tx, P::Out, A>;
+        self.send_each_and(doubt, One(send), then, false).await
+    }
+
+    /// The same as [`send_one`](Self::send_one), and writes something about the items to the database.
+    ///
+    /// `then` works in the transaction that notes them as sent. It gets some of them together, each with what `send` returned for it, or
+    /// with `None` if it is in doubt and [`Doubt::Record`] leaves it out. Items that were set aside are not among them.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Doubt, Result, csv, passing};
+    /// # struct Tx;
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn pay(order: &Order) -> Result<String> { Ok(String::new()) }
+    /// # async fn insert(tx: &mut Tx, id: i64, receipt: Option<&str>) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<Tx>) -> Result<()> {
+    /// let orders = cx.step("pay").read(csv::<Order>("orders.csv")).at_once(20);
+    /// orders.send_one_then(
+    ///     Doubt::Record,
+    ///     async |order, _again| pay(order).await.map_err(passing),
+    ///     async |tx, orders| {
+    ///         for (order, receipt) in orders {
+    ///             insert(tx, order.id, receipt.as_deref()).await?; // without one somebody has to look into it
+    ///         }
+    ///         Ok(())
+    ///     },
+    /// ).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn send_one_then<A, W, T>(
+        self,
+        doubt: Doubt,
+        send: W,
+        then: T,
+    ) -> Result<Counts, Error>
+    where
+        P: Process<S::Item>,
+        W: AsyncFn(&P::Out, bool) -> Result<A>,
+        T: AsyncFn(&mut Tx, &[(P::Out, Option<A>)]) -> Result<()>,
+    {
+        self.send_each_and(doubt, One(send), then, true).await
     }
 }
 
@@ -647,12 +764,10 @@ impl Sizes {
         self.chunk.unwrap_or(1000)
     }
 
-    /// A setting is followed or refused (R30). `works` is whether the items go through a function, and `says` whether there is one
-    /// that has a result for each of them. The step has begun before this, so that the job cannot hide that it is not done (R4).
+    /// A setting is followed or refused (R30). The step has begun before this, so that the job cannot hide that it is not done (R4).
     fn check<Tx: Send + 'static>(
         self,
-        works: bool,
-        says: bool,
+        uses: Uses,
         work: &Work<Tx>,
         name: String,
     ) -> Result<(), Error> {
@@ -666,8 +781,10 @@ impl Sizes {
                 "`chunks(0)` and `at_once(0)` would do nothing".into()
             }
             Sizes { tries: Some(0), .. } => "`tries(0)` would call no function".into(),
-            Sizes { tries: Some(_), .. } if !(works || says) => {
-                "`tries` is about the functions of `map`, `filter_map` and `send_each`, and this step has none".into()
+            Sizes { tries: Some(_), .. } if !uses.each => {
+                "`tries` is about a function that has a result for each item, such as those of `map`, `send_one` and \
+                 `send_each`, and this step has none"
+                    .into()
             }
             Sizes {
                 tries: Some(tries), ..
@@ -678,9 +795,17 @@ impl Sizes {
                      without a save the step ends, which is its `stall_limit`. Allow fewer tries or shorter pauses, or a longer time"
                 )
             }
-            Sizes { at_once: 2.., .. } if !works => {
-                "`at_once` is about `map` and `filter_map`, and this step has none. A chunk is written or sent as a \
-                 whole. To do that with several at the same time, split the step into `parts`"
+            Sizes { at_once: 2.., .. } if !uses.one => {
+                "`at_once` is about a function that gets one item, which is that of `map`, `filter_map` or `send_one`, and this step has \
+                 none. A chunk is written or sent as a whole. To do that with several at the same time, split the step into `parts`"
+                    .into()
+            }
+            Sizes {
+                max_in_doubt: Some(_),
+                ..
+            } if uses.sends != Some(Doubt::Record) => {
+                "`max_in_doubt` is about items that are sent with `Doubt::Record`. With `Doubt::Resend` they go out again until there is an \
+                 answer, and what is written is never in doubt"
                     .into()
             }
             // Nobody asks for the limit of all parts inside of one of them.

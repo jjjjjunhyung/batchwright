@@ -729,7 +729,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             judged: chunk.places.len(),
             ready: chunk.places.len(),
             can_read: intake.trouble.is_none() && !intake.ended && intake.broken.is_none(),
-            end: Foreseen::new(self.known_limit(), chunk.bad()),
+            end: Foreseen::new(self.known_limit(), &chunk.bad()),
             in_a_row: 0,
             next: 0,
             running: FuturesUnordered::new(),

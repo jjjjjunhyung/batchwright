@@ -1,9 +1,9 @@
 //! Sends the items of a chunk together (R22 to R24).
 
 use super::fill::Intake;
-use super::flow::{Flow, is_back, is_bad, note};
+use super::flow::{Flow, ends_the_step, is_back, is_bad, note};
 use super::piece::Chunk;
-use super::{Doubt, Process, Reading};
+use super::{Doubt, Process, Reading, Uses};
 use crate::error::{BoxError, Error, Result};
 use crate::held::{Tried, lost};
 use crate::json;
@@ -37,7 +37,12 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         } = self;
         let name = target.name();
         let mut work = target.begin()?;
-        sizes.check(P::WORKS, false, &work, name)?;
+        let uses = Uses {
+            one: P::WORKS,
+            each: P::SAYS,
+            sends: Some(doubt),
+        };
+        sizes.check(uses, &work, name)?;
         loop {
             let held = match work.next().await? {
                 Next::Done(done) => return Ok(done.counts),
@@ -59,6 +64,18 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
             }
         }
     }
+}
+
+/// What has become of a chunk.
+enum Sent<A> {
+    /// The function has returned this.
+    Answer(A),
+    /// It has only one item, and that is to blame.
+    Bad(Reject),
+    /// An earlier start may have sent it, and it does not go out again.
+    Before,
+    /// There is no answer, and it does not go out again. This is what is recorded, the error, and whether the step ends with it in any case.
+    Lost(String, Error, bool),
 }
 
 pub(super) async fn nothing<Tx, O>(_: &mut Tx, _: &[O], _: Option<&()>) -> Result<()> {
@@ -111,30 +128,42 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         let mut save = self.save(chunk)?;
         let places = chunk.of.iter().map(|at| self.json(&chunk.places[*at]));
         let places = places.collect::<Result<Vec<_>, _>>()?;
-        let left_out = chunk.again && doubt == Doubt::Record;
-        let (here, mut is_bad) = (chunk.rejects.iter(), false);
-        let before = here.take_while(|bad| chunk.of.first().is_some_and(|at| bad.at < *at));
-        let before = before.count();
-        let answer = if left_out || places.is_empty() {
-            for place in &places {
-                save.add_doubt(place.clone(), "it may have been sent");
-            }
+        let sent = if places.is_empty() {
             None
+        } else if chunk.again && doubt == Doubt::Record {
+            Some(Sent::Before)
         } else {
-            match self.send_chunk(chunk, &places, doubt, send).await? {
-                Ok(answer) => {
-                    save.counts.written = places.len() as u64;
-                    Some(answer)
-                }
-                Err(reject) => {
-                    is_bad = true;
-                    save.counts.rejected += 1;
-                    // In the order of reading.
-                    save.rejects.insert(before, reject);
-                    None
-                }
+            Some(self.send_chunk(chunk, &places, doubt, send).await?)
+        };
+        // What the step ends with, if there is no answer.
+        let (mut answer, mut lost, mut is_bad) = (None, None, false);
+        let is_in_doubt = |save: &mut Save, reason: &str| {
+            for (place, at) in places.iter().zip(&chunk.of) {
+                save.add_doubt(place.clone(), reason, chunk.text(*at));
             }
         };
+        match sent {
+            None => {}
+            Some(Sent::Before) => is_in_doubt(&mut save, "it may have been sent"),
+            Some(Sent::Lost(reason, error, ends)) => {
+                is_in_doubt(&mut save, &reason);
+                // If the step ends with an error, the next start comes to it once more, and finds nothing left to do.
+                lost = (ends || self.is_too_doubtful(places.len())).then_some(error);
+                save.done &= lost.is_none();
+            }
+            Some(Sent::Answer(said)) => {
+                save.counts.written = places.len() as u64;
+                answer = Some(said);
+            }
+            Some(Sent::Bad(reject)) => {
+                is_bad = true;
+                save.counts.rejected += 1;
+                // In the order of reading.
+                let here = chunk.rejects.iter();
+                let before = here.take_while(|bad| bad.at < chunk.of[0]).count();
+                save.rejects.insert(before, reject);
+            }
+        }
         let rejects = save.rejects.iter().map(|reject| &reject.position);
         for place in places.iter().chain(rejects) {
             if !self.maybe.is_empty() {
@@ -161,9 +190,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         };
         let has_function = self.writes_too && !chunk.items.is_empty() && !is_bad;
         let then = async |tx: &mut Tx| then(tx, &chunk.items, answer.as_ref()).await;
-        self.commit_sent(&save, &what, has_function, &then).await?;
+        let saved = self.commit_sent(&save, &what, has_function, &then).await;
+        saved.map_err(|e| e.and(&lost))?;
         self.after(&save);
-        Ok(())
+        chunk.done = save.done;
+        lost.map_or(Ok(()), Err)
     }
 
     /// The position moves past these, so nobody has to know any more which of them were settled.
@@ -176,15 +207,14 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         Ok(())
     }
 
-    /// Notes the items, unless they are noted already, and sends them (R22). Not an answer, but what is recorded, if there is only
-    /// one and the job says that it is to blame.
+    /// Notes the items, unless they are noted already, and sends them until something has become of them (R22, R23).
     async fn send_chunk<O, K: Serialize, A>(
         &mut self,
         chunk: &mut Chunk<O, K>,
         places: &[Value],
         doubt: Doubt,
         send: &impl AsyncFn(&[O], bool) -> Result<A>,
-    ) -> Result<Result<A, Reject>, Error> {
+    ) -> Result<Sent<A>, Error> {
         let shared = &self.held.shared;
         let mut patience = self.held.patience();
         loop {
@@ -204,24 +234,29 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 shared.guard(send(&chunk.items, again)).await
             };
             let error = match sent {
-                Ok(answer) => return Ok(Ok(answer)),
+                Ok(answer) => return Ok(Sent::Answer(answer)),
                 Err(error) => error,
             };
-            let mut can_try = shared.cause(&error) == Cause::Passing;
-            let is_back = is_back(&error);
+            let (is_back, is_over) = (is_back(&error), shared.may_be_stopping());
+            let is_to_blame = places.len() == 1 && is_bad(&error) && !is_over;
+            let what = format!("cannot send the chunk {}", self.name(chunk));
+            // Nobody knows whether they have arrived, and they must not go out again. So they are recorded at once (R22).
+            if !is_back && doubt == Doubt::Record && !is_to_blame {
+                let (reason, ends) = (self.lost_reason(&*error), ends_the_step(&error));
+                let error = self.unanswered(what, error);
+                return Ok(Sent::Lost(reason, error, ends || is_over));
+            }
             if !is_back {
-                // From now on they are in doubt, and not every receiver may get them again (R23).
+                // From now on they are in doubt (R23).
                 chunk.again = true;
-                can_try &= doubt == Doubt::Resend;
             } else if !again {
                 self.save_note(&[]).await?;
             }
-            if places.len() == 1 && is_bad(&error) && !shared.may_be_stopping() {
+            if is_to_blame {
                 let aside = self.set_sent_aside(chunk, &places[0], again, error);
-                return aside.await.map(Err);
+                return aside.await.map(Sent::Bad);
             }
-            let what = format!("cannot send the chunk {}", self.name(chunk));
-            if !can_try {
+            if shared.cause(&error) != Cause::Passing {
                 return Err(self.failed(what, error));
             }
             let pause = patience.next(self.stayed(what, error))?;

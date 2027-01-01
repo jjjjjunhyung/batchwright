@@ -3,7 +3,7 @@
 use super::fill::Intake;
 use super::flow::{Flow, is_bad, is_fatal};
 use super::piece::{Chunk, Cut};
-use super::{Doubt, Process, Reading};
+use super::{Doubt, Process, Reading, Uses};
 use crate::error::{BoxError, Error, ErrorKind, Result, has};
 use crate::held::{Tried, lost};
 use crate::progress::Phase;
@@ -29,7 +29,12 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         } = self;
         let name = target.name();
         let mut work = target.begin()?;
-        sizes.check(P::WORKS, false, &work, name)?;
+        let uses = Uses {
+            one: P::WORKS,
+            each: P::SAYS,
+            sends: None,
+        };
+        sizes.check(uses, &work, name)?;
         loop {
             let held = match work.next().await? {
                 Next::Done(done) => return Ok(done.counts),

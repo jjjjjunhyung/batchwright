@@ -341,6 +341,9 @@ it is recorded with `Doubt::Record`, and with `Doubt::Resend` it is a bad item l
 record says that it may have been sent. Items that are recorded as in doubt do not count towards the limit
 for rejects. A chunk that goes out has only items that are in doubt, or none.
 
+With `send_one` there is a call for each item, and still one note for the whole chunk. So a chunk has as many items as go
+out at the same time, unless `chunks` says something else. Then a crash leaves no more than these in doubt.
+
 If the job goes on without the step, or somebody takes it out of the run (R4), no later start comes to these items.
 So each of them is recorded as in doubt at that moment, whatever the job chose.
 
@@ -351,21 +354,32 @@ program gives them another form, the step fails before it sends.
 
 **R23. An error from sending leaves the chunk in doubt**, unless the function says that nothing went out:
 `not_sent(error)`. A passing error (R19) is tried again in the same start if nothing went out, or if
-everything may be sent again (`Doubt::Resend`). With `Doubt::Record` nothing goes out twice, so the step ends
-with the error, and the next start records the chunk.
+everything may be sent again (`Doubt::Resend`).
+
+With `Doubt::Record` nothing goes out twice. So the items are recorded as in doubt at once, with the error as the reason, and the
+next start goes on behind them. The step ends with the error, unless `max_in_doubt` allows so many items of the part to
+stay without an answer. All that were recorded as in doubt count, over all starts. But this is only asked when an answer
+is missing: what a crash has left in doubt never ends a step. An error that is `fatal` always does, however many items may
+be in doubt.
 
 If only one item of a chunk goes out, `bad(error)` says that this one is to blame, and it is set aside (R21).
 
-A function that has a result for each item (`send_each`) says of each what became of it, and then all of this holds
-for the item and not for the chunk. An item with an error that does not pass is a bad one (R21). Those that may go out
-again do so without the others. If some of them may have been sent before and some were not, the two kinds take turns.
-The note then also has the items behind the position with which everything was done, so that no later start sends them
-again. If the function does not return one result for each item, all of them are in doubt, and the step ends.
+A function that has a result for each item (`send_each`), or gets one at a time (`send_one`), says of each what became of
+it, and then all of this holds for the item and not for the chunk. What the others have got as an answer counts. An item
+with an error that does not pass is a bad one (R21). Those that may go out again do so without the others, after a pause
+(R19). If some of them may have been sent before and some were not, the two kinds take turns. The note then also has the
+items behind the position with which everything was done, so that no later start sends them again. If the function does
+not return one result for each item, all of them are in doubt, and the step ends.
+
+With `send_one` the calls of a chunk begin in the order of reading, and can end in any order. None begins for an item behind
+one that ends the step. Once as many in a row have failed with a passing error as go out at the same time, the service is
+away, and the others wait for the next round.
 
 **R24. `send_then` keeps the job's own record of what was sent.** Its second function works in the
 transaction that marks the chunk as sent, and gets what the first one returned. It is also called for a
-chunk that is recorded instead of sent, and then it gets `None`. If the database refuses what it writes,
-the chunk stays in doubt. `send_each_then` does the same for each item, and leaves out those that were set aside.
+chunk that is recorded as in doubt, in the transaction that does so, and then it gets `None`. If the database refuses what it
+writes, the chunk stays in doubt. `send_each_then` and `send_one_then` do the same for each item, and leave out those that
+were set aside.
 
 **R25. The source may change between two starts.** An item in doubt that the source no longer has is
 recorded at the end of the part, and it changes nothing for the other items.
@@ -448,10 +462,11 @@ run.
 
 ## No silent settings
 
-**R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
-the items, `tries(0)`, `tries` that with all pauses between them do not fit into the `stall_limit`, `pauses` that begin with
-zero, end before they begin or last longer than an hour, a lease of less than a second or more than a hundred years, and a
-`stall_limit` of zero, also of a step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
+**R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function gets a
+single item, as those of `map`, `filter_map` and `send_one` do, `tries(0)`, `tries` where no function has a result for each
+item, `tries` that with all pauses between them do not fit into the `stall_limit`, `max_in_doubt` with `Doubt::Resend` or
+where nothing is sent, `pauses` that begin with zero, end before they begin or last longer than an hour, a lease of less
+than a second or more than a hundred years, and a `stall_limit` of zero, also of a step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
 limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no

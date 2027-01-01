@@ -160,6 +160,16 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(known.or_of_the_step(most, already))
     }
 
+    /// How many items of the part are in doubt by what is saved.
+    pub(super) fn in_doubt(&self) -> u64 {
+        self.counts.in_doubt
+    }
+
+    /// Whether more items than allowed are in doubt, with so many that are not saved yet (R23).
+    pub(super) fn is_too_doubtful(&self, more: usize) -> bool {
+        self.counts.in_doubt + more as u64 > self.sizes.max_in_doubt.unwrap_or(0)
+    }
+
     /// What is stored about an item that fails.
     pub(super) fn reason(&self, again: bool, error: &BoxError) -> String {
         let shared = &self.held.shared;
@@ -358,7 +368,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     pub(super) fn leave_the_rest(&mut self, save: &mut Save) {
         for place in std::mem::take(&mut self.maybe).into_values() {
             let why = "it may have been sent, and the source does not have it any more";
-            save.add_doubt(place, why);
+            save.add_doubt(place, why, None);
         }
         self.settled.clear();
     }
@@ -432,7 +442,7 @@ impl Limit {
     }
 
     /// The same at the end of the part, where the chunk has so many records.
-    fn is_over_at_the_end(&self, records: usize, aside: usize) -> Option<TooMany> {
+    pub(super) fn is_over_at_the_end(&self, records: usize, aside: usize) -> Option<TooMany> {
         let Share { most, .. } = self.share?;
         let number = self.passed + records as u64;
         self.share_of(number, aside as u64, most)
@@ -484,9 +494,17 @@ pub(super) struct Foreseen {
 }
 
 impl Foreseen {
-    pub(super) fn new(limit: Limit, bad: Vec<usize>) -> Self {
-        let at = usize::MAX;
-        Foreseen { limit, bad, at }
+    /// `bad` are records of the chunk that are known to be to blame.
+    pub(super) fn new(limit: Limit, bad: &[usize]) -> Self {
+        let mut end = Foreseen {
+            limit,
+            bad: vec![],
+            at: usize::MAX,
+        };
+        for at in bad {
+            end.sets_aside(*at);
+        }
+        end
     }
 
     pub(super) fn is_known(&self) -> bool {
@@ -581,9 +599,10 @@ pub(super) fn in_doubt(position: Value, reason: &str) -> Reject {
 }
 
 impl Save {
-    pub(super) fn add_doubt(&mut self, position: Value, reason: &str) {
+    pub(super) fn add_doubt(&mut self, position: Value, reason: &str, item: Option<String>) {
         self.counts.in_doubt += 1;
-        self.rejects.push(in_doubt(position, reason));
+        let reject = in_doubt(position, reason);
+        self.rejects.push(Reject { item, ..reject });
     }
 }
 
