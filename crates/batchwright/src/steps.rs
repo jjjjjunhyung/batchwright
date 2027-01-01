@@ -1,5 +1,6 @@
 //! The steps a start has come to (R7).
 
+use crate::progress::Tally;
 use crate::shared::lock;
 use crate::step::INSIDE;
 use crate::store::{Counts, Done, StepInfo};
@@ -55,6 +56,7 @@ struct Inner {
     /// In the order the program came to them.
     reports: Vec<StepReport>,
     states: Vec<State>,
+    tallies: Vec<Arc<Tally>>,
     /// How often the program has come to a step.
     entered: usize,
     index: HashMap<Arc<str>, usize>,
@@ -84,21 +86,31 @@ enum State {
 
 impl Steps {
     /// Notes that the program has come to this step, whose name begins with `within`. `None` if it is in
-    /// it already, or was.
-    pub fn enter(self: &Arc<Self>, within: &str, name: &Arc<str>) -> Option<Entered> {
+    /// it already, or was. What is done for it counts for the part `around` it as well.
+    pub fn enter(
+        self: &Arc<Self>,
+        within: &str,
+        name: &Arc<str>,
+        around: Option<&Arc<Tally>>,
+    ) -> Option<Entered> {
         let steps = &mut *lock(&self.0);
         let name = &Arc::clone(steps.renamed.get(name).unwrap_or(name));
         steps.entered += 1;
         let running = State::Running(steps.entered);
-        match steps.index.get(name) {
+        let tally = match steps.index.get(name) {
             Some(&at) if steps.states[at] != State::Free => return None,
-            Some(&at) => steps.states[at] = running,
+            Some(&at) => {
+                steps.states[at] = running;
+                Arc::clone(&steps.tallies[at])
+            }
             None => {
                 let at = steps.reports.len();
                 steps.index.insert(Arc::clone(name), at);
                 let beside = steps.beside.entry(within.to_owned()).or_default();
                 beside.push(at);
                 steps.states.push(running);
+                let tally = Tally::inside(around);
+                steps.tallies.push(Arc::clone(&tally));
                 steps.reports.push(StepReport {
                     name: name.to_string(),
                     done: false,
@@ -106,11 +118,13 @@ impl Steps {
                     elapsed: Duration::ZERO,
                     failure: None,
                 });
+                tally
             }
-        }
+        };
         Some(Entered {
             steps: Arc::clone(self),
             name: Arc::clone(name),
+            tally,
             running,
             state: State::Free,
             since: Instant::now(),
@@ -221,6 +235,8 @@ pub(crate) struct Entered {
     steps: Arc<Steps>,
     /// The one that the run knows it by.
     pub name: Arc<str>,
+    /// What this start has done for it.
+    pub tally: Arc<Tally>,
     running: State,
     /// What comes after it.
     state: State,

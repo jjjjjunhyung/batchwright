@@ -4,6 +4,7 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
+use crate::progress::Tally;
 use crate::shared::{Clock, Settings, Shared, list, lock, names, pause, stopped};
 use crate::source::Source;
 use crate::steps::Entered;
@@ -351,7 +352,8 @@ impl<Tx: Send + 'static> Step<Tx> {
             run: shared.run,
             step: format!("{within}{name}").into(),
         };
-        let Some(entered) = shared.steps.enter(&within, &at.step) else {
+        let inside = around.as_ref().map(|around| &around.tally);
+        let Some(entered) = shared.steps.enter(&within, &at.step, inside) else {
             return Err(shared.misuse(format!("two steps are called `{}`", at.step)));
         };
         // This start has found an old name of it before.
@@ -488,7 +490,8 @@ impl<Tx: Send + 'static> Begun<Tx> {
                     self.say_what_it_takes(&claim);
                     let (around, whole) = (self.around.clone(), !self.split);
                     let (settings, most) = (self.settings, self.most_rejects);
-                    let held = Held::new(&self.shared, settings, most, around, whole, claim);
+                    let tally = Tally::inside(Some(&self.entered.tally));
+                    let held = Held::new(&self.shared, settings, most, around, whole, claim, tally);
                     // All of this can have changed while the database answered.
                     if !stop.is_set() && !self.is_left() && except().is_some() {
                         return Ok(Taken::Part(Arc::new(held)));

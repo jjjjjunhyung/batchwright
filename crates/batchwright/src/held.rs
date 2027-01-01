@@ -1,6 +1,7 @@
 //! A part that belongs to this start.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
+use crate::progress::Tally;
 use crate::shared::{
     Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Settings, Shared, Which, lock,
     names, refused, stopped, unavailable,
@@ -27,6 +28,8 @@ pub(crate) struct Held<Tx: Send + 'static> {
     /// How many items all parts of the step together may set aside, if that is limited.
     pub most_rejects: Option<u64>,
     pub claim: Claim,
+    /// What this start has done for the part since it was taken.
+    pub tally: Arc<Tally>,
     /// Whether the step has only this part.
     whole: bool,
     /// The part this one is inside of.
@@ -74,6 +77,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         around: Option<Arc<Held<Tx>>>,
         whole: bool,
         claim: Claim,
+        tally: Arc<Tally>,
     ) -> Self {
         let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
         let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
@@ -89,6 +93,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             settings,
             most_rejects,
             claim,
+            tally,
             whole,
             around,
             ownership,

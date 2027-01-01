@@ -78,6 +78,7 @@ pub mod memory;
 pub mod mongodb;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+mod progress;
 mod shared;
 mod source;
 mod step;
@@ -103,6 +104,7 @@ pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passin
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
 pub use job::{Job, Report, Spawned};
+pub use progress::{Progress, Times};
 pub use source::{Pages, PagesReader, Reader, Record, Source, WithPosition, pages};
 pub use step::{Cx, Part, Parts, Step};
 pub use steps::StepReport;
