@@ -1131,10 +1131,13 @@ test = 'batchwright-testkit::steps::r9_a_run_that_is_called_again_after_a_passin
 rule = 'R10'
 what = 'the function that makes the split is called by every start'
 file = 'crates/batchwright/src/step.rs'
-find = 'let mut left: Option<Instant> = None;'
+find = '''
+        (begun.split, begun.most_rejects) = (true, most_rejects);
+'''
 replace = '''
-let split = std::future::ready(Ok(split.await?));
-        let mut left: Option<Instant> = None;'''
+        (begun.split, begun.most_rejects) = (true, most_rejects);
+        let _ = split().await;
+'''
 test = 'batchwright-testkit::parts::r10_the_first_split_is_used_by_every_later_start'
 
 [[change]]
@@ -2433,8 +2436,17 @@ test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_
 rule = 'R15'
 what = 'a step fails because its transaction is gone'
 file = 'crates/batchwright/src/shared.rs'
-find = 'error.is::<NoAnswer>() || error.is::<Gone>()'
-replace = 'error.is::<NoAnswer>()'
+find = '''
+        if has_passed
+            || has::<NoAnswer>(&**error)
+'''
+replace = '''
+        if has::<Gone>(&**error) {
+            return Cause::Other;
+        }
+        if has_passed
+            || has::<NoAnswer>(&**error)
+'''
 test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
 
 [[change]]
@@ -2943,12 +2955,12 @@ rule = 'R19'
 what = 'every error of the source is tried again'
 file = 'crates/batchwright/src/chunk.rs'
 find = '            _ => Halt::End(self.failed(what, error)),'
-replace = '            _ => Halt::Again(self.failed(what, error)),'
+replace = '            _ => Halt::Again(self.failed(what, error), None),'
 test = 'batchwright-testkit::chunks::r19_any_other_error_ends_the_step_at_once'
 
 [[change]]
 rule = 'R19'
-what = 'the time that was set is not used'
+what = 'the time that was set is not used by the engine'
 file = 'crates/batchwright/src/shared.rs'
 find = '            total: self.settings.patience,'
 replace = '            total: Duration::from_secs(120),'
@@ -3167,13 +3179,12 @@ test = 'batchwright-testkit::chunks::r20_a_writer_that_ends_the_transaction_is_r
 rule = 'R20'
 what = 'a chunk counts as written although its transaction could not be committed any more'
 file = 'crates/batchwright/src/held.rs'
-find = '''
-                Err(e) => self.not_committed(e),
-            };'''
+find = '                    None => self.not_committed(CommitError::Refused(e)),'
 replace = '''
-                Err(CommitError::Refused(_)) if save.seq > 0 => self.saved(save),
-                Err(e) => self.not_committed(e),
-            };'''
+                    None => {
+                        drop(e);
+                        self.saved(save)
+                    }'''
 test = 'batchwright-testkit::chunks::r20_a_chunk_does_not_count_as_written_after_a_swallowed_error'
 
 [[change]]
@@ -3275,7 +3286,7 @@ file = 'crates/batchwright/src/chunk.rs'
 find = 'chunk.ahead.push_back((position, turned));'
 replace = '''
 drop(turned);
-                        chunk.ahead.push_back((position, Turned::Again(0, None)));'''
+                        chunk.ahead.push_back((position, Turned::Again(Times::default(), None)));'''
 test = 'batchwright-testkit::chunks::r19_only_the_item_that_failed_is_worked_on_again'
 
 [[change]]
@@ -3311,6 +3322,14 @@ replace = 'let mut own = shared.stubborn();'
 test = 'batchwright-testkit::sending::r19_the_second_function_is_tried_for_as_long_as_the_step_says'
 
 [[change]]
+rule = 'R19'
+what = 'the time that was set is not used for the functions'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.shared.patience().lasting(self.settings.patience)'
+replace = 'self.shared.patience().lasting(std::time::Duration::from_secs(120))'
+test = 'batchwright-testkit::chunks::r19_the_time_for_an_outage_can_be_set'
+
+[[change]]
 rule = 'R20'
 what = 'a function is called again although the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
@@ -3337,7 +3356,7 @@ rule = 'R20'
 what = 'the function around a step is called again after one in it has ended its transaction'
 file = 'crates/batchwright/src/shared.rs'
 find = 'if own.any(|e| e.kind() == ErrorKind::Misuse) {'
-replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Passing>(&**error) {'
+replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Said>(&**error) {'
 test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
 
 [[change]]
@@ -3803,14 +3822,6 @@ file = 'crates/batchwright/src/held.rs'
 find = 'match self.is_left() && !self.may_be_done() {'
 replace = 'match self.is_left() {'
 test = 'batchwright-testkit::parts::r14_a_heartbeat_does_not_cut_off_what_comes_after_the_work_of_a_part'
-
-[[change]]
-rule = 'R11'
-what = 'a task that was left behind goes on after a question about its transaction'
-file = 'crates/batchwright/src/held.rs'
-find = 'self.unless_lost(judged)'
-replace = 'judged'
-test = 'batchwright-testkit::parts::r11_nothing_comes_after_the_last_save_of_what_was_left_behind'
 
 [[change]]
 rule = 'R11'
@@ -5488,9 +5499,9 @@ test = 'batchwright-testkit::runs::r30_a_second_use_of_a_part_is_an_error'
 [[change]]
 rule = 'R30'
 what = 'a patience that is too short is made longer without a word'
-file = 'crates/batchwright/src/shared.rs'
-find = 'total: self.settings.patience,'
-replace = 'total: self.settings.patience.max(self.settings.lease),'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.shared.patience().lasting(self.settings.patience)'
+replace = 'self.shared.patience().lasting(self.settings.patience.max(std::time::Duration::from_secs(30)))'
 test = 'batchwright-testkit::runs::r30_a_patience_of_zero_is_followed_and_nothing_is_tried_again'
 
 [[change]]

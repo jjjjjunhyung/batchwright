@@ -4234,14 +4234,17 @@ fn r15_a_name_that_comes_late_hides_no_transaction() {
         cut_off(old.begin(&claim), &line).await;
         line.go_past();
         // The server refuses the late request if the driver writes something in the same session before it arrives. The driver
-        // has it back by now, and somebody else uses it.
-        sleep(SHORT / 10).await;
-        let _used = client.start_session().await.expect("no session");
+        // has it back by now, and somebody else uses all that it has.
+        sleep(SHORT).await;
+        let used = join_all((0..8).map(async |_| client.start_session().await)).await;
+        assert!(used.iter().all(Result::is_ok), "no session");
         let mut tx = old.begin(&claim).await.expect("no transaction");
         db.lock_part(&mut tx).await;
         line.go();
         sleep(SHORT).await;
-        let mut new = own(&near, &at, start, LONG).await;
+        // The server would end it as well, but only after a minute.
+        let new = timeout(SOON, own(&near, &at, start, LONG)).await;
+        let mut new = new.expect("the next owner waits for a transaction that it cannot find");
         save_soon(db, &near, &mut new, 1).await;
         old.rollback(tx).await;
     });
