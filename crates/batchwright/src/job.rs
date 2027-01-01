@@ -78,7 +78,7 @@ impl Job {
         let settings = Settings {
             lease: Duration::from_secs(30),
             patience: Duration::from_secs(120),
-            time_limit: Duration::from_secs(3600),
+            stall_limit: Duration::from_secs(3600),
         };
         Job {
             name: name.into(),
@@ -163,8 +163,8 @@ impl Job {
     /// database vanishes, a function that works in a transaction is cut off much sooner, and called again: as soon as
     /// a server answers that does not have this transaction. One that has a connection of its own can wait for many
     /// minutes, unless it gives its queries a time limit.
-    pub fn time_limit(mut self, limit: Duration) -> Self {
-        self.settings.time_limit = limit;
+    pub fn stall_limit(mut self, limit: Duration) -> Self {
+        self.settings.stall_limit = limit;
         self
     }
 
@@ -325,9 +325,9 @@ impl Job {
             }
         }
         let leases = Duration::from_secs(1)..=HUNDRED_YEARS;
-        if !leases.contains(&settings.lease) || settings.time_limit.is_zero() {
+        if !leases.contains(&settings.lease) || settings.stall_limit.is_zero() {
             let what =
-                "a lease lasts from a second to a hundred years, and the time limit is not zero";
+                "a lease lasts from a second to a hundred years, and the `stall_limit` is not zero";
             return Err(Error::new(ErrorKind::Misuse, what));
         }
         let unusable =

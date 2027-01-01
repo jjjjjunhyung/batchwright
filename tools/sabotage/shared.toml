@@ -113,7 +113,7 @@ rule = 'R15'
 what = 'a call to the database may take as long as the work of a part'
 file = 'crates/batchwright/src/shared.rs'
 find = 'self.limited_to(self.settings.lease, call)'
-replace = 'self.limited_to(self.settings.time_limit, call)'
+replace = 'self.limited_to(self.settings.stall_limit, call)'
 test = 'batchwright-testkit::parts::r15_a_call_to_the_database_has_the_time_limit_of_a_lease'
 
 [[change]]
@@ -151,7 +151,7 @@ test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_
 
 [[change]]
 rule = 'R15'
-what = 'what a part waits for room counts for its time limit'
+what = 'what a part waits for room counts for its stall limit'
 file = 'crates/batchwright/src/shared.rs'
 find = '''
             its.stood += stood;
@@ -163,7 +163,7 @@ test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_does_not_fail
 
 [[change]]
 rule = 'R15'
-what = 'that a step waits for its turn counts for the time limit of the part around it'
+what = 'that a step waits for its turn counts for the stall limit of the part around it'
 file = 'crates/batchwright/src/shared.rs'
 find = 'std::iter::once(self).chain(&self.around);'
 replace = 'std::iter::once(self);'
@@ -262,7 +262,7 @@ what = 'a part goes on for some time after its time is up'
 file = 'crates/batchwright/src/shared.rs'
 find = 'sleep(self.limit - elapsed).await'
 replace = 'sleep((self.limit - elapsed).max(self.limit / 100)).await'
-test = 'batchwright-testkit::parts::r15_the_time_limit_is_kept_to_the_moment'
+test = 'batchwright-testkit::parts::r15_the_stall_limit_is_kept_to_the_moment'
 
 [[change]]
 rule = 'R15'
@@ -508,7 +508,7 @@ test = 'batchwright-testkit::runs::r29_a_run_can_be_stopped_from_outside_of_its_
 
 [[change]]
 rule = 'R30'
-what = 'the longest time limit is more than the clock can add'
+what = 'the longest stall limit is more than the clock can add'
 file = 'crates/batchwright/src/shared.rs'
 find = 'sleep(self.limit - elapsed).await'
 replace = 'tokio::time::sleep_until(Instant::now() + (self.limit - elapsed)).await'

@@ -115,7 +115,7 @@ fn job(key: &str) -> Job {
     Job::new("chaos", key)
         .lease(Duration::from_secs(1))
         .patience(Duration::from_secs(10))
-        .time_limit(Duration::from_secs(3))
+        .stall_limit(Duration::from_secs(3))
 }
 
 /// Runs a start on a runtime of its own, as in a process of its own.
@@ -256,7 +256,7 @@ async fn end_with<D: Db>(cut: Cut, place: Place<D>) -> Result<()> {
     place.end().await
 }
 
-/// The first start never hears whether its insert worked, and fails after its time limit. The next
+/// The first start never hears whether its insert worked, and fails after its stall limit. The next
 /// one inserts the same row.
 async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
     variable: &str,
@@ -276,7 +276,7 @@ async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
         started.await
     };
     let first = start(&place.far, true).await;
-    assert_eq!(first.unwrap_err().kind(), ErrorKind::TimeLimit);
+    assert_eq!(first.unwrap_err().kind(), ErrorKind::Stalled);
     let _ = start(&place.db, false).await?;
     assert_eq!(place.db.rows(&table).await?, [(1, 1)]);
     place.end().await
@@ -287,7 +287,7 @@ async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
 async fn r15_a_lost_rollback_holds_nobody_up<D: Db>(variable: &str) -> Result<()> {
     let place = Place::<D>::new(variable, "r15d").await?;
     let (table, tries, sent) = (place.case.table("out"), AtomicU32::new(0), Notify::new());
-    let job = place.job().time_limit(Duration::from_secs(20));
+    let job = place.job().stall_limit(Duration::from_secs(20));
     let ended = job.run(place.far.store(), async |cx| {
         let step = cx.step("one").tx(async |tx| {
             place.far.insert(tx, &table, &[(1, 1)]).await?;

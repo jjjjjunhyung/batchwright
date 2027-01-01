@@ -389,7 +389,7 @@ impl Mongo {
     ///
     /// So a function that works in a transaction must not wait for another step or job with this store that needs one as
     /// well. If all that work at the same time do this, none of them ends before its
-    /// [`time_limit`](crate::Job::time_limit) is over. That can be a single one if there are only three connections.
+    /// [`stall_limit`](crate::Job::stall_limit) is over. That can be a single one if there are only three connections.
     ///
     /// The second function of a [`send_then`](crate::Reading::send_then) has a connection that nobody else gets, because its
     /// items are sent already. So it only waits for others of its kind.

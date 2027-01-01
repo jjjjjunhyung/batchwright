@@ -23,7 +23,7 @@ use tokio::time::sleep;
 pub const PATIENCE: Duration = Duration::from_secs(15);
 /// How long a part can go without saving anything. A connection that says nothing any more is only
 /// noticed after this, if a function of the job waits for it.
-pub const TIME_LIMIT: Duration = Duration::from_secs(8);
+pub const STALL_LIMIT: Duration = Duration::from_secs(8);
 
 /// What the parent tells a process, as its only argument.
 #[derive(Serialize, Deserialize)]
@@ -112,7 +112,7 @@ async fn start<D: Db>(work: Work, manner: Manner) -> Result<Told> {
         .params(&my.case.seed)
         .lease(Duration::from_millis(my.case.lease))
         .patience(PATIENCE)
-        .time_limit(TIME_LIMIT);
+        .stall_limit(STALL_LIMIT);
     let work = async |cx| match my.case.kind {
         Kind::Load { file } => load(cx, &my, file).await,
         Kind::Parts => parts(cx, &my).await,

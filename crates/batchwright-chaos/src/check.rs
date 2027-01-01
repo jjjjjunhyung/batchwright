@@ -1,7 +1,7 @@
 //! What a case has to leave behind.
 
 use crate::db::{Db, Kept, counts};
-use crate::jobs::{LEFT, OF_PART, RIGHT, TIME_LIMIT, TOTAL, TROUBLE, Told, is_run, next};
+use crate::jobs::{LEFT, OF_PART, RIGHT, STALL_LIMIT, TOTAL, TROUBLE, Told, is_run, next};
 use crate::plan::{Case, Fate, Harm, Kind, Plan, Row, Trouble, Way};
 use crate::receiver::is_again;
 use crate::scene::{Failed, GIVEN_UP, Story};
@@ -265,7 +265,7 @@ fn starts(findings: &mut Findings, plan: &Plan, story: &Story) {
         let frozen = story.frozen.get(who).copied().unwrap_or_default();
         let expected = kind == GIVEN_UP
             || TROUBLE.iter().any(|trouble| error.contains(trouble))
-            || kind == "Some(TimeLimit)" && frozen + Duration::from_secs(1) > TIME_LIMIT;
+            || kind == "Some(Stalled)" && frozen + Duration::from_secs(1) > STALL_LIMIT;
         findings.expect(expected, || {
             format!("a start failed, and the database was there all the time: {kind} {error}")
         });

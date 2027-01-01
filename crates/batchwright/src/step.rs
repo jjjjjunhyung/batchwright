@@ -228,11 +228,11 @@ impl<Tx: Send + 'static> Step<Tx> {
     }
 
     /// How long a part of this step may go on without saving anything before the step fails. As long as that of the
-    /// [`job`](crate::Job::time_limit) unless set, or as that of the step around it.
+    /// [`job`](crate::Job::stall_limit) unless set, or as that of the step around it.
     ///
     /// Inside of a part it cannot be longer than there. While nothing is saved here, nothing is saved for that part either.
-    pub fn time_limit(mut self, limit: Duration) -> Self {
-        self.settings.time_limit = limit;
+    pub fn stall_limit(mut self, limit: Duration) -> Self {
+        self.settings.stall_limit = limit;
         self
     }
 
@@ -332,15 +332,15 @@ impl<Tx: Send + 'static> Step<Tx> {
             let what = "the name of a step has 1 to 200 bytes, no control characters and no ` > `";
             return Err(shared.misuse(format!("{what}: {name:?}")));
         }
-        if settings.time_limit.is_zero() {
-            let what = format!("step `{within}{name}`: `time_limit(0)` would end it at once");
+        if settings.stall_limit.is_zero() {
+            let what = format!("step `{within}{name}`: `stall_limit(0)` would end it at once");
             return Err(shared.misuse(what));
         }
         if let Some(around) = &around {
-            let limit = around.settings.time_limit;
-            if settings.time_limit > limit {
+            let limit = around.settings.stall_limit;
+            if settings.stall_limit > limit {
                 let what = format!(
-                    "step `{within}{name}`: its `time_limit` is longer than the {limit:?} of the step around it, which would \
+                    "step `{within}{name}`: its `stall_limit` is longer than the {limit:?} of the step around it, which would \
                      end first. Set it there as well"
                 );
                 return Err(shared.misuse(what));
@@ -754,14 +754,14 @@ impl<Tx: Send + 'static> Begun<Tx> {
         if self.shared.stop.is_set() {
             return Err(stopped());
         }
-        let limit = self.settings.time_limit;
+        let limit = self.settings.stall_limit;
         let clock = Clock::new(limit);
         tokio::select! {
             biased;
             // First, because the job can have put the function aside and come back to it later.
             () = clock.over() => {
-                let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-                Err(self.error(ErrorKind::TimeLimit, what))
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `stall_limit`");
+                Err(self.error(ErrorKind::Stalled, what))
             }
             inputs = split => inputs,
         }

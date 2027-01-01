@@ -31,7 +31,7 @@ pub(crate) struct Settings {
     /// How long a passing error is tried again (R19).
     pub patience: Duration,
     /// How long a part may go without saving anything (R15).
-    pub time_limit: Duration,
+    pub stall_limit: Duration,
 }
 
 /// What a job does with a text about an error before it is stored or shown.

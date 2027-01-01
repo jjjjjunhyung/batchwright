@@ -77,7 +77,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     ) -> Self {
         let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
         let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
-        let ownership = Ownership::new(&claim, settings.time_limit, outer);
+        let ownership = Ownership::new(&claim, settings.stall_limit, outer);
         let ownership = Arc::new(ownership);
         lock(&shared.owned).insert(claim.owner, Arc::clone(&ownership));
         // It was not done after all.
@@ -315,12 +315,12 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     fn too_slow(&self) -> Error {
-        let limit = self.settings.time_limit;
+        let limit = self.settings.stall_limit;
         let what = format!(
-            "{}: nothing was saved for {limit:?}, which is the `time_limit`",
+            "{}: nothing was saved for {limit:?}, which is the `stall_limit`",
             self.name()
         );
-        Error::new(ErrorKind::TimeLimit, what).placed()
+        Error::new(ErrorKind::Stalled, what).placed()
     }
 
     /// Asks the database whether the part is still ours, and renews the lease. This process may

@@ -2312,17 +2312,17 @@ async fn r30_a_patience_of_zero_is_followed_and_nothing_is_tried_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r30_a_time_limit_of_zero_does_not_mean_that_there_is_none() {
-    let import = async |p| import_with(p, |job| job.time_limit(Duration::ZERO)).await;
+async fn r30_a_stall_limit_of_zero_does_not_mean_that_there_is_none() {
+    let import = async |p| import_with(p, |job| job.stall_limit(Duration::ZERO)).await;
     let error = Sim::new(1).process("a").start(import).await.error();
-    let kinds = [ErrorKind::Misuse, ErrorKind::TimeLimit];
+    let kinds = [ErrorKind::Misuse, ErrorKind::Stalled];
     assert!(kinds.contains(&error.kind()), "{error}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn r30_the_longest_time_there_is_can_be_set() {
     let most = Duration::MAX;
-    let import = async |p| import_with(p, |job| job.patience(most).time_limit(most)).await;
+    let import = async |p| import_with(p, |job| job.patience(most).stall_limit(most)).await;
     let sim = Sim::new(1);
     let a = sim.process("a").on("begin", 2, Fault::Outage(1000));
     a.start(import).await.completed();

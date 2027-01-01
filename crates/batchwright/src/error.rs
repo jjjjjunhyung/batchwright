@@ -72,8 +72,8 @@ pub enum ErrorKind {
     Abandoned,
     /// Another process works on the run, and this start is one that wants to be [`alone`](crate::Job::alone).
     Running,
-    /// Nothing was saved for longer than the time limit.
-    TimeLimit,
+    /// Nothing was saved for a part for longer than the [`stall_limit`](crate::Job::stall_limit).
+    Stalled,
     /// The tables are missing, or older or newer than this version of the crate.
     Tables,
     /// The start was asked to stop.
@@ -142,8 +142,8 @@ impl Error {
 
     /// Whether a step has ended with it because of its work, and because of nothing else (R4).
     pub(crate) fn is_about_the_work(&self) -> bool {
-        use ErrorKind::{Function, GivenUp, TimeLimit};
-        [Function, TimeLimit, GivenUp].contains(&self.0.kind) && !self.0.is_mixed
+        use ErrorKind::{Function, GivenUp, Stalled};
+        [Function, Stalled, GivenUp].contains(&self.0.kind) && !self.0.is_mixed
     }
 
     /// Whether a function of this start has said that it is no use to go on, however deep inside of the step it was.

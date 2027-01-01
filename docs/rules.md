@@ -173,18 +173,18 @@ that the work of its part is saved. Then the start fails at its end and names th
 one that may be, unless it has done this part once more after that. If the process dies there, nobody hears of
 it. So what must not get lost is a step of its own.
 
-**R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the length of the
-lease. One that takes longer is given up and made again. A part for which nothing was saved for an hour, unless set for
-the job or the step, is given back, and its step fails with an error that says so. The hour begins when the engine asks
-for the save, also if the process stands still after that. A function that does not let go of its thread cannot be cut
-off, but its lease is not renewed any more, so that another process can have the part. What is saved for a step inside
-of the part counts for the part, and such a step has the hour of the step around it, unless it sets a shorter one. The
-function that splits a step has the same hour. A part that is taken from this start five times in a row, without anybody
-saving anything, ends the step with an error. What a dead process has left open holds nobody up for longer than its
-lease. MongoDB only lets the same user end it, so all processes need the same one there, and a client that is not bound
-to the stable API (`strict`). Otherwise, and in rare cases on a sharded cluster, it holds others up for a minute, which
-is MongoDB's own limit. A request that ends a transaction there can also come late, and end the next one for the same
-part. That one is done again, as after any passing error (R19).
+**R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the length of
+the lease. One that takes longer is given up and made again. A part for which nothing was saved for an hour, unless
+set for the job or the step (`stall_limit`), is given back, and its step fails with an error that says so. The hour
+begins when the engine asks for the save, also if the process stands still after that. A function that does not let go
+of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have the part.
+What is saved for a step inside of the part counts for the part, and such a step has the hour of the step around it,
+unless it sets a shorter one. The function that splits a step has the same hour. A part that is taken from this start
+five times in a row, without anybody saving anything, ends the step with an error. What a dead process has left open
+holds nobody up for longer than its lease. MongoDB only lets the same user end it, so all processes need the same one
+there, and a client that is not bound to the stable API (`strict`). Otherwise, and in rare cases on a sharded cluster,
+it holds others up for a minute, which is MongoDB's own limit. A request that ends a transaction there can also come
+late, and end the next one for the same part. That one is done again, as after any passing error (R19).
 
 Waiting for a connection is no call. Only so many functions of the job work in a transaction at the same time as there
 are connections for them: in PostgreSQL as many as the pool may have, or as `max_transactions` says, and in MongoDB
@@ -265,7 +265,7 @@ start does call the function again, because the chunk is not saved.
 
 Without an answer nobody can tell, and the function is called again. This is so if the function panics, or the code
 of its result, such as what turns that into JSON. It is so if the function is cut off, because the job drops the step,
-the part gets lost or the `time_limit` is over. And it is so if the process dies, or if the connection is lost or
+the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
 silent for longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
@@ -418,8 +418,8 @@ run.
 ## No silent settings
 
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
-the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a time limit of zero, also of a
-step. A step inside of a part cannot have a longer time limit than the step around it, which would end first, and no
+the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a
+step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
 limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no

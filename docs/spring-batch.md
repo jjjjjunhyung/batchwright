@@ -57,7 +57,7 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | `skip(Some.class)`, `noSkip(Other.class)` | the function says it with the error: `bad(error)`, `fatal(error)` (R21) |
 | `retry(Some.class)`, back-off | errors that pass are tried again without asking: those of the database, and lost connections to anything. Any other one that is worth another try comes back as `passing(error)` (R19) |
 | `retryLimit` | `.tries(5)`. After that the item is a bad one. Without it a function is tried again for as long as the `patience` of the step |
-| `taskTimeout`, settings of a step | `cx.step("load").time_limit(..).patience(..)` |
+| `taskTimeout`, settings of a step | `cx.step("load").stall_limit(..).patience(..)` |
 | `noRollback`, `processorNonTransactional` | not needed: items are kept until their chunk is saved |
 | `readerIsTransactionalQueue`, messages from a queue | not there. A queue has no position to go on from, and a source does not hear when its items were saved, so a crash would lose what was taken from the queue by then. Put the messages into a table first, and read that |
 

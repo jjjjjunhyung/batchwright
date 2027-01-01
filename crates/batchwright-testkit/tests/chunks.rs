@@ -1711,7 +1711,7 @@ async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks() {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CutBy {
     Nothing,
-    TimeLimit,
+    Stalled,
     Job,
 }
 
@@ -1720,7 +1720,7 @@ impl CutBy {
 
     fn job(self) -> Job {
         match self {
-            CutBy::TimeLimit => Job::new("job", "1").time_limit(Self::AFTER),
+            CutBy::Stalled => Job::new("job", "1").stall_limit(Self::AFTER),
             _ => Job::new("job", "1"),
         }
     }
@@ -1736,7 +1736,7 @@ impl CutBy {
 /// The engine knows by then what the function has done, and still waits for the end of the rollback.
 #[tokio::test(start_paused = true)]
 async fn r20_nor_is_it_if_the_step_is_cut_off_after_the_answer() {
-    for cut_by in [CutBy::TimeLimit, CutBy::Job] {
+    for cut_by in [CutBy::Stalled, CutBy::Job] {
         let sim = Sim::new(1);
         let a = sim.process("a").on("rollback", 1, Fault::Late(20));
         let calls = Cell::new(0);
@@ -1851,7 +1851,7 @@ fn r20_no_fault_gets_it_called_again_after_an_answer() {
     };
     for returns in [None, Some(Cause::Passing), Some(Cause::Data)] {
         for is_writer in [true, false] {
-            for cut_by in [CutBy::Nothing, CutBy::TimeLimit, CutBy::Job] {
+            for cut_by in [CutBy::Nothing, CutBy::Stalled, CutBy::Job] {
                 explore(returns, is_writer, cut_by);
             }
         }

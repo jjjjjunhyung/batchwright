@@ -427,7 +427,7 @@ test = 'batchwright-testkit::parts::r14_a_step_can_be_tried_again_after_an_error
 
 [[change]]
 rule = 'R15'
-what = 'the function that makes a split has no time limit'
+what = 'the function that makes a split has no stall limit'
 file = 'crates/batchwright/src/step.rs'
 find = '() = clock.over() => {'
 replace = '() = clock.over(), if false => {'
@@ -465,7 +465,7 @@ replace = '''
                 }
             },
 '''
-test = 'batchwright-testkit::parts::r15_the_time_limit_counts_from_the_beginning_of_the_part'
+test = 'batchwright-testkit::parts::r15_the_stall_limit_counts_from_the_beginning_of_the_part'
 
 [[change]]
 rule = 'R15'
@@ -492,8 +492,8 @@ file = 'crates/batchwright/src/step.rs'
 find = '''
             // First, because the job can have put the function aside and come back to it later.
             () = clock.over() => {
-                let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-                Err(self.error(ErrorKind::TimeLimit, what))
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `stall_limit`");
+                Err(self.error(ErrorKind::Stalled, what))
             }
             inputs = split => inputs,
 '''
@@ -501,23 +501,23 @@ replace = '''
             inputs = split => inputs,
             // First, because the job can have put the function aside and come back to it later.
             () = clock.over() => {
-                let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-                Err(self.error(ErrorKind::TimeLimit, what))
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `stall_limit`");
+                Err(self.error(ErrorKind::Stalled, what))
             }
 '''
 test = 'batchwright-testkit::parts::r15_a_function_whose_time_is_up_does_not_go_on'
 
 [[change]]
 rule = 'R15'
-what = 'the time limit of a step is that of the job'
+what = 'the stall limit of a step is that of the job'
 file = 'crates/batchwright/src/step.rs'
 find = '''
-        self.settings.time_limit = limit;
+        self.settings.stall_limit = limit;
 '''
 replace = '''
         let _ = limit;
 '''
-test = 'batchwright-testkit::steps::r15_a_step_can_have_a_time_limit_of_its_own'
+test = 'batchwright-testkit::steps::r15_a_step_can_have_a_stall_limit_of_its_own'
 
 [[change]]
 rule = 'R19'
@@ -727,8 +727,8 @@ test = 'batchwright-testkit::runs::r30_a_part_that_comes_back_without_having_don
 rule = 'R30'
 what = 'a step inside of a part can ask for more time than the one around it'
 file = 'crates/batchwright/src/step.rs'
-find = 'if settings.time_limit > limit {'
-replace = 'if settings.time_limit > limit && limit.is_zero() {'
+find = 'if settings.stall_limit > limit {'
+replace = 'if settings.stall_limit > limit && limit.is_zero() {'
 test = 'batchwright-testkit::steps::r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it'
 
 [[change]]
