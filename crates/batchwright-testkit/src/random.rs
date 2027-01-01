@@ -804,7 +804,7 @@ impl Seen {
 
 /// Asks until there is an answer. A server that has too much to do can close a connection, which says nothing about the job.
 async fn asked<T>(ask: impl AsyncFn() -> Result<T, Error>) -> Result<T, Wrong> {
-    let mut left = 50;
+    let mut left = 300;
     loop {
         left -= 1;
         match ask().await {
