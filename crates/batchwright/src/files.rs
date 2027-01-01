@@ -14,6 +14,7 @@ mod json;
 pub(crate) mod json_array;
 pub(crate) mod json_lines;
 pub(crate) mod lines;
+pub(crate) mod many;
 pub(crate) mod packed;
 pub(crate) mod pieces;
 
@@ -867,6 +868,22 @@ mod tests {
             error.contains("it has 4 lines, and 5 are to be skipped"),
             "{error}"
         );
+    }
+
+    /// The engine does not try this with every record of a file. The one of `csv` has a test of its own.
+    #[test]
+    fn every_position_comes_back_from_json() {
+        for n in [0, 1, u64::from(u32::MAX), (1 << 53) + 1, u64::MAX] {
+            let line = json!({ "line": n, "next": { "byte": n, "line": n } });
+            let element = json!({ "element": n, "next": n });
+            let of_many = json!({ "file": n, "at": element });
+            let line: lines::LinePosition = serde_json::from_value(line).unwrap();
+            let element: json_array::JsonArrayPosition = serde_json::from_value(element).unwrap();
+            crate::json::kept(&line).unwrap();
+            crate::json::kept(&element).unwrap();
+            type OfMany = many::FilesPosition<json_array::JsonArrayPosition>;
+            crate::json::kept(&serde_json::from_value::<OfMany>(of_many).unwrap()).unwrap();
+        }
     }
 
     /// Its error says where the bytes are, and is marked as the function has marked its own.
