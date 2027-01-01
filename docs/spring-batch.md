@@ -26,10 +26,10 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | split flow | `tokio::join!`, where every flow comes to its end. `tokio::try_join!` cuts the others off at the first error |
 | `@StepScope`, `#{jobParameters[..]}` | arguments of the function |
 | `ExecutionContextPromotionListener` | a step returns a value, and the next one uses it |
-| listeners | code before and after the step, or in the functions it is given. For whoever only wants to watch there are events of `tracing` (R32) |
-| Micrometer metrics, `BatchMetrics` | the events of `tracing`, and `Report::steps` with the counts and the time of each step |
+| listeners | code before and after the step, or in the functions it is given. For whoever only wants to watch there is `Job::watch`, which is called after each save (R38), and there are events of `tracing` (R32) |
+| Micrometer metrics, `BatchMetrics` | `Job::watch` gets the numbers for them while the job works, and `Report::steps` has the counts of each step and where its time went (R38) |
 | `RunIdIncrementer` | not needed. Another key is another run, and `again` repeats one |
-| `allowStartIfComplete` | not there. Code outside of a step runs in every start, but also in a second process that joins while the first one works. If it deletes something there, what the first one has written is gone, and both end well. So it must not change anything (R7). What a load has to clean up before it is a step of its own, `.tx(..)`, which is done once for the run |
+| `allowStartIfComplete` | `cx.each_start(name, ..)` does something in every start, such as getting a token (R36). But so does a second process that joins while the first one works. If it deletes something there, what the first one has written is gone, and both end well. So it must not change anything that the others use, and neither must code outside of a step (R7). What a load has to clean up before it is a step of its own, `.tx(..)`, which is done once for the run |
 | `startLimit` | not there. A part whose processes vanish five times in a row is given up (R13) |
 | `JobLauncher`, `JobOperator.start`, command line runner | `Job::run(..)` in your own `main`. An error there makes the process exit with 1, or with what `error.exit_code()` says |
 | a `TaskExecutor` for the job launcher, so that a request does not wait | `Job::spawn(..)` |
@@ -70,7 +70,7 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | multi-threaded step | `.at_once(8)`. As in Spring Batch 6 the items of a chunk are worked on at the same time, and read and written one after the other. It is one task, so this helps with waiting. For work that computes see [below](#more-than-one-core) |
 | `JobExecutionAlreadyRunningException` while another process works | with `Job::alone` the second start is refused. Otherwise it joins, and the two share the parts. If there is only one, it waits until the other is done, and returns the same result (R2) |
 | the same after a crash, `recover` | the next start waits until the lease of the dead process is over, at most 30 seconds, and goes on by itself (R11) |
-| `JobOperator.stop` | `store.stop(job, key)` from anywhere, or `.stop_on(signal)` in the process itself (R29) |
+| `JobOperator.stop` | `store.stop(job, key)` from anywhere, or `.stop_on_signals()` and `.stop_on(..)` in the process itself (R29) |
 | `JobOperator.abandon` | `store.abandon(job, key)` (R5), see [tables.md](tables.md#what-to-do) |
 
 ## Different on purpose

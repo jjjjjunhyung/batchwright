@@ -34,6 +34,9 @@ trait Server: Sized {
     /// Writes a row of the user. There cannot be two with the same number.
     async fn put(&self, tx: &mut <Self::Store as Store>::Tx, row: i64) -> Result<()>;
 
+    /// Something in a transaction that takes a minute, if possible in the server.
+    async fn hang(&self, tx: &mut <Self::Store as Store>::Tx) -> Result<()>;
+
     /// The rows of the user that were committed, in order.
     async fn rows(&self) -> Vec<i64>;
 
@@ -80,6 +83,19 @@ impl Server for Postgres {
     async fn put(&self, tx: &mut PgTx, row: i64) -> Result<()> {
         let insert = sqlx::query("insert into rows values ($1)").bind(row);
         insert.execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    async fn hang(&self, tx: &mut PgTx) -> Result<()> {
+        let version = "select current_setting('server_version_num')::int";
+        let version: i32 = sqlx::query_scalar(version).fetch_one(&mut **tx).await?;
+        if version < 140_000 {
+            // It would go on to its end, because such a server does not look whether its client is still there.
+            sleep(60 * SECOND).await;
+            return Ok(());
+        }
+        let sleeps = sqlx::query("select pg_sleep(60)");
+        sleeps.execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -139,6 +155,11 @@ impl Server for MongoDb {
         let rows = tx.client().database(&self.name).collection("rows");
         let insert = rows.insert_one(doc! { "_id": row });
         insert.session(&mut **tx).await?;
+        Ok(())
+    }
+
+    async fn hang(&self, _: &mut MongoTx) -> Result<()> {
+        sleep(60 * SECOND).await;
         Ok(())
     }
 
@@ -301,7 +322,8 @@ async fn r32_a_start_says_soon_that_nobody_answers<D: Server>(db: &D) {
     assert_eq!(db.rows().await, Vec::from_iter(1..=40));
 }
 
-/// Its row is not there, and the next start goes on at once. It does not wait for the lease, which is 30 seconds.
+/// Its row is not there, and the next start goes on at once, although it writes the same one. It does not wait for the lease, which is 30
+/// seconds, and neither for a statement that the server still works on.
 async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
     let (store, _line) = db.process().await;
     let start = async |hangs: bool| {
@@ -309,10 +331,10 @@ async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
             cx.step("one").tx(async |tx| db.put(tx, 1).await).await?;
             let two = async |tx: &mut _| {
                 db.put(tx, 2).await?;
-                if hangs {
-                    sleep(1000 * SECOND).await;
+                match hangs {
+                    true => db.hang(tx).await,
+                    false => Ok(()),
                 }
-                Ok(())
             };
             Ok(cx.step("two").tx(two).await?)
         };
@@ -336,7 +358,7 @@ async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
 
     let (ended, took) = start(false).await;
     assert!(ended.is_ok(), "nothing is wrong with it: {ended:?}");
-    assert!(took < 2 * SECOND, "{took:?}");
+    assert!(took < 5 * SECOND, "{took:?}");
     assert_eq!(db.rows().await, [1, 2]);
 }
 

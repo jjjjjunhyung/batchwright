@@ -7,6 +7,8 @@
 - An error or a `mask` whose own code panics does not end anything any more. The text says that it cannot be shown.
 - A start with other parameters than the first one ends as `refused` in the table, and not as `failed`. It has done nothing, so an alarm
   for starts that have failed does not have to look at it.
+- PostgreSQL ends a statement in a transaction of the job within two seconds if the process was killed or the function was cut off, and not
+  only after a lease. So its locks are gone sooner. Version 13 cannot do this.
 - The log says more, and it is meant for alarms now. Rule R32 in `docs/rules.md` has all events with their levels and fields, and says which
   of them stay the same in all versions 1.x.
   - The span of a job has the field `job`, which was `name`. In a log as JSON the name of the span took its place.

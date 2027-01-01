@@ -441,7 +441,8 @@ With `Job::stop_within` the start has ended so long after the wish to stop, also
 time are for the work, in place of the half lease. What still works after that is cut off, also the function of the job. Its transaction
 is undone, and items on their way out are in doubt, as after a crash (R22). But its part is given back, so that the next start goes on at
 once, and the error and the row of the start say what was cut off. The rest of the time is for that, in place of the other half lease. The
-time begins when this process hears of the wish. Only a function that does not let go of its thread can make it longer.
+time begins when this process hears of the wish. Only a function that does not let go of its thread can make it longer. PostgreSQL may still
+be working on a statement then. It ends that within two seconds, and with version 13 only once the statement is done.
 
 With `Job::stop_on_signals` the wish is SIGTERM or SIGINT, and on Windows Ctrl-C. The first of them stops all starts of this program with
 this setting, also those that begin later. The next one ends the program at once, with the code 143 after SIGTERM and 130 after the others,

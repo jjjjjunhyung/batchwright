@@ -35,6 +35,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 NEEDS = {
     "batchwright::postgres": "BATCHWRIGHT_PG",
     "batchwright::spawn": "BATCHWRIGHT_PG",
+    "batchwright::ends": "BATCHWRIGHT_PG",
     "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
 }
 # The features these tests need. The other database is left out, because everything is built again for each change.

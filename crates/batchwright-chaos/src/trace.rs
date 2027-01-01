@@ -209,6 +209,10 @@ impl<S: Store> Store for Traced<S> {
         traced("note", format!("{work:?}"), self.0.note(run, start, work))
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        self.0.sign_of_life()
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         traced("release", owner, self.0.release(owner))
     }

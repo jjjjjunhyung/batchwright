@@ -1378,7 +1378,9 @@ impl Store for Pg {
                 set local idle_in_transaction_session_timeout = {limit}"
             );
             if self.known.get().is_some_and(|known| known.watches) {
-                sql += &format!("; set local client_connection_check_interval = {limit}");
+                // A statement that was cut off goes on until the server notices, and its locks hold up the next start.
+                let often = limit.min(2_000);
+                sql += &format!("; set local client_connection_check_interval = {often}");
             }
             let (connection, process) = self.connections.lend(Some(&sql)).await?;
             Ok(PgTx {
