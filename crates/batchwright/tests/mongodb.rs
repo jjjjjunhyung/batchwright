@@ -4,6 +4,9 @@
 //! own. The server keeps the files of a removed database for some minutes, about 2,000 for one run of
 //! all tests. So leave pauses if you run them many times, or its memory runs out.
 
+#[path = "run-0.1.0/mod.rs"]
+mod half;
+
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, RunQuery, RunState, Save,
@@ -28,6 +31,7 @@ use mongodb::{Client, ClientSession, Collection, IndexModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -971,6 +975,38 @@ fn r6_older_collections_are_brought_up_to_date() {
         };
         assert_eq!((taken.part, taken.seq), (0, 1));
     });
+}
+
+/// A process with 0.1.0 was killed in the middle of two files, with items on their way out. All that it has left is in the file, and
+/// the run is carried on as if the same program had begun it.
+#[test]
+fn r6_a_run_that_0_1_0_has_begun_is_carried_on() {
+    run(database(), async |db: &MongoDb| {
+        db.set_version(None).await;
+        let all = include_str!("run-0.1.0/mongodb.json");
+        // The JSON says of each number and each time what type it has.
+        let all: BTreeMap<String, Vec<Document>> = serde_json::from_str(all).expect("no rows");
+        for (name, rows) in all {
+            let written = db.of(&name).insert_many(rows).await;
+            written.expect("the rows cannot be written");
+        }
+        let store = db.process().await;
+        let prepared = store.prepare().await;
+        prepared.expect("the collections cannot be changed");
+        half::is_carried_on(db, "half-mongodb").await;
+    });
+}
+
+/// The driver makes this of an id, and a run of 0.1.0 that reads pages by it goes on after such a text. Its features change the type, and
+/// must not change the letters.
+#[test]
+fn r27_an_id_as_a_key_has_the_form_of_0_1_0() {
+    let form = r#"{"$oid":"6a0fb3cf0000000000000003"}"#;
+    assert!(include_str!("run-0.1.0/postgres.sql").contains(form));
+    let id = ObjectId::parse_str("6a0fb3cf0000000000000003").expect("it has 24 digits");
+    assert_eq!(json!(id).to_string(), form);
+    let back: ObjectId = serde_json::from_str(form).expect("it cannot be read");
+    assert_eq!(back, id);
 }
 
 /// A process that wants to be alone has written itself into the run and died before it was among the starts. It is in the way for
