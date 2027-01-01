@@ -5,6 +5,8 @@ mod flow;
 mod piece;
 mod send;
 mod send_each;
+#[cfg(test)]
+mod tests;
 mod tries;
 mod write;
 

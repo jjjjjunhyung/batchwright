@@ -228,6 +228,13 @@ impl Steps {
     pub fn reports(&self) -> Vec<StepReport> {
         lock(&self.0).reports.clone()
     }
+
+    /// What this start has done for a step.
+    #[cfg(test)]
+    pub fn numbers(&self, step: &str) -> crate::progress::Numbers {
+        let steps = lock(&self.0);
+        steps.tallies[steps.index[step]].all()
+    }
 }
 
 /// A step the program is in.
