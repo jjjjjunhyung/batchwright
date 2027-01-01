@@ -8,6 +8,8 @@
 #[cfg(feature = "csv")]
 pub(crate) mod csv;
 mod exact;
+#[cfg(feature = "csv")]
+pub(crate) mod fixed_width;
 mod json;
 pub(crate) mod json_array;
 pub(crate) mod json_lines;
