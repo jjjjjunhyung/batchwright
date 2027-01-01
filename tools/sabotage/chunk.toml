@@ -172,7 +172,7 @@ rule = 'R19'
 what = 'every error of the source is tried again'
 file = 'crates/batchwright/src/chunk/fill.rs'
 find = '            _ => Halt::End(self.failed(what, error)),'
-replace = '            _ => Halt::Again(self.failed(what, error), None),'
+replace = '            _ => Halt::Again(self.failed(what, error)),'
 test = 'batchwright-testkit::chunks::r19_any_other_error_ends_the_step_at_once'
 
 [[change]]
@@ -357,7 +357,7 @@ rule = 'R21'
 what = 'the item is only looked for if there is a limit'
 file = 'crates/batchwright/src/chunk/write.rs'
 find = 'Tried::Data(e) if !chunk.items.is_empty() => e,'
-replace = 'Tried::Data(e) if !chunk.items.is_empty() && self.sizes.max_rejects > 0 => e,'
+replace = 'Tried::Data(e) if !chunk.items.is_empty() && self.sizes.max_rejects.is_some() => e,'
 test = 'batchwright-testkit::chunks::r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named'
 
 [[change]]
@@ -927,7 +927,7 @@ what = 'the part is done although the step ends at its last item'
 file = 'crates/batchwright/src/chunk/send_each.rs'
 find = 'done: posting.done && posting.passed == records && round.end.is_none(),'
 replace = 'done: posting.done && posting.passed == records,'
-test = 'batchwright-testkit::send_one::r23_one_item_too_many_in_doubt_ends_each_start'
+test = 'batchwright-testkit::sending::r22_items_in_doubt_are_recorded_if_the_job_goes_on_without_the_step'
 
 [[change]]
 rule = 'R23'

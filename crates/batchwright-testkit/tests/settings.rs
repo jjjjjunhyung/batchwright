@@ -592,6 +592,16 @@ impl Load<'_> {
     }
 }
 
+/// The numbers from 1 to 29.
+const FIRST: [i64; 29] = {
+    let (mut all, mut at) = ([0; 29], 0);
+    while at < all.len() {
+        all[at] = at as i64 + 1;
+        at += 1;
+    }
+    all
+};
+
 /// The step ends in front of the record with which too many would be set aside. That is asked at the first number of the setting, at each bad
 /// record behind it, and at the end. Every start ends at the same record, however large the chunks are and whoever finds the bad ones.
 #[tokio::test(start_paused = true)]
@@ -615,8 +625,8 @@ async fn r21_no_more_than_a_share_of_the_records_is_set_aside() {
         (&[1], 1, (1.0, 1), None),
         (&[2], 4, (0.25, 1), Some(1)),
         (&[4], 4, (0.25, 0), None),
-        // 0.07 of 100 is a little less than 7 if it is multiplied.
-        (&[1, 2, 3, 4, 5, 6, 7], 100, (0.07, 100), None),
+        // 0.58 of 50 is a little less than 29 if it is multiplied.
+        (&FIRST, 50, (0.58, 50), None),
     ];
     for (bad, last, share, saved) in all {
         for (kind, chunks) in KINDS
