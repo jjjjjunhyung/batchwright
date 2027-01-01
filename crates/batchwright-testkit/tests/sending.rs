@@ -1914,8 +1914,8 @@ async fn r23_an_item_without_an_answer_goes_out_again_although_another_one_is_bu
     );
 }
 
-/// The service takes five items of each call and is too busy for the others. The pauses between the tries of an item begin with 10
-/// milliseconds and get twice as long each time, so that it is not one that is set aside after a moment.
+/// The service takes five items of each call and is too busy for the others. The pauses between the tries of an item begin with 0.2
+/// seconds and get four times as long each time, so that it is not one that is set aside after a moment.
 #[tokio::test(start_paused = true)]
 async fn r21_the_pauses_between_the_tries_of_an_item_get_longer() {
     let sim = Sim::new(1);
@@ -1938,9 +1938,9 @@ async fn r21_the_pauses_between_the_tries_of_an_item_get_longer() {
     let tried = tried.into_inner();
     assert_eq!(tried.len(), 8);
     let took = *tried.last().unwrap() - tried[0];
-    // 10, 20, 40 and so on up to 640.
+    // 0.2, 0.8, 3.2, 12.8 and three times 30.
     assert!(
-        took >= Duration::from_millis(1270),
+        took >= Duration::from_secs(107),
         "{took:?} for 8 tries, {} set aside",
         sim.rejects().len()
     );

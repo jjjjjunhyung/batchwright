@@ -1,17 +1,17 @@
 //! A part that belongs to this start.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
-use crate::progress::Tally;
+use crate::progress::{Phase, Tally};
 use crate::shared::{
-    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Settings, Shared, Which, lock,
-    names, refused, stopped, unavailable,
+    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Pause, Settings, Shared, Which,
+    lock, names, refused, stopped, unavailable,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
 use futures_util::FutureExt;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
@@ -46,6 +46,10 @@ pub(crate) struct Held<Tx: Send + 'static> {
     /// Whether a commit that ends the work is on its way, or nobody could find out what became of it.
     unknown: AtomicBool,
     given_back: AtomicBool,
+    /// How many items of the next chunk are ready, and how many it can have.
+    ready: [AtomicUsize; 2],
+    /// The last error that passes, if nothing was saved since then.
+    trouble: Mutex<Option<Error>>,
 }
 
 /// What a part is used for. It is one piece of work, or has steps of its own.
@@ -104,12 +108,15 @@ impl<Tx: Send + 'static> Held<Tx> {
             done: AtomicBool::new(false),
             unknown: AtomicBool::new(false),
             given_back: AtomicBool::new(false),
+            ready: <_>::default(),
+            trouble: Mutex::default(),
         }
     }
 
     /// How long a passing error of a function is tried again in this step.
     pub fn patience(&self) -> Patience<'_> {
-        self.shared.patience().lasting(self.settings.patience)
+        let patience = self.shared.patience().lasting(self.settings.patience);
+        patience.with_pauses(self.settings.pauses)
     }
 
     /// For the errors about this part.
@@ -321,11 +328,34 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     fn too_slow(&self) -> Error {
         let limit = self.settings.stall_limit;
-        let what = format!(
+        let mut what = format!(
             "{}: nothing was saved for {limit:?}, which is the `stall_limit`",
             self.name()
         );
-        Error::new(ErrorKind::Stalled, what).placed()
+        let [ready, of] = [0, 1].map(|n| self.ready[n].load(Relaxed));
+        if of > 0 {
+            what += &format!(
+                ". {ready} of {of} items of its chunk were ready. Smaller ones (`chunks`), or ones that also end after some time \
+                 (`or_after`), are saved sooner"
+            );
+        }
+        let error = Error::new(ErrorKind::Stalled, what).placed();
+        match lock(&self.trouble).take() {
+            Some(trouble) => error.because(trouble),
+            None => error,
+        }
+    }
+
+    /// Takes note of how far the next chunk has come, for the case that it is never saved.
+    pub fn is_ready(&self, items: usize, of: usize) {
+        self.ready[0].store(items, Relaxed);
+        self.ready[1].store(of, Relaxed);
+    }
+
+    /// Waits before something is tried again.
+    pub async fn rest(&self, pause: Pause<'_>) -> Result<(), Error> {
+        let _waits = self.tally.measure(Phase::Wait);
+        pause.wait(&self.trouble).await
     }
 
     /// Asks the database whether the part is still ours, and renews the lease. This process may
@@ -650,6 +680,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     fn saved(&self, save: &Save) -> Tried {
+        lock(&self.trouble).take();
         self.shared.steps.saved(&self.claim.at.step, save.counts);
         let (counts, position) = (
             save.counts,

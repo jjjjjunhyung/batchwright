@@ -81,7 +81,7 @@ async fn r32_a_start_says_what_it_does() {
 /// Whoever watches the job hears why nothing happens, but not of errors that pass at once.
 #[tokio::test(start_paused = true)]
 async fn r32_a_start_says_why_it_waits() {
-    for (times, warned) in [(2, false), (9, true)] {
+    for (times, warned) in [(2, false), (5, true)] {
         let events = Events::new();
         let sim = Sim::new(1);
         let busy = Cell::new(times);

@@ -5,7 +5,7 @@ use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
 use crate::progress::Tally;
-use crate::shared::{Clock, Settings, Shared, list, lock, names, pause, stopped};
+use crate::shared::{Clock, Pauses, Settings, Shared, list, lock, names, pause, stopped};
 use crate::source::Source;
 use crate::steps::Entered;
 use crate::store::{Claim, Counts, Done, Inside, Save, StepId, Take, Unfinished, VANISHED_LIMIT};
@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -244,6 +245,13 @@ impl<Tx: Send + 'static> Step<Tx> {
         self
     }
 
+    /// How long to wait before a function of this step is called again that has returned a [`passing`](crate::passing) error. As
+    /// long as in the whole [`job`](crate::Job::pauses) unless set, or as in the step around it.
+    pub fn pauses(mut self, pauses: RangeInclusive<Duration>) -> Self {
+        self.settings.pauses = Pauses::new(pauses);
+        self
+    }
+
     /// Does something and keeps what it returned. **At least once**: a process can die after
     /// the work and before the note about it.
     ///
@@ -336,6 +344,9 @@ impl<Tx: Send + 'static> Step<Tx> {
         if settings.stall_limit.is_zero() {
             let what = format!("step `{within}{name}`: `stall_limit(0)` would end it at once");
             return Err(shared.misuse(what));
+        }
+        if let Some(what) = settings.pauses.problem() {
+            return Err(shared.misuse(format!("step `{within}{name}`: {what}")));
         }
         if let Some(around) = &around {
             let limit = around.settings.stall_limit;
@@ -959,6 +970,14 @@ impl<Tx: Send + 'static> Work<Tx> {
         around.is_some_and(|around| around.and_around().any(|held| held.most_rejects.is_some()))
     }
 
+    /// The times that are set for it.
+    pub fn settings(&self) -> Settings {
+        match self {
+            Work::Part(held) => held.settings,
+            Work::Step(begun) => begun.settings,
+        }
+    }
+
     /// The part to work on, or the result if there is nothing left to do.
     pub async fn next(&mut self) -> Result<Next<Tx>, Error> {
         let begun = match self {
@@ -1223,7 +1242,11 @@ where
             Ok(None) => {
                 let inputs = async {
                     let what = || format!("cannot split step `{}`", begun.at.step);
-                    let patience = begun.shared.patience().lasting(begun.settings.patience);
+                    let Settings {
+                        patience, pauses, ..
+                    } = begun.settings;
+                    let patience = begun.shared.patience().lasting(patience);
+                    let patience = patience.with_pauses(pauses);
                     let inputs = begun.shared.persist(patience, what, split).await?;
                     let inputs = inputs.iter().map(stored).collect::<Result<_, _>>();
                     inputs.map_err(|e| {

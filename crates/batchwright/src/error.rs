@@ -337,7 +337,7 @@ pub(crate) fn chain(
 ///
 /// | Returned by | What is tried again |
 /// |---|---|
-/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, and those after it that were read already |
+/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, together with others of its chunk that have failed |
 /// | a [`Source`](crate::Source) and its reader | reading, after the last record |
 /// | [`write`](crate::Reading::write), [`tx`](crate::Step::tx) | the function, in a new transaction |
 /// | [`run`](crate::Step::run), and the function given to [`parts`](crate::Step::parts) | the function |
@@ -448,7 +448,6 @@ pub fn raw(text: impl Into<String>, error: impl Into<BoxError>) -> BoxError {
 /// Made by [`raw`].
 #[derive(Debug)]
 pub(crate) struct Raw {
-    #[expect(dead_code, reason = "nobody stores it yet")]
     pub text: String,
     error: BoxError,
 }
@@ -468,7 +467,6 @@ impl StdError for Raw {
 /// An error of a function that works on an item while it is read, such as the one of `compute`. The engine gets it from the source, but
 /// the record could be read.
 #[derive(Debug)]
-#[expect(dead_code, reason = "no source has such a function yet")]
 pub(crate) struct OfWork(pub BoxError);
 
 impl fmt::Display for OfWork {

@@ -1,12 +1,13 @@
 //! Sends the items of a chunk together (R22 to R24).
 
 use super::fill::Intake;
-use super::flow::{DOUBT, Flow, is_back, is_bad, note};
-use super::piece::{Bad, Chunk};
+use super::flow::{Flow, is_back, is_bad, note};
+use super::piece::Chunk;
 use super::{Doubt, Process, Reading};
 use crate::error::{BoxError, Error, Result};
 use crate::held::{Tried, lost};
 use crate::json;
+use crate::progress::Phase;
 use crate::source::Source;
 use crate::step::Next;
 use crate::store::{Cause, Counts, Reject, Save};
@@ -32,10 +33,11 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
             source,
             process,
             sizes,
+            keep,
         } = self;
         let name = target.name();
         let mut work = target.begin()?;
-        sizes.check(P::WORKS, false, work.is_limited(), name)?;
+        sizes.check(P::WORKS, false, &work, name)?;
         loop {
             let held = match work.next().await? {
                 Next::Done(done) => return Ok(done.counts),
@@ -47,7 +49,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
                 let mut flow = Flow::new(&held, sizes);
                 (flow.maybe, flow.settled) = flow.noted::<S::Position>()?;
                 flow.writes_too = writes_too;
-                flow.send(&source, &process, doubt, &send, &then).await?;
+                let intake = Intake::new(&flow, &source, &process, keep);
+                flow.send(intake, doubt, &send, &then).await?;
                 Ok(flow.done())
             });
             let worked = worked.await;
@@ -65,8 +68,7 @@ pub(super) async fn nothing<Tx, O>(_: &mut Tx, _: &[O], _: Option<&()>) -> Resul
 impl<Tx: Send + 'static> Flow<'_, Tx> {
     async fn send<S, P, A, W, T>(
         &mut self,
-        source: &S,
-        process: &P,
+        mut intake: Intake<'_, S, P>,
         doubt: Doubt,
         send: &W,
         then: &T,
@@ -77,20 +79,20 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         W: AsyncFn(&[P::Out], bool) -> Result<A>,
         T: AsyncFn(&mut Tx, &[P::Out], Option<&A>) -> Result<()>,
     {
-        let mut intake = Intake::new(source, process);
         loop {
             self.may_go_on()?;
             let (mut chunk, failed) = self.collect(&mut intake, doubt).await;
-            if let Some(error) = failed {
-                if !chunk.places.is_empty() {
-                    let sent = self.send_all(&mut chunk, doubt, send, then).await;
-                    sent.map_err(|e| e.and([&error]))?;
+            if failed.is_none() || !chunk.places.is_empty() {
+                let sent = self.send_all(&mut chunk, doubt, send, then).await;
+                sent.map_err(|e| e.and(&failed))?;
+                if let Some(last) = chunk.places.last() {
+                    intake.saved(self, last, chunk.done).await;
                 }
-                return Err(error);
             }
-            self.send_all(&mut chunk, doubt, send, then).await?;
-            if chunk.done {
-                return Ok(());
+            match failed {
+                Some(error) => return Err(error),
+                None if chunk.done => return Ok(()),
+                None => {}
             }
         }
     }
@@ -150,9 +152,12 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             _ if chunk.items.is_empty() => "cannot save how far the step has come".into(),
             Some(_) => format!(
                 "the chunk {} was sent, but this cannot be saved",
-                chunk.name()
+                self.name(chunk)
             ),
-            None => format!("cannot save that the chunk {} is in doubt", chunk.name()),
+            None => format!(
+                "cannot save that the chunk {} is in doubt",
+                self.name(chunk)
+            ),
         };
         let has_function = self.writes_too && !chunk.items.is_empty() && !is_bad;
         let then = async |tx: &mut Tx| then(tx, &chunk.items, answer.as_ref()).await;
@@ -194,7 +199,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 self.held.secure().await?;
             }
             let again = chunk.again;
-            let error = match send(&chunk.items, again).await {
+            let sent = {
+                let _writes = self.held.tally.measure(Phase::Write);
+                shared.guard(send(&chunk.items, again)).await
+            };
+            let error = match sent {
                 Ok(answer) => return Ok(Ok(answer)),
                 Err(error) => error,
             };
@@ -211,17 +220,19 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 let aside = self.set_sent_aside(chunk, &places[0], again, error);
                 return aside.await.map(Err);
             }
-            let what = format!("cannot send the chunk {}", chunk.name());
+            let what = format!("cannot send the chunk {}", self.name(chunk));
             if !can_try {
                 return Err(self.failed(what, error));
             }
-            patience.wait(|| self.stayed(what, error)).await?;
+            let pause = patience.next(self.stayed(what, error))?;
+            self.held.rest(pause).await?;
+            self.tried_again(1);
         }
     }
 
     /// Says what is recorded about the only item of a chunk that went out, if there may be one more (R21). The others that the chunk
     /// sets aside were counted when they were found, as if this one was a good one, and other parts can have set some aside since.
-    async fn set_sent_aside<O, K>(
+    async fn set_sent_aside<O, K: Serialize>(
         &self,
         chunk: &mut Chunk<O, K>,
         place: &Value,
@@ -229,27 +240,28 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         error: BoxError,
     ) -> Result<Reject, Error> {
         let limit = self.limit(self.held.shared.asking()).await?;
-        chunk.rejects.retain(|bad| bad.reject.kind != DOUBT);
+        chunk.rejects.retain(|bad| bad.counts());
         let sent = chunk.of[0];
-        let before = chunk.rejects.iter().filter(|bad| bad.at < sent).count();
+        let mut bad = chunk.bad();
+        let nth = bad.partition_point(|at| *at < sent);
+        bad.insert(nth, sent);
+        let text = chunk.text(sent);
         // By the order of reading, this one of them all is the first that is too many.
-        let first = usize::try_from(limit.more).unwrap_or(usize::MAX);
-        if first > chunk.rejects.len() {
-            return Ok(Reject {
-                position: place.clone(),
-                kind: "send",
-                reason: self.reason(again, &error),
-                item: None,
-            });
-        }
-        let limit = limit.after(limit.more);
-        if first == before {
-            return Err(self.one_too_many("send", place, limit, again, error));
-        }
-        let first = first - usize::from(first > before);
-        let Bad { reject, error, .. } = chunk.rejects.swap_remove(first);
-        let error = error.unwrap_or_else(|| reject.reason.into());
-        Err(self.one_too_many(reject.kind, &reject.position, limit, false, error))
+        let over = limit.first_of(&bad, chunk.places.len(), chunk.done);
+        Err(match over {
+            None => {
+                return Ok(Reject {
+                    position: place.clone(),
+                    kind: "send",
+                    reason: self.reason(again, &error),
+                    item: text,
+                });
+            }
+            Some((at, why)) if at == sent => {
+                self.too_many(why, place, Some(("send", again, error)))
+            }
+            Some((at, why)) => self.ends_in_front(chunk, at, why)?,
+        })
     }
 
     /// Notes what became of items that went out, together with what the job writes about them.
@@ -264,7 +276,9 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         // for how long the database may be away.
         let shared = &self.held.shared;
         let mut patience = shared.stubborn();
-        let mut own = shared.stubborn().lasting(self.held.settings.patience);
+        let settings = self.held.settings;
+        let mut own = shared.stubborn().lasting(settings.patience);
+        own = own.with_pauses(settings.pauses);
         loop {
             let since = Instant::now();
             // The longer this takes, the more likely the items stay in doubt. So it does not wait for those that work for hours.
@@ -277,7 +291,10 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 Err(tried) => tried,
                 Ok(mut tx) => {
                     let worked = if has_function {
-                        let then = async |tx: &mut Tx| then(tx).await;
+                        let then = async |tx: &mut Tx| {
+                            let _writes = self.held.tally.measure(Phase::Write);
+                            shared.guard(then(tx)).await
+                        };
                         self.held.work_in(&mut tx, then).await
                     } else {
                         Ok(())
@@ -293,7 +310,9 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                         Cause::Passing => &mut patience,
                         _ => &mut own,
                     };
-                    patience.wait(|| self.stayed(what, e)).await?;
+                    let pause = patience.next(self.stayed(what, e))?;
+                    self.held.rest(pause).await?;
+                    self.tried_again(1);
                 }
                 Tried::Data(e) | Tried::Failed(e) => return Err(self.failed(what, e)),
             }

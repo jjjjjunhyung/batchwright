@@ -93,7 +93,7 @@ pub(crate) struct Numbers {
 
 /// What a time is spent on.
 #[derive(Debug, Clone, Copy)]
-#[expect(dead_code, reason = "nobody measures anything yet")]
+#[cfg_attr(not(test), expect(dead_code, reason = "nobody measures a save yet"))]
 pub(crate) enum Phase {
     Read,
     Work,
@@ -112,7 +112,7 @@ impl Tally {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "nobody measures anything yet"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "nobody tells anything yet"))]
 impl Tally {
     /// Adds this here and to everything around it. That comes first, so that it never has less than what is inside of it.
     pub fn add(&self, more: Numbers) {

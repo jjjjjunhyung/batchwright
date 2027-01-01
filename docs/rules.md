@@ -219,9 +219,10 @@ round can be there all the same, and once somebody has completed it this would b
 last item in the chunk, never of an item that was only read ahead. If reading ends with an error, what was
 read before it is saved first.
 
-**R17. Items are written in the order they were read**, also when they were worked on at the same time.
-All functions of a chunk have ended before it is written, and none begins with the next one until it is
-saved. The writer is never called without items.
+**R17. Items are written in the order they were read**, also when they were worked on at the same time. Their functions can
+come to an end in any order. What they have returned is judged in the order of reading, and written like that. No function is
+under way while a chunk is written or sent, and none begins with the next one until it is saved. The writer is never called
+without items.
 
 **R18. A commit without an answer is looked up.** The engine locks the row of the part, which waits for
 the lost transaction to end, and reads whether the chunk is there. Then it goes on or writes the chunk
@@ -233,11 +234,15 @@ MongoDB marks as an error after which the same can work, such as one of a server
 no answer, whatever it goes to, and what the job marks with `passing`. It does not matter which function returns it.
 - The writer and `.tx` are called again in a new transaction, so they must not change anything else.
 - `.run` and the function that splits a step are called again. For sending see R23.
-- If it comes from reading or from the function of an item, reading begins again after the items of the
-  chunk that are ready. Once a function has failed, none is called any more in this try, but those that are under way
-  come to their end. What they return is kept, as long as the source gives the same items again. So only the
-  functions are called again that have failed. The two minutes begin anew with every
-  item that got further, so a source that fails now and then is still read to its end.
+- If it comes from the function of an item, the others of the chunk are called all the same, each once. Then the engine waits,
+  and only those that have failed are called again, until none is left. Once as many calls in a row have failed as may work at
+  the same time, the service is away, and no other item is begun in this round. What the others have returned is kept, as long as
+  the source gives the same items again.
+- The function has taken its item, so another reader begins behind the last item that is ready, and reads up to the last one
+  that has failed. The first reader stays where it is and goes on after that, with all that it has read ahead. If it had come to
+  the end of the source, the other one takes its place and looks whether it still is the end.
+- If it comes from reading, reading begins again behind what was read.
+- The two minutes begin anew with every item that got further, so a source that fails now and then is still read to its end.
 - The second function of `send_then` and `send_each_then` is tried for as long as the step says. If it is the
   database that stays away then, the time of the job counts, because without the note the items would be in doubt.
 
@@ -249,11 +254,22 @@ other client has errors of its own. So let a function mark all errors of such a 
 round, the call can have failed because of the item, such as a host that only this one names. Then the function returns
 the error as a text, `.map_err(|e| e.to_string())`, in which the engine finds nothing.
 
+What the database says passes is tried again after 10 milliseconds, then after twice as long each time, and after 5 seconds at
+most, whoever has asked the database. Everything else waits for 0.2 seconds, then for four times as long each time, and for 30
+seconds at most, unless `pauses` of the job or the step says something else. A random part comes on top of such a pause, a
+quarter of it at most, so that not all who wait for the same service come back at the same moment.
+
+With `tries` (R21) an item has so many of them, however long they take together. The two minutes only count for reading then, and
+for what the database says passes. That says nothing about the item, so it is none of its tries.
+
 If the database stays away, the calls that only ask or begin something share the two minutes. So the start
 ends after about this time, however many steps are around the one that noticed it. What was sent or done and
 has to be saved has two minutes of its own.
 
-Any other error ends the step. The engine looks for the reason in the `source()` of an error. An error type
+Any other error ends the step. No item behind it is begun then. The functions that are under way come to their end, because
+somebody may have to pay for them, and what those behind it return is dropped. An item before it still has its tries.
+
+The engine looks for the reason in the `source()` of an error. An error type
 of the job has to give it there, as `#[from]` and `#[source]` of `thiserror` do. `#[error(transparent)]` can
 hide it. An answer that ends too early counts as a lost connection. If a stored file was cut off, trying
 again does not help, and its function has to return another error: `.map_err(|e| e.to_string())`.
@@ -293,7 +309,7 @@ A function can say who is to blame. `bad(error)` blames the item, also if the er
 `fatal(error)` blames none, and the step ends at once, also if others wait for another try. If it has parts, this start
 begins no other one. If there are several such marks around an error, the outermost counts. What another step or job
 has said about its own items, which the function has run, is not about this one. With `tries(5)` an item is also to
-blame if its function has returned a passing error five times. That it cannot be read, or cannot be sent, is counted by
+blame if its function has returned a passing error five times (R19). That it cannot be read, or cannot be sent, is counted by
 itself. A step in which items have no function of their own, and are not sent one by one, refuses this setting (R30).
 
 A function that writes can find the bad items itself, and return a result for each one (`write_each`). It has to undo
@@ -433,8 +449,9 @@ run.
 ## No silent settings
 
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
-the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a
-step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
+the items, `tries(0)`, `tries` that with all pauses between them do not fit into the `stall_limit`, `pauses` that begin with
+zero, end before they begin or last longer than an hour, a lease of less than a second or more than a hundred years, and a
+`stall_limit` of zero, also of a step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
 limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no

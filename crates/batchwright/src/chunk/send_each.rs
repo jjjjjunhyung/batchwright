@@ -1,11 +1,13 @@
 //! Sends the items of a chunk, and hears of each what became of it (R22 to R24).
 
-use super::fill::{Intake, tried};
-use super::flow::{DOUBT, Flow, Limit, in_doubt, is_back, is_fatal, note};
+use super::fill::Intake;
+use super::flow::{Flow, in_doubt, is_back, is_fatal, note};
 use super::piece::{Bad, Chunk};
+use super::tries::{Again, Failed, Failures, Place, Waiting, tried};
 use super::{Doubt, Process, Reading};
 use crate::error::{BoxError, Error, ErrorKind, Result, has};
 use crate::json;
+use crate::progress::Phase;
 use crate::shared::stopped;
 use crate::source::Source;
 use crate::step::Next;
@@ -13,7 +15,6 @@ use crate::store::{Cause, Counts, Reject, Save};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     pub(super) async fn send_each_and<A, W, T>(
@@ -33,10 +34,11 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
             source,
             process,
             sizes,
+            keep,
         } = self;
         let name = target.name();
         let mut work = target.begin()?;
-        sizes.check(P::WORKS, true, work.is_limited(), name)?;
+        sizes.check(P::WORKS, true, &work, name)?;
         loop {
             let held = match work.next().await? {
                 Next::Done(done) => return Ok(done.counts),
@@ -48,8 +50,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
                 let mut flow = Flow::new(&held, sizes);
                 (flow.maybe, flow.settled) = flow.noted::<S::Position>()?;
                 flow.writes_too = writes_too;
-                flow.send_each(&source, &process, doubt, &send, &then)
-                    .await?;
+                let intake = Intake::new(&flow, &source, &process, keep);
+                flow.send_each(intake, doubt, &send, &then).await?;
                 Ok(flow.done())
             });
             let worked = worked.await;
@@ -67,8 +69,7 @@ pub(super) async fn nothing_of_each<Tx, O, A>(_: &mut Tx, _: &[(O, Option<A>)]) 
 impl<Tx: Send + 'static> Flow<'_, Tx> {
     async fn send_each<S, P, A, W, T>(
         &mut self,
-        source: &S,
-        process: &P,
+        mut intake: Intake<'_, S, P>,
         doubt: Doubt,
         send: &W,
         then: &T,
@@ -79,7 +80,6 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         W: AsyncFn(&[P::Out], bool) -> Result<Vec<Result<A>>>,
         T: AsyncFn(&mut Tx, &[(P::Out, Option<A>)]) -> Result<()>,
     {
-        let mut intake = Intake::new(source, process);
         loop {
             self.may_go_on()?;
             let (chunk, failed) = self.collect(&mut intake, doubt).await;
@@ -114,9 +114,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 posting.settle(at, item, None);
             }
         }
-        let mut patience = self.held.patience();
-        // If the tries of an item are counted, the time is not (R21).
-        let mut tries = self.held.patience().lasting(Duration::MAX);
+        let mut waiting = Waiting::new(self.held);
         loop {
             let mut round = match posting.open.is_empty() {
                 true => Round::default(),
@@ -139,16 +137,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 return Ok(());
             }
             if round.is_progress {
-                patience.goes_on();
+                waiting.goes_on();
             }
             // Without a reason to wait only those are left that go out on their own, because they may have been sent before.
-            match round.again {
-                Some((error, Some(times))) if self.sizes.tries.is_some() => {
-                    tries.after(times).wait(|| error).await?;
-                }
-                Some((error, Some(times))) => patience.after(times).wait(|| error).await?,
-                Some((error, None)) => patience.wait(|| error).await?,
-                None => {}
+            if let Some(pause) = waiting.pause(round.failed)? {
+                self.held.rest(pause).await?;
             }
         }
     }
@@ -183,7 +176,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         }
 
         let mut round = Round::default();
-        let answers: Vec<_> = match send(&items, again).await {
+        let sent = {
+            let _writes = self.held.tally.measure(Phase::Write);
+            self.held.shared.guard(send(&items, again)).await
+        };
+        let answers: Vec<_> = match sent {
             Ok(answers) if answers.len() == items.len() => answers.into_iter().map(Some).collect(),
             Ok(answers) => {
                 let (got, sent) = (answers.len(), items.len());
@@ -198,7 +195,13 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 let can_try = self.held.shared.cause(&error) == Cause::Passing
                     && (is_back || doubt == Doubt::Resend);
                 match can_try {
-                    true => round.again = Some((self.stayed(what, error), None)),
+                    true => {
+                        // It is about all of them, so none of them is to blame, however often this happens.
+                        let place = self.place(&error);
+                        let again = posting.together.add(place, None).unwrap_or(Again::Later(1));
+                        let error = self.stayed(what, error);
+                        round.failed.add(error, again, posting.together.since);
+                    }
                     false => round.ends(self.failed(what, error)),
                 }
                 if !is_back {
@@ -268,20 +271,18 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 round.ends(self.stayed(what(), error));
                 return None;
             }
-            let times = posting.tries.entry(at).or_default();
-            *times += 1;
-            if self.sizes.tries.is_none_or(|tries| *times < tries) {
-                let most = round.again.as_ref().and_then(|(_, most)| *most);
-                let most = most.unwrap_or(0).max(*times);
-                let (first, _) = round
-                    .again
-                    .take()
-                    .unwrap_or_else(|| (self.stayed(what(), error), None));
-                round.again = Some((first, Some(most)));
-                return None;
+            let failures = posting.failures.entry(at).or_default();
+            match failures.add(self.place(&error), self.sizes.tries) {
+                Ok(next) => {
+                    let since = failures.since;
+                    round.failed.add(self.stayed(what(), error), next, since);
+                    return None;
+                }
+                Err(times) => {
+                    error = tried(times, error);
+                    again |= !is_back;
+                }
             }
-            error = tried(*times, error);
-            again |= !is_back;
         }
         let reject = Reject {
             position: place,
@@ -294,6 +295,14 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             reject,
             error: Some(error),
         })
+    }
+
+    /// What an error that passes is counted as.
+    fn place(&self, error: &BoxError) -> Place {
+        match self.held.shared.cause_in_database(error) {
+            Cause::Passing => Place::Database,
+            _ => Place::Work,
+        }
     }
 
     /// These may have been sent.
@@ -322,19 +331,17 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 }
                 Fate::Settled => {}
                 Fate::Bad(Bad { reject, error, .. }) => {
-                    let limit: Limit = match known {
+                    let limit = match known {
                         Some(limit) => limit,
                         // What was sent has to be noted, also after the wish to stop.
                         None => *known.insert(self.limit(self.held.shared.stubborn()).await?),
                     };
-                    if here >= limit.more {
+                    if let Some(why) = limit.is_over(posting.passed - before, here + 1, true) {
                         *fate = Fate::Open;
-                        let limit = limit.after(here);
                         let again = self.is_in_doubt(&reject.position);
                         let error = error.unwrap_or_else(|| reject.reason.into());
-                        let error =
-                            self.one_too_many(reject.kind, &reject.position, limit, again, error);
-                        round.ends(error);
+                        let bad = Some((reject.kind, again, error));
+                        round.ends(self.too_many(why, &reject.position, bad));
                         break;
                     }
                     here += 1;
@@ -367,7 +374,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             counts: Counts {
                 read,
                 written: sent.count() as u64,
-                rejected: here,
+                rejected: here as u64,
                 in_doubt,
             },
             rejects,
@@ -394,8 +401,9 @@ struct Posting<O, A> {
     open: Vec<(usize, O)>,
     /// Whether those that went out last may have been sent before.
     last: Option<bool>,
-    /// How often an item was tried.
-    tries: BTreeMap<usize, u32>,
+    /// How often each item has failed, and how often all of them together.
+    failures: BTreeMap<usize, Failures>,
+    together: Failures,
     /// What is saved next: the items that were sent, with the answers, or without one if they are in doubt, and what is recorded about
     /// these.
     settled: Vec<(O, Option<A>)>,
@@ -417,8 +425,8 @@ enum Fate {
 /// What came of sending some items once.
 #[derive(Default)]
 struct Round {
-    /// Why some of them have to go out again, and how often one of them was tried. Not how often if this is about all of them.
-    again: Option<(Error, Option<u32>)>,
+    /// Why some of them have to go out again.
+    failed: Failed,
     /// Why the step ends.
     end: Option<Error>,
     /// Whether something has become of one of them.
@@ -450,9 +458,9 @@ impl<O, A> Posting<O, A> {
         }
         let mut doubts = vec![];
         for bad in chunk.rejects {
-            match bad.reject.kind {
-                DOUBT => doubts.push(bad.reject),
-                _ => {
+            match bad.counts() {
+                false => doubts.push(bad.reject),
+                true => {
                     let at = bad.at;
                     fates[at] = Fate::Bad(bad);
                 }
@@ -465,7 +473,8 @@ impl<O, A> Posting<O, A> {
             passed: 0,
             open: chunk.of.into_iter().zip(chunk.items).collect(),
             last: None,
-            tries: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            together: Failures::default(),
             settled: vec![],
             doubts,
             done: chunk.done,

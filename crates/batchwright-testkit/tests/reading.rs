@@ -1,15 +1,22 @@
 //! How a chunk comes about: what is read for it, which functions are called, and when something is tried again. R17, R19 and R26 of
 //! docs/rules.md.
 
+use batchwright::store::Cause;
 use batchwright::{
     Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, Step,
-    pages,
+    fatal, pages, passing,
 };
+use batchwright_testkit::events::Events;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
-use batchwright_testkit::sim::{Sim, SimTx};
+use batchwright_testkit::records::records;
+use batchwright_testkit::sim::{Sim, SimError, SimTx};
 use serde_json::Value;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -38,6 +45,740 @@ async fn insert(tx: &mut SimTx, items: &[i64]) -> Result<()> {
         tx.insert("rows", *n, "").await?;
     }
     Ok(())
+}
+
+/// The positions and the kinds of the items that were set aside.
+fn rejects(sim: &Sim) -> Vec<(i64, &'static str)> {
+    let rejects = sim.rejects().into_iter();
+    let rejects = rejects.map(|r| (r.position.as_i64().unwrap(), r.kind));
+    rejects.collect()
+}
+
+const fn millis(time: u64) -> Duration {
+    Duration::from_millis(time)
+}
+
+// ----- R17 -----
+
+/// One call in twenty takes 200 ms, and the others 5. Twenty of them work at the same time, and not only as long as the slow one
+/// is not at the front. The items are written in the order of reading all the same.
+#[tokio::test(start_paused = true)]
+async fn r17_an_item_that_takes_long_does_not_hold_up_the_others() {
+    let sim = Sim::new(1);
+    let written = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=2000)).at_once(20);
+        let items = items.map(async |n| {
+            sleep(millis(if n % 20 == 0 { 200 } else { 5 })).await;
+            Ok(n)
+        });
+        // Without a statement for each of them, which would take its time as well.
+        let write = async |_: &mut SimTx, items: &[i64]| {
+            written.borrow_mut().extend_from_slice(items);
+            Ok(())
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(written.into_inner(), (1..=2000).collect::<Vec<_>>());
+    assert!(
+        sim.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        sim.elapsed()
+    );
+}
+
+/// Each item of a chunk takes another time, so they are done in any order. None of them is under way while the chunk is written, and none
+/// of the next one is begun before that is saved.
+#[tokio::test(start_paused = true)]
+async fn r17_no_function_is_under_way_while_a_chunk_is_written() {
+    for at_once in [1, 2, 5, 50] {
+        let sim = Sim::new(1);
+        let (busy, begun) = (Cell::new(0), Cell::new(0));
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=40)).chunks(10).at_once(at_once);
+            let items = items.map(async |n| {
+                busy.set(busy.get() + 1);
+                begun.set(begun.get() + 1);
+                sleep(millis(n as u64 * 7919 % 50)).await;
+                busy.set(busy.get() - 1);
+                Ok(n)
+            });
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                let last = items[items.len() - 1];
+                assert_eq!((busy.get(), begun.get()), (0, last), "at {items:?}");
+                insert(tx, items).await
+            };
+            items.write(write).await
+        });
+        end.await.completed();
+        assert_eq!(sim.keys("rows"), (1..=40).collect::<Vec<_>>());
+    }
+}
+
+/// The source gives a record only now and then. The functions do not wait for the rest of the chunk.
+#[tokio::test(start_paused = true)]
+async fn r17_functions_work_while_the_source_is_read() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let page = async |after: Option<i64>| {
+            sleep(millis(100)).await;
+            Ok((after.unwrap_or(0) + 1..=10).take(1).collect())
+        };
+        let items = step.read(pages("n", page, |n: &i64| *n));
+        let items = items.map(async |n| {
+            sleep(millis(100)).await;
+            Ok(n)
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), (1..=10).collect::<Vec<_>>());
+    // Eleven pages, and the last function goes on for as long as the last page.
+    assert!(sim.elapsed() < millis(1300), "{:?}", sim.elapsed());
+}
+
+// ----- R19 -----
+
+/// Numbers from 1 on in pages of a thousand, and how many pages were read.
+struct Counted {
+    last: i64,
+    pages: AtomicUsize,
+}
+
+impl Counted {
+    fn new(last: i64) -> Self {
+        Counted {
+            last,
+            pages: AtomicUsize::new(0),
+        }
+    }
+
+    fn source(&self) -> impl Source<Item = i64, Position = i64> {
+        let page = async |after: Option<i64>| {
+            self.pages.fetch_add(1, Relaxed);
+            let rest = after.unwrap_or(0) + 1..=self.last;
+            Ok(rest.take(1000).collect())
+        };
+        pages("n", page, |n: &i64| *n)
+    }
+}
+
+/// One call in ten finds that the service is busy, and works the next time. The goal of the plan: 32 seconds and 30 queries at most, where
+/// it was 47 seconds and 557 queries.
+#[tokio::test(start_paused = true)]
+async fn r19_items_that_were_busy_are_tried_again_together() {
+    for tries in [None, Some(5)] {
+        let sim = Sim::new(1);
+        let (source, calls) = (Counted::new(10_000), RefCell::new(BTreeMap::new()));
+        let written = RefCell::new(vec![]);
+        let end = start(sim.process("a"), async |step| {
+            let mut items = step.read(source.source()).at_once(20);
+            if let Some(tries) = tries {
+                items = items.tries(tries);
+            }
+            let items = items.map(async |n| {
+                let call = *calls
+                    .borrow_mut()
+                    .entry(n)
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1);
+                sleep(millis(50)).await;
+                match n % 10 == 0 && call == 1 {
+                    true => Err(passing("busy")),
+                    false => Ok(n),
+                }
+            });
+            let write = async |_: &mut SimTx, items: &[i64]| {
+                written.borrow_mut().extend_from_slice(items);
+                Ok(())
+            };
+            items.write(write).await
+        });
+        end.await.completed();
+        assert_eq!(written.into_inner(), (1..=10_000).collect::<Vec<_>>());
+        let calls = calls.into_inner();
+        assert!(
+            calls
+                .iter()
+                .all(|(n, calls)| *calls == if n % 10 == 0 { 2 } else { 1 })
+        );
+        let (took, queries) = (sim.elapsed(), source.pages.load(Relaxed));
+        assert!(took < Duration::from_secs(32), "{took:?}");
+        assert!(queries <= 30, "{queries} queries");
+    }
+}
+
+/// 3 is busy twice, and 5 once. The others are called all the same, each once, and only then those two together, and then the last one.
+#[tokio::test(start_paused = true)]
+async fn r19_the_others_are_called_before_a_busy_one_is_tried_again() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=12)).chunks(8).at_once(3);
+        let items = items.map(async |n| {
+            calls.borrow_mut().push(n);
+            let times = calls.borrow().iter().filter(|m| **m == n).count();
+            sleep(millis(10)).await;
+            match (n, times) {
+                (3, 1 | 2) | (5, 1) => Err(passing("busy")),
+                _ => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), (1..=12).collect::<Vec<_>>());
+    let calls = calls.into_inner();
+    assert_eq!(calls[..8], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(calls[8..], [3, 5, 3, 9, 10, 11, 12]);
+}
+
+/// The service is away for ten seconds. In each round it is asked once for each item that may be worked on at the same time. No item has
+/// five tries in that time, so none is set aside.
+#[tokio::test(start_paused = true)]
+async fn r19_a_service_that_is_away_for_ten_seconds_costs_no_good_item() {
+    for (at_once, sends) in [(1, false), (20, false), (1, true), (20, true)] {
+        for first in [1, 777] {
+            let sim = Sim::new(1);
+            let (until, calls) = (Cell::new(None), Cell::new(0));
+            let ask = async |n: i64| {
+                sleep(millis(1)).await;
+                if n == first && until.get().is_none() {
+                    until.set(Some(sim.elapsed() + Duration::from_secs(10)));
+                }
+                let is_away = until.get().is_some_and(|until| sim.elapsed() < until);
+                calls.set(calls.get() + usize::from(is_away));
+                match is_away {
+                    true => Err(passing(batchwright::not_sent("the service is away"))),
+                    false => Ok(n),
+                }
+            };
+            let end = start(sim.process("a"), async |step| {
+                let items = step.read(records(1..=1000)).max_rejects(1000).tries(5);
+                if sends {
+                    let send = async |items: &[i64], _| {
+                        let all = items.iter().map(|n| ask(*n));
+                        Ok(futures_util::future::join_all(all).await)
+                    };
+                    return items.chunks(at_once).send_each(Doubt::Record, send).await;
+                }
+                items.at_once(at_once).map(ask).write(insert).await
+            });
+            end.await.completed();
+            let text = format!("{at_once} at once, sends: {sends}, away from {first} on");
+            assert!(rejects(&sim).is_empty(), "{text}: {:?}", rejects(&sim));
+            assert_eq!(sim.parts()[0].counts.written, 1000, "{text}");
+            // At 0, 0.2, 1 and 4.2 seconds. Until as many have failed as work at the same time, each that is done makes room for
+            // another one. Some were under way when the service went away.
+            let most = 4 * (2 * at_once - 1) + at_once;
+            assert!(calls.get() <= most, "{text}: {} calls", calls.get());
+        }
+    }
+}
+
+/// How long the pauses are: each of them is as long as it should be, or a quarter longer at most.
+fn are_the_pauses(tried: &[Duration], expected: &[u64], text: &str) {
+    let pauses: Vec<_> = tried.windows(2).map(|t| t[1] - t[0]).collect();
+    assert!(pauses.len() >= expected.len(), "{text}: {pauses:?}");
+    for (pause, expected) in pauses.iter().zip(expected) {
+        // The calls of the engine take some milliseconds as well.
+        let range = millis(*expected)..=millis(expected + expected / 4 + 30);
+        assert!(range.contains(pause), "{text}: {pauses:?}, not {expected}");
+    }
+}
+
+/// Every function of a job is called again after the same pauses, and they can be set for the job and for the step. What the database says
+/// passes does not wait as long.
+#[tokio::test(start_paused = true)]
+async fn r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step() {
+    type Set = Option<RangeInclusive<Duration>>;
+    let of = |first, last| Some(millis(first)..=millis(last));
+    let usual = vec![200, 800, 3200, 12_800, 30_000];
+    let cases: [(Set, Set, Vec<u64>); 4] = [
+        (None, None, usual),
+        (of(1000, 9000), None, vec![1000, 4000, 9000, 9000]),
+        (None, of(50, 50), vec![50, 50, 50]),
+        (of(1000, 9000), of(10, 3_600_000), vec![10, 40, 160, 640]),
+    ];
+    for (of_job, of_step, expected) in cases {
+        for way in [
+            "map",
+            "write",
+            "run",
+            "tx",
+            "parts",
+            "send",
+            "send each",
+            "then",
+            "read",
+        ] {
+            for of_the_database in [false, true] {
+                let sim = Sim::new(1);
+                let tried = Mutex::new(vec![]);
+                let busy = || {
+                    tried.lock().unwrap().push(sim.elapsed());
+                    match of_the_database {
+                        true => SimError::new(Cause::Passing, "a deadlock").into(),
+                        false => passing(batchwright::not_sent("busy")),
+                    }
+                };
+                let work = async |cx: Cx<SimTx>| {
+                    let mut step = cx.step("step");
+                    if let Some(pauses) = of_step.clone() {
+                        step = step.pauses(pauses);
+                    }
+                    let doubt = Doubt::Resend;
+                    match way {
+                        "map" => {
+                            let items =
+                                step.read(records([1])).map(async |_| Err::<i64, _>(busy()));
+                            items.write(insert).await?;
+                        }
+                        "write" => {
+                            let write = async |_: &mut SimTx, _: &[i64]| Err(busy());
+                            step.read(records([1])).write(write).await?;
+                        }
+                        "run" => step.run(async |_| Err(busy())).await?,
+                        "tx" => step.tx(async |_| Err(busy())).await?,
+                        "parts" => {
+                            let parts = step.parts(async || Err::<Vec<i64>, _>(busy()));
+                            parts.each(1, async |_, _| Ok(())).await?;
+                        }
+                        "send" => {
+                            let send = async |_: &[i64], _| Err::<(), _>(busy());
+                            step.read(records([1])).send(doubt, send).await?;
+                        }
+                        "send each" => {
+                            let send = async |_: &[i64], _| Ok(vec![Err::<(), _>(busy())]);
+                            step.read(records([1])).send_each(doubt, send).await?;
+                        }
+                        "then" => {
+                            let send = async |_: &[i64], _| Ok(());
+                            let then = async |_: &mut SimTx, _: &[i64], _: Option<&()>| Err(busy());
+                            step.read(records([1])).send_then(doubt, send, then).await?;
+                        }
+                        _ => {
+                            let page = async |_: Option<i64>| Err::<Vec<i64>, _>(busy());
+                            let items = step.read(pages("n", page, |n| *n));
+                            items.write(insert).await?;
+                        }
+                    }
+                    Ok(())
+                };
+                let program = async |p: Process| {
+                    let mut job = Job::new("job", "1").patience(Duration::from_secs(300));
+                    if let Some(pauses) = of_job.clone() {
+                        job = job.pauses(pauses);
+                    }
+                    p.job(job, work).await
+                };
+                sim.process("a").start(program).await.error();
+                let text = format!("{way}, {of_job:?}, {of_step:?}");
+                let expected = match of_the_database {
+                    true => &[10, 20, 40, 80, 160, 320, 640, 1280, 2560, 5000, 5000][..],
+                    false => &expected,
+                };
+                are_the_pauses(&tried.lock().unwrap(), expected, &text);
+            }
+        }
+    }
+}
+
+/// Fifty parts find the service busy at the same moment. They do not come back at the same moment.
+#[tokio::test(start_paused = true)]
+async fn r19_not_all_come_back_at_the_same_moment() {
+    let sim = Sim::new(1);
+    let tried = RefCell::new(vec![]);
+    let work = async |cx: Cx<SimTx>| {
+        let parts = cx.step("parts").parts(async || Ok((0..50).collect()));
+        let each = async |part: Part<SimTx>, _: i64| {
+            let calls = Cell::new(0);
+            let ask = async |_| {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1..=3 => Err(passing("busy")),
+                    _ => {
+                        tried.borrow_mut().push(sim.elapsed());
+                        Ok(())
+                    }
+                }
+            };
+            Ok(part.run(ask).await?)
+        };
+        parts.each(50, each).await?;
+        Ok(())
+    };
+    let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+    sim.process("a").start(program).await.completed();
+    let (first, last) = (tried.borrow()[0], tried.borrow()[49]);
+    // The third pause alone is between 3.2 and 4 seconds.
+    assert!(last - first > millis(500), "from {first:?} to {last:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn r30_pauses_that_cannot_be_followed_are_refused() {
+    let second = Duration::from_secs(1);
+    let wrong = [
+        Duration::ZERO..=second,
+        second..=millis(999),
+        second..=Duration::from_secs(3601),
+    ];
+    for pauses in wrong {
+        for of_step in [false, true] {
+            let sim = Sim::new(1);
+            let program = async |p: Process| {
+                let work = async |cx: Cx<SimTx>| {
+                    let step = cx.step("step");
+                    let step = if of_step {
+                        step.pauses(pauses.clone())
+                    } else {
+                        step
+                    };
+                    step.run(async |_| Err::<(), _>("it is called".into()))
+                        .await?;
+                    Ok(())
+                };
+                let job = Job::new("job", "1");
+                let job = if of_step {
+                    job
+                } else {
+                    job.pauses(pauses.clone())
+                };
+                p.job(job, work).await
+            };
+            let error = sim.process("a").start(program).await.error();
+            assert_eq!(error.kind(), ErrorKind::Misuse, "{pauses:?}: {error:?}");
+            assert!(format!("{error:?}").contains("`pauses`"), "{error:?}");
+        }
+    }
+}
+
+/// All pauses between the tries have to fit into the time that a part may go on without saving anything, or an item would never have the
+/// last of them. With the usual settings a hundred fit.
+#[tokio::test(start_paused = true)]
+async fn r30_tries_that_do_not_fit_into_the_stall_limit_are_refused() {
+    let hour = Duration::from_secs(3600);
+    for (tries, limit, pauses, fits) in [
+        (100, hour, None, true),
+        (101, hour, None, false),
+        (5, Duration::from_secs(22), None, true),
+        (5, Duration::from_secs(21), None, false),
+        (5, hour, Some(600..=3600), false),
+        (1, Duration::from_secs(1), Some(600..=3600), true),
+        (u32::MAX, hour, None, false),
+    ] {
+        for sends in [false, true] {
+            let sim = Sim::new(1);
+            let end = start(sim.process("a"), async |step| {
+                let mut step = step.stall_limit(limit);
+                if let Some(pauses) = pauses.clone() {
+                    let (first, last) = pauses.into_inner();
+                    step = step.pauses(Duration::from_secs(first)..=Duration::from_secs(last));
+                }
+                let items = step.read(records(1..=3)).tries(tries);
+                if sends {
+                    let send = async |items: &[i64], _| {
+                        Ok(items.iter().map(|_| Ok(())).collect::<Vec<Result<()>>>())
+                    };
+                    return items.send_each(Doubt::Record, send).await;
+                }
+                items.map(async |n| Ok(n)).write(insert).await
+            });
+            if fits {
+                end.await.completed();
+                continue;
+            }
+            let error = end.await.error();
+            let text = format!("{tries} in {limit:?}, sends: {sends}: {error:?}");
+            assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
+            for word in ["`tries(", "`pauses`", "`stall_limit`"] {
+                assert!(text.contains(word), "{text}");
+            }
+            assert!(sim.parts().is_empty(), "{text}");
+        }
+    }
+}
+
+/// Of the items that are busy for a moment nobody has to hear. Only once the same thing fails for a second, somebody may want to look.
+#[tokio::test(start_paused = true)]
+async fn r32_a_try_is_worth_a_warning_once_the_same_thing_fails_for_a_second() {
+    for (times, warned) in [(1, false), (2, false), (3, true)] {
+        let (events, sim) = (Events::new(), Sim::new(1));
+        let calls = RefCell::new(BTreeMap::<i64, u32>::new());
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=2000)).chunks(100).at_once(10);
+            let items = items.map(async |n| {
+                let mut calls = calls.borrow_mut();
+                let call = calls.entry(n).and_modify(|n| *n += 1).or_insert(1);
+                match n % 50 == 0 && *call <= times {
+                    true => Err(passing("busy")),
+                    false => Ok(n),
+                }
+            });
+            items.write(async |_, _| Ok(())).await
+        });
+        end.await.completed();
+        let tries = events.with("tries again");
+        // In each chunk the items that are busy wait together.
+        assert_eq!(tries.len() as u32, 20 * times, "{tries:?}");
+        let warnings: Vec<_> = tries.iter().filter(|l| l.starts_with("WARN")).collect();
+        assert_eq!(!warnings.is_empty(), warned, "{warnings:?}");
+        if let Some(warning) = warnings.first() {
+            assert!(warning.contains("the item at 50 failed: busy"), "{warning}");
+            let number = |name| {
+                let value = warning.split(name).nth(1)?;
+                value.split(' ').next()?.parse::<u64>().ok()
+            };
+            // 0.2 and 0.8 seconds have gone by, and the next one is 3.2 seconds long.
+            assert!(
+                (1000..1300).contains(&number("after_ms=").unwrap()),
+                "{warning}"
+            );
+            assert!(
+                (3200..=4000).contains(&number("pause_ms=").unwrap()),
+                "{warning}"
+            );
+        }
+    }
+}
+
+/// Numbers from 1 on, and which reader has given which of them.
+struct Watched {
+    last: i64,
+    readers: AtomicUsize,
+    read: Mutex<Vec<(usize, i64)>>,
+}
+
+impl Watched {
+    fn new(last: i64) -> Self {
+        Watched {
+            last,
+            readers: AtomicUsize::new(0),
+            read: Mutex::default(),
+        }
+    }
+
+    /// The numbers that each reader has given.
+    fn by_reader(&self) -> Vec<Vec<i64>> {
+        let mut all = vec![vec![]; self.readers.load(Relaxed)];
+        for (reader, n) in &*self.read.lock().unwrap() {
+            all[*reader].push(*n);
+        }
+        all
+    }
+}
+
+impl<'a> Source for &'a Watched {
+    type Item = i64;
+    type Position = i64;
+    type Reader = WatchedReader<'a>;
+
+    async fn describe(&self) -> Result<Value> {
+        Ok("watched".into())
+    }
+
+    async fn open(&self, after: Option<i64>) -> Result<WatchedReader<'a>> {
+        Ok(WatchedReader {
+            its: self,
+            number: self.readers.fetch_add(1, Relaxed),
+            next: after.unwrap_or(0) + 1,
+        })
+    }
+}
+
+struct WatchedReader<'a> {
+    its: &'a Watched,
+    number: usize,
+    next: i64,
+}
+
+impl Reader for WatchedReader<'_> {
+    type Item = i64;
+    type Position = i64;
+
+    async fn next(&mut self) -> Result<Option<Record<i64, i64>>> {
+        let n = self.next;
+        if n > self.its.last {
+            return Ok(None);
+        }
+        self.next += 1;
+        self.its.read.lock().unwrap().push((self.number, n));
+        Ok(Some((Ok(n), n)))
+    }
+}
+
+/// Another reader gets the items once more that are gone because their functions have failed, from the first to the last of them. The first
+/// reader goes on where it was. If that was the end already, the other one looks whether it still is.
+#[tokio::test(start_paused = true)]
+async fn r19_only_the_records_up_to_the_failed_ones_are_read_once_more() {
+    let sim = Sim::new(1);
+    let source = Watched::new(20);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(&source).chunks(10).at_once(5);
+        let items = items.map(async |n| {
+            calls.borrow_mut().push(n);
+            let times = calls.borrow().iter().filter(|m| **m == n).count();
+            sleep(millis(10)).await;
+            match times == 1 && [3, 4, 7, 15].contains(&n) {
+                true => Err(passing("busy")),
+                false => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), (1..=20).collect::<Vec<_>>());
+    let expected: [Vec<i64>; 3] = [1..=20, 3..=7, 15..=20].map(Iterator::collect);
+    assert_eq!(source.by_reader(), expected);
+}
+
+/// The database is away for the functions of the items, or has to undo something again and again. That says nothing about an item, so
+/// it is none of its tries.
+#[tokio::test(start_paused = true)]
+async fn r19_an_error_of_the_database_is_no_try_of_an_item() {
+    for sends in [false, true] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let ask = async |n: i64| match n {
+            2 if sim.elapsed() < Duration::from_secs(60) => {
+                calls.set(calls.get() + 1);
+                let away = SimError::new(Cause::Passing, "no connection");
+                Err(batchwright::not_sent(away))
+            }
+            n => Ok(n),
+        };
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(3).tries(3);
+            if sends {
+                let send = async |items: &[i64], _| {
+                    let all = items.iter().map(|n| ask(*n));
+                    Ok(futures_util::future::join_all(all).await)
+                };
+                return items.send_each(Doubt::Record, send).await;
+            }
+            items.map(ask).write(insert).await
+        });
+        end.await.completed();
+        assert!(rejects(&sim).is_empty(), "{:?}", rejects(&sim));
+        assert!(calls.get() > 3, "{}", calls.get());
+    }
+}
+
+/// Five items are worked on at the same time, and 3 is the first that ends the step: it is a bad one and none may be set aside, or it is no
+/// use to go on, or a step inside of the function has failed. Those that are under way come to their end, because somebody may have to pay
+/// for them. None is begun after that, and what comes before 3 is saved.
+#[tokio::test(start_paused = true)]
+async fn r19_no_item_is_begun_behind_the_one_that_ends_the_step() {
+    for why in [
+        "a bad one",
+        "one too many of all parts",
+        "no use",
+        "an error of a step",
+    ] {
+        let sim = Sim::new(1);
+        let (begun, ended) = (RefCell::new(vec![]), RefCell::new(vec![]));
+        let program = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let items = part.read(records(1..=100)).chunks(50).at_once(5);
+                    let items = items.map(async |n| {
+                        begun.borrow_mut().push(n);
+                        sleep(millis(if n == 3 { 10 } else { 50 })).await;
+                        ended.borrow_mut().push(n);
+                        match why {
+                            _ if n != 3 => Ok(n),
+                            "no use" => Err(fatal("the password is wrong")),
+                            "an error of a step" => {
+                                let step = cx.step("inner").before("files");
+                                Ok(step.run(async |_| Err("it is broken".into())).await?)
+                            }
+                            _ => Err("it is a bad one".into()),
+                        }
+                    });
+                    items.write(insert).await?;
+                    Ok(())
+                };
+                let files = cx.step("files").parts(async || Ok(vec![1]));
+                match why {
+                    "one too many of all parts" => files.max_rejects(0).each(1, each).await?,
+                    _ => files.each(1, each).await?,
+                };
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let error = sim.process("a").start(program).await.error();
+        assert_eq!(*begun.borrow(), [1, 2, 3, 4, 5], "{why}: {error:?}");
+        assert_eq!(ended.borrow().len(), 5, "{why}: {error:?}");
+        let says = match why {
+            "an error of a step" => "step `inner` failed",
+            _ => "the item at 3 failed",
+        };
+        assert!(format!("{error:?}").contains(says), "{error:?}");
+        assert_eq!(sim.keys("rows"), [1, 2], "{why}: {error:?}");
+    }
+}
+
+/// 2 is busy twice, and 3 is a bad one, which is known long before 2 is done. What is read before 3 is saved all the same, and behind it
+/// nothing is begun.
+#[tokio::test(start_paused = true)]
+async fn r19_an_item_before_the_end_of_the_step_still_has_its_tries() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=20)).at_once(4).map(async |n| {
+            calls.borrow_mut().push(n);
+            let times = calls.borrow().iter().filter(|m| **m == n).count();
+            sleep(millis(if n == 3 { 5 } else { 10 })).await;
+            match (n, times) {
+                (2, 1 | 2) => Err(passing("busy")),
+                (3, _) => Err("3 is a bad one".into()),
+                _ => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    let error = end.await.error();
+    assert!(error.to_string().contains("the item at 3"), "{error:?}");
+    assert_eq!(*calls.borrow(), [1, 2, 3, 4, 2, 2]);
+    assert_eq!(sim.keys("rows"), [1, 2]);
+}
+
+/// Some are busy, two are bad ones, and the source and the database fail at any moment.
+#[test]
+fn r19_every_item_has_one_end_whatever_happens_while_some_are_tried_again() {
+    let program = async |p: Process| {
+        let calls = RefCell::new(BTreeMap::<i64, u32>::new());
+        one_step(&p, async |step| {
+            let items = step.read(p.numbers(1..=12)).chunks(5).at_once(3);
+            let items = items.max_rejects(2).tries(4).map(async |n| {
+                let call = *calls
+                    .borrow_mut()
+                    .entry(n)
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1);
+                sleep(millis(n as u64 * 7 % 5)).await;
+                match (n, call) {
+                    (2 | 3 | 8, 1) | (3 | 12, 2) => Err(passing("busy")),
+                    (4 | 11, _) => Err("a bad one".into()),
+                    _ => Ok(n),
+                }
+            });
+            items.write(insert).await
+        })
+        .await
+    };
+    let check = |sim: &Sim, _: &Case| {
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 5, 6, 7, 8, 9, 10, 12]);
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+        assert_eq!(rejects(sim), [(4, "work"), (11, "work")]);
+        let counts = sim.parts()[0].counts;
+        assert_eq!((counts.read, counts.written, counts.rejected), (12, 10, 2));
+    };
+    Explorer::new(program, check).run();
+    Explorer::new(program, check).processes(2).pairs(300).run();
 }
 
 // ----- R26 -----

@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as _;
 use std::fmt;
 use std::future::poll_fn;
-use std::panic::AssertUnwindSafe;
+use std::ops::RangeInclusive;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -36,6 +37,8 @@ pub(crate) struct Settings {
     pub lease: Duration,
     /// How long a passing error is tried again (R19).
     pub patience: Duration,
+    /// How long it waits between two of these tries, unless the database has said that it passes.
+    pub pauses: Pauses,
     /// How long a part may go without saving anything (R15).
     pub stall_limit: Duration,
 }
@@ -51,6 +54,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub mask: Option<Mask>,
     /// The same for what shows the data itself: the position of an item, and the key of the run.
     pub mask_data: Option<Mask>,
+    /// How much longer a pause gets.
+    pub dice: Dice,
     /// The first panic of a function of the job. It goes on once the start has noted its end (R20).
     pub panic: Mutex<Option<Box<dyn Any + Send>>>,
     pub stop: Arc<Flag>,
@@ -410,6 +415,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             settings,
             mask: None,
             mask_data: None,
+            dice: Dice::new(None),
             panic: Mutex::default(),
             stop: Arc::default(),
             obeyed: Mutex::default(),
@@ -504,7 +510,6 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     /// The position of an item as others may see it, in a log and in the table of what was set aside.
-    #[expect(dead_code, reason = "no job can set it yet")]
     pub fn shown(&self, position: &Value) -> Value {
         let Some(mask) = &self.mask_data else {
             return position.clone();
@@ -513,16 +518,30 @@ impl<Tx: Send + 'static> Shared<Tx> {
         serde_json::from_str(&shown).unwrap_or(Value::String(shown))
     }
 
+    /// The same for the text of a record that is kept.
+    pub fn shown_text(&self, text: &str) -> String {
+        match &self.mask_data {
+            Some(mask) => mask(text),
+            None => text.into(),
+        }
+    }
+
     /// Calls a function of the job. If it panics, that is an error of the function, and the panic is kept for the end of the start. Around
     /// each function, and not around the whole part, so that the engine can still ask what became of its transaction (R20).
-    #[expect(dead_code, reason = "no function is called through it yet")]
     pub async fn guard<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let worked = AssertUnwindSafe(work).catch_unwind().await;
-        worked.unwrap_or_else(|panic| {
-            let error = Panicked::new(&*panic);
-            lock(&self.panic).get_or_insert(panic);
-            Err(error.into())
-        })
+        worked.unwrap_or_else(|panic| Err(self.panicked(panic)))
+    }
+
+    /// The same for a function that returns at once.
+    pub fn guard_now<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+        catch_unwind(AssertUnwindSafe(work)).map_err(|panic| self.panicked(panic))
+    }
+
+    fn panicked(&self, panic: Box<dyn Any + Send>) -> BoxError {
+        let error = Panicked::new(&*panic);
+        lock(&self.panic).get_or_insert(panic);
+        error.into()
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen
@@ -561,10 +580,14 @@ impl<Tx: Send + 'static> Shared<Tx> {
         Patience {
             stop: &self.stop,
             speaker: self,
+            dice: &self.dice,
             grace: Some(Duration::ZERO),
             total: self.settings.patience,
             since: None,
-            pause: FIRST_PAUSE,
+            failing: None,
+            quick: FIRST_PAUSE,
+            pauses: self.settings.pauses,
+            failed: 0,
         }
     }
 
@@ -964,10 +987,82 @@ pub(crate) fn list<T: fmt::Display>(all: impl IntoIterator<Item = T>) -> String 
     }
 }
 
+/// After an error of which the database says that it passes. Most of them, such as a deadlock, are over at once.
 const FIRST_PAUSE: Duration = Duration::from_millis(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
-/// From this pause on somebody who watches the job hears of it.
+/// Once the same thing has failed for so long, somebody who watches the job hears of it.
 const WORTH_A_WARNING: Duration = Duration::from_secs(1);
+
+/// How long to wait before a function of the job is called again (R19).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pauses {
+    first: Duration,
+    longest: Duration,
+}
+
+impl Pauses {
+    pub const USUAL: Pauses = Pauses {
+        first: Duration::from_millis(200),
+        longest: Duration::from_secs(30),
+    };
+
+    pub fn new(pauses: RangeInclusive<Duration>) -> Self {
+        let (first, longest) = pauses.into_inner();
+        Pauses { first, longest }
+    }
+
+    /// Why they cannot be followed, if they cannot (R30).
+    pub fn problem(self) -> Option<&'static str> {
+        let Pauses { first, longest } = self;
+        let is_wrong = first.is_zero() || first > longest || longest > Duration::from_secs(3600);
+        is_wrong.then_some(
+            "`pauses` go from the first one, which is not zero, to the longest one, which is an hour at most",
+        )
+    }
+
+    /// The one after so many tries, without the random part.
+    fn after(self, tries: u32) -> Duration {
+        let factor = 4_u32.saturating_pow(tries.saturating_sub(1));
+        self.first.saturating_mul(factor).min(self.longest)
+    }
+
+    /// How long those between so many tries are together, each with the longest random part.
+    pub fn between(self, tries: u32) -> Duration {
+        let pauses = tries.saturating_sub(1);
+        let (mut all, mut tries) = (Duration::ZERO, 1);
+        while tries <= pauses && self.after(tries) < self.longest {
+            all += self.after(tries);
+            tries += 1;
+        }
+        let rest = self.longest.saturating_mul(pauses + 1 - tries);
+        let all = all.saturating_add(rest);
+        all.saturating_add(all / RANDOM_PART)
+    }
+}
+
+/// A pause can get longer by this part of it.
+const RANDOM_PART: u32 = 4;
+
+/// Random numbers for the pauses, so that not all who wait for the same service come back at the same moment.
+pub(crate) struct Dice(Mutex<u64>);
+
+impl Dice {
+    /// With the same seed the numbers are the same, for tests.
+    pub fn new(seed: Option<u64>) -> Self {
+        Dice(Mutex::new(seed.unwrap_or_else(|| random() as u64)))
+    }
+
+    /// A random part of this time.
+    fn part_of(&self, time: Duration) -> Duration {
+        let mut state = lock(&self.0);
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut number = *state;
+        number = (number ^ (number >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        number = (number ^ (number >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        number ^= number >> 31;
+        time.mul_f64(number as f64 / u64::MAX as f64)
+    }
+}
 
 /// Who puts an error into words for whoever watches the job.
 pub(crate) trait Speaker: Sync {
@@ -984,14 +1079,31 @@ impl<Tx: Send + 'static> Speaker for Shared<Tx> {
 pub(crate) struct Patience<'a> {
     stop: &'a Flag,
     speaker: &'a dyn Speaker,
+    dice: &'a Dice,
     /// How long it goes on after the wish to stop, if that matters.
     grace: Option<Duration>,
     total: Duration,
+    /// Since when the time counts.
     since: Option<Instant>,
-    pause: Duration,
+    /// Since when the same thing fails. The time can have begun anew meanwhile, because something else got further.
+    failing: Option<Instant>,
+    /// The next pause after an error of which the database says that it passes.
+    quick: Duration,
+    pauses: Pauses,
+    /// How often something has failed with any other error.
+    failed: u32,
 }
 
-impl Patience<'_> {
+/// The time before the next try, and why there is one.
+#[must_use = "nobody waits until `wait` is called and awaited"]
+pub(crate) struct Pause<'a> {
+    error: Error,
+    time: Duration,
+    /// For one that ends with the wish to stop.
+    stop: Option<&'a Flag>,
+}
+
+impl<'a> Patience<'a> {
     /// The same, but the time began then, if it did.
     pub fn counted_from(self, since: Option<Instant>) -> Self {
         Patience { since, ..self }
@@ -1000,6 +1112,11 @@ impl Patience<'_> {
     /// The same, but it lasts for this long.
     pub fn lasting(self, total: Duration) -> Self {
         Patience { total, ..self }
+    }
+
+    /// The same with these pauses.
+    pub fn with_pauses(self, pauses: Pauses) -> Self {
+        Patience { pauses, ..self }
     }
 
     /// This time does not count, because nothing was tried in it.
@@ -1020,8 +1137,13 @@ impl Patience<'_> {
     /// Waits before the next try. Fails with this error if there should be none, because the
     /// time is used up or the start was asked to stop.
     pub async fn wait(&mut self, error: impl FnOnce() -> Error) -> Result<(), Error> {
+        self.next(error())?.wait(&Mutex::default()).await
+    }
+
+    /// The same without the waiting.
+    pub fn next(&mut self, error: Error) -> Result<Pause<'a>, Error> {
         let since = *self.since.get_or_insert_with(Instant::now);
-        let error = error();
+        let failing = self.failing.get_or_insert(since).elapsed();
         let mut left = self.total.saturating_sub(since.elapsed());
         if left.is_zero() {
             return Err(error);
@@ -1029,27 +1151,44 @@ impl Patience<'_> {
         if let (Some(grace), Some(asked)) = (self.grace, self.stop.since()) {
             left = left.min(grace.saturating_sub(asked.max(since).elapsed()));
         }
-        // The last try is at the very end of the time.
-        let stop = self.grace.filter(Duration::is_zero).map(|_| self.stop);
-        let next = self.pause.min(left);
-        // Most of them pass at once, and nobody has to hear of those.
-        if self.pause >= WORTH_A_WARNING {
-            let error = self.speaker.say(&error);
-            warn!(error, after = ?since.elapsed(), pause = ?next, "tries again");
-        } else {
-            debug!(error = %self.speaker.say(&error), pause = ?next, "tries again");
-        }
-        if left.is_zero() || !pause(next, stop).await {
+        if left.is_zero() {
             return Err(stopped().because(error));
         }
-        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
-        Ok(())
+        // This is what the database says that it passes, whoever has asked it.
+        let pause = if error.kind() == ErrorKind::Unavailable {
+            let quick = self.quick;
+            self.quick = (quick * 2).min(LONGEST_PAUSE);
+            quick
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            let pause = self.pauses.after(self.failed);
+            pause + self.dice.part_of(pause / RANDOM_PART)
+        };
+        // The last try is at the very end of the time.
+        let time = pause.min(left);
+        let (after_ms, pause_ms) = (failing.as_millis() as u64, time.as_millis() as u64);
+        // Most of them pass at once, and nobody has to hear of those.
+        let text = self.speaker.say(&error);
+        if failing >= WORTH_A_WARNING {
+            warn!(error = text, after_ms, pause_ms, "tries again");
+        } else {
+            debug!(error = text, after_ms, pause_ms, "tries again");
+        }
+        let stop = self.grace.filter(Duration::is_zero).map(|_| self.stop);
+        Ok(Pause { error, time, stop })
     }
 
-    /// The next pause is the one after so many tries of the same thing.
+    /// The next pause is the one after so many tries.
     pub fn after(&mut self, tries: u32) -> &mut Self {
-        let doubled = 2_u32.saturating_pow(tries.saturating_sub(1));
-        self.pause = FIRST_PAUSE.saturating_mul(doubled).min(LONGEST_PAUSE);
+        self.failed = tries.saturating_sub(1);
+        let quick = FIRST_PAUSE.saturating_mul(2_u32.saturating_pow(self.failed));
+        self.quick = quick.min(LONGEST_PAUSE);
+        self
+    }
+
+    /// It is about something that fails since then.
+    pub fn of(&mut self, failing: Instant) -> &mut Self {
+        self.failing = Some(failing);
         self
     }
 
@@ -1060,7 +1199,33 @@ impl Patience<'_> {
 
     /// Something worked, so the time begins anew.
     pub fn reset(&mut self) {
-        (self.since, self.pause) = (None, FIRST_PAUSE);
+        (self.since, self.failing) = (None, None);
+        (self.quick, self.failed) = (FIRST_PAUSE, 0);
+    }
+}
+
+impl Pause<'_> {
+    /// The longer one of both, which says why it waits.
+    pub fn or_longer(self, other: Option<Self>) -> Self {
+        match other {
+            Some(other) if other.time > self.time => other,
+            _ => self,
+        }
+    }
+
+    /// Waits until the time is over. Fails if the start is asked to stop before that.
+    ///
+    /// `trouble` has the error meanwhile and after that, for whoever asks why nothing goes on.
+    pub async fn wait(self, trouble: &Mutex<Option<Error>>) -> Result<(), Error> {
+        *lock(trouble) = Some(self.error);
+        if pause(self.time, self.stop).await {
+            return Ok(());
+        }
+        let stopped = stopped();
+        Err(match lock(trouble).take() {
+            Some(error) => stopped.because(error),
+            None => stopped,
+        })
     }
 }
 

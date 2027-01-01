@@ -2707,8 +2707,9 @@ async fn r19_a_service_that_is_away_is_not_asked_about_every_item() {
     });
     end.await.completed();
     assert_eq!(read_written_rejected(&sim), (1000, 1000, 0));
-    // The pauses are 10 ms, 20 ms and so on, so there are ten tries in 10 seconds.
-    assert!(calls.get() <= 1000 + 10 * 5, "{}", calls.get());
+    // The pauses are 0.2, 0.8, 3.2 and 12.8 seconds, so there are four rounds in 10 seconds. In each of them five calls fail in a row
+    // before the other four are done that were begun meanwhile.
+    assert!(calls.get() <= 1000 + 4 * 9, "{}", calls.get());
 }
 
 /// The source has another record at the place of 3 when it is read again. What was found out about the ones behind it does not count

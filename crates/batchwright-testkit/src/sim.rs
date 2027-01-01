@@ -548,6 +548,11 @@ impl Sim {
         Sim { db, process, point }
     }
 
+    /// A number that no other process on this database has.
+    pub(crate) fn number(&self) -> u64 {
+        self.process as u64
+    }
+
     /// The handle for a call that is the point with this number.
     pub(crate) fn at(&self, point: usize) -> Sim {
         let point = Some(point);

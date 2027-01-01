@@ -44,6 +44,10 @@ pub trait Source: Send + Sync {
     /// other one the engine reads one record more before it saves a chunk, and looks at that one as well (R26).
     #[doc(hidden)]
     const SURE: bool = false;
+    /// Whether nothing gets lost if a call of `next` is cut off while it waits, and the reader can be asked again. Then a chunk can end
+    /// meanwhile, once its time is over (R17). For any other source the engine waits until the call comes back.
+    #[doc(hidden)]
+    const LETS_GO: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
@@ -102,6 +106,7 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     type Reader = WithPosition<S::Reader>;
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
+    const LETS_GO: bool = S::LETS_GO;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await

@@ -372,6 +372,8 @@ impl Process {
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<SimTx>) -> Result<T>,
     {
+        // So that the same case takes the same way, with the same random pauses.
+        let job = job.seed(self.sim.number());
         job.stop_on(self.stopped()).run(self, work).await
     }
 
