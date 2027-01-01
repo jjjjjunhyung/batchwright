@@ -3,7 +3,7 @@
 use batchwright::Result;
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
+    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
@@ -205,6 +205,10 @@ impl<S: Store> Store for Traced<S> {
         traced("beat", what, self.0.beat(start, lease, owners))
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        traced("note", format!("{work:?}"), self.0.note(run, start, work))
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         traced("release", owner, self.0.release(owner))
     }
@@ -224,6 +228,23 @@ impl<S: Store> Store for Traced<S> {
 
     fn gone<'a>(&'a self, tx: &S::Tx) -> Fut<'a, BoxError> {
         self.0.gone(tx)
+    }
+
+    fn has_savepoints(&self) -> bool {
+        self.0.has_savepoints()
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut S::Tx) -> Fut<'a, Result<(), CommitError>> {
+        traced("savepoint", "", self.0.savepoint(tx))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut S::Tx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let back = self.0.back_to_savepoint(tx, claim);
+        traced("back_to_savepoint", part(claim), back)
     }
 
     fn check<'a>(
@@ -301,6 +322,14 @@ impl<S: Store> Store for Traced<S> {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         self.0.runs(query)
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        self.0.find(job, key)
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        self.0.starts(run, limit)
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {

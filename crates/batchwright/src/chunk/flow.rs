@@ -138,6 +138,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             position,
             kind,
             reason,
+            item: None,
         };
         chunk.record(reject, Some(error));
         Ok(())
@@ -271,6 +272,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             position,
             kind,
             reason,
+            ..
         } in &save.rejects
         {
             warn!(%position, kind, reason, "an item is set aside");
@@ -341,6 +343,7 @@ pub(super) fn in_doubt(position: Value, reason: &str) -> Reject {
         position,
         kind: DOUBT,
         reason: reason.into(),
+        item: None,
     }
 }
 

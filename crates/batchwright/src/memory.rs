@@ -209,6 +209,7 @@ impl Start {
             is_alive: self.is_alive(),
             ending: self.ending.map(Into::into),
             failure: self.failure.clone(),
+            ..StartInfo::default()
         }
     }
 }
@@ -516,6 +517,7 @@ impl Tables {
             Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
             Ending::Stopped(why) => ("stopped", why.clone()),
             Ending::Failed(why) => ("failed", Some(why.clone())),
+            Ending::Refused(why) => ("refused", Some(why.clone())),
         };
         let run = match (ending, run) {
             (Ending::Completed(_), None) => {
@@ -808,6 +810,7 @@ impl Run {
             created_at: self.created.time,
             ended_at: self.ended.map(|ended| ended.time),
             last_start: self.starts.last().map(Start::info),
+            ..RunInfo::default()
         }
     }
 
@@ -844,6 +847,7 @@ fn reject_info(step: &str, part: i32, reject: &Reject, created_at: SystemTime) -
         position: reject.position.clone(),
         kind: reject.kind.into(),
         reason: reject.reason.clone(),
+        item: reject.item.clone(),
         created_at,
     }
 }
@@ -1189,13 +1193,14 @@ impl Store for Memory {
     }
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
-        let (job, open, limit) = query.parts();
         self.with(move |tables| {
+            query.refuse_new()?;
             let runs = tables.runs.iter().rev();
             let runs = runs.filter(|(_, run)| {
-                job.is_none_or(|job| run.job == job) && (!open || run.is_open())
+                let is_its = query.of_job().is_none_or(|job| run.job == job);
+                is_its && (!query.is_open() || run.is_open())
             });
-            let runs = runs.take(limit as usize);
+            let runs = runs.take(query.most() as usize);
             Ok(runs.map(|(number, run)| run.info(*number)).collect())
         })
     }

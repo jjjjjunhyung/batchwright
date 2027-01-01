@@ -106,7 +106,8 @@
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished, failed_call,
+    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    failed_call,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
 use serde::Serialize;
@@ -715,6 +716,11 @@ impl Store for Process {
         Box::pin(self.call("beat", beat))
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        let note = move |sim: Sim| async move { Store::note(&sim, run, start, work).await };
+        Box::pin(self.call("note", note))
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         let release = move |sim: Sim| async move { sim.release(owner).await };
         Box::pin(self.call("release", release))
@@ -735,6 +741,22 @@ impl Store for Process {
 
     fn gone<'a>(&'a self, tx: &SimTx) -> Fut<'a, BoxError> {
         self.sim.gone(tx)
+    }
+
+    fn has_savepoints(&self) -> bool {
+        self.sim.has_savepoints()
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+        self.sim.savepoint(tx)
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        self.sim.back_to_savepoint(tx, claim)
     }
 
     fn check<'a>(
@@ -840,6 +862,14 @@ impl Store for Process {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Store::runs(&self.sim, query)
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        Store::find(&self.sim, job, key)
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        Store::starts(&self.sim, run, limit)
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {

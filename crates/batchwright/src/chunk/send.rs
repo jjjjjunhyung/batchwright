@@ -239,6 +239,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 position: place.clone(),
                 kind: "send",
                 reason: self.reason(again, &error),
+                item: None,
             });
         }
         let limit = limit.after(limit.more);

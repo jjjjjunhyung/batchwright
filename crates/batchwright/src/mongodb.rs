@@ -2157,6 +2157,7 @@ impl Store for Mongo {
                 Ending::AlreadyCompleted => ("completed", None),
                 Ending::Stopped(why) => ("stopped", why.as_ref()),
                 Ending::Failed(failure) => ("failed", Some(failure)),
+                Ending::Refused(why) => ("refused", Some(why)),
             };
             // Before the parts, so that a `take` that is on its way for too long keeps none.
             let ended = vec![
@@ -2780,16 +2781,24 @@ impl Store for Mongo {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         let found = async move {
             self.version().await?;
-            let (job, open, limit) = query.parts();
+            query.refuse_new()?;
             let mut these = Document::new();
-            these.extend(job.map(|job| ("job".to_owned(), Bson::from(job))));
-            these.extend(open.then(|| ("state".to_owned(), Bson::from("open"))));
-            if limit == 0 {
+            these.extend(
+                query
+                    .of_job()
+                    .map(|job| ("job".to_owned(), Bson::from(job))),
+            );
+            these.extend(
+                query
+                    .is_open()
+                    .then(|| ("state".to_owned(), Bson::from("open"))),
+            );
+            if query.most() == 0 {
                 return Ok(vec![]);
             }
             let runs = self.of("run");
             let runs = runs.find(these).sort(doc! { "created_at": -1, "_id": -1 });
-            let runs: Vec<_> = runs.limit(limit.into()).await?.try_collect().await?;
+            let runs: Vec<_> = runs.limit(query.most().into()).await?.try_collect().await?;
             let numbers = runs.iter().map(|run| run.get_i64("_id"));
             let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
             let is_alive = doc! { "$and": [
@@ -2914,6 +2923,7 @@ impl Store for Mongo {
                     kind: row.get_str("kind")?.into(),
                     reason: row.get_str("reason")?.into(),
                     created_at: time(row, "created_at")?,
+                    ..RejectInfo::default()
                 })
             });
             rows.collect()
@@ -2974,7 +2984,7 @@ fn run_info(run: &Document) -> Result<RunInfo> {
         value: json(run, "value")?,
         created_at: time(run, "created_at")?,
         ended_at: time(run, "ended_at").ok(),
-        last_start: None,
+        ..RunInfo::default()
     })
 }
 
@@ -2988,6 +2998,7 @@ fn start_info(start: &Document) -> Result<StartInfo> {
         is_alive: start.get_bool("is_alive")?,
         ending: text("ending"),
         failure: text("failure"),
+        ..StartInfo::default()
     })
 }
 

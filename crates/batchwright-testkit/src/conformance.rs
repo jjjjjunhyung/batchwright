@@ -227,6 +227,7 @@ macro_rules! conformance {
             r29_whether_a_step_is_done_is_told_without_taking_a_part
             r29_all_starts_at_work_are_asked_to_stop
             r29_a_wish_to_stop_is_about_one_round
+            r30_what_an_operator_asks_for_is_followed_or_refused
             r33_whoever_looks_at_a_run_sees_all_of_it
             r33_old_runs_are_deleted_and_forgotten
             r33_no_run_has_the_number_of_a_deleted_one
@@ -3394,6 +3395,7 @@ pub async fn r16_rejects_are_saved_with_their_chunk<D: Database>(db: &D) {
         position,
         kind,
         reason: reason.into(),
+        item: None,
     };
     let rejects = vec![
         reject("read", json!(1), "$no 'number'"),
@@ -3778,6 +3780,7 @@ pub async fn r18_a_commit_that_was_cut_off_is_settled<D: Remote>(db: &D) {
             position: json!(1),
             kind: "read",
             reason: "bad".into(),
+            item: None,
         }],
         ..done()
     };
@@ -5085,6 +5088,7 @@ pub async fn r4_a_step_that_nobody_needs_is_taken_out<D: Database>(db: &D) {
             position: json!(7),
             kind: "work",
             reason: "it is broken".into(),
+            item: None,
         }],
         ..Save::default()
     };
@@ -5697,6 +5701,65 @@ pub async fn r29_a_wish_to_stop_is_about_one_round<D: Database>(db: &D) {
     assert!(!stops().await, "that was about the round before");
 }
 
+/// What an operator asks for is all there is or an error, so that nobody takes a list for a shorter one. One run is clean, in another one
+/// an item was set aside, somebody works on the third one, and nobody on the last one.
+pub async fn r30_what_an_operator_asks_for_is_followed_or_refused<D: Database>(db: &D) {
+    let store = db.process().await;
+    let mut starts = vec![];
+    for key in ["clean", "unclean", "at work", "idle"] {
+        let start = Start::new(db, key).await;
+        if key == "unclean" {
+            let mut claim = start.own_step("step", LONG).await;
+            let save = Save {
+                counts: counts(1, 0, 1, 0),
+                ..done()
+            };
+            start.save(&mut claim, 1, save).await;
+        }
+        match key {
+            "at work" => {}
+            "idle" => drop(start.finish(&Ending::Stopped(None)).await),
+            _ => drop(start.finish(&Ending::Completed(Value::Null)).await),
+        }
+        starts.push(start);
+    }
+    sleep(Duration::from_millis(20)).await;
+    let is_refused = |error: Error| assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+
+    let query = RunQuery::new;
+    let queries: [(RunQuery, &[&str]); 7] = [
+        (query(), &["idle", "at work", "unclean", "clean"]),
+        (query().key("clean"), &["clean"]),
+        (query().job("another job").key("clean"), &[]),
+        (query().idle(Duration::ZERO), &["idle"]),
+        (query().idle(LONG), &[]),
+        (query().unclean(), &["unclean"]),
+        (query().ended_before(Duration::ZERO), &["unclean", "clean"]),
+    ];
+    for (query, expected) in queries {
+        match store.runs(&query).await {
+            Ok(runs) => {
+                let keys: Vec<_> = runs.iter().map(|run| &*run.key).collect();
+                assert_eq!(keys, expected, "{query:?}");
+            }
+            Err(error) => is_refused(error),
+        }
+    }
+    for (key, expected) in [("clean", Some(starts[0].run)), ("nothing", None)] {
+        match store.find(JOB, key).await {
+            Ok(found) => assert_eq!(found.map(|run| run.run), expected, "{key}"),
+            Err(error) => is_refused(error),
+        }
+    }
+    match store.starts(starts[3].run, 9).await {
+        Ok(starts) => {
+            let endings = starts.iter().map(|start| start.ending.as_deref());
+            assert_eq!(endings.collect::<Vec<_>>(), [Some("stopped")]);
+        }
+        Err(error) => is_refused(error),
+    }
+}
+
 /// The runs, the last start of each, the steps of one and the items that were set aside, with all that the tables say.
 pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
     let store = db.process().await;
@@ -5714,6 +5777,7 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
         position: nasty(),
         kind: ["read", "work", "write", "send", "doubt"][n as usize],
         reason: format!("reason {n}"),
+        item: None,
     };
     let save = Save {
         counts: counts(9, 4, 4, 1),
@@ -5901,6 +5965,7 @@ pub async fn r33_old_runs_are_deleted_and_forgotten<D: Database>(db: &D) {
                 position: json!(key),
                 kind: "work",
                 reason: "it is broken".into(),
+                item: None,
             }],
             ..done()
         };

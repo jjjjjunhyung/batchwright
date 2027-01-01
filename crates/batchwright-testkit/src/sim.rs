@@ -242,6 +242,7 @@ pub struct Rejected {
     pub position: Value,
     pub kind: &'static str,
     pub reason: String,
+    pub item: Option<String>,
     pub created_at: Duration,
 }
 
@@ -954,6 +955,7 @@ fn rejected(run: i64, step: &str, part: i32, reject: Reject, created_at: Duratio
         position: kept(&reject.position),
         kind: reject.kind,
         reason: reject.reason,
+        item: reject.item,
         created_at,
     }
 }
@@ -1308,6 +1310,7 @@ impl State {
             Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
             Ending::Stopped(why) => ("stopped", why.clone()),
             Ending::Failed(why) => ("failed", Some(why.clone())),
+            Ending::Refused(why) => ("refused", Some(why.clone())),
         };
         let mut starts = self.tables.starts.iter();
         let known = starts.any(|s| (s.run, s.start) == (run, start));
@@ -1750,12 +1753,13 @@ impl State {
     }
 
     fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
-        let (job, open, limit) = query.parts();
         let now = self.now();
         let runs = self.tables.runs.iter().rev();
-        let runs =
-            runs.filter(|r| job.is_none_or(|job| r.job == job) && (!open || r.state == "open"));
-        let runs = runs.take(limit as usize).map(|r| {
+        let runs = runs.filter(|r| {
+            let is_its = query.of_job().is_none_or(|job| r.job == job);
+            is_its && (!query.is_open() || r.state == "open")
+        });
+        let runs = runs.take(query.most() as usize).map(|r| {
             let mut info = RunInfo::default();
             (info.run, info.round) = (r.run, r.round);
             (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
@@ -1818,7 +1822,7 @@ impl State {
             let mut info = RejectInfo::default();
             (info.step, info.part, info.position) = (r.step.clone(), r.part, r.position.clone());
             (info.kind, info.reason) = (r.kind.into(), r.reason.clone());
-            info.created_at = time(r.created_at);
+            (info.item, info.created_at) = (r.item.clone(), time(r.created_at));
             info
         });
         rejects.collect()
@@ -2201,7 +2205,9 @@ impl Store for Sim {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
-            s.version().map(|()| s.run_infos(query))
+            s.version()?;
+            query.refuse_new()?;
+            Ok(s.run_infos(query))
         })
     }
 

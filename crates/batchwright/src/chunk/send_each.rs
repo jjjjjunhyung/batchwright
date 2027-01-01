@@ -287,6 +287,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             position: place,
             kind: "send",
             reason: self.reason(again, &error),
+            item: None,
         };
         Some(Bad {
             at,

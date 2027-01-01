@@ -31,3 +31,11 @@ file = 'crates/batchwright/src/store.rs'
 find = 'true => unavailable(what, error),'
 replace = 'true => refused(what, error),'
 test = 'batchwright-testkit::runs::r19_the_steps_of_a_completed_run_are_asked_for_again'
+
+[[change]]
+rule = 'R30'
+what = 'a store does not say that it cannot follow a query'
+file = 'crates/batchwright/src/store.rs'
+find = 'match key.is_some() || idle.is_some() || *unclean || ended_before.is_some() {'
+replace = 'match key.is_some() && idle.is_some() && *unclean && ended_before.is_some() {'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed_or_refused'

@@ -279,6 +279,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 position: self.json(&chunk.places[*at])?,
                 kind: "write",
                 reason: self.reason(false, error),
+                item: None,
             };
             rejects.push((*at, reject));
         }

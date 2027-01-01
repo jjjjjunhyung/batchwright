@@ -685,7 +685,7 @@ fn run_info(row: &PgRow) -> Result<RunInfo> {
         value: json(row.try_get(6)?)?,
         created_at: time_of(row, 7)?,
         ended_at: time(row, 8)?,
-        last_start: None,
+        ..RunInfo::default()
     };
     if let Some(host) = row.try_get(9)? {
         info.last_start = Some(StartInfo {
@@ -696,6 +696,7 @@ fn run_info(row: &PgRow) -> Result<RunInfo> {
             is_alive: row.try_get(13)?,
             ending: row.try_get(14)?,
             failure: row.try_get(15)?,
+            ..StartInfo::default()
         });
     }
     Ok(info)
@@ -726,6 +727,7 @@ fn reject_info(row: &PgRow) -> Result<RejectInfo> {
         kind: row.try_get(3)?,
         reason: row.try_get(4)?,
         created_at: time_of(row, 5)?,
+        ..RejectInfo::default()
     })
 }
 
@@ -928,6 +930,7 @@ impl Pg {
             (Ending::AlreadyCompleted, _) => ("completed", None),
             (Ending::Stopped(why), _) => ("stopped", why.as_ref()),
             (Ending::Failed(failure), _) => ("failed", Some(failure)),
+            (Ending::Refused(why), _) => ("refused", Some(why)),
         };
         let free =
             "update batchwright_lease set owner = 0 where run = $1 and start = $2 and owner <> 0";
@@ -1547,11 +1550,12 @@ impl Store for Pg {
     }
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
-        let (job, open, limit) = query.parts();
         Box::pin(self.look("read the runs", async move |known, connection| {
-            let query = sqlx::query(known.sql(&statements::runs()));
-            let query = query.bind(job).bind(open).bind(i64::from(limit));
-            let rows = query.fetch_all(connection).await?;
+            query.refuse_new()?;
+            let runs = sqlx::query(known.sql(&statements::runs()));
+            let runs = runs.bind(query.of_job()).bind(query.is_open());
+            let runs = runs.bind(i64::from(query.most()));
+            let rows = runs.fetch_all(connection).await?;
             rows.iter().map(run_info).collect()
         }))
     }
