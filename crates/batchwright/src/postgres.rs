@@ -38,14 +38,15 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSeverity};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use statements::{
-    ALONE, ANALYZE, AT_WORK, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DELETE, DONE, DOUBT, FAIL, FORGET,
-    HAS, MANY, NAMES, SAVE, START, WORKS, is_alive,
+    ALONE, AT_WORK, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DELETE, DONE, DOUBT, FAIL, FORGET, HAS,
+    MANY, NAMES, PLAN_ANEW, SAVE, START, WORKS, is_alive,
 };
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
@@ -133,11 +134,43 @@ struct Known {
     names: String,
     /// Whether the server can look now and then if its client is still there.
     watches: bool,
+    large: Large,
+}
+
+/// The steps with many parts that this process has come to.
+///
+/// The server keeps the plan of a statement. One that was made while the tables were tiny reads all of them, which costs nothing then.
+/// It costs a lot once such a step is there, and the server notices that by itself only when it has looked at the tables once more,
+/// which can take a minute. So with each of these steps every statement is another one, and gets a new plan.
+#[derive(Debug, Default)]
+struct Large {
+    steps: Mutex<HashSet<StepId>>,
+    count: AtomicU64,
+}
+
+impl Large {
+    fn is_there(&self, at: &StepId, parts: usize) {
+        if parts <= MANY {
+            return;
+        }
+        let mut steps = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nobody needs to remember all of them for ever. One that comes again only costs new plans.
+        if steps.len() == 100 {
+            steps.clear();
+        }
+        if steps.insert(at.clone()) {
+            self.count.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 impl Known {
     fn sql(&self, statement: &str) -> AssertSqlSafe<String> {
-        AssertSqlSafe(statement.replace("batchwright_", &self.names))
+        let sql = statement.replace("batchwright_", &self.names);
+        AssertSqlSafe(match self.large.count.load(Relaxed) {
+            0 => sql,
+            large => format!("{sql}\n-- {large}"),
+        })
     }
 }
 
@@ -382,7 +415,12 @@ impl Pg {
                 Err(sqlx::Error::Database(_)) => false,
                 Err(e) => return Err(e.into()),
             };
-            Ok(Known { names, watches })
+            let large = Large::default();
+            Ok(Known {
+                names,
+                watches,
+                large,
+            })
         };
         let known = self.known.get_or_try_init(find_out).await;
         known.map_err(of_the_engine)
@@ -965,8 +1003,9 @@ impl Pg {
         Ok((lost.unwrap_or_default(), split))
     }
 
-    /// The same for a step that has older names. If the run knows it by one of them, nothing of this stays (R8).
-    async fn split_renamed(
+    /// The same in a transaction, for a step that has older names or many parts. If the run knows it by one of these names, nothing of
+    /// this stays (R8).
+    async fn split_in(
         &self,
         at: &StepId,
         start: i64,
@@ -975,7 +1014,12 @@ impl Pg {
         (seen, formerly): (&[String], &[String]),
     ) -> Result<(Vec<String>, bool)> {
         let known = self.known().await?;
-        let mut tx = self.begin_own(BEGIN).await?;
+        // The server looks at the step of each part and at the part of each lease, with plans of its own.
+        let begin = match inputs.len() > MANY {
+            true => &format!("{BEGIN}; {PLAN_ANEW}"),
+            false => BEGIN,
+        };
+        let mut tx = self.begin_own(begin).await?;
         let mut lost = vec![];
         let split = async {
             // The run comes first, as everywhere.
@@ -1035,6 +1079,8 @@ impl Pg {
             claim.lease = lease * 2_u32.pow(row.try_get::<i32, _>(11)?.try_into()?);
             claim.saves = row.try_get(12)?;
             claim.parts = row.try_get(13)?;
+            let parts = usize::try_from(claim.parts).unwrap_or(0);
+            known.large.is_there(at, parts);
             return Ok(Take::Part(claim));
         }
         let query = sqlx::query_as(known.sql(&statements::left()))
@@ -1044,16 +1090,16 @@ impl Pg {
             .bind(0_i64)
             .bind(VANISHED_LIMIT)
             .bind(start);
-        let left: Option<(bool, bool, i64, i64, Vec<i32>)> =
+        let left: Option<(bool, bool, bool, bool, Vec<i32>)> =
             query.fetch_optional(&mut *connection).await?;
         Ok(match left {
-            Some((_, true, 0, ..)) => {
+            Some((_, true, false, ..)) => {
                 let query = sqlx::query(known.sql(DONE)).bind(run).bind(step);
                 Take::Done(done(&query.fetch_one(connection).await?)?)
             }
             None | Some((false, ..)) => Take::Closed,
             Some((_, false, ..)) => Take::NotSplit,
-            Some((.., others, _)) if others > 0 => {
+            Some((.., true, _)) => {
                 // One of them could have been taken, unless a step before this one got lost.
                 let query = sqlx::query_scalar(known.sql(&statements::lost("$2")));
                 let query = query.bind(run).bind(seen);
@@ -1230,7 +1276,7 @@ impl Store for Pg {
         formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let split = match formerly.is_empty() {
+            let split = match formerly.is_empty() && inputs.len() <= MANY {
                 true => {
                     let (known, mut connection) = self.lend_for_tables().await?;
                     let split =
@@ -1241,17 +1287,12 @@ impl Store for Pg {
                 }
                 false => {
                     let names = (seen, formerly);
-                    self.split_renamed(at, start, inputs, around, names).await
+                    self.split_in(at, start, inputs, around, names).await
                 }
             };
             let (lost, is_split) = split.map_err(of_the_engine)?;
-            if is_split && inputs.len() > MANY {
-                // It is only slower without. The role may not be allowed to do it.
-                let (known, mut connection) = self.lend_for_tables().await?;
-                let _ = sqlx::query(known.sql(ANALYZE))
-                    .execute(&mut *connection)
-                    .await;
-                connection.back();
+            if is_split {
+                self.known().await?.large.is_there(at, inputs.len());
             }
             Ok(lost)
         })

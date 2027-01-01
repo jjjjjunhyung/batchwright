@@ -99,6 +99,33 @@ impl Postgres {
         }
     }
 
+    /// Lets somebody in who owns nothing and may do only this. `{role}` stands for the name.
+    async fn role(&self, rights: &str) -> PgConnectOptions {
+        let role = format!("create role {{role}} login password 'batch'; {rights}");
+        let role = AssertSqlSafe(role.replace("{role}", &self.name));
+        let made = sqlx::raw_sql(role).execute(&self.pool).await;
+        made.expect("the role cannot be made");
+        let options = self.options.clone();
+        options.username(&self.name).password("batch")
+    }
+
+    /// How many rows of our two largest tables the server has read so far, once at least so many leases were changed.
+    async fn rows_read(&self, changed: i64) -> i64 {
+        let sql = "select (sum(seq_tup_read + idx_tup_fetch))::bigint, (max(n_tup_upd) filter (where relname like '%lease'))::bigint
+            from pg_stat_user_tables where relname in ('batchwright_part', 'batchwright_lease')";
+        loop {
+            let (read, now): (i64, i64) = sqlx::query_as(sql)
+                .fetch_one(&self.pool)
+                .await
+                .expect("no statistics");
+            if now >= changed {
+                return read;
+            }
+            // A connection tells of it when it has nothing to do or is closed.
+            sleep(SHORT).await;
+        }
+    }
+
     async fn connect(&self) -> PgConnection {
         // The pool tries again while the server has no connection to spare.
         let connection = self.pool.acquire().await;
@@ -177,9 +204,16 @@ impl Database for Postgres {
 
     async fn remove(self) {
         self.pool.close().await;
-        let drop = AssertSqlSafe(format!("drop database {} with (force)", self.name));
-        let dropped = sqlx::query(drop).execute(&self.server).await;
-        dropped.expect("the database cannot be removed");
+        for drop in ["database", "role if exists"] {
+            let force = if drop == "database" {
+                "with (force)"
+            } else {
+                ""
+            };
+            let drop = AssertSqlSafe(format!("drop {drop} {} {force}", self.name));
+            let dropped = sqlx::query(drop).execute(&self.server).await;
+            dropped.expect("the database or its role cannot be removed");
+        }
     }
 }
 
@@ -604,6 +638,101 @@ fn r15_a_transaction_is_gone_when_its_function_waits_too_long() {
         let why = timeout(3 * lease, store.gone(&tx)).await;
         let why = why.expect("nobody says that it is gone");
         assert!(why.to_string().contains("the `lease`"), "{why}");
+    });
+}
+
+/// The rights that a program needs at the most.
+const ALL_RIGHTS: &str = "grant usage on schema public to {role}; grant select, insert, update, delete on all tables in schema public to {role}";
+
+/// A start with a step that has so many parts.
+async fn start_with(store: &Pg, key: &str, step: &str, parts: usize) -> (StepId, i64) {
+    static STARTS: AtomicI64 = AtomicI64::new(1);
+    let start = STARTS.fetch_add(1, Relaxed);
+    let opened = store.open("job", key, &Value::Null, start, MINUTE, false);
+    let run = opened.await.expect("no run").run;
+    let at = StepId {
+        run,
+        step: step.into(),
+    };
+    let inputs = vec![Value::Null; parts];
+    let split = store.split(&at, start, &inputs, None, &[], &[]).await;
+    assert_eq!(split.expect("no parts"), [""; 0]);
+    (at, start)
+}
+
+/// Takes so many parts, after a step that was done before.
+async fn take_some(store: &Pg, (at, start): &(StepId, i64), seen: &[String], count: i64) {
+    static OWNERS: AtomicI64 = AtomicI64::new(1);
+    for _ in 0..count {
+        let owner = OWNERS.fetch_add(1, Relaxed);
+        let taken = store.take(at, *start, owner, MINUTE, &[], seen).await;
+        let taken = taken.expect("nothing was taken");
+        assert!(matches!(taken, Take::Part(_)), "{taken:?}");
+    }
+}
+
+/// To take one of 3,000 parts the server reads a few rows. It does so whatever it knows about the tables: nothing at all, that they were
+/// empty, that there were other runs on which nobody works or somebody works on everything, or that they were tiny when the same process
+/// has worked on a small step. The role does not own the tables, so it cannot tell the server to look at them once more.
+#[test]
+fn r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables() {
+    for known in ["nothing", "empty", "other runs", "busy ones", "tiny"] {
+        run(database(), async |db: &Postgres| {
+            let role = db.role(ALL_RIGHTS).await;
+            let one = || PgPoolOptions::new().max_connections(1);
+            let store = Pg::new(one().connect_lazy_with(role.clone()));
+            let other = Pg::new(one().connect_lazy_with(role));
+            let others = match known {
+                "other runs" | "busy ones" => 20,
+                _ => 0,
+            };
+            let mut takes = 0;
+            for run in 0..others {
+                let start = start_with(&other, &format!("other {run}"), "step", 50).await;
+                if known == "busy ones" {
+                    take_some(&other, &start, &[], 50).await;
+                    takes += 50;
+                }
+            }
+            if known != "nothing" {
+                db.run("vacuum analyze").await;
+            }
+            if known == "tiny" {
+                for step in 0..3 {
+                    let small = start_with(&other, "small", &format!("step {step}"), 10).await;
+                    take_some(&store, &small, &[], 10).await;
+                    takes += 10;
+                }
+            }
+            let start = start_with(&other, "key", "before", 0).await.1;
+            let (at, _) = start_with(&other, "key", "step", 3_000).await;
+            drop(other);
+            let before = db.rows_read(takes - 30).await;
+            take_some(&store, &(at, start), &["before".into()], 50).await;
+            drop(store);
+            let read = db.rows_read(takes + 50).await - before;
+            // The first one of a process can still go by a plan from the time before the split.
+            let most = if known == "tiny" { 60_000 } else { 10_000 };
+            assert!(read < most, "{known}: {read} rows were read to take 50");
+        });
+    }
+}
+
+/// The server looks at the key of each part that a split makes, and it keeps its plans for that as long as the connection is there. After
+/// some small splits these are plans for tiny tables, which read all rows for each key.
+#[test]
+fn r10_a_large_split_reads_few_rows_after_small_ones() {
+    run(database(), async |db: &Postgres| {
+        let store = db.store(PgPoolOptions::new().max_connections(1));
+        db.run("vacuum analyze").await;
+        for step in 0..3 {
+            let small = start_with(&store, "small", &format!("step {step}"), 10).await;
+            take_some(&store, &small, &[], 1).await;
+        }
+        start_with(&store, "key", "step", 3_000).await;
+        drop(store);
+        let read = db.rows_read(3).await;
+        assert!(read < 50_000, "{read} rows were read to make 3,000 parts");
     });
 }
 

@@ -138,16 +138,26 @@ test = 'batchwright::postgres::r6_a_version_that_never_was_is_refused'
 rule = 'R7'
 what = 'PostgreSQL: a step is not done while a part of it that is done still has a lease'
 file = 'crates/batchwright/src/postgres/statements.rs'
-find = 'join batchwright_part p on not p.done and (p.run'
-replace = 'join batchwright_part p on (p.run'
+find = '(select not p.done from batchwright_part p'
+replace = '(select true from batchwright_part p'
+test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
+
+[[change]]
+rule = 'R7'
+what = 'PostgreSQL: whoever waits for the last part of a step waits for one that is done'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '= (l.run, l.step, l.part) offset 0'
+replace = '= (l.run, l.step, l.part) or p.done offset 0'
 test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
 
 [[change]]
 rule = 'R7'
 what = 'PostgreSQL: a part that is done is given away because nobody has its lease'
 file = 'crates/batchwright/src/postgres/statements.rs'
-find = 'join batchwright_part p on not p.done and p.run = l.run'
-replace = 'join batchwright_part p on p.run = l.run'
+find = '''
+    select p.seq from batchwright_part p where not p.done and (p.run, p.step, p.part) = ({row}'''
+replace = '''
+    select p.seq from batchwright_part p where (p.run, p.step, p.part) = ({row}'''
 test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
 
 [[change]]
@@ -235,6 +245,38 @@ replace = '''
         let options = sqlx::postgres::PgPoolOptions::new().max_connections(1);
 '''
 test = 'batchwright::postgres::what_the_pool_does_with_a_new_connection_is_done_for_the_engine'
+
+[[change]]
+rule = 'R10'
+what = 'PostgreSQL: the keys of a large split are looked up as if the tables were tiny'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'pub(crate) const PLAN_ANEW: &str = "discard plans";'
+replace = 'pub(crate) const PLAN_ANEW: &str = "select 1";'
+test = 'batchwright::postgres::r10_a_large_split_reads_few_rows_after_small_ones'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a statement is done as if the tables were tiny once it was done like that'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'large => format!("{sql}\n-- {large}"),'
+replace = '_ => sql,'
+test = 'batchwright::postgres::r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: all leases of a step are sorted to find the first one'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where run = $1 and step = $2 order by part offset 0) as f'
+replace = 'where run = $1 and step = $2 order by part + 0 offset 0) as f'
+test = 'batchwright::postgres::r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: all leases are read to see that a step before is done'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where run = {run} and step = {step} order by part offset 0) as l'
+replace = 'where run = {run} and step = {step} offset 0) as l'
+test = 'batchwright::postgres::r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables'
 
 [[change]]
 rule = 'R11'
@@ -328,8 +370,8 @@ test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost
 rule = 'R12'
 what = 'PostgreSQL: a step before it is not done if another run has one of its name that is not'
 file = 'crates/batchwright/src/postgres/statements.rs'
-find = 'or exists (select from {open} where l.run = $1 and l.step = seen.name)'
-replace = 'or exists (select from {open} where l.step = seen.name)'
+find = '&has_open("$1", "seen.name")'
+replace = '&has_open("any (select run from batchwright_run)", "seen.name")'
 test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
 
 [[change]]
@@ -344,7 +386,7 @@ test = 'batchwright::postgres::r13_a_part_is_given_up_after_five_owners'
 rule = 'R13'
 what = 'PostgreSQL: of the parts that were taken before, the first one is taken again'
 file = 'crates/batchwright/src/postgres/statements.rs'
-find = 'order by own desc, 3, l.part'
+find = 'order by own desc, gone, l.part'
 replace = 'order by own desc, l.part'
 test = 'batchwright::postgres::r13_parts_that_lost_fewer_owners_come_first'
 

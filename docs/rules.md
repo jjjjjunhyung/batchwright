@@ -131,8 +131,9 @@ is stored first counts. A step that was split cannot become one that is not, and
 it is done, only its result is looked at (R7).
 
 **R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and gets
-a new random owner number. It renews its leases while it lives, over a connection that the job cannot use up.
-In PostgreSQL the engine takes none of its connections from the pool of the job. Only the clock of the
+a new random owner number. To find one it looks at a few rows, however many parts the step has, and whatever the database
+knows about its tables. It renews its leases while it lives, over a connection that the job cannot use up. In PostgreSQL
+the engine takes none of its connections from the pool of the job. Only the clock of the
 database counts. A lease is 30 seconds unless set. A start gives its parts back when it ends, and gets none
 after that. It also gives them back if the job drops a step half way.
 

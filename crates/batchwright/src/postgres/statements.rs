@@ -43,23 +43,51 @@ const VANISHED: &str = "case
 end";
 
 /// The leases of parts that are not done. A part that is done can have one for a while, see [`FORGET`], and it means nothing.
-const OPEN: &str = "batchwright_lease l join batchwright_part p on not p.done and (p.run, p.step, p.part) = (l.run, l.step, l.part)";
+///
+/// The server can know nothing of a step that was split a moment ago, and then it takes every way to its rows for the same. One of
+/// them compares every lease with every part. So none of these statements leaves it the choice: each lease comes first, and its part
+/// is looked up by the whole key. `offset 0` keeps the two apart.
+const OPEN: &str = "batchwright_lease l cross join lateral (
+    select p.seq from batchwright_part p where not p.done and (p.run, p.step, p.part) = (l.run, l.step, l.part) offset 0
+) p";
+
+/// True if a part of the step `{step}` of the run `{run}` is not done, and else empty.
+///
+/// The server likes to read a whole table if it believes that it soon comes to such a lease. Mostly there is none. So it is told to
+/// go by the key, in which they are in this order already.
+const HAS_OPEN: &str = "(
+    select true from (select * from batchwright_lease where run = {run} and step = {step} order by part offset 0) as l
+    where (select not p.done from batchwright_part p where (p.run, p.step, p.part) = (l.run, l.step, l.part)) limit 1
+)";
 
 /// Those of the steps {seen} that are not done, or not there (R12).
 const LOST: &str = "
     select name from unnest({seen}::text[]) as seen (name)
-    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name and s.renamed_to is null)
-        or exists (select from {open} where l.run = $1 and l.step = seen.name)";
+    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name and s.renamed_to is null offset 0)
+        or {has_open}";
 
-/// Takes the row of the part as well as that of the lease. An old owner that is about to commit
-/// still has the first one, and then the part is not free yet. The run comes first, as everywhere,
-/// so that this never waits for `abandon` or `finish` with something in its hands. A start that has
-/// ended gets nothing, not even if this call was on its way for so long.
+/// Locks the lease and the part of the row `{row}`, unless somebody else has one of them. Empty then, or if they are not any more as
+/// they were read. Else how often something was saved for the part, which can be newer than what was read.
 ///
-/// There can be 100,000 parts, and this must not look at all of them each time. Most were not taken
-/// by anybody yet, so the others are looked for on their own, with an index. A step also leaves its
-/// parts behind when they are done, but not their leases. `any (array[..])` is an `=` that keeps the
-/// database from reading them all as the beginning of a merge.
+/// An old owner that is about to commit still has the row of the part, and then the part is not free yet.
+const LOCKED: &str = "case when (
+    select true from batchwright_lease l where (l.run, l.step, l.part) = ({row}.run, {row}.step, {row}.part)
+        and (l.owner, l.vanished, l.until) = ({row}.owner, {row}.vanished, {row}.until) for update skip locked
+) then (
+    select p.seq from batchwright_part p where not p.done and (p.run, p.step, p.part) = ({row}.run, {row}.step, {row}.part)
+    for update skip locked
+) end";
+
+/// Takes the row of the part as well as that of the lease. The run comes first, as everywhere, so that this never waits for
+/// `abandon` or `finish` with something in its hands. A start that has ended gets nothing, not even if this call was on its way for
+/// so long.
+///
+/// There can be 100,000 parts, and this must not look at all of them each time. Most were not taken by anybody yet, so the others
+/// are looked for on their own, with an index. The first ones that nobody had are found in the order of the key, one after the
+/// other. For that the innermost `select` has nothing but the key and the order: the less the database believes to find, the more it
+/// likes to read all of it and to sort that.
+///
+/// An owner can have saved something since this began to look. Then it has not vanished for nothing.
 ///
 /// Takes nothing if one of the steps $8 is not done.
 const TAKE: &str = "
@@ -67,46 +95,45 @@ with start as (
     select from batchwright_run r join batchwright_start b using (run)
     where r.run = $1 and b.start = $3 and r.state = 'open' and b.ended_at is null for share of r, b
 ), used as (
-    select l.part, l.taken + case when l.owner = $4 then 0 else 1 end as taken, {vanished} as vanished,
-        l.run, l.step, p.seq, l.owner = $4 as own
-    from {open}
-    where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0) and l.part <> all($6)
-        and (l.owner in (0, $4) or l.until < clock_timestamp()) and {vanished} < $7 and exists (select from start)
-    order by own desc, 3, l.part
-    limit 1
-    for update of l, p skip locked
+    select run, step, part, taken, case when seq > saved then 0 else vanished end as vanished, own, seq from (
+        select u.run, u.step, u.part, u.taken + case when u.own then 0 else 1 end as taken, u.gone as vanished, u.own, u.saved,
+            {locked_used} as seq
+        from (
+            select l.*, p.seq as saved, l.owner = $4 as own, {vanished} as gone from {open}
+            where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0) and l.part <> all($6)
+                and (l.owner in (0, $4) or l.until < clock_timestamp()) and {vanished} < $7 and exists (select from start)
+            order by own desc, gone, l.part offset 0
+        ) as u offset 0
+    ) as used where seq is not null limit 1
 ), fresh as (
-    select l.part, l.taken + 1 as taken, 0 as vanished, l.run, l.step, p.seq
-    from batchwright_lease l
-        join batchwright_part p on not p.done and p.run = l.run and p.step = l.step and p.part = any (array[l.part])
-    where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0 and l.part <> all($6)
-        and exists (select from start)
-    order by l.part
-    limit 1
-    for update of l, p skip locked
+    select run, step, part, taken, 0 as vanished, false as own, seq from (
+        select f.run, f.step, f.part, f.taken + 1 as taken, {locked_fresh} as seq
+        from (select * from batchwright_lease where run = $1 and step = $2 order by part offset 0) as f
+        where f.owner = 0 and f.vanished = 0 and f.part <> all($6) and exists (select from start) offset 0
+    ) as fresh where seq is not null limit 1
 ), free as (
-    select * from (select * from used union all select *, false from fresh) as found
+    select * from (select * from used union all select * from fresh) as found
     order by own desc, vanished, part
     limit 1
 ), lost as ({lost}
 ), mine as (
     select part, taken, vanished, seq + {inside} as saves from free l where not exists (select from lost)
 ), part as (
-    update batchwright_part p set owner = $4 from mine where p.run = $1 and p.step = $2 and p.part = mine.part
-    returning p.*
+    update batchwright_part set owner = $4 where run = $1 and step = $2 and part = (select part from mine) returning *
 ), lease as (
-    update batchwright_lease l
-    set owner = $4, start = $3, taken = mine.taken, vanished = mine.vanished, seq = mine.saves,
-        until = clock_timestamp() + make_interval(secs => $5 * 2 ^ mine.vanished)
-    from mine where l.run = $1 and l.step = $2 and l.part = mine.part
+    update batchwright_lease
+    set owner = $4, start = $3, (taken, vanished, seq, until) = (
+        select taken, vanished, saves, clock_timestamp() + make_interval(secs => $5 * 2 ^ vanished) from mine
+    ) where run = $1 and step = $2 and part = (select part from mine)
 )
 select part.part, part.seq, part.input::text, part.source::text, part.position::text, part.sending::text,
     part.read, part.written, part.rejected, part.in_doubt, mine.taken > 1, mine.vanished, mine.saves,
     (select parts from batchwright_step where run = $1 and step = $2)
 from part, mine";
 
-/// What there is if nothing could be taken. No row if the run does not know the start, or the start
-/// has ended. $4 is no owner number here.
+/// What there is if nothing could be taken: whether the run is open, whether the step was split, whether any part is not done, whether
+/// others work on one or could, and the parts that were given up. No row if the run does not know the start, or the start has ended.
+/// $4 is no owner number here.
 const LEFT: &str = "
 with used as (
     select l.part, l.owner <> 0 and l.until >= clock_timestamp() as owned, l.part = any($3) as unwanted,
@@ -117,9 +144,8 @@ with used as (
     select l.part = any($3) as unwanted from {open}
     where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0
 )
-select r.state = 'open', s.step is not null,
-    (select count(*) from used) + (select count(*) from fresh),
-    (select count(*) from used where owned or not (unwanted or given_up)) + (select count(*) from fresh where not unwanted),
+select r.state = 'open', s.step is not null, exists (select from used) or exists (select from fresh),
+    exists (select from used where owned or not (unwanted or given_up)) or exists (select from fresh where not unwanted),
     (select coalesce(array_agg(part order by part), '{}') from used where given_up and not (owned or unwanted))
 from batchwright_run r join batchwright_start b using (run) left join batchwright_step s on s.run = r.run and s.step = $2
 where r.run = $1 and b.start = $6 and b.ended_at is null";
@@ -129,6 +155,8 @@ pub(crate) fn take() -> String {
         .replace("{inside}", INSIDE)
         .replace("{lost}", &lost("$8"))
         .replace("{open}", OPEN)
+        .replace("{locked_used}", &LOCKED.replace("{row}", "u"))
+        .replace("{locked_fresh}", &LOCKED.replace("{row}", "f"))
 }
 
 pub(crate) fn left() -> String {
@@ -141,8 +169,13 @@ pub(crate) fn split() -> String {
     SPLIT.replace("{lost}", &lost("$5"))
 }
 
+fn has_open(run: &str, step: &str) -> String {
+    HAS_OPEN.replace("{run}", run).replace("{step}", step)
+}
+
 pub(crate) fn lost(seen: &str) -> String {
-    LOST.replace("{seen}", seen).replace("{open}", OPEN)
+    LOST.replace("{seen}", seen)
+        .replace("{has_open}", &has_open("$1", "seen.name"))
 }
 
 /// What a step came to whose parts are all done.
@@ -193,16 +226,18 @@ with lost as ({lost}
 )
 select (select array_agg(name) from lost), exists (select from step)";
 
-/// The statistics do not know a run that has just been split, and then the database compares every
-/// lease with every part.
-pub(crate) const ANALYZE: &str = "analyze (skip_locked) batchwright_part, batchwright_lease";
-/// With fewer parts than this it does not matter.
+/// With fewer parts than this it does not matter how the database finds one.
 pub(crate) const MANY: usize = 1000;
+
+/// Makes the server forget its plans, for this connection.
+pub(crate) const PLAN_ANEW: &str = "discard plans";
 
 /// The steps from $2 to $3 that are not done, but not those inside of their parts, and whether somebody
 /// works on them (R8). After them those of $4 that are not there (R28).
 pub(crate) fn unfinished() -> String {
-    UNFINISHED.replace("{open}", OPEN)
+    UNFINISHED
+        .replace("{open}", OPEN)
+        .replace("{has_open}", &has_open("s.run", "s.step"))
 }
 
 const UNFINISHED: &str = "
@@ -214,7 +249,7 @@ select step, owned from (
     from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
         and strpos(substr(s.step, length($2) + 1), ' > ') = 0
-        and exists (select from {open} where l.run = s.run and l.step = s.step)
+        and {has_open}
     union all
     select begun.step, null, false from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
@@ -228,14 +263,14 @@ order by step limit 10";
 
 /// The steps from $2 to $3 that are not done, and those of $4 that are not there (R4).
 pub(crate) fn undone() -> String {
-    UNDONE.replace("{open}", OPEN)
+    UNDONE.replace("{has_open}", &has_open("s.run", "s.step"))
 }
 
 const UNDONE: &str = "
 select step from (
     select s.step, s.created_at from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
-        and exists (select from {open} where l.run = s.run and l.step = s.step)
+        and {has_open}
     union all
     select begun.step, null from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
@@ -377,12 +412,14 @@ const ITS: &str = r"run = $1 and (step = $2 or step >= $2 || '[' and step < $2 |
 
 /// Whether a step is there under this name, whether it is done, and whether somebody works on it or inside of it.
 pub(crate) fn state_of_step() -> String {
-    STATE_OF_STEP.replace("{its}", ITS).replace("{open}", OPEN)
+    STATE_OF_STEP
+        .replace("{its}", ITS)
+        .replace("{has_open}", &has_open("$1", "$2"))
 }
 
 const STATE_OF_STEP: &str = "
 select exists (select from batchwright_step where run = $1 and step = $2 and renamed_to is null),
-    not exists (select from {open} where l.run = $1 and l.step = $2),
+    {has_open} is null,
     exists (select from batchwright_lease where {its} and owner <> 0 and until >= clock_timestamp())";
 
 /// Waits for the owners of the parts of a step that are about to commit, and lets none of them do it after this.
@@ -399,8 +436,7 @@ pub(crate) const FAIL: &str =
 
 /// Notes why a step has no result, and those inside of it that are not done either (R4).
 pub(crate) fn fail_all() -> String {
-    let undone = "exists (select from {open} where l.run = s.run and l.step = s.step)"
-        .replace("{open}", OPEN);
+    let undone = has_open("s.run", "s.step");
     format!("update batchwright_step s set failure = $3 where {ITS} and {undone}")
 }
 
