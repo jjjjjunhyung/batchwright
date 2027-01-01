@@ -23,8 +23,8 @@
   tables after that, so you can replace one program after the other. In PostgreSQL a role that does not own the tables also needs to
   select, insert and update rows of `batchwright_work`.
 - `RunInfo::last_start` is a start that is at work, if there is one. Before, a start that came later and was refused at once could hide it.
-- If `prepare` has to change a table that somebody keeps locked, it gives way after half a second and tries again for two minutes. So it
-  never holds up a job for longer than that.
+- If `prepare` has to change a table that somebody keeps locked, it gives way after half a second, and tries again for two minutes. Jobs
+  that want the table as well wait behind it for no longer than that half a second at a time.
 - A program leaves alone what only a newer version can have written into a run, with an error of the kind `Tables`.
 
 ### Fixed
