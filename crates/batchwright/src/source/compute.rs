@@ -80,15 +80,16 @@ where
     async fn open(&self, after: Option<S::Position>) -> Result<Self::Reader> {
         let reader = self.source.open(after).await?;
         let (records, hears) = read_on(reader, MOST);
+        let threads = self.threads.min(Semaphore::MAX_PERMITS / 2);
         // Twice as many as there are threads, so that one that takes long does not keep the others from going on behind it.
-        let (to, from) = mpsc::channel(2 * self.threads);
+        let (to, from) = mpsc::channel(2 * threads);
         let crew = Arc::new(Crew {
             f: Arc::clone(&self.f),
             size: AtomicUsize::new(1),
             is_left: Arc::default(),
         });
         let is_left = Arc::clone(&crew.is_left);
-        let task = tokio::spawn(hand_out(records, to, crew, self.threads).in_current_span());
+        let task = tokio::spawn(hand_out(records, to, crew, threads).in_current_span());
         Ok(ComputeReader {
             from,
             now: vec![].into_iter(),

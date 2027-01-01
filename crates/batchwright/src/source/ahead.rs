@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tracing::Instrument;
 
@@ -162,7 +162,7 @@ pub(super) fn read_on<R>(
 where
     R: Reader<Item: Send + 'static, Position: Send + Sync + 'static> + 'static,
 {
-    let (to, from) = mpsc::channel(records);
+    let (to, from) = mpsc::channel(records.min(Semaphore::MAX_PERMITS));
     let (hears, told) = mpsc::unbounded_channel();
     let task = tokio::spawn(read(reader, to, told).in_current_span());
     let records = Records {
@@ -488,6 +488,16 @@ pub(super) mod tests {
                 reader.next().await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn r30_no_number_is_too_large_to_read_ahead() {
+        let ahead = Ahead::new(tape(9, |_| Does::Goes), usize::MAX);
+        let (records, _) = all(&mut ahead.open(None).await.unwrap()).await;
+        assert_eq!(records.len(), 9);
+        let compute = Compute::new(tape(9, |_| Does::Goes), usize::MAX, Ok);
+        let (records, _) = all(&mut compute.open(None).await.unwrap()).await;
+        assert_eq!(records.len(), 9);
     }
 
     /// The program is about to end, and its runtime is over. The engine must not take this for the end of the source.

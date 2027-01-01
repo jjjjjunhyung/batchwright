@@ -305,10 +305,6 @@ async fn r27_a_mistake_that_was_noticed_once_is_noticed_by_every_later_start() {
 async fn r27_a_query_for_what_is_not_done_yet_comes_to_its_end() {
     for (of, kind) in KINDS.into_iter().enumerate() {
         for limit in [1, 2, 3, 4, 5, 10, 23, 24, 100] {
-            // A page with one text does not show whether the query looks at the key.
-            if limit == 1 && [1, 2].contains(&of) {
-                continue;
-            }
             for chunk in [1, 2, 3, 4, 7, 10, 23, 1000] {
                 let what = format!("kind {of}, pages of {limit}, chunks of {chunk}");
                 let sim = Sim::new(1);
@@ -318,6 +314,23 @@ async fn r27_a_query_for_what_is_not_done_yet_comes_to_its_end() {
                 assert_eq!(written.len(), 23, "{what}");
                 assert!(written.iter().all(|row| row.writes == 1), "{what}");
                 assert_eq!(sim.parts()[0].counts.read, 23, "{what}");
+            }
+        }
+    }
+}
+
+/// An earlier start has done all but a few. Whoever goes on sees no more than these, perhaps only one.
+#[tokio::test(start_paused = true)]
+async fn r27_a_few_rows_that_are_not_done_yet_are_found() {
+    for kind in KINDS {
+        for left in 0..=3 {
+            for limit in [1, 2, 10] {
+                let sim = Sim::new(1);
+                (1..=23 - left).for_each(|n| sim.put("rows", n, ""));
+                let table = Table::new(&sim, rows(1..=23, kind), Query::NotDone, limit);
+                copy(&table, 5).await.completed();
+                assert_eq!(sim.parts()[0].counts.written, left as u64);
+                assert_eq!(sim.keys("rows").len(), 23);
             }
         }
     }

@@ -98,7 +98,7 @@ test = 'batchwright-testkit::pages::r27_an_item_that_does_not_come_again_is_give
 
 [[change]]
 rule = 'R27'
-what = 'a page with a single text is used without a look at the next one'
+what = 'a text beside a number passes for a key that can be put in order here'
 file = 'crates/batchwright/src/source.rs'
 find = 'let mut is_known = keys.iter().all(has_order);'
 replace = 'let mut is_known = true;'
@@ -203,8 +203,8 @@ test = 'batchwright-testkit::ahead::r26_a_panic_while_reading_ahead_is_not_the_e
 rule = 'R26'
 what = 'more is read ahead than set'
 file = 'crates/batchwright/src/source/ahead.rs'
-find = 'mpsc::channel(records);'
-replace = 'mpsc::channel(records + 1);'
+find = 'mpsc::channel(records.min(Semaphore::MAX_PERMITS));'
+replace = 'mpsc::channel(records.min(Semaphore::MAX_PERMITS) + 1);'
 test = 'batchwright::lib::source::ahead::tests::r26_no_more_is_read_ahead_than_set'
 
 [[change]]

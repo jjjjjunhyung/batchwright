@@ -177,7 +177,8 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 /// row, and two rows with the same key are found wherever a page ends. At the end there are two more queries than full pages.
 ///
 /// A query for what is not done yet can leave the key out, such as `where not done order by id limit 1000`. What was given out and is
-/// not saved comes again with it, so a chunk ends with each page. It does not go together with [`ahead`](crate::Reading::ahead).
+/// not saved comes again with it, so a chunk ends with each page. An item that is done by then must not come once more, also one that
+/// was set aside, or the step ends. Such a query does not go together with [`ahead`](crate::Reading::ahead).
 pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,
@@ -448,12 +449,11 @@ where
 
         if let Some(at) = next.place_of(&page.keys[before]) {
             // A query with `>=` for `>` begins with the key it was asked for. One that does not look at the key also gives those before it.
-            let is_blind = is_known
-                || at > 0
-                || last > before && {
-                    let behind = self.pages.after(Some(end)).await?;
-                    behind.place_of(&page.keys[last]).is_some_and(|at| at > 0)
-                };
+            // If there are none, the item is used, and what comes again after it is saved tells the two apart.
+            let is_blind = is_known || at > 0 || last == before || {
+                let behind = self.pages.after(Some(end)).await?;
+                behind.place_of(&page.keys[last]).is_some_and(|at| at > 0)
+            };
             let seen = wrong(&page.keys[before], before);
             if !is_blind {
                 return Err(seen);

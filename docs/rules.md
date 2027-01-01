@@ -396,8 +396,7 @@ database gives after a key cannot have that key, nor one that came before it in 
 
 A query that does not look at the key, such as one for what is not done yet, gives items again that were given out before. This
 is no mistake as long as they are not saved. So nothing more is read until they are, and the chunk ends there, with fewer
-items than set. An item that comes again after that ends the step. If the key is no number and no id, this needs pages of
-two items at least. With one item a page looks the same as if the query took `>=` for `>`.
+items than set. An item that comes again after that ends the step, such as one that was set aside and is not done either.
 
 **R28. A part remembers what it reads from.** The source describes itself: the name of the key, or the
 size and a fingerprint of the file, or its size and its time if that was asked for with `by_time`. The

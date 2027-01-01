@@ -1489,7 +1489,7 @@ async fn r27_a_key_that_comes_twice_ends_the_step() {
 }
 
 /// The query has `>=`, and the keys are texts, or tuples with one. This is found before the first item
-/// is used, however few there are in a page. A number that comes again is only a mistake once it is saved.
+/// is used. A number that comes again is only a mistake once it is saved, and so is a text that is alone in its page.
 #[tokio::test(start_paused = true)]
 async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
     fn number(n: &i64) -> Value {
@@ -1524,8 +1524,7 @@ async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
             assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
             assert!(text.contains("came after"), "{text}");
             let (used, read) = match (of, size) {
-                (0, _) => ((1..=size as i64).collect(), 3),
-                (_, 1) => (vec![], 2),
+                (0, _) | (_, 1) => ((1..=size as i64).collect(), 3),
                 // The third one shows that the query looks at the key.
                 _ => (vec![], 3),
             };
