@@ -1,0 +1,32 @@
+[package]
+name = "batchwright-upgrade"
+description = "Lets processes with the published batchwright 0.1.0 and with this one work on the same runs, and kills them"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jjjjjunhyung/batchwright"
+publish = false
+
+# This is a workspace of its own, with a lock file of its own. If 0.1.0 is yanked some day, only a lock file that has it
+# already still finds it. Then nobody could make a new one for the other crates, and the CI does that to try the lowest
+# versions of what they need. `cargo update` would not work there any more, either.
+[workspace]
+
+[dependencies]
+batchwright = { path = "../batchwright", features = ["mongodb", "postgres"] }
+# The version that is out there. Its runs have to go on with every later one.
+batchwright-old = { package = "batchwright", version = "=0.1.0", features = ["mongodb", "postgres"] }
+futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
+mongodb = "3.11"
+serde = { version = "1.0.221", features = ["derive"] }
+serde_json = { version = "1.0.142", features = ["float_roundtrip"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.47", features = ["full"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"

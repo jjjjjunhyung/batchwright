@@ -1,0 +1,1595 @@
+{
+  "batchwright_version": [
+    {
+      "_id": "tables",
+      "version": {
+        "$numberInt": "2"
+      }
+    }
+  ],
+  "batchwright_run": [
+    {
+      "_id": {
+        "$numberLong": "7036696871320953297"
+      },
+      "job": "import",
+      "key": "2027-01-01",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425778"
+        }
+      },
+      "params": "{\"year\":2027,\"shop\":\"the \\\"new\\\" one's café\"}",
+      "round": {
+        "$numberInt": "1"
+      },
+      "state": "open",
+      "steps": {
+        "$numberLong": "9"
+      }
+    }
+  ],
+  "batchwright_start": [
+    {
+      "_id": {
+        "$numberLong": "7813129749452278426"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "host": "somewhere, process 27451",
+      "began_at": {
+        "$date": {
+          "$numberLong": "1798819425781"
+        }
+      },
+      "seen_at": {
+        "$date": {
+          "$numberLong": "1798819426145"
+        }
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456145"
+        }
+      },
+      "call": {
+        "$numberLong": "1"
+      }
+    }
+  ],
+  "batchwright_step": [
+    {
+      "_id": "7036696871320953297/day",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "day",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425790"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "parts": {
+        "$numberInt": "8"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426092"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files[3] > last",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files[3] > last",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426137"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files[3] > rows",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files[3] > rows",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426166"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/load",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "load",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425818"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/loaded",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "loaded",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425884"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/offers",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426026"
+        }
+      },
+      "failure": "step `offers`: cannot send the chunk from 5 to 8: nobody wants them"
+    },
+    {
+      "_id": "7036696871320953297/shapes",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425954"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/windows",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "windows",
+      "parts": {
+        "$numberInt": "1"
+      },
+      "ready": true,
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425991"
+        }
+      }
+    }
+  ],
+  "batchwright_part": [
+    {
+      "_id": "7036696871320953297/day/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "day",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "949449460721860638"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "output": "{\"date\":\"2027-01-01\",\"number\":5}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819425809"
+        }
+      },
+      "sending": null
+    },
+    {
+      "_id": "7036696871320953297/files/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "{\"Orders\":1000}",
+      "owner": {
+        "$numberLong": "5112706789622747193"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "4"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "1"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "position": "{\"line\":7,\"next\":{\"byte\":92,\"line\":8,\"record\":5}}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426115"
+        }
+      },
+      "sending": null,
+      "source": "{\"csv\":{\"bytes\":151,\"fingerprint\":\"d04514e18b1e5c95\"}}"
+    },
+    {
+      "_id": "7036696871320953297/files/1",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "1"
+      },
+      "input": "{\"OrdersByTime\":2000}",
+      "owner": {
+        "$numberLong": "4311385120899929803"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "4"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "1"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "position": "{\"line\":7,\"next\":{\"byte\":92,\"line\":8,\"record\":5}}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426125"
+        }
+      },
+      "sending": null,
+      "source": "{\"csv\":{\"bytes\":151,\"time\":\"1790000000.123456789\"}}"
+    },
+    {
+      "_id": "7036696871320953297/files/2",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "2"
+      },
+      "input": "{\"Row\":{\"id\":2900}}",
+      "owner": {
+        "$numberLong": "4257294454381085999"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "output": "null",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426133"
+        }
+      },
+      "sending": null
+    },
+    {
+      "_id": "7036696871320953297/files/3",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "3"
+      },
+      "input": "{\"Rows\":{\"first\":3001,\"last\":3007}}",
+      "owner": {
+        "$numberLong": "7033445515313333489"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false
+    },
+    {
+      "_id": "7036696871320953297/files/4",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "4"
+      },
+      "input": "\"Mails\"",
+      "owner": {
+        "$numberLong": "7046442404833744566"
+      },
+      "seq": {
+        "$numberLong": "3"
+      },
+      "read": {
+        "$numberLong": "3"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426148"
+        }
+      },
+      "sending": "{\"maybe\":[[\"2027-01-01\",4],[\"2027-01-01\",5],[\"2027-01-01\",6]]}",
+      "source": "{\"key\":\"day, id\"}",
+      "position": "[\"2027-01-01\",3]"
+    },
+    {
+      "_id": "7036696871320953297/files/5",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "5"
+      },
+      "input": "\"Calls\"",
+      "owner": {
+        "$numberLong": "6946729567586210679"
+      },
+      "seq": {
+        "$numberLong": "3"
+      },
+      "read": {
+        "$numberLong": "4"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "1"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426162"
+        }
+      },
+      "sending": "{\"maybe\":[\"call 3\"],\"settled\":[\"call 4\",\"call 5\"]}",
+      "source": "{\"key\":\"name\"}",
+      "position": "\"call 2\""
+    },
+    {
+      "_id": "7036696871320953297/files/6",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "6"
+      },
+      "input": "\"Pushes\"",
+      "owner": {
+        "$numberLong": "4812921688932592502"
+      },
+      "seq": {
+        "$numberLong": "3"
+      },
+      "read": {
+        "$numberLong": "3"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426158"
+        }
+      },
+      "sending": "{\"maybe\":[{\"$oid\":\"6a0fb3cf0000000000000004\"},{\"$oid\":\"6a0fb3cf0000000000000005\"},{\"$oid\":\"6a0fb3cf0000000000000006\"}]}",
+      "source": "{\"key\":\"_id\"}",
+      "position": "{\"$oid\":\"6a0fb3cf0000000000000003\"}"
+    },
+    {
+      "_id": "7036696871320953297/files/7",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "7"
+      },
+      "input": "{\"Rows\":{\"first\":4001,\"last\":4003}}",
+      "owner": {
+        "$numberLong": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false
+    },
+    {
+      "_id": "7036696871320953297/files[3] > last/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files[3] > last",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "5147444763035491108"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "output": "3007",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426158"
+        }
+      },
+      "sending": null
+    },
+    {
+      "_id": "7036696871320953297/files[3] > rows/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files[3] > rows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "4508646419089243268"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "3"
+      },
+      "written": {
+        "$numberLong": "3"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": false,
+      "position": "3003",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426187"
+        }
+      },
+      "sending": null,
+      "source": "{\"key\":\"id\"}"
+    },
+    {
+      "_id": "7036696871320953297/load/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "load",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "1335805115640047618"
+      },
+      "seq": {
+        "$numberLong": "3"
+      },
+      "read": {
+        "$numberLong": "9"
+      },
+      "written": {
+        "$numberLong": "7"
+      },
+      "rejected": {
+        "$numberLong": "2"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "position": "{\"line\":12,\"next\":{\"byte\":151,\"line\":13,\"record\":10}}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819425866"
+        }
+      },
+      "sending": null,
+      "source": "{\"csv\":{\"bytes\":151,\"fingerprint\":\"d04514e18b1e5c95\"}}"
+    },
+    {
+      "_id": "7036696871320953297/loaded/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "loaded",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "3034529832781112838"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "0"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "output": "{\"read\":9,\"written\":7,\"rejected\":2,\"in_doubt\":0}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819425943"
+        }
+      },
+      "sending": null
+    },
+    {
+      "_id": "7036696871320953297/offers/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "0"
+      },
+      "seq": {
+        "$numberLong": "3"
+      },
+      "read": {
+        "$numberLong": "4"
+      },
+      "written": {
+        "$numberLong": "4"
+      },
+      "rejected": {
+        "$numberLong": "0"
+      },
+      "in_doubt": {
+        "$numberLong": "4"
+      },
+      "done": true,
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426056"
+        }
+      },
+      "sending": null,
+      "source": "{\"key\":\"id\"}",
+      "position": "4"
+    },
+    {
+      "_id": "7036696871320953297/shapes/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "7891376484987545324"
+      },
+      "seq": {
+        "$numberLong": "2"
+      },
+      "read": {
+        "$numberLong": "6"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "6"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "position": "{\"line\":12,\"next\":{\"byte\":142,\"line\":13,\"record\":7}}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819425978"
+        }
+      },
+      "sending": null,
+      "source": "{\"csv\":{\"bytes\":143,\"fingerprint\":\"abd64dcdfcb76f84\"}}"
+    },
+    {
+      "_id": "7036696871320953297/windows/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "windows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "input": "null",
+      "owner": {
+        "$numberLong": "2331506723556239958"
+      },
+      "seq": {
+        "$numberLong": "1"
+      },
+      "read": {
+        "$numberLong": "3"
+      },
+      "written": {
+        "$numberLong": "0"
+      },
+      "rejected": {
+        "$numberLong": "3"
+      },
+      "in_doubt": {
+        "$numberLong": "0"
+      },
+      "done": true,
+      "position": "{\"line\":5,\"next\":{\"byte\":36,\"line\":6,\"record\":3}}",
+      "saved_at": {
+        "$date": {
+          "$numberLong": "1798819426016"
+        }
+      },
+      "sending": null,
+      "source": "{\"csv\":{\"bytes\":35,\"fingerprint\":\"fb105452af8373d7\"}}"
+    }
+  ],
+  "batchwright_lease": [
+    {
+      "_id": "7036696871320953297/files/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "0"
+      },
+      "owner": {
+        "$numberLong": "5112706789622747193"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456102"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "5772259481912942821"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "5112706789622747193"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "eh/sX35XQauIfU1j7xq/0A==",
+            "subType": "04"
+          }
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/1",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "1"
+      },
+      "owner": {
+        "$numberLong": "4311385120899929803"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456117"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "8559264376040923674"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "4311385120899929803"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "Bds63Ua5TYSmh4lPV++/dA==",
+            "subType": "04"
+          }
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/3",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "3"
+      },
+      "owner": {
+        "$numberLong": "7033445515313333489"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456125"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "1584732572638782841"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/4",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "4"
+      },
+      "owner": {
+        "$numberLong": "7046442404833744566"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456138"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "3908989576693458700"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "7046442404833744566"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "W6zWwcA1QW+ZpF9CetwxyQ==",
+            "subType": "04"
+          }
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/5",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "5"
+      },
+      "owner": {
+        "$numberLong": "6946729567586210679"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456141"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "1192379880278171961"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "6946729567586210679"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "kcapoDncTFuW8H8g16ajEg==",
+            "subType": "04"
+          }
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/6",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "6"
+      },
+      "owner": {
+        "$numberLong": "4812921688932592502"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456147"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "6297852312512014198"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "4812921688932592502"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "FSb6ZePpTt2i7eS2j48U8Q==",
+            "subType": "04"
+          }
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/files/7",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "7"
+      },
+      "owner": {
+        "$numberLong": "0"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "0"
+        }
+      },
+      "taken": {
+        "$numberInt": "0"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "0"
+      }
+    },
+    {
+      "_id": "7036696871320953297/files[3] > rows/0",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files[3] > rows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "owner": {
+        "$numberLong": "4508646419089243268"
+      },
+      "until": {
+        "$date": {
+          "$numberLong": "1798819456179"
+        }
+      },
+      "taken": {
+        "$numberInt": "1"
+      },
+      "vanished": {
+        "$numberInt": "0"
+      },
+      "seq": {
+        "$numberLong": "0"
+      },
+      "turn": {
+        "$numberLong": "5660278940252579629"
+      },
+      "start": {
+        "$numberLong": "7813129749452278426"
+      },
+      "by": {
+        "$numberLong": "4508646419089243268"
+      },
+      "session": {
+        "id": {
+          "$binary": {
+            "base64": "iLwBjRlAQXKcjzMQnNQK3g==",
+            "subType": "04"
+          }
+        }
+      }
+    }
+  ],
+  "batchwright_reject": [
+    {
+      "_id": "7036696871320953297/offers/0/000000",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "5",
+      "kind": "doubt",
+      "reason": "it may have been sent, and the job goes on without the step",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426075"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/offers/0/000001",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "6",
+      "kind": "doubt",
+      "reason": "it may have been sent, and the job goes on without the step",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426075"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/offers/0/000002",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "7",
+      "kind": "doubt",
+      "reason": "it may have been sent, and the job goes on without the step",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426075"
+        }
+      }
+    },
+    {
+      "_id": "7036696871320953297/offers/0/000003",
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "offers",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "8",
+      "kind": "doubt",
+      "reason": "it may have been sent, and the job goes on without the step",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426075"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5eda7"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "load",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":7,\"next\":{\"byte\":92,\"line\":8,\"record\":5}}",
+      "kind": "read",
+      "reason": "CSV deserialize error: record 4 (line: 7, byte: 79): field 2: invalid digit found in string",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425853"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5eda8"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "load",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":8,\"next\":{\"byte\":98,\"line\":9,\"record\":6}}",
+      "kind": "work",
+      "reason": "order 5 costs less than nothing",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425860"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5eda9"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":4,\"next\":{\"byte\":46,\"line\":5,\"record\":2}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425976"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5edaa"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":6,\"next\":{\"byte\":61,\"line\":8,\"record\":3}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425976"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5edab"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":9,\"next\":{\"byte\":122,\"line\":10,\"record\":4}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425976"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5edac"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":10,\"next\":{\"byte\":134,\"line\":11,\"record\":5}}",
+      "kind": "read",
+      "reason": "CSV deserialize error: record 4 (line: 10, byte: 122): field 0: invalid digit found in string",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425976"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5edad"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":11,\"next\":{\"byte\":136,\"line\":12,\"record\":6}}",
+      "kind": "read",
+      "reason": "the row has 1 fields, and the first one 2",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425979"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6182bfc52b37b5edae"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "shapes",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":12,\"next\":{\"byte\":142,\"line\":13,\"record\":7}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819425979"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edaf"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "windows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":1,\"next\":{\"byte\":9,\"line\":1,\"record\":1}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426017"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edb0"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "windows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":3,\"next\":{\"byte\":27,\"line\":4,\"record\":2}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426017"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edb1"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "windows",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":5,\"next\":{\"byte\":36,\"line\":6,\"record\":3}}",
+      "kind": "work",
+      "reason": "nobody wants it",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426017"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edb2"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "0"
+      },
+      "position": "{\"line\":7,\"next\":{\"byte\":92,\"line\":8,\"record\":5}}",
+      "kind": "read",
+      "reason": "CSV deserialize error: record 4 (line: 7, byte: 79): field 2: invalid digit found in string",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426116"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edb3"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "1"
+      },
+      "position": "{\"line\":7,\"next\":{\"byte\":92,\"line\":8,\"record\":5}}",
+      "kind": "read",
+      "reason": "CSV deserialize error: record 4 (line: 7, byte: 79): field 2: invalid digit found in string",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426126"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$oid": "6b37ce6282bfc52b37b5edb4"
+      },
+      "run": {
+        "$numberLong": "7036696871320953297"
+      },
+      "step": "files",
+      "part": {
+        "$numberInt": "5"
+      },
+      "position": "\"call 2\"",
+      "kind": "send",
+      "reason": "nothing was sent: there is no such number",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1798819426149"
+        }
+      }
+    }
+  ],
+  "rows": [
+    {
+      "_id": {
+        "$numberLong": "1"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "2"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "3"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "6"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "7"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "8"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "9"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "1001"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "1002"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "1003"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "2001"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "2002"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "2003"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "2900"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "3001"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "3002"
+      }
+    },
+    {
+      "_id": {
+        "$numberLong": "3003"
+      }
+    }
+  ]
+}

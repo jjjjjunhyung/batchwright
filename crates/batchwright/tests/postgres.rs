@@ -2,6 +2,9 @@
 //!
 //! `BATCHWRIGHT_PG` is the address of a server on which the tests make databases of their own.
 
+#[path = "run-0.1.0/mod.rs"]
+mod half;
+
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::store::{
     Cause, Claim, CommitError, Ending, Fut, RunQuery, RunState, Save, StepId, Store, Take,
@@ -1092,6 +1095,19 @@ fn r6_older_tables_are_brought_up_to_date() {
         assert_eq!((counts.read, counts.written, counts.rejected), (5, 4, 1));
         assert_eq!(db.rows().await, [4, 5]);
         assert_eq!(db.table("reject").await[0]["id"], 1);
+    });
+}
+
+/// A process with 0.1.0 was killed in the middle of two files, with items on their way out. All that it has left is in the file, and
+/// the run is carried on as if the same program had begun it.
+#[test]
+fn r6_a_run_that_0_1_0_has_begun_is_carried_on() {
+    run(database(), async |db: &Postgres| {
+        db.set_version(None).await;
+        db.run(include_str!("run-0.1.0/postgres.sql")).await;
+        let store = db.process().await;
+        store.prepare().await.expect("the tables cannot be changed");
+        half::is_carried_on(db, "half-postgres").await;
     });
 }
 
