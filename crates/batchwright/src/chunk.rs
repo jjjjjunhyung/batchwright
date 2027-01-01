@@ -374,7 +374,8 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// When the time is over, no other record is read for the chunk, and no function begins with one of its items. Those under way come to
     /// their end. The chunk is what is ready then, from its first item on without a gap. That one is waited for, with all its
-    /// tries, so a chunk has one item at least. What is ready behind the gap is kept for the next chunk, and is not worked on again.
+    /// tries, so a chunk has one item at least. What is ready behind the gap is kept for the next chunk, and is not worked on again. If all that
+    /// is missing waits for a try that comes later than this, the chunk ends at once.
     ///
     /// A source that waits for its next record holds the chunk up, unless it is read `ahead`. The time is about the chunk before it goes out:
     /// the answer to something that was sent is always waited for.

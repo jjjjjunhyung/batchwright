@@ -114,8 +114,8 @@ test = 'batchwright-testkit::sending::r17_a_chunk_without_items_is_not_sent'
 rule = 'R17'
 what = 'a chunk does not end after its time'
 file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'self.over.is_some_and(|over| Instant::now() >= over)'
-replace = 'false'
+find = 'self.over = sizes.or_after.and_then(|time| now().checked_add(time));'
+replace = 'self.over = sizes.or_after.and_then(|time| now().checked_add(time * 1000));'
 test = 'batchwright-testkit::settings::r17_a_chunk_ends_after_its_time_with_what_was_read'
 
 [[change]]
