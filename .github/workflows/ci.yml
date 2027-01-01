@@ -70,6 +70,7 @@ jobs:
         include:
           - { postgres: "13", mongodb: "7.0" }
           - { postgres: "18", mongodb: "8.0" }
+          - { postgres: "19", mongodb: "9.0" }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

@@ -1256,6 +1256,14 @@ replace = '= [2, 2, 139'
 test = 'batchwright::lib::mongodb::errors::tests::r21_a_list_in_a_shard_key_is_an_error_of_the_data'
 
 [[change]]
+rule = 'R21'
+what = '''MongoDB: a text that cannot be cut at some place is nobody's fault'''
+file = 'crates/batchwright/src/mongodb/errors.rs'
+find = ' 28656,'
+replace = ' 28657,'
+test = 'batchwright::mongodb::r21_a_document_that_cannot_be_stored_is_to_blame'
+
+[[change]]
 rule = 'R28'
 what = 'MongoDB: a step that is not there is not named as unfinished'
 file = 'crates/batchwright/src/mongodb.rs'

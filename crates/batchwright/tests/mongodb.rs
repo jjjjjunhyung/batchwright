@@ -568,7 +568,13 @@ fn r21_a_document_that_cannot_be_stored_is_to_blame() {
             doc! { "_id": 2 },
             vec![doc! { "$set": { "number": { "$toInt": "$number" } } }],
         );
+        let half = vec![doc! { "$set": { "first": { "$substrBytes": ["über", 1, "$_id"] } } }];
+        let half = rows.update_one(doc! { "_id": 2 }, half);
         let errors = vec![
+            (
+                "a text that is cut in the middle of a letter",
+                half.await.unwrap_err(),
+            ),
             (
                 "a list that is full",
                 more(doc! { "$push": { "list": "y".repeat(500) } })

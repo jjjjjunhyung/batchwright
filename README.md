@@ -146,8 +146,8 @@ The database has the same for later. `store.runs(..)`, `store.steps(run)` and `s
 
 | Feature | Database |
 |---|---|
-| `postgres` | PostgreSQL 13 to 18, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
-| `mongodb` | MongoDB 6 to 8 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
+| `postgres` | PostgreSQL 13 to 19, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
+| `mongodb` | MongoDB 6 to 9 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
 | none | the memory of the program, with `batchwright::memory`. For tests, and for jobs that nobody has to carry on after a crash |
 
 The engine opens connections of its own beside those of your pool, so that a job that uses up the pool cannot stop its
