@@ -276,6 +276,46 @@ Do not change the tables by hand while a run is open. There are calls for it, on
 
 [operate_postgres.rs](../crates/batchwright/examples/operate_postgres.rs) is a small program for them.
 
+## What a role needs
+
+The role that calls `prepare` has to own the tables and may create more in their schema, as long as something is missing. After that
+it needs no more than to read `batchwright_version`. So programs can work with another role, which owns nothing and does not have to.
+This is enough for them, with the calls for an operator:
+
+```sql
+create role shop_batch login;
+grant usage on schema public to shop_batch;
+grant select on batchwright_version to shop_batch;
+grant select, insert, update on batchwright_run, batchwright_start, batchwright_step, batchwright_part, batchwright_work to shop_batch;
+grant select, insert, update, delete on batchwright_lease to shop_batch;
+grant select, insert on batchwright_reject to shop_batch;
+-- Only for `delete(..)`, which takes everything else of a run with it.
+grant delete on batchwright_run to shop_batch;
+```
+
+What the functions of a job do with other tables comes on top of it. Do not forget the grants after an addition that makes a new
+table: with `alter default privileges` the role gets them by itself. This is what each call needs: to select (S), insert (I), update
+(U) and delete (D) rows of `batchwright_version` and the others:
+
+| Call | version | run | start | step | part | lease | reject | work |
+|---|---|---|---|---|---|---|---|---|
+| a start | S | S I U | S I U | S I U | S I U | S I U D | S I | S I U |
+| `find(..)`, `runs(..)` | S | S | S | S | S | | S | |
+| `starts(..)` | S | | S | | | | | S |
+| `steps(..)` | S | | | S | S | S | | |
+| `rejects(..)` | S | | | | | | S | |
+| `stop(..)` | S | S U | S U | | | | | |
+| `unblock(..)` | S | S U | | | | S U | | |
+| `drop_step(..)` | S | S U | | S U | S U | S D | I | |
+| `abandon(..)` | S | S U | | | S U | S U | | |
+| `again(..)` | S | S I U | | | | | | |
+| `delete(..)` | S | S D | | S | | | | |
+
+In MongoDB a user needs the role `readWrite` of the database for a start, for `prepare` and for every call that changes something. To
+look, `read` is enough. Let all programs that work on the same runs have the same user. A transaction that a dead process has left open
+is ended by whoever takes its part, but the server only lets the same user do that. Another one has to wait until the server ends it,
+which takes a minute, if both write the same documents.
+
 ## Delete old runs
 
 A run that is deleted is forgotten: a start with the same key does its work again. `store.delete(..)` takes the time that has to have

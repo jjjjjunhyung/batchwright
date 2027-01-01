@@ -7,16 +7,17 @@ mod half;
 
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Ending, Fut, RunQuery, RunState, Save, StepId, Store, Take,
-    Work,
+    Cause, Claim, CommitError, Counts, Ending, Fut, Reject, RunQuery, RunState, Save, StepId,
+    Store, Take, Work,
 };
-use batchwright::{Cx, Error, ErrorKind, Job, Part, Result, Times, pages};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, Times, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,
 };
+use batchwright_testkit::records::records;
 use futures_util::future::join;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::any::Any;
@@ -669,6 +670,277 @@ fn r15_a_transaction_is_gone_when_its_function_waits_too_long() {
         let why = timeout(3 * lease, store.gone(&tx)).await;
         let why = why.expect("nobody says that it is gone");
         assert!(why.to_string().contains("the `lease`"), "{why}");
+    });
+}
+
+/// The page that says what rights a role needs.
+const TABLES: &str = include_str!("../../../docs/tables.md");
+
+/// The rights with each table that each call needs: pairs of a right and a table.
+fn rights_of_calls() -> Vec<(String, Vec<(&'static str, &'static str)>)> {
+    let cells = |line: &'static str| line.trim_matches('|').split('|').map(str::trim);
+    let mut table = TABLES
+        .lines()
+        .skip_while(|line| !line.starts_with("| Call | version |"));
+    let names: Vec<_> = cells(table.next().expect("no table")).skip(1).collect();
+    let rows = table.skip(1).take_while(|line| line.starts_with('|'));
+    let rows = rows.flat_map(|row| {
+        let mut cells = cells(row);
+        let calls = cells.next().expect("no call").split(", ");
+        let cells = names.iter().zip(cells);
+        let rights = cells.flat_map(|(table, rights)| {
+            let rights = rights.split_whitespace().map(|right| match right {
+                "S" => "select",
+                "I" => "insert",
+                "U" => "update",
+                "D" => "delete",
+                other => panic!("there is no right {other}"),
+            });
+            rights.map(move |right| (right, *table))
+        });
+        let rights: Vec<_> = rights.collect();
+        calls.map(move |call| (call.trim_matches('`').to_owned(), rights.clone()))
+    });
+    rows.collect()
+}
+
+/// For starts and owners, of which no two have the same one.
+static NUMBERS: AtomicI64 = AtomicI64::new(1_000_000);
+
+/// Everything that a start can do with our tables, one after the other: a step that had another name before, in which an item is set aside,
+/// and one that may have sent something and has no result.
+async fn whole_start(store: &Pg, key: &str) -> Result<()> {
+    let text = |error: CommitError| format!("{error:?}");
+    let (start, params) = (NUMBERS.fetch_add(1, Relaxed), json!(1));
+    let opened = store.open("job", key, &params, start, MINUTE, true);
+    let run = opened.await?.run;
+    store.unfinished(run, "", &[]).await?;
+    store.begun(run, "load[0] > ").await?;
+    for (step, formerly) in [("load", vec!["read".to_owned()]), ("send", vec![])] {
+        let at = StepId {
+            run,
+            step: step.into(),
+        };
+        let owner = NUMBERS.fetch_add(1, Relaxed);
+        let inputs = [Value::Null];
+        let split = store.split(&at, start, &inputs, None, &[], &formerly);
+        split.await?;
+        let taken = store.take(&at, start, owner, MINUTE, &[], &[]).await?;
+        let Take::Part(claim) = taken else {
+            return Err(format!("nothing was taken: {taken:?}").into());
+        };
+        store.beat(start, MINUTE, &[(owner, MINUTE)]).await?;
+        let is_load = step == "load";
+        let aside = Reject {
+            position: json!(7),
+            kind: "work",
+            reason: "it is broken".into(),
+            item: None,
+        };
+        let save = Save {
+            seq: 1,
+            sending: (!is_load).then(|| json!({ "maybe": [1, 2] })),
+            rejects: Vec::from_iter(is_load.then_some(aside)),
+            done: is_load,
+            ..Save::default()
+        };
+        let mut tx = store.begin(&claim).await?;
+        store.check(&mut tx, &claim).await.map_err(text)?;
+        store.rollback(tx).await;
+        let tx = store.begin(&claim).await?;
+        store.commit(tx, &claim, &save).await.map_err(text)?;
+        store.settle(&claim, 1).await?;
+        store.release(owner).await?;
+        if !is_load {
+            store.fail(&at, start, "it has failed", &[]).await?;
+        }
+        store.rejected(&at).await?;
+        store.done(&at).await?;
+        store.note(run, start, &[work(step)]).await?;
+    }
+    let ending = Ending::Completed(Value::Null);
+    let left = store.finish(run, start, &ending, &[]).await?;
+    assert_eq!(left, [""; 0]);
+    Ok(())
+}
+
+/// A run with rows in each table, with a step `left` that is not done.
+async fn run_for_calls(store: &Pg, key: &str) -> Result<i64> {
+    whole_start(store, key).await?;
+    store.again("job", key).await?;
+    let (at, start) = start_with(store, key, "left", 2).await;
+    let owner = NUMBERS.fetch_add(1, Relaxed);
+    let taken = store.take(&at, start, owner, MINUTE, &[], &[]).await?;
+    let Take::Part(claim) = taken else {
+        return Err(format!("nothing was taken: {taken:?}").into());
+    };
+    let save = Save {
+        seq: 1,
+        sending: Some(json!({ "maybe": [1] })),
+        ..Save::default()
+    };
+    let saved = store
+        .commit(store.begin(&claim).await?, &claim, &save)
+        .await;
+    saved.map_err(|error| format!("{error:?}"))?;
+    store.release(owner).await?;
+    store.note(at.run, start, &[work("left")]).await?;
+    Ok(at.run)
+}
+
+/// Makes a call that is in the documentation.
+async fn make_call(store: &Pg, call: &str, key: &str, run: i64) -> Result<()> {
+    let new = RunQuery::new;
+    match call {
+        "a start" => whole_start(store, key).await?,
+        "find(..)" => drop(store.find("job", key).await?),
+        "runs(..)" => {
+            drop(store.runs(&new().job("job").key(key)).await?);
+            drop(store.runs(&new().open().idle(SHORT)).await?);
+            drop(store.runs(&new().unclean().ended_before(SHORT)).await?);
+        }
+        "starts(..)" => drop(store.starts(run, 10).await?),
+        "steps(..)" => drop(store.steps(run).await?),
+        "rejects(..)" => drop(store.rejects(run, 0, 10).await?),
+        "stop(..)" => drop(store.stop("job", key).await?),
+        "unblock(..)" => store.unblock("job", key).await?,
+        "drop_step(..)" => store.drop_step("job", key, "left").await?,
+        "abandon(..)" => store.abandon("job", key).await?,
+        "again(..)" => store.again("job", key).await?,
+        "delete(..)" => drop(store.delete(Duration::ZERO).await?),
+        _ => panic!("nobody knows how to call {call}"),
+    }
+    Ok(())
+}
+
+/// Each call works for a role that has exactly the rights in the documentation, and for none that misses one of them.
+#[test]
+fn each_call_needs_the_rights_in_the_documentation() {
+    run(database(), async |db: &Postgres| {
+        let owner = db.process().await;
+        let role = db.role("grant usage on schema public to {role}").await;
+        let change = async |verb: &str, rights: &[(&str, &str)], to: &str| {
+            let sql = rights.iter().map(|(right, table)| {
+                let name = &db.name;
+                format!("{verb} {right} on batchwright_{table} {to} {name};")
+            });
+            let sql = AssertSqlSafe(sql.collect::<String>());
+            let done = sqlx::raw_sql(sql).execute(&db.pool).await;
+            done.expect("no such right");
+        };
+        for (call, rights) in rights_of_calls() {
+            let run = run_for_calls(&owner, &call).await.expect(&call);
+            if ["a start", "again(..)", "delete(..)"].contains(&&*call) {
+                owner.abandon("job", &call).await.expect(&call);
+            }
+            if call == "a start" {
+                owner.again("job", &call).await.expect(&call);
+            }
+            let one = PgPoolOptions::new().max_connections(1);
+            let store = Pg::new(one.connect_lazy_with(role.clone()));
+            change("grant", &rights, "to").await;
+            for (number, right) in rights.iter().enumerate() {
+                change("revoke", &[*right], "from").await;
+                let key = match &*call {
+                    "a start" => format!("{number}"),
+                    _ => call.clone(),
+                };
+                let without = make_call(&store, &call, &key, run).await;
+                let Err(error) = without else {
+                    panic!("{call} does not need {right:?}");
+                };
+                let error = format!("{error:?}");
+                assert!(error.contains("permission denied"), "{call}: {error}");
+                change("grant", &[*right], "to").await;
+            }
+            let all = make_call(&store, &call, &call, run).await;
+            all.unwrap_or_else(|e| panic!("{call} needs more: {e:?}"));
+            change("revoke", &rights, "from").await;
+        }
+    });
+}
+
+/// Whoever copies a query out of the documentation gets an answer.
+#[test]
+fn the_queries_in_the_documentation_work() {
+    run(database(), async |db: &Postgres| {
+        let store = db.process().await;
+        run_for_calls(&store, "2026-12-27").await.expect("no run");
+        let blocks = TABLES.split("```sql").skip(1);
+        let blocks = blocks.map(|block| block.split("```").next().unwrap_or(block).trim());
+        let queries: Vec<_> = blocks
+            .filter(|sql| !sql.starts_with("create role"))
+            .collect();
+        for &sql in &queries {
+            let answer = sqlx::raw_sql(sql).fetch_all(&db.pool).await;
+            answer.unwrap_or_else(|e| panic!("{e}:\n{sql}"));
+        }
+        assert!(queries.len() > 5, "only {}", queries.len());
+    });
+}
+
+/// The statements in the documentation make a role that can do everything but change the tables: all the calls, and a job with items that are
+/// set aside, a step that has failed and a heartbeat.
+#[test]
+fn the_role_in_the_documentation_has_enough_rights() {
+    run(database(), async |db: &Postgres| {
+        let (_, rights) = TABLES
+            .split_once("create role shop_batch login;")
+            .expect("no role");
+        let (rights, _) = rights.split_once("```").expect("no end");
+        let role = db.role(&rights.replace("shop_batch", "{role}")).await;
+        db.run("grant insert on rows to public").await;
+        let store = Pg::new(pool_options().connect_lazy_with(role));
+        store.prepare().await.expect("nothing is missing");
+        for (call, _) in rights_of_calls() {
+            let run = run_for_calls(&store, &call).await.expect(&call);
+            if ["again(..)", "delete(..)"].contains(&&*call) {
+                store.abandon("job", &call).await.expect(&call);
+            }
+            let key = format!("for {call}");
+            let key = if call == "a start" { &key } else { &call };
+            make_call(&store, &call, key, run).await.expect(&call);
+        }
+
+        let job = Job::new("job", "1").alone().lease(Duration::from_secs(1));
+        let work = async |cx: Cx<PgTx>| {
+            let parts = cx.step("files").formerly("old");
+            let parts = parts.parts(async || Ok(vec![0, 100]));
+            let each = async |part: Part<PgTx>, first: i64| {
+                let rows = part.step("load").read(records(first + 1..=first + 7));
+                let rows = rows.chunks(3).max_rejects(1).map(async |n| match n % 100 {
+                    5 => Err("it is a bad one".into()),
+                    _ => Ok(n),
+                });
+                let write = async |tx: &mut PgTx, rows: &[i64]| {
+                    let insert = sqlx::query("insert into rows select unnest($1::bigint[])");
+                    insert.bind(rows).execute(&mut **tx).await?;
+                    Ok(())
+                };
+                rows.write(write).await?;
+                // Longer than until the next heartbeat.
+                part.step("wait")
+                    .run(async |_| {
+                        sleep(10 * SHORT).await;
+                        Ok(())
+                    })
+                    .await?;
+                Ok(())
+            };
+            let counts = parts.each(2, each).await?;
+            let mails = cx.step("mails").read(records(1..=5)).chunks(2);
+            let send = async |_: &[i64], _| Err("the mail server is broken".into());
+            if let Err(error) = mails.send(Doubt::Record, send).await {
+                cx.go_on_without(error).await?;
+            }
+            Ok(counts.written)
+        };
+        let report = job.run(&store, work).await.expect("it has enough rights");
+        assert_eq!(report.value, 12);
+        let run = store.find("job", "1").await.expect("no answer");
+        let run = run.expect("no run");
+        assert_eq!((run.state.as_str(), run.left_out), ("completed", 1));
+        assert_eq!((run.counts.rejected, run.counts.in_doubt), (2, 2));
     });
 }
 

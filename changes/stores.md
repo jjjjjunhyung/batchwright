@@ -13,6 +13,8 @@
 - A start that was refused, for example because of other parameters, ends with `refused` and not with `failed`, so it is no reason for
   an alarm.
 - PostgreSQL 19 and MongoDB 9.0 are supported, and tested like the others.
+- `docs/tables.md` says which rights each call needs, with the statements for a role that does not own the tables. A test tries all of
+  them.
 
 ### Changed
 
