@@ -94,6 +94,9 @@ completed or abandoned. A failed or stopped run is carried on by the next start.
 **R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
 A start refuses tables that are missing, older or newer than it knows.
 
+What is stored keeps its form. So a run that an older version has begun, from 0.1.0 on, goes on with every later one, and
+processes with both can work on it at the same time.
+
 ## Steps
 
 **R7. A step is done once and its result is kept.** When a run is carried on, a step that is done
