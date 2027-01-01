@@ -3,6 +3,8 @@
 - `pages(..).of("orders of 2026-12-27")`: says in words what the query asks for. A start that says something else than the first
   one is refused, because the rows would be a mix of both.
 
+- `list("countries", vec![..])`: reads a list that the program has already. A start that comes with another list is refused.
+
 ### Changed
 
 - The last item of a page of `pages` waits until the next page was fetched, which begins with it. So a page has one new item

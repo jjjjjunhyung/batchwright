@@ -151,3 +151,27 @@ file = 'crates/batchwright/src/source.rs'
 find = 'Some(what) => json!({ "of": what }),'
 replace = 'Some(what) => json!({ "of": what.len() }),'
 test = 'batchwright-testkit::pages::r28_pages_can_say_what_their_query_asks_for'
+
+[[change]]
+rule = 'R26'
+what = 'a list begins again with the last item that is saved'
+file = 'crates/batchwright/src/source/list.rs'
+find = 'after.saturating_add(1)'
+replace = 'after'
+test = 'batchwright-testkit::lists::r26_the_position_of_an_item_is_its_number'
+
+[[change]]
+rule = 'R28'
+what = 'the order of its fields makes another list'
+file = 'crates/batchwright/src/source/list.rs'
+find = 'json::key(&item).as_bytes()'
+replace = 'item.to_string().as_bytes()'
+test = 'batchwright-testkit::lists::r28_the_order_of_fields_makes_no_other_list'
+
+[[change]]
+rule = 'R28'
+what = 'nobody notices where one item of a list ends and the next one begins'
+file = 'crates/batchwright/src/source.rs'
+find = '        self.add(&(piece.len() as u64).to_le_bytes());'
+replace = ''
+test = 'batchwright-testkit::lists::r28_every_other_list_has_another_fingerprint'

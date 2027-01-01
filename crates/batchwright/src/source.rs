@@ -1,11 +1,15 @@
 //! Where the items of a step come from.
 
+mod list;
+
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
+
+pub use list::{List, ListReader, list};
 
 /// A record with the position after it. The record can be an error: then it cannot be
 /// read, but the one after it can.
@@ -21,6 +25,12 @@ pub type Record<T, P> = (Result<T>, P);
 /// An error of its functions ends the step. If the same can work the next time, such as a call
 /// that got no answer, say so with [`passing`](crate::passing). Reading then begins again after
 /// the last record.
+#[diagnostic::on_unimplemented(
+    message = "a step cannot read from `{Self}`",
+    label = "this is no source",
+    note = "`list(name, items)` reads a list that the program has already, `pages(..)` anything with a unique key, and `csv(path)` a file",
+    note = "for everything else write a type that is a `Source`"
+)]
 pub trait Source: Send + Sync {
     /// What it gives.
     type Item: Send;
@@ -562,7 +572,6 @@ fn object_id(value: &Value) -> Option<&str> {
 
 /// Tells inputs apart that differ by accident, for what a source says about itself. It has to be the same in every version, because
 /// it is stored.
-#[cfg_attr(not(feature = "csv"), expect(dead_code))]
 pub(crate) struct Fingerprint(u64);
 
 impl Default for Fingerprint {
@@ -571,7 +580,6 @@ impl Default for Fingerprint {
     }
 }
 
-#[cfg_attr(not(feature = "csv"), expect(dead_code))]
 impl Fingerprint {
     /// Every call but the last one gets a multiple of 8 bytes.
     pub fn add(&mut self, bytes: &[u8]) {
@@ -582,6 +590,12 @@ impl Fingerprint {
             // A product only carries upwards. This brings the upper bits down again.
             self.0 ^= self.0 >> 32;
         }
+    }
+
+    /// One of several texts. They can have any length, because that is a part of it.
+    pub fn add_piece(&mut self, piece: &[u8]) {
+        self.add(&(piece.len() as u64).to_le_bytes());
+        self.add(piece);
     }
 
     /// The way it is stored.

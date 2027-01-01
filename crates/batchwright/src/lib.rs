@@ -106,7 +106,9 @@ pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
 pub use job::{Job, Report, Spawned};
 pub use json::as_json;
 pub use progress::{Progress, Times};
-pub use source::{Pages, PagesReader, Reader, Record, Source, WithPosition, pages};
+pub use source::{
+    List, ListReader, Pages, PagesReader, Reader, Record, Source, WithPosition, list, pages,
+};
 pub use step::{Cx, Part, Parts, Step};
 pub use steps::StepReport;
 pub use store::Counts;

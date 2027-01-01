@@ -396,7 +396,8 @@ size and a fingerprint of the file, or its size and its time if that was asked f
 description is saved with the first chunk. If it is another one when the part is carried on, the step fails
 and shows both, before it reads or writes. It is compared once more at the end of the source and whenever
 reading begins again. For a file its size and time are enough, unless they have changed or are only seconds
-old.
+old. A `list` says its name, how many items it has and a fingerprint of them, in which the order of the fields of an
+item does not count.
 
 A source can also say how it reads that (`settings`): the delimiter of a file, or what a query asks for. This is saved beside the
 description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
