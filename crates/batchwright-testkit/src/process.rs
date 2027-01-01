@@ -234,7 +234,7 @@ pub struct Point {
     pub kind: Kind,
     /// Its place among the points of all processes, in the order of time.
     pub order: usize,
-    /// Whether nothing came of it: it failed, it has to wait, or it is a heartbeat. The engine
+    /// Whether nothing came of it: it failed, it has to wait, or it is a heartbeat or what is written down with one. The engine
     /// repeats such calls for as long as it takes.
     pub idle: bool,
     /// Whether the engine has got an answer from the store, also if it was an error.
@@ -507,7 +507,7 @@ impl Process {
             name,
             kind,
             order: self.sim.next_order(),
-            idle: name == "beat",
+            idle: ["beat", "note"].contains(&name),
             answered: false,
             fault: fault.clone(),
         });

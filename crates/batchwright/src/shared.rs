@@ -5,7 +5,7 @@ use crate::error::{
     BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
     or_why_not,
 };
-use crate::progress::Tally;
+use crate::progress::{Phase, Tally, Watch};
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
 use futures_util::FutureExt;
@@ -47,12 +47,23 @@ pub(crate) type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 pub(crate) struct Shared<Tx: Send + 'static> {
     pub store: Arc<dyn Store<Tx = Tx>>,
+    pub job: String,
+    pub key: String,
     pub run: i64,
     pub start: i64,
+    pub began: Instant,
     pub settings: Settings,
     pub mask: Option<Mask>,
     /// The same for what shows the data itself: the position of an item, and the key of the run.
     pub mask_data: Option<Mask>,
+    /// The function that wants to hear how far this start has come, until it panics (R38).
+    pub watch: Option<Watch>,
+    pub is_unwatched: AtomicBool,
+    /// Whoever writes down what was done for the steps has this.
+    pub noting: tokio::sync::Mutex<()>,
+    /// Whether somebody was told that this does not work, and whether it never will.
+    pub has_told_of_history: AtomicBool,
+    pub is_forgotten: AtomicBool,
     /// The panics of functions of the job, in the order in which they came.
     panics: Mutex<Vec<Panic>>,
     pub stop: Arc<Flag>,
@@ -426,14 +437,22 @@ pub(crate) fn short(text: &str) -> String {
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
-    pub fn new(store: Arc<dyn Store<Tx = Tx>>, settings: Settings) -> Self {
+    pub fn new(store: Arc<dyn Store<Tx = Tx>>, job: &str, key: &str, settings: Settings) -> Self {
         Shared {
             store,
+            job: job.into(),
+            key: key.into(),
             run: 0,
             start: random(),
+            began: Instant::now(),
             settings,
             mask: None,
             mask_data: None,
+            watch: None,
+            is_unwatched: AtomicBool::new(false),
+            noting: tokio::sync::Mutex::default(),
+            has_told_of_history: AtomicBool::new(false),
+            is_forgotten: AtomicBool::new(false),
             panics: Mutex::default(),
             stop: Arc::default(),
             obeyed: Mutex::default(),
@@ -505,9 +524,9 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     /// For whoever watches the job (R32). Gives the error back.
-    pub fn says_it_failed(&self, since: Instant, error: Error) -> Error {
+    pub fn says_it_failed(&self, error: Error) -> Error {
         let (run, start) = ((self.run != 0).then_some(self.run), self.start);
-        let elapsed_ms = millis(since.elapsed());
+        let elapsed_ms = millis(self.began.elapsed());
         let is_stopped = error.kind() == ErrorKind::Stopped;
         if is_stopped && error.source().is_none() {
             info!(run, start, elapsed_ms, "the start was stopped");
@@ -964,16 +983,19 @@ pub(crate) fn stopped() -> Error {
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
-    /// Calls a function of the job again and again for as long as its error is a passing one (R19).
+    /// Calls a function of the job again and again for as long as its error is a passing one (R19). `phase` is what it does.
     pub async fn persist<T>(
         &self,
-        tally: &Tally,
+        (tally, phase): (&Tally, Phase),
         mut patience: Patience<'_>,
         what: impl Fn() -> String,
         mut work: impl AsyncFnMut() -> Result<T>,
     ) -> Result<T, Error> {
         loop {
-            match self.guard(work()).await {
+            let works = tally.measure(phase);
+            let worked = self.guard(work()).await;
+            drop(works);
+            match worked {
                 Ok(value) => return Ok(value),
                 Err(e) if self.cause(&e) == Cause::Passing => {
                     let wait = patience.wait(|| self.stayed(what(), e));
@@ -1225,6 +1247,11 @@ pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Du
                     info!("the leases are renewed again");
                 }
                 renewed = Instant::now();
+                // In a task of its own, so that the next heartbeat does not wait for it.
+                if shared.noting.try_lock().is_ok() {
+                    let notes = Arc::clone(&shared);
+                    tokio::spawn(async move { notes.note(lease / 3).await }.in_current_span());
+                }
                 lease / 3
             }
             Err(e) => {

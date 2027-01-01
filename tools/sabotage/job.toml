@@ -126,8 +126,10 @@ test = 'batchwright-testkit::runs::r5_every_later_start_of_an_abandoned_run_is_r
 rule = 'R5'
 what = 'a start that failed is not noted, so it looks as if it had vanished'
 file = 'crates/batchwright/src/job.rs'
-find = 'let _ = self.finish(&ending, since).await;'
-replace = 'drop((ending, since));'
+find = 'let noted = self.finish(&ending, since).await;'
+replace = '''
+let noted = Err::<Vec<String>, _>(stopped());
+        drop((ending, since));'''
 test = 'batchwright-testkit::runs::r5_a_run_is_open_until_it_is_completed_and_each_start_says_how_it_ended'
 
 [[change]]
@@ -255,3 +257,47 @@ file = 'crates/batchwright/src/job.rs'
 find = 'info!(run, start, elapsed_ms, "the run is completed");'
 replace = 'info!(run, start, elapsed_ms = ?report.elapsed, "the run is completed");'
 test = 'batchwright-testkit::events::r32_a_time_is_a_number_of_milliseconds'
+
+[[change]]
+rule = 'R38'
+what = 'nobody is told of the end of a start'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        self.tell(None, None, Some(how), || self.steps.take_new());
+'''
+replace = '''
+        let _ = how;
+'''
+test = 'batchwright-testkit::history::r38_a_job_is_told_after_each_save_and_at_each_end'
+
+[[change]]
+rule = 'R38'
+what = 'the history does not have the end of a start'
+file = 'crates/batchwright/src/job.rs'
+find = 'let is_written = self.note(limit).await;'
+replace = 'let is_written = true;'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R38'
+what = 'the history lacks the end of a start that the database has missed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        if !is_written && noted.is_ok() {
+'''
+replace = '''
+        if false && !is_written && noted.is_ok() {
+'''
+test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'
+
+[[change]]
+rule = 'R38'
+what = 'the history lacks the end of a completed start that the database has missed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                if !is_written {
+'''
+replace = '''
+                if false && !is_written {
+'''
+test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'

@@ -129,6 +129,13 @@ come to it at the same moment.
 step as done. `.run` can do anything, and a process can die after the work and before the mark. It is
 told when an earlier owner, or an earlier try, may have done the work already (`again`).
 
+**R36. What each start does is no step.** `cx.each_start(name, ..)` calls a function in every start that comes to it and in every
+process, also while others are at work, so that one must not change anything that they use. It is not called if the run is completed,
+because then the function of the job is not either. Nothing of it is kept. So no step waits for it (R8), the run can be completed after
+its error, and it is not in the report. But its function has the tries (R19) and the time (R15) of the job, a panic is an error of it
+(R5), and it has a row in the history (R38). Its name follows the rules for names of steps, and no step at the top can have the same.
+After the wish to stop it does not begin, and one that is under way comes to its end (R29).
+
 ## Parts and owners
 
 **R10. A step is split once.** The first split is stored whole or not at all, and every later start and
@@ -495,11 +502,28 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
 | `WARN` | `a function panicked, and the job has gone on` | `step`, `error` |
 
-The report of a start has the counts of each step and how long this start was in it.
+The report of a start has the counts of each step, how long this start was in it, and where the time went (R38).
 
 **R33. Whoever looks at a run changes nothing.** `runs`, `steps` and `rejects` read what is saved, and hold nobody
 up. Whether a process is alive is judged by its last heartbeat and its lease. `delete` only takes runs that have ended,
 with everything about them. A start with the same key does its work again after that, in a run with another number.
+
+**R38. A start tells what it has done.** The function that is given to `Job::watch` is called after each save that gets a part further,
+when the start is done with a step, and at the end of the start. It gets what is new since the last time: the counts, and where the time
+went. So whoever adds all of it up, also that of several processes, has all that they have done. After a crash the last of it is missing.
+It gets everything as it is, also the key. If it panics, a warning says so, it is not called any more, and nothing ends because of it. A
+start that is refused or finds the run completed does not call it, and nobody is told of a step that was done before.
+
+The time goes to reading, to the functions that work on items, to those that write or send, to the calls with which the engine saves
+something, and to waiting: for another process, for a connection and for the next try. That of several parts at the same time is added
+up, so it can be longer than the step.
+
+The history has a row for each start and each step at the top to which it has come, with what is inside of the step, and for each thing
+that each start does. The row says how many parts the start took, what it has saved, where the time went, and how it ended: as
+`completed`, `stopped` or `failed`, and why. Without an end the start is still in the step, or it has vanished there. A step that was done
+before the start came to it has no row. The rows are written with the heartbeat, and once more before the end of the start is noted. So
+after a crash they are behind by a third of a lease. Nothing depends on them: this is a call of its own, and if it fails, one warning
+says so and the job goes on.
 
 ## What the engine cannot see
 

@@ -774,3 +774,48 @@ file = 'crates/batchwright/src/held.rs'
 find = 'if settings.stall_limit / QUIET < EVERY {'
 replace = 'if settings.stall_limit.is_zero() {'
 test = 'batchwright-testkit::events::r32_the_while_goes_by_the_limit_of_the_step'
+
+[[change]]
+rule = 'R38'
+what = 'nobody is told of a save'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+if save.done || save.position.is_some() {
+            let (step'''
+replace = '''
+if false {
+            let (step'''
+test = 'batchwright-testkit::history::r38_a_job_is_told_after_each_save_and_at_each_end'
+
+[[change]]
+rule = 'R38'
+what = 'the note about items on their way out is told as progress'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+if save.done || save.position.is_some() {
+            let (step'''
+replace = '''
+if save.seq > 0 {
+            let (step'''
+test = 'batchwright-testkit::history::r38_the_note_about_items_on_their_way_is_no_progress'
+
+[[change]]
+rule = 'R38'
+what = 'what was saved for a part with steps counts twice'
+file = 'crates/batchwright/src/held.rs'
+find = 'if save.inside.is_none() {'
+replace = 'if save.inside.is_none() || save.done {'
+test = 'batchwright-testkit::history::r38_whoever_adds_the_numbers_up_has_all_that_was_done'
+
+[[change]]
+rule = 'R38'
+what = 'the wait for a connection is not measured'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        let _waits = self.tally.measure(Phase::Wait);
+        let since = Instant::now();
+'''
+replace = '''
+        let since = Instant::now();
+'''
+test = 'batchwright-testkit::history::r38_the_times_say_where_the_time_goes'

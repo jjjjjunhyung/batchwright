@@ -106,6 +106,7 @@ fn on_any_thread(store: Pg) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let report = Job::new("few", 1)
             .run(&store, async |cx| {
+                cx.each_start("day", async || Ok(())).await?;
                 cx.step("one").tx(async |tx| save(tx, &[1]).await).await?;
                 let each =
                     cx.step("parts")

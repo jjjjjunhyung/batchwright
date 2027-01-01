@@ -46,8 +46,8 @@ test = 'batchwright-testkit::panics::r5_a_panic_does_not_go_on_if_the_job_has_go
 rule = 'R5'
 what = 'a panic of the function that splits a step is one of the whole job'
 file = 'crates/batchwright/src/shared.rs'
-find = 'match self.guard(work()).await {'
-replace = 'match work().await {'
+find = 'let worked = self.guard(work()).await;'
+replace = 'let worked = work().await;'
 test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
 
 [[change]]
@@ -496,6 +496,18 @@ replace = ''
 test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
 
 [[change]]
+rule = 'R11'
+what = 'in memory a function is called once more after its part was given back'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        if let Place::Never = *place {
+            return false;
+        }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r11_nothing_comes_after_a_question_about_what_was_left_behind'
+
+[[change]]
 rule = 'R21'
 what = 'a reason is stored whole'
 file = 'crates/batchwright/src/shared.rs'
@@ -685,3 +697,11 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'if std::mem::take(&mut has_failed) {'
 replace = 'if std::mem::take(&mut has_failed) && false {'
 test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R38'
+what = 'the history is only written at the end'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if shared.noting.try_lock().is_ok() {'
+replace = 'if false {'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'

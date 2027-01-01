@@ -2,7 +2,7 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
-use crate::progress::tells;
+use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::shared::{
     JobAtWork, Mask, Settings, Shared, beat, millis, names, pause, refused, stopped, unavailable,
 };
@@ -33,6 +33,7 @@ pub struct Job {
     settings: Settings,
     alone: bool,
     mask: Option<Mask>,
+    watch: Option<Watch>,
     stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
@@ -90,6 +91,7 @@ impl Job {
             settings,
             alone: false,
             mask: None,
+            watch: None,
             stop: None,
         }
     }
@@ -119,6 +121,34 @@ impl Job {
     /// ```
     pub fn mask(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.mask = Some(Arc::new(mask));
+        self
+    }
+
+    /// Calls a function with what this start has done since the last time: after each save, when it is done with a step, and at its end. So
+    /// whoever adds the numbers up has all that the start has done (R38). Each process tells of its own work, and together it is all of
+    /// it.
+    ///
+    /// This is for metrics, or for a program that shows how far it has come:
+    ///
+    /// ```
+    /// # use batchwright::{Job, Progress};
+    /// use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    ///
+    /// static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    ///
+    /// let job = Job::new("import", "2026-12-27").watch(|new: &Progress| {
+    ///     let written = WRITTEN.fetch_add(new.counts.written, Relaxed) + new.counts.written;
+    ///     if let (Some(step), Some(ending)) = (&new.step, new.ending) {
+    ///         println!("{step} has {ending}, and {written} items are written in all");
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// It is called on the thread of the job, which does nothing else meanwhile, so it must be quick. If steps run in tasks of their own it
+    /// can be called several times at once. It gets everything as it is, also the key. If it panics there is a warning, and it is
+    /// not called any more. A start that finds the run completed does not call it.
+    pub fn watch(mut self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.watch = Some(Arc::new(watch));
         self
     }
 
@@ -270,6 +300,7 @@ impl Job {
             settings,
             alone,
             mask,
+            watch,
             stop: signal,
         } = self;
         let (stop, asked) = tokio::sync::watch::channel(false);
@@ -302,6 +333,7 @@ impl Job {
                 settings,
                 alone,
                 mask,
+                watch,
                 stop: Some(Box::pin(signal)),
             };
             let run = || runtime.block_on(job.run(&store, work).instrument(span));
@@ -317,7 +349,6 @@ impl Job {
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
-        let began = Instant::now();
         let Job {
             name,
             key,
@@ -325,6 +356,7 @@ impl Job {
             settings,
             alone,
             mask,
+            watch,
             stop,
         } = self;
         for (what, text) in [("name", &name), ("key", &key)] {
@@ -345,8 +377,8 @@ impl Job {
             |e| Error::new(ErrorKind::Misuse, "the parameters cannot be stored").because(e);
         let params = params.map_err(unusable)?;
 
-        let mut shared = Shared::new(Arc::new(store.clone()), settings);
-        shared.mask = mask;
+        let mut shared = Shared::new(Arc::new(store.clone()), &name, &key, settings);
+        (shared.mask, shared.watch) = (mask, watch);
         let _stop = stop.map(|signal| {
             let stop = Arc::clone(&shared.stop);
             let wait = async move {
@@ -400,7 +432,7 @@ impl Job {
                 }
             }
         };
-        let opened = opened.await.map_err(|e| shared.says_it_failed(began, e))?;
+        let opened = opened.await.map_err(|e| shared.says_it_failed(e))?;
         shared.run = opened.run;
         let shared = Arc::new(shared);
         // Only an open run notes its starts. But if the answer to the first try was lost, the run can
@@ -424,7 +456,7 @@ impl Job {
                 true => shared.end(Err(refused)).await,
                 false => Err(refused),
             };
-            return refused.map_err(|e| shared.says_it_failed(began, e));
+            return refused.map_err(|e| shared.says_it_failed(e));
         }
         if let RunState::Completed(stored) = opened.state {
             if is_noted {
@@ -438,12 +470,12 @@ impl Job {
                         use the new one";
             let value = serde_json::from_value(stored)
                 .map_err(|e| Error::new(ErrorKind::Changed, what).because(e))
-                .map_err(|e| shared.says_it_failed(began, e))?;
-            let (run, elapsed_ms) = (shared.run, millis(began.elapsed()));
-            info!(run, start, elapsed_ms, "the run was completed before");
+                .map_err(|e| shared.says_it_failed(e))?;
             // For whoever looks at the counts. An empty list would look as if nothing had been set aside.
             let steps = shared.steps_of_the_run().await;
-            let steps = steps.map_err(|e| shared.says_it_failed(began, e))?;
+            let steps = steps.map_err(|e| shared.says_it_failed(e))?;
+            let (run, elapsed_ms) = (shared.run, millis(shared.began.elapsed()));
+            info!(run, start, elapsed_ms, "the run was completed before");
             let steps = steps.into_iter();
             let steps = steps.filter(|step| !step.step.contains(INSIDE));
             return Ok(Report {
@@ -451,15 +483,14 @@ impl Job {
                 value,
                 already_completed: true,
                 steps: steps.map(StepReport::of_the_past).collect(),
-                elapsed: began.elapsed(),
+                elapsed: shared.began.elapsed(),
             });
         }
         info!(run = shared.run, start, "the start begins");
         // Nobody would see that it does not work until a second process takes a part (R11).
         let beat_once = || -> Fut<'_, _> { Box::pin(shared.renew(None)) };
         if let Err(e) = shared.call("renew leases", beat_once).await {
-            let ended = shared.end(Err(e)).await;
-            return ended.map_err(|e| shared.says_it_failed(began, e));
+            return shared.over(Err(e)).await;
         }
         let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
         let _beat = Task(tokio::spawn(beats).abort_handle());
@@ -476,16 +507,7 @@ impl Job {
             shared.guard(work).await
         };
         let ended = ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e));
-        let ended = shared.end(ended).await;
-        let ended = ended.map_err(|e| shared.says_it_failed(began, e));
-        if let Some(panic) = shared.goes_on(&ended) {
-            resume_unwind(panic);
-        }
-        let mut report = ended?;
-        report.elapsed = began.elapsed();
-        let (run, elapsed_ms) = (report.run, millis(report.elapsed));
-        info!(run, start, elapsed_ms, "the run is completed");
-        Ok(report)
+        shared.over(ended).await
     }
 }
 
@@ -532,12 +554,29 @@ impl Drop for Task {
     }
 }
 
+/// What the function of the job has returned, and the same as JSON.
+type Returned<T> = (Result<Value, serde_json::Error>, T);
+
 impl<Tx: Send + 'static> Shared<Tx> {
-    /// Notes how the start ended, and says so.
-    async fn end<T>(
-        &self,
-        ended: Result<(Result<Value, serde_json::Error>, T), Error>,
-    ) -> Result<Report<T>, Error> {
+    /// Notes how a start ended that has begun, and tells everybody. If a function of the job has panicked, that goes on after this (R5).
+    async fn over<T>(&self, ended: Result<Returned<T>, Error>) -> Result<Report<T>, Error> {
+        let mut ended = self.end(ended).await;
+        if let Ok(report) = &mut ended {
+            report.elapsed = self.began.elapsed();
+            let (run, start, elapsed_ms) = (self.run, self.start, millis(report.elapsed));
+            info!(run, start, elapsed_ms, "the run is completed");
+        }
+        let ended = ended.map_err(|e| self.says_it_failed(e));
+        let how = ending_of(self, ended.as_ref().err()).0;
+        self.tell(None, None, Some(how), || self.steps.take_new());
+        if let Some(panic) = self.goes_on(&ended) {
+            resume_unwind(panic);
+        }
+        ended
+    }
+
+    /// Notes how the start ended.
+    async fn end<T>(&self, ended: Result<Returned<T>, Error>) -> Result<Report<T>, Error> {
         let since = Instant::now();
         let mut ended = ended.and_then(|(stored, value)| {
             if let Some(misused) = self.misused() {
@@ -562,6 +601,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => e,
         });
         ended = self.with_rest(ended);
+        self.steps.leave(match self.stop.is_set() {
+            true => "stopped",
+            false => "failed",
+        });
+        let limit = self.settings.lease / 10;
+        let is_written = self.note(limit).await;
         if let Ok((stored, _)) = &ended {
             match self.finish(&Ending::Completed(stored.clone()), since).await {
                 Ok(undone) if undone.is_empty() => {}
@@ -585,6 +630,9 @@ impl<Tx: Send + 'static> Shared<Tx> {
         }
         let error = match ended {
             Ok((_, value)) => {
+                if !is_written {
+                    self.note(limit).await;
+                }
                 return Ok(Report {
                     run: self.run,
                     value,
@@ -600,7 +648,10 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => Ending::Failed(self.reason(&error)),
         };
         // The error of the job says more than one about noting it.
-        let _ = self.finish(&ending, since).await;
+        let noted = self.finish(&ending, since).await;
+        if !is_written && noted.is_ok() {
+            self.note(limit).await;
+        }
         let text = self.text(&error);
         Err(error.of_start(text, self.steps.reports()))
     }

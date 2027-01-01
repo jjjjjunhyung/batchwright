@@ -1,7 +1,10 @@
 //! Parts and their owners: the rules R10 to R15.
 
+use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{Cause, StepId, Store};
-use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, pages, passing};
+use batchwright::{
+    Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, bad, pages, passing,
+};
 use batchwright_testkit::budget;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -2003,6 +2006,43 @@ async fn r11_what_was_left_behind_ends_when_its_part_is_given_back() {
         let text = format!("{how}, {way}, {end:?}: {last:?}\n{}", sim.log());
         assert!(last > end / 2 && last < end + AT_ONCE * 2, "{text}");
     }
+}
+
+/// In memory a transaction begins without waiting for anything. The part is given back while the engine asks about the transaction of the
+/// first call, and it gets no room for another one.
+#[tokio::test(start_paused = true)]
+async fn r11_nothing_comes_after_a_question_about_what_was_left_behind() {
+    let (calls, given_back) = (Rc::new(Cell::new(0)), Rc::new(Notify::new()));
+    let work = async |cx: Cx<MemoryTx>| {
+        let each = async |part: Part<MemoryTx>, _: i64| {
+            let (count, now) = (Rc::clone(&calls), Rc::clone(&given_back));
+            spawn_local(async move {
+                let items = part.step("items").read(records(1..=4)).max_rejects(4);
+                let write = async |_: &mut MemoryTx, _: &[i64]| {
+                    count.set(count.get() + 1);
+                    if count.get() == 1 {
+                        now.notified().await;
+                    }
+                    Err(bad("there is something wrong with one of them"))
+                };
+                items.write(write).await
+            });
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(calls.get(), 1, "it waits");
+            // The question takes as long as the one whether this part is still ours, after which it is given back.
+            given_back.notify_one();
+            Err("it takes too long".into())
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let _ = files.each(1, each).await;
+        sleep(LEASE).await;
+        Ok(())
+    };
+    let store = Memory::new();
+    let ended = Job::new("job", 1).run(&store, work);
+    let ended = LocalSet::new().run_until(ended).await;
+    assert_eq!(ended.unwrap_err().kind(), ErrorKind::Unfinished);
+    assert_eq!(calls.get(), 1);
 }
 
 /// A save is on its way when a step is left behind, or a question whether a function has ended its transaction. That comes

@@ -2373,8 +2373,9 @@ async fn r31_every_error_names_its_step_and_says_who_failed() {
         let end = a.start(everything).await;
         let point = a.points()[nth - 1].name;
         let End::Returned(Err(error)) = end else {
-            // The engine makes such a call again, or the other worker does everything.
-            assert!(["beat", "release", "take"].contains(&point), "{point}");
+            // The engine makes such a call again, the other worker does everything, or nothing depends on it.
+            let harmless = ["beat", "note", "release", "take"];
+            assert!(harmless.contains(&point), "{point}");
             continue;
         };
         let text = whole(&error);

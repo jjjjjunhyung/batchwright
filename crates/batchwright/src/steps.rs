@@ -1,6 +1,6 @@
 //! The steps a start has come to (R7).
 
-use crate::progress::{Tally, Times};
+use crate::progress::{Numbers, Tally, Times};
 use crate::shared::lock;
 use crate::step::INSIDE;
 use crate::store::{Counts, Done, StepInfo, Work};
@@ -84,11 +84,15 @@ struct Known {
     report: StepReport,
     state: State,
     tally: Arc<Tally>,
+    /// When the program has come to it the first time, and when it did last.
     began: Instant,
+    since: Instant,
     /// When the program has left it. Nothing as long as it is in it.
     ended: Option<Instant>,
-    /// What had become of it then, and why if it was not completed.
+    /// What had become of it then.
     ending: Option<Ended>,
+    /// Whether this start has done anything for it.
+    has_begun: bool,
     /// Whether a function of the job works for it that has no part: the one that splits it, or one of `each_start`.
     is_called: bool,
     /// Whether the history has its end (R38).
@@ -109,6 +113,11 @@ pub(crate) type Ended = (&'static str, Option<String>);
 impl Known {
     fn is_step(&self) -> bool {
         self.kind == Kind::Step
+    }
+
+    /// Whether there is anything to say about what this start has done for it. Not for a step that was done before.
+    fn is_worth_a_word(&self) -> bool {
+        self.has_begun || self.ending.is_some() || self.tally.all() != Numbers::default()
     }
 }
 
@@ -156,7 +165,7 @@ impl Steps {
             Some(step) if step.state != State::Free || step.kind != kind => return None,
             Some(step) => {
                 (step.state, step.ended, step.ending) = (running, None, None);
-                step.is_noted = false;
+                (step.since, step.is_noted) = (Instant::now(), false);
                 Arc::clone(&step.tally)
             }
             None => {
@@ -164,15 +173,17 @@ impl Steps {
                 steps.index.insert(Arc::clone(name), at);
                 let beside = steps.beside.entry(within.to_owned()).or_default();
                 beside.push(at);
-                let tally = Tally::inside(around);
+                let (tally, now) = (Tally::inside(around), Instant::now());
                 steps.all.push(Known {
                     kind,
                     report: StepReport::new(name.to_string()),
                     state: running,
                     tally: Arc::clone(&tally),
-                    began: Instant::now(),
+                    began: now,
+                    since: now,
                     ended: None,
                     ending: None,
+                    has_begun: false,
                     is_called: false,
                     is_noted: false,
                 });
@@ -185,7 +196,6 @@ impl Steps {
             tally,
             running,
             state: State::Free,
-            since: Instant::now(),
             was_done: AtomicBool::new(false),
         })
     }
@@ -289,6 +299,77 @@ impl Steps {
         reports.collect()
     }
 
+    /// How long the program has been in the step.
+    pub fn elapsed(&self, name: &str) -> Duration {
+        let steps = lock(&self.0);
+        let elapsed = steps.get(name).map(|step| match step.state {
+            State::Running(_) => step.report.elapsed + step.since.elapsed(),
+            _ => step.report.elapsed,
+        });
+        elapsed.unwrap_or_default()
+    }
+
+    /// What was not told yet of the steps at the top, and inside of them (R38).
+    pub fn take_new(&self) -> Numbers {
+        let mut new = Numbers::default();
+        for step in lock(&self.0).directly("") {
+            new = new.and(step.tally.take_new());
+        }
+        new
+    }
+
+    /// What the history does not have yet of the steps at the top (R38). Once it has their end, they do not come again.
+    pub fn work(&self) -> Vec<Work> {
+        let (steps, now) = (&mut *lock(&self.0), Instant::now());
+        let mut all = vec![];
+        for at in steps.beside.get("").into_iter().flatten() {
+            let step = &mut steps.all[*at];
+            if step.is_noted || !step.is_worth_a_word() {
+                continue;
+            }
+            step.is_noted = step.ended.is_some();
+            let ago = |at: Instant| now.saturating_duration_since(at);
+            let (ending, failure) = step.ending.clone().unzip();
+            let Numbers {
+                parts,
+                counts,
+                times,
+            } = step.tally.all();
+            all.push(Work {
+                step: step.report.name.as_str().into(),
+                began: ago(step.began),
+                ended: step.ended.map(ago),
+                ending,
+                failure: failure.flatten(),
+                parts,
+                counts,
+                times,
+            });
+        }
+        all
+    }
+
+    /// The history did not get this, so it has to come again.
+    pub fn not_noted(&self, work: &[Work]) {
+        let steps = &mut *lock(&self.0);
+        for Work { step, .. } in work {
+            if let Some(step) = steps.get_mut(step) {
+                step.is_noted = false;
+            }
+        }
+    }
+
+    /// The start is over, so it is not in any of them any more. The job has not waited for those that are left.
+    pub fn leave(&self, ending: &'static str) {
+        let now = Instant::now();
+        for step in &mut lock(&self.0).all {
+            if step.ended.is_none() {
+                step.ended = Some(now);
+                step.ending.get_or_insert((ending, None));
+            }
+        }
+    }
+
     /// The steps at the top that the program is in.
     pub fn at_work(&self) -> Vec<AtWork> {
         let steps = lock(&self.0);
@@ -322,7 +403,6 @@ pub(crate) struct Entered {
     running: State,
     /// What comes after it.
     state: State,
-    since: Instant,
     /// Whether another start had done it before this one came to it.
     was_done: AtomicBool,
 }
@@ -347,6 +427,11 @@ impl Entered {
         }
     }
 
+    /// For what each start does, which the database never hears of.
+    pub fn passed(&mut self) {
+        self.state = State::Done;
+    }
+
     /// The database says so the first time that it is asked.
     pub fn was_done(&self) {
         self.was_done.store(true, Relaxed);
@@ -358,9 +443,24 @@ impl Entered {
 
     /// How long the program has been in it. Asking whether it is done is no work on it.
     pub fn elapsed(&self) -> Duration {
-        match self.was_done_before() {
-            true => Duration::ZERO,
-            false => self.since.elapsed(),
+        let since = lock(&self.steps.0).get(&self.name).map(|step| step.since);
+        match since {
+            Some(since) if !self.was_done_before() => since.elapsed(),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// This start does something for it.
+    pub fn begins(&self) {
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.has_begun = true;
+        }
+    }
+
+    /// What has become of it in this start.
+    pub fn ends(&self, ended: Ended) {
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.ending = Some(ended);
         }
     }
 
@@ -389,6 +489,10 @@ impl Drop for Entered {
             step.state = self.state;
             step.report.elapsed += elapsed;
             step.ended = Some(Instant::now());
+            // The job has dropped it. But a step that was done before is not worth a word.
+            if step.is_worth_a_word() {
+                step.ending.get_or_insert(("failed", None));
+            }
         }
     }
 }
@@ -396,7 +500,6 @@ impl Drop for Entered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::progress::Numbers;
 
     /// A step that is tried again goes on with its numbers, and what is done inside of its parts is among them.
     #[test]

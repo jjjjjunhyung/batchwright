@@ -21,3 +21,10 @@
 - `nothing was saved for a while` after a sixth of the `stall_limit`, which is 10 minutes unless set. So a function that hangs shows long
   before its step fails.
 - `StepReport::times` says where the time of a step went: reading, working, writing, saving and waiting.
+- `Job::watch` calls a function with what the start has done since the last time: after each save, at the end of each step and at the end
+  of the start. It is for metrics, or for a program that shows how far it has come.
+- `Cx::each_start` does something in every start and every process, such as getting a token that is good for an hour. It has the tries, the
+  time limit and the place in the log of a step, and nothing of it is kept.
+- The tables keep what each start has done for each step: how many parts it had, what it has read and written, where the time went, and how
+  it ended. This is written down with the heartbeat and at the end of the start. If that fails, for example because the role has no right
+  to the new table, a warning says so and the job goes on.

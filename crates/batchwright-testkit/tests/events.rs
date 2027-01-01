@@ -390,8 +390,10 @@ async fn r32_a_start_says_that_it_waits_for_another_step() {
 /// Whoever writes the log as JSON gets numbers to add up and to compare, and no texts such as `1.2s`.
 #[tokio::test(start_paused = true)]
 async fn r32_a_time_is_a_number_of_milliseconds() {
+    /// The name of a field, and its value if that is a number.
+    type Heard = (String, Option<u64>);
     #[derive(Default, Clone)]
-    struct Numbers(Arc<Mutex<Vec<(String, Option<u64>)>>>);
+    struct Numbers(Arc<Mutex<Vec<Heard>>>);
     impl Visit for Numbers {
         fn record_u64(&mut self, field: &Field, value: u64) {
             let name = field.name().to_owned();
@@ -620,7 +622,10 @@ async fn r32_a_start_says_how_far_it_has_come() {
     let (events, sim) = (Events::new(), Sim::new(1));
     let p = sim.process("a");
     let numbers = p.numbers(1..=560);
-    let slow = async || sleep(Duration::from_secs(45)).await;
+    let slow = async || {
+        sleep(Duration::from_secs(45)).await;
+        Ok(())
+    };
     let work = async |cx: Cx<SimTx>| {
         let load = cx.step("load").read(numbers).chunks(10).max_rejects(100);
         let load = load.map(async |n| match n % 100 {
@@ -633,9 +638,9 @@ async fn r32_a_start_says_how_far_it_has_come() {
             Ok(())
         };
         load.write(write).await?;
-        cx.step("slow").run(async |_| Ok(slow().await)).await?;
+        cx.step("slow").run(async |_| slow().await).await?;
         let split = async || {
-            slow().await;
+            slow().await?;
             Ok(vec![1])
         };
         let each = async |part: Part<SimTx>, _: i32| {

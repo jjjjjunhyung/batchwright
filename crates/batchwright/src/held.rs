@@ -563,8 +563,9 @@ impl<Tx: Send + 'static> Held<Tx> {
         (counted, self.active(Some(until)))
     }
 
-    /// A save is not cut off, and neither is a question about a transaction. So the work ends here if the part was lost
-    /// meanwhile. Otherwise it would go on until it has to wait for something, because nobody looks before that.
+    /// A save is not cut off. So the work ends here if the part was lost meanwhile. Otherwise it would go on until it has to wait for
+    /// something, because nobody looks before that. A question about a transaction is not cut off either, but after that a function
+    /// needs room for the next one, and gets none any more.
     fn unless_lost(&self, tried: Tried) -> Tried {
         match self.is_left() && !self.may_be_done() {
             true => Tried::Lost,
@@ -584,7 +585,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         let limit = self.shared.settings.lease;
         let checked = self.shared.store.check(&mut tx, &self.claim);
         let checked = self.shared.says_if_slow(CHECK, limit, checked);
-        let judged = match timeout(limit, checked).await {
+        match timeout(limit, checked).await {
             Ok(checked) => {
                 let judged = judge(checked);
                 self.undo(tx).await;
@@ -592,8 +593,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             }
             // There would be no answer to a rollback either. The transaction ends with its connection.
             Err(_) => judge(Err(CommitError::Unknown(NoAnswer(limit).into()))),
-        };
-        self.unless_lost(judged)
+        }
     }
 
     pub async fn undo(&self, tx: Tx) {
@@ -707,6 +707,12 @@ impl<Tx: Send + 'static> Held<Tx> {
             numbers.counts = counts;
         }
         self.tally.add(numbers);
+        // A note about items on their way out is no progress.
+        if save.done || save.position.is_some() {
+            let (step, part) = (&*self.claim.at.step, self.claim.part);
+            self.shared
+                .tell(Some(step), Some(part), None, || self.tally.take_new());
+        }
         if save.done {
             self.done.store(true, Relaxed);
             self.forget();

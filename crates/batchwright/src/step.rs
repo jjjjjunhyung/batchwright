@@ -4,7 +4,7 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
-use crate::progress::{Numbers, Phase, Tally};
+use crate::progress::{Phase, Tally, ending_of};
 use crate::shared::{Clock, GO_ON, Settings, Shared, list, lock, millis, names, pause, stopped};
 use crate::source::Source;
 use crate::steps::{Entered, Kind};
@@ -68,6 +68,89 @@ impl<Tx: Send + 'static> Cx<Tx> {
             formerly: vec![],
             before: vec![],
         }
+    }
+
+    /// Does something in each start that comes to it, and in each process (R36). That is for what does not last from one start to the next,
+    /// such as a token that is good for an hour, or a look whether there is enough space on the disk.
+    ///
+    /// Code outside of steps is called as often. But this is [tried](crate::Job::patience) again after a [`passing`](crate::passing)
+    /// error, has the time of the [`stall_limit`](crate::Job::stall_limit), is not begun after the wish to stop, and has a place of its own
+    /// in the log and in the [history](crate::store::Store::starts).
+    ///
+    /// It is no step: nothing of it is kept, and its result can be anything. If the job goes on after its error, the run can be completed.
+    /// Others may be at work at the same time, so it must not change anything that they use. It is not called if the run is
+    /// completed already, because then the function of the job is not.
+    ///
+    /// Its name has to be another one than those of the steps.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result};
+    /// # async fn get_token() -> Result<String> { Ok(String::new()) }
+    /// # async fn send(token: &str) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let token = cx.each_start("token", get_token).await?;
+    /// cx.step("send").run(async |_again| send(&token).await).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn each_start<T, W>(&self, name: impl Into<String>, work: W) -> Result<T, Error>
+    where
+        W: AsyncFn() -> Result<T>,
+    {
+        let (shared, name) = (&self.0, name.into());
+        shared.check_name(&name)?;
+        let at = StepId {
+            run: shared.run,
+            step: name.into(),
+        };
+        let step = &*at.step;
+        let Some(mut entered) = shared.steps.enter(Kind::EachStart, "", &at.step, None) else {
+            return Err(shared.misuse(format!("two steps are called `{step}`")));
+        };
+        let error = |kind, what: String| {
+            let what = format!("`{step}`, which each start does, {what}");
+            Error::new(kind, what).placed()
+        };
+        let mut worked = match shared.stop.is_set() {
+            true => Err(stopped()),
+            false => {
+                info!(step, "what each start does begins");
+                entered.begins();
+                let (_busy, _called) = (shared.busy(), entered.calls());
+                let what = || format!("`{step}`, which each start does, failed");
+                let writes = (&*entered.tally, Phase::Write);
+                let works = shared.persist(writes, shared.patience(), what, work);
+                let limit = shared.settings.stall_limit;
+                let clock = Clock::new(limit);
+                tokio::select! {
+                    biased;
+                    () = shared.over.wait() => {
+                        Err(error(ErrorKind::Lost, "was left behind".into()))
+                    }
+                    () = clock.over() => {
+                        let what = format!("did not return for {limit:?}, which is the `stall_limit`");
+                        Err(error(ErrorKind::Stalled, what))
+                    }
+                    worked = works => worked,
+                }
+            }
+        };
+        if let Err(e) = worked {
+            shared.panicked_in(&e, std::iter::once(Arc::clone(&at.step)));
+            worked = Err(shared.obey(&at, e).await);
+        }
+        let (how, failure) = ending_of(shared, worked.as_ref().err());
+        let elapsed_ms = millis(entered.elapsed());
+        match &failure {
+            None if worked.is_ok() => info!(step, elapsed_ms, "what each start does is done"),
+            None => {}
+            Some(error) => warn!(step, error, "what each start does has failed"),
+        }
+        if worked.is_ok() {
+            entered.passed();
+        }
+        entered.ends((how, failure));
+        shared.tell(Some(step), None, Some(how), || entered.tally.take_new());
+        worked
     }
 
     /// Lets the job go on without a step that has failed (R4). `error` is the one that the step has returned.
@@ -324,14 +407,9 @@ impl<Tx: Send + 'static> Step<Tx> {
             formerly,
             before,
         } = self;
-        let is_wrong = |name: &&str| {
-            let has_length = (1..=200).contains(&name.len());
-            !has_length || name.contains(char::is_control) || name.contains(INSIDE)
-        };
         let old = formerly.iter().map(|old| &old[within.len()..]);
-        if let Some(name) = [&*name].into_iter().chain(old).find(is_wrong) {
-            let what = "the name of a step has 1 to 200 bytes, no control characters and no ` > `";
-            return Err(shared.misuse(format!("{what}: {name:?}")));
+        for name in [&*name].into_iter().chain(old) {
+            shared.check_name(name)?;
         }
         if settings.stall_limit.is_zero() {
             let what = format!("step `{within}{name}`: `stall_limit(0)` would end it at once");
@@ -501,10 +579,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
                     let held = Held::new(&self.shared, settings, most, around, whole, claim, tally);
                     // All of this can have changed while the database answered.
                     if !stop.is_set() && !self.is_left() && except().is_some() {
-                        held.tally.add(Numbers {
-                            parts: 1,
-                            ..Numbers::default()
-                        });
+                        self.entered.tally.takes_a_part();
                         return Ok(Taken::Part(Arc::new(held)));
                     }
                     held.give_back().await;
@@ -548,6 +623,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
         if self.says_it_begins.swap(true, Relaxed) {
             return;
         }
+        self.entered.begins();
         let step = &*self.at.step;
         match self.around {
             None => info!(step, "a step begins"),
@@ -705,6 +781,19 @@ impl<Tx: Send + 'static> Begun<Tx> {
         Ok(())
     }
 
+    /// Notes what has become of the step in this start, and tells whoever watches the job (R38). Not for a step that was done before,
+    /// because this start has done nothing for it.
+    fn ended<T>(&self, ended: &Result<T, Error>) {
+        if self.entered.was_done_before() {
+            return;
+        }
+        let ending = ending_of(&self.shared, ended.as_ref().err());
+        let (step, how) = (&*self.at.step, ending.0);
+        self.entered.ends(ending);
+        let new = || self.entered.tally.take_new();
+        self.shared.tell(Some(step), None, Some(how), new);
+    }
+
     /// The end of a step with an error.
     async fn ends_with(&self, error: Error) -> Error {
         // The function that splits it has no part.
@@ -716,6 +805,36 @@ impl<Tx: Send + 'static> Begun<Tx> {
             .obey(&self.at, error)
             .await
             .of_step(self.this(false))
+    }
+
+    /// The part of a step that is not split, or its result if there is nothing left to do.
+    async fn only_part(&mut self) -> Result<Next<Tx>, Error> {
+        let first = match self.find().await {
+            Ok(Some(first)) => Ok(first),
+            Ok(None) if self.shared.stop.is_set() => Err(stopped()),
+            Ok(None) => self.split(&[Value::Null]).await,
+            Err(e) => Err(e),
+        };
+        match first {
+            Ok(Taken::Part(held)) if held.claim.parts != 1 || !held.claim.input.is_null() => {
+                held.give_back().await;
+                let what = format!(
+                    " was split into {} parts when it began, and now it is not",
+                    held.claim.parts
+                );
+                Err(self.error(ErrorKind::Changed, what))
+            }
+            Ok(Taken::Part(held)) => Ok(Next::Part(held)),
+            Ok(Taken::Done(done)) => {
+                self.is_done(&done)?;
+                Ok(Next::Done(done))
+            }
+            Ok(Taken::Left(given_up)) => Err(self.ends_with(self.given_up(&given_up)).await),
+            Ok(Taken::NotSplit | Taken::Nothing) => {
+                Err(self.error(ErrorKind::Database, " has lost its part"))
+            }
+            Err(e) => Err(self.ends_with(e).await),
+        }
     }
 
     /// Takes the first part, under the name that the run knows the step by. `None` if the step is new to the run, and nobody is in
@@ -958,6 +1077,15 @@ fn is_renamed(step: &str, done: &Done) -> Error {
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
+    fn check_name(&self, name: &str) -> Result<(), Error> {
+        let has_length = (1..=200).contains(&name.len());
+        if has_length && !name.contains(char::is_control) && !name.contains(INSIDE) {
+            return Ok(());
+        }
+        let what = "the name of a step has 1 to 200 bytes, no control characters and no ` > `";
+        Err(self.misuse(format!("{what}: {name:?}")))
+    }
+
     pub async fn unfinished(
         &self,
         within: &str,
@@ -1021,32 +1149,11 @@ impl<Tx: Send + 'static> Work<Tx> {
             Work::Part(held) => return Ok(Next::Part(Arc::clone(held))),
             Work::Step(begun) => begun,
         };
-        let first = match begun.find().await {
-            Ok(Some(first)) => Ok(first),
-            Ok(None) if begun.shared.stop.is_set() => Err(stopped()),
-            Ok(None) => begun.split(&[Value::Null]).await,
-            Err(e) => Err(e),
-        };
-        match first {
-            Ok(Taken::Part(held)) if held.claim.parts != 1 || !held.claim.input.is_null() => {
-                held.give_back().await;
-                let what = format!(
-                    " was split into {} parts when it began, and now it is not",
-                    held.claim.parts
-                );
-                Err(begun.error(ErrorKind::Changed, what))
-            }
-            Ok(Taken::Part(held)) => Ok(Next::Part(held)),
-            Ok(Taken::Done(done)) => {
-                begun.is_done(&done)?;
-                Ok(Next::Done(done))
-            }
-            Ok(Taken::Left(given_up)) => Err(begun.ends_with(begun.given_up(&given_up)).await),
-            Ok(Taken::NotSplit | Taken::Nothing) => {
-                Err(begun.error(ErrorKind::Database, " has lost its part"))
-            }
-            Err(e) => Err(begun.ends_with(e).await),
+        let next = begun.only_part().await;
+        if !matches!(next, Ok(Next::Part(_))) {
+            begun.ended(&next);
         }
+        next
     }
 
     /// Takes note of how the work ended. `None` if another process has the part by now.
@@ -1059,20 +1166,18 @@ impl<Tx: Send + 'static> Work<Tx> {
             Work::Part(_) => return worked.map(Some),
             Work::Step(begun) => begun,
         };
-        match worked {
-            Ok(done) => {
-                begun.is_done(&done)?;
-                Ok(Some(done))
-            }
-            Err(e) if e.kind() == ErrorKind::Lost => {
-                begun.lost(&held.claim)?;
-                Ok(None)
-            }
+        let ended = match worked {
+            Ok(done) => begun.is_done(&done).map(|()| Some(done)),
+            Err(e) if e.kind() == ErrorKind::Lost => begun.lost(&held.claim).map(|()| None),
             Err(e) => {
                 held.give_back().await;
                 Err(begun.ends_with(e).await)
             }
+        };
+        if !matches!(ended, Ok(None)) {
+            begun.ended(&ended);
         }
+        ended
     }
 
     /// What the step returned, now or in an earlier start. Always takes the way through the store,
@@ -1111,15 +1216,13 @@ where
             }
             let mut again = held.claim.again;
             let call = async || {
-                let _works = held.tally.measure(Phase::Write);
                 let returned = work(again).await;
                 again = true;
                 returned
             };
             let failed = || held.name() + " failed";
-            let value = held
-                .shared
-                .persist(&held.tally, held.patience(), failed, call);
+            let writes = (&*held.tally, Phase::Write);
+            let value = held.shared.persist(writes, held.patience(), failed, call);
             let output = stored(&value.await?).map_err(|e| held.unusable(e))?;
             let seq = held.claim.seq + 1;
             held.save(&Save {
@@ -1275,18 +1378,38 @@ where
         let Work::Step(mut begun) = step.begin()? else {
             unreachable!("a step begins as one")
         };
+        (begun.split, begun.most_rejects) = (true, most_rejects);
+        let counts = begun.all_parts(at_once, split, work).await;
+        begun.ended(&counts);
+        counts
+    }
+}
+
+impl<Tx: Send + 'static> Begun<Tx> {
+    /// Splits the step if nobody has done so, and works on its parts.
+    async fn all_parts<I, F, W>(
+        &mut self,
+        at_once: usize,
+        split: F,
+        work: W,
+    ) -> Result<Counts, Error>
+    where
+        I: Serialize + DeserializeOwned,
+        F: AsyncFn() -> Result<Vec<I>>,
+        W: AsyncFn(Part<Tx>, I) -> Result<()>,
+    {
+        let begun = self;
         if at_once == 0 {
             return Err(begun.error(ErrorKind::Misuse, ": `each(0, ..)` would do nothing"));
         }
-        (begun.split, begun.most_rejects) = (true, most_rejects);
         let first = match begun.find().await {
             Ok(Some(first)) => Ok(first),
             Ok(None) => {
                 let inputs = async {
                     let what = || format!("cannot split step `{}`", begun.at.step);
                     let patience = begun.shared.patience().lasting(begun.settings.patience);
-                    let tally = &begun.entered.tally;
-                    let inputs = begun.shared.persist(tally, patience, what, split).await?;
+                    let works = (&*begun.entered.tally, Phase::Work);
+                    let inputs = begun.shared.persist(works, patience, what, split).await?;
                     let inputs = async { inputs.iter().map(stored).collect::<Result<_, _>>() };
                     let inputs = begun.shared.caught(inputs).await;
                     let inputs =

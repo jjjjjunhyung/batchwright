@@ -65,3 +65,45 @@ file = 'crates/batchwright/src/steps.rs'
 find = 'std::iter::once(0).chain(ends).map(|end| &within[..end]);'
 replace = 'std::iter::once(0).chain(ends).map(|end| &within[..end]).skip(1);'
 test = 'batchwright-testkit::parts::r12_no_part_is_worked_on_after_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R36'
+what = 'a step that an older program has begun is taken for what each start does'
+file = 'crates/batchwright/src/steps.rs'
+find = 'lock(&self.0).get(name).is_some_and(Known::is_step)'
+replace = 'lock(&self.0).get(name).is_some()'
+test = 'batchwright-testkit::history::r36_a_step_does_not_wait_for_what_each_start_does'
+
+[[change]]
+rule = 'R36'
+what = 'a step can have the name of something that each start does'
+file = 'crates/batchwright/src/steps.rs'
+find = 'Some(step) if step.state != State::Free || step.kind != kind => return None,'
+replace = 'Some(step) if step.state != State::Free && step.kind == kind => return None,'
+test = 'batchwright-testkit::history::r36_its_name_is_no_other_name_of_the_start'
+
+[[change]]
+rule = 'R38'
+what = 'the history has a row for a step that was done before'
+file = 'crates/batchwright/src/steps.rs'
+find = 'if step.is_noted || !step.is_worth_a_word() {'
+replace = 'if step.is_noted {'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R38'
+what = 'what has ended is written down again and again'
+file = 'crates/batchwright/src/steps.rs'
+find = 'step.is_noted = step.ended.is_some();'
+replace = 'step.is_noted = false;'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R38'
+what = 'a step that was left behind has no end in the history'
+file = 'crates/batchwright/src/steps.rs'
+find = '''
+                step.ended = Some(now);
+                step.ending'''
+replace = '                step.ending'
+test = 'batchwright-testkit::history::r38_a_step_that_was_left_has_an_end_in_the_history'
