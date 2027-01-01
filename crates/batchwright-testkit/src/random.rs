@@ -750,24 +750,24 @@ impl Seen {
         store: &D::Store,
         case: &Common,
     ) -> Result<Seen, Wrong> {
-        let said = |e: Error| format!("the run cannot be read: {e:?}");
         let (first, last) = (case.row(0, 0, false), case.row(PARTS as usize, 0, false));
         let mut seen = Seen {
             rows: database.rows_between(first, last).await,
             ..Seen::default()
         };
         let runs = RunQuery::new().job(case.name());
-        let Some(info) = store.runs(&runs).await.map_err(said)?.pop() else {
+        let Some(info) = asked(async || store.runs(&runs).await).await?.pop() else {
             return Ok(seen);
         };
-        for reject in store.rejects(info.run, 0, 100_000).await.map_err(said)? {
+        let gone = asked(async || store.rejects(info.run, 0, 100_000).await).await?;
+        for reject in gone {
             let at = reject.position.as_i64().ok_or("a position is no number")?;
             let at = (reject.part as usize, at);
             if let Some(other) = seen.gone.insert(at, reject) {
                 return Err(format!("{at:?} was recorded twice: {other:?}"));
             }
         }
-        let steps = store.steps(info.run).await.map_err(said)?;
+        let steps = asked(async || store.steps(info.run).await).await?;
         seen.counts = steps.first().map(|step| step.counts).unwrap_or_default();
         seen.state = info.state;
         Ok(seen)
@@ -786,6 +786,20 @@ impl Seen {
     fn in_doubt(&self, part: usize) -> u64 {
         let its = self.gone.range((part, 0)..(part + 1, 0));
         its.filter(|(_, reject)| reject.kind == "doubt").count() as u64
+    }
+}
+
+/// Asks until there is an answer. A server that has too much to do can close a connection, which says nothing about the job.
+async fn asked<T>(ask: impl AsyncFn() -> Result<T, Error>) -> Result<T, Wrong> {
+    let mut left = 50;
+    loop {
+        left -= 1;
+        match ask().await {
+            Err(e) if e.kind() == ErrorKind::Unavailable && left > 0 => {
+                sleep(Duration::from_millis(200)).await;
+            }
+            asked => return asked.map_err(|e| format!("the run cannot be read: {e:?}")),
+        }
     }
 }
 
