@@ -319,7 +319,8 @@ the parts read themselves, so a step inside of a part cannot set anything aside 
 `max_reject_share(0.01, 1000)` is a limit that grows with the input: no more than one in a hundred of the records may be set aside. This
 is asked for the record number 1000, for every bad one behind it, and for the last one of the part, whatever its number is. All records
 of the part up to there count, over all starts. If there are too many, the step ends in front of this record, and what is
-before it is saved. So every start ends at the same one, however large the chunks are, and whoever finds the bad ones. Without
+before it is saved. So every start ends at the same one, however large the chunks are, and whoever finds the bad ones. The last record
+can be saved already when the source says that there is no other one. Then every start ends behind it, and the part is not done. Without
 `max_rejects` there is no other limit then. If there are several, all of them hold.
 
 To blame are: a record that cannot be read, an item whose

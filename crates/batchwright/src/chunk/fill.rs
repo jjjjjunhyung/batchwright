@@ -473,10 +473,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     Err(halt) => return Err(halt),
                 }
             }
-            // Whether the step ends at one of the records that were read, so that nobody needs more of them.
-            let mut is_read = false;
+            // In front of which of the records that were read the step ends. Nobody needs more of them then.
+            let mut end = None;
             match self.round(chunk, intake, doubt).await {
-                Ok(read) => is_read = read,
+                Ok(at) => end = at,
                 // What came before it was worked on. Otherwise a source that fails now and then could never fill a chunk.
                 Err(Halt::Again(error)) => {
                     (intake.reader, intake.trouble) = (None, Some(error));
@@ -504,10 +504,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             intake.line.least = 0;
 
             let is_over = intake.line.is_over();
-            let needs_more = !is_read && intake.needs_more(chunk, &sizes);
+            let needs_more = end.is_none() && intake.needs_more(chunk, &sizes);
             let is_whole = intake.trouble.is_none() && !needs_more;
             if P::TOGETHER {
-                let is_ready = is_whole && !intake.line.rows().any(Row::is_open);
+                // No function has begun with what is behind the end.
+                let wanted = end.map_or(usize::MAX, |end| end.saturating_sub(chunk.places.len()));
+                let is_ready = is_whole && !intake.line.rows().take(wanted).any(Row::is_open);
                 let is_fatal =
                     |row: &RowOf<S, P>| matches!(&row.state, State::Bad(_, e) if is_fatal(e));
                 if is_ready || is_over || intake.line.rows().any(is_fatal) {
@@ -730,13 +732,14 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     }
 
     /// One round: reads what the chunk still needs, and gives each item that waits to its functions. Comes back when nothing is left that can
-    /// be done now. No function is under way then (R17). Returns whether the step ends at one of the records, so that no other one is needed.
+    /// be done now. No function is under way then (R17). Returns the record in front of which the step ends, if it was read, so that no other one
+    /// is needed.
     async fn round<S, P>(
         &mut self,
         chunk: &ChunkOf<S, P>,
         intake: &mut Intake<'_, S, P>,
         doubt: Doubt,
-    ) -> Result<bool, Halt>
+    ) -> Result<Option<usize>, Halt>
     where
         S: Source,
         P: Process<S::Item>,
@@ -847,14 +850,14 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             }
             round.can_read &= halted.is_ok();
         }
-        let is_read = round.is_read();
+        let end = round.is_read().then(|| round.end.at());
         drop(round);
         // Not before the functions are done, because what the source needs for that could be in use there.
         if has_ended {
             self.look_at(source).await?;
             intake.ended = true;
         }
-        halted.map(|()| is_read)
+        halted.map(|()| end)
     }
 
     /// The functions have come to their end with an item.

@@ -14,6 +14,7 @@ use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,
 };
+use batchwright_testkit::random::{self, Setting};
 use futures_util::future::join;
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -159,6 +160,12 @@ impl Database for Postgres {
         rows.fetch_all(&self.pool).await.expect("no rows")
     }
 
+    async fn rows_between(&self, first: i64, last: i64) -> Vec<i64> {
+        let rows = "select id from rows where id >= $1 and id < $2 order by id";
+        let rows = sqlx::query_scalar(rows).bind(first).bind(last);
+        rows.fetch_all(&self.pool).await.expect("no rows")
+    }
+
     async fn table(&self, name: &str) -> Vec<Value> {
         self.rows_like(name, "").await
     }
@@ -207,6 +214,26 @@ impl Remote for Postgres {
 }
 
 conformance!(database);
+
+/// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
+#[tokio::test]
+async fn r16_random_jobs_write_every_item_once() {
+    let database = async |_| database().await;
+    random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
+}
+
+/// The same for jobs that send, with a receiver that remembers what it got.
+#[tokio::test]
+async fn r22_random_jobs_send_every_item_as_they_say() {
+    let database = async |_| database().await;
+    random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
+}
+
+/// The same for both, with several processes for each, of which some vanish.
+#[test]
+fn r11_random_jobs_are_done_by_several_processes() {
+    random::many::many(random::seeds(8), 8, database());
+}
 
 type Errors = Vec<(&'static str, sqlx::Error)>;
 

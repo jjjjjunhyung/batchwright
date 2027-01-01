@@ -228,10 +228,14 @@ async fn r19_what_is_in_front_of_the_end_of_the_step_is_saved() {
             let load = async |p: Process| {
                 start(p, async |step| {
                     let items = step.read(records(1..=20)).at_once(at_once);
-                    let items = items.map(async |n| match n == 7 && is_bad.get() {
-                        true if is_fatal => Err(fatal("the password is wrong")),
-                        true => Err("bad")?,
-                        false => Ok(n),
+                    // While it works, what is behind 7 is read as well.
+                    let items = items.map(async |n| {
+                        sleep(Duration::from_millis(1)).await;
+                        match n == 7 && is_bad.get() {
+                            true if is_fatal => Err(fatal("the password is wrong")),
+                            true => Err("bad")?,
+                            false => Ok(n),
+                        }
                     });
                     let items = items.map_chunk(async |items| {
                         calls.borrow_mut().push(items.clone());

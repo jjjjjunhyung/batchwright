@@ -509,6 +509,10 @@ impl Foreseen {
         end
     }
 
+    pub(super) fn at(&self) -> usize {
+        self.at
+    }
+
     /// Whether the step ends in front of this record of the chunk.
     pub(super) fn is_behind(&self, at: usize) -> bool {
         at >= self.at
