@@ -461,7 +461,7 @@ replace = '''
                 Ok(()) => Ok(Next::Part(held)),
                 Err(e) => {
                     held.give_back().await;
-                    Err(begun.shared.obey(&begun.at, e).await)
+                    Err(self.shared.obey(&self.at, e).await)
                 }
             },
 '''
