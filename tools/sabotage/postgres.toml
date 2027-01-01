@@ -622,7 +622,7 @@ what = 'PostgreSQL: `prepare` waits without an end'
 file = 'crates/batchwright/src/postgres.rs'
 find = 'let prepared = limited(prepared).await;'
 replace = 'let prepared = prepared.await;'
-test = 'batchwright::postgres::r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end'
+test = 'batchwright::postgres::r6_prepare_lets_others_work_while_it_waits'
 
 [[change]]
 rule = 'R15'
