@@ -377,6 +377,45 @@ fn steps_in_tasks_that_are_left_behind_by_two_processes() {
     explore_tasks(2);
 }
 
+// ----- inside of each other -----
+
+/// A step can run another job. The compiler follows only so many types inside of each other, and here it must not come to that, or a program
+/// needs a setting for it that nobody knows.
+#[tokio::test(start_paused = true)]
+async fn jobs_can_be_inside_of_the_steps_of_jobs() {
+    let sim = Sim::new(1);
+    let p = sim.process("a");
+    async fn insert(cx: Cx<SimTx>, n: i64) -> Result<()> {
+        let insert = async |tx: &mut SimTx| tx.insert("rows", n, "").await;
+        Ok(cx.step("insert").tx(insert).await?)
+    }
+    let first = async |cx: Cx<SimTx>| {
+        let run = async |_| {
+            let second = async |cx: Cx<SimTx>| {
+                let run = async |_| {
+                    let third = async |cx: Cx<SimTx>| {
+                        let run = async |_| {
+                            let fourth = async |cx: Cx<SimTx>| insert(cx, 4).await;
+                            Ok(p.job(Job::new("fourth", 1), fourth).await.map(drop)?)
+                        };
+                        cx.step("next").run(run).await?;
+                        insert(cx, 3).await
+                    };
+                    Ok(p.job(Job::new("third", 1), third).await.map(drop)?)
+                };
+                cx.step("next").run(run).await?;
+                insert(cx, 2).await
+            };
+            Ok(p.job(Job::new("second", 1), second).await.map(drop)?)
+        };
+        cx.step("next").run(run).await?;
+        insert(cx, 1).await
+    };
+    let report = p.job(Job::new("first", 1), first).await.unwrap();
+    assert!(!report.already_completed);
+    assert_eq!(sim.keys("rows"), [4, 3, 2, 1]);
+}
+
 // ----- beside other work, in real time -----
 
 /// The program has one thread, as a small server does. Its other work goes on while the job keeps a thread busy.
