@@ -341,6 +341,14 @@ replace = 'info!(run, start, elapsed_ms = ?report.elapsed, "the run is completed
 test = 'batchwright-testkit::events::r32_a_time_is_a_number_of_milliseconds'
 
 [[change]]
+rule = 'R32'
+what = 'nobody hears that the database is away while only a function works'
+file = 'crates/batchwright/src/job.rs'
+find = 'let _asks = Task(tokio::spawn(asks).abort_handle());'
+replace = 'drop(asks);'
+test = 'batchwright-testkit::events::r32_a_start_says_within_ten_seconds_that_the_database_is_away'
+
+[[change]]
 rule = 'R38'
 what = 'nobody is told of the end of a start'
 file = 'crates/batchwright/src/job.rs'

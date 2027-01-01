@@ -1032,6 +1032,13 @@ pub trait Store: Send + Sync + 'static {
         Box::pin(ready(Ok(())))
     }
 
+    /// Comes back once the database has given a sign of life. A start asks for it every few seconds, to say soon that there is none (R32).
+    /// Must not need a connection that the job can use up. Nobody hears anything of a store that does not do this.
+    #[doc(hidden)]
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(ready(Ok(())))
+    }
+
     /// Gives back the part that belongs to this owner number, if there is one.
     #[doc(hidden)]
     fn release(&self, owner: i64) -> Fut<'_, Result<()>>;

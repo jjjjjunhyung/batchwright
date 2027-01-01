@@ -511,7 +511,8 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `WARN` | `a part has failed`, at that moment, also if others go on for hours | `step`, `part`, `error` |
 | `WARN` | `an item is set aside` | `position`, `kind`, `reason` |
 | `WARN` | `tries again`, why, and after which pause | `error` |
-| `WARN` | `the database does not answer`, while the start still waits, after 5 seconds or half of the time that the call has, once for each call. If the call waits for that on purpose, `waits for another transaction to end` | `what`, `after_ms` |
+| `WARN` | `the database does not answer`, while the start still waits, after 5 seconds or half of the time that the call has, once for each call, but for the heartbeat only once until it works again. If the call waits for that on purpose, `waits for another transaction to end` | `what`, `after_ms` |
+| `INFO` | `the database answers again` | `after_ms` |
 | `WARN` | `the leases cannot be renewed`, once, and an `INFO` when `the leases are renewed again` | `after_ms`, `error` |
 | `INFO` | `goes on with a part that was begun before`. If its processes have vanished before they saved anything this is a `WARN` | `step`, `part`, `position` |
 | `WARN` | `another process has the part now` | `step`, `part` |
@@ -520,6 +521,10 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `WARN` | `a signal came again, and ends the program at once`, outside of the span | `signal`, `starts` |
 | `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
 | `WARN` | `a function panicked, and the job has gone on` | `step`, `error` |
+
+A start asks the database for a sign of life every few seconds. So the first of these lines about the database comes within 10 seconds after
+it has gone away, also if only a function of the job works, which the engine cannot look into. A function that keeps the thread for itself
+is not taken for a database that does not answer.
 
 The report of a start has the counts of each step, how long this start was in it, and where the time went (R38).
 

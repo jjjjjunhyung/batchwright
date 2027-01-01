@@ -1338,6 +1338,15 @@ impl Store for Pg {
         })
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(async move {
+            let questions = &self.connections.questions;
+            // It has given one before it is there.
+            self.connections.own(questions).await?.back();
+            Ok(())
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
             let (known, mut connection) = self.lend_for_tables().await?;

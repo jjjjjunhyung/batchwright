@@ -83,6 +83,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub active: Mutex<Vec<Active>>,
     /// Since when no call has come through, if the last one did not.
     away: Mutex<Option<Instant>>,
+    /// When somebody has heard last that a call takes long (R32).
+    slow: Mutex<Option<Instant>>,
     /// The first thing the program asked for that cannot be done.
     misused: Mutex<Option<String>>,
     pub steps: Arc<Steps>,
@@ -476,6 +478,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             never_again: Mutex::default(),
             active: Mutex::default(),
             away: Mutex::default(),
+            slow: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
             owned: Mutex::default(),
@@ -775,17 +778,22 @@ impl<Tx: Send + 'static> Shared<Tx> {
         limit: Duration,
         call: impl Future<Output = T>,
     ) -> T {
-        let mut call = pin!(call);
+        let (mut call, asked) = (pin!(call), Instant::now());
         let long = LONG_FOR_A_CALL.min(limit / 2);
-        if let Ok(answer) = timeout(long, call.as_mut()).await {
+        if let Some(answer) = waits_for(long, call.as_mut()).await {
             return answer;
         }
+        self.says_it_is_slow(what, asked);
+        call.await
+    }
+
+    fn says_it_is_slow(&self, what: &str, asked: Instant) {
         let message = match WAITING.contains(&what) {
             true => "waits for another transaction to end",
             false => "the database does not answer",
         };
-        warn!(what, after_ms = millis(long), "{message}");
-        call.await
+        warn!(what, after_ms = millis(asked.elapsed()), "{message}");
+        *lock(&self.slow) = Some(Instant::now());
     }
 
     /// Since when the database has been away, if the last call did not come through.
@@ -1145,6 +1153,8 @@ const NO_ANSWER: [&str; 2] = [
 
 /// After this time somebody who watches the job hears that a call has no answer yet.
 const LONG_FOR_A_CALL: Duration = Duration::from_secs(5);
+/// A start asks for a sign of life so long after the last one. Together with the time above this is less than 10 seconds.
+const ASKS_AFTER: Duration = Duration::from_secs(4);
 
 pub(crate) const SETTLE: &str = "find out what became of a commit";
 pub(crate) const GO_ON: &str = "note that the job goes on without a step";
@@ -1296,6 +1306,52 @@ impl<Tx: Send + 'static> Drop for JobAtWork<'_, Tx> {
     }
 }
 
+/// Waits for an answer, but not for longer than this. If a function keeps the thread meanwhile, so that nobody can look for the answer,
+/// that time does not count.
+async fn waits_for<T>(long: Duration, mut call: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+    const PARTS: u32 = 10;
+    for _ in 0..PARTS {
+        if let Ok(answer) = timeout(long / PARTS, call.as_mut()).await {
+            return Some(answer);
+        }
+    }
+    None
+}
+
+/// Asks the database for a sign of life every few seconds. A function of the job can take hours in which the engine has nothing to ask but
+/// the heartbeat, and that only comes every third of a lease. So nobody else would hear soon that the database is away (R32).
+pub(crate) async fn asks<Tx: Send + 'static>(shared: Weak<Shared<Tx>>) {
+    let mut answered = Instant::now();
+    loop {
+        sleep(ASKS_AFTER).await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let asked = Instant::now();
+        let answers = async {
+            // If there is no server any more, this fails at once.
+            let limit = LONG_FOR_A_CALL * 2;
+            while !matches!(
+                timeout(limit, shared.store.sign_of_life()).await,
+                Ok(Ok(()))
+            ) {
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let mut answers = pin!(answers);
+        if waits_for(LONG_FOR_A_CALL, answers.as_mut()).await.is_none() {
+            // A call that waits for its answer meanwhile has said the same.
+            if lock(&shared.slow).is_none_or(|slow| slow < answered) {
+                shared.says_it_is_slow("ask for a sign of life", asked);
+            }
+            answers.await;
+            let after_ms = millis(asked.elapsed());
+            info!(after_ms, "the database answers again");
+        }
+        answered = Instant::now();
+    }
+}
+
 /// Renews the leases of a start for as long as it lives (R11).
 pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Duration) {
     let (mut pause, mut renewed) = (lease / 3, Instant::now());
@@ -1306,8 +1362,16 @@ pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Du
             return;
         };
         let renews = shared.renew(None);
-        let renews = shared.says_if_slow("renew the leases", lease / 3, renews);
-        pause = match renews.await {
+        // Whoever has heard that it does not work need not hear it of every try.
+        let renewed_now = match has_failed {
+            true => renews.await,
+            false => {
+                shared
+                    .says_if_slow("renew the leases", lease / 3, renews)
+                    .await
+            }
+        };
+        pause = match renewed_now {
             Ok(()) => {
                 if std::mem::take(&mut has_failed) {
                     info!("the leases are renewed again");

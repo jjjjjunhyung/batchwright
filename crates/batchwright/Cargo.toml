@@ -58,6 +58,10 @@ required-features = ["postgres"]
 name = "mongodb"
 required-features = ["mongodb"]
 
+[[test]]
+name = "ends"
+required-features = ["postgres", "mongodb"]
+
 [[example]]
 name = "import_postgres"
 required-features = ["csv", "postgres"]

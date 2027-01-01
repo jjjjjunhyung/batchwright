@@ -4,7 +4,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
 use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::shared::{
-    JobAtWork, Mask, Settings, Shared, beat, millis, names, pause, refused, shown, stopped,
+    JobAtWork, Mask, Settings, Shared, asks, beat, millis, names, pause, refused, shown, stopped,
     unavailable,
 };
 use crate::signals::Signals;
@@ -615,6 +615,8 @@ impl Job {
         }
         let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
         let _beat = Task(tokio::spawn(beats).abort_handle());
+        let asks = asks(Arc::downgrade(&shared)).in_current_span();
+        let _asks = Task(tokio::spawn(asks).abort_handle());
         let tells = tells(Arc::downgrade(&shared)).in_current_span();
         let _tells = Task(tokio::spawn(tells).abort_handle());
         let ended = {

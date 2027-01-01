@@ -1,7 +1,9 @@
 //! What a start says while it works: R32 of docs/rules.md.
 
-use batchwright::store::{Cause, Store};
+use batchwright::memory::Memory;
+use batchwright::store::{Cause, Fut, Store};
 use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, passing};
+use batchwright_testkit::around::{Around, Hook, Silence};
 use batchwright_testkit::events::Events;
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::records::records;
@@ -483,6 +485,122 @@ async fn r32_a_start_says_that_the_database_does_not_answer() {
         let line = format!("WARN the database does not answer what={what} after_ms=5000");
         assert_eq!(silent, [line], "{point}");
     }
+}
+
+/// The function has nothing to do with the database, and with the second lease the heartbeat comes every 200 seconds. Whenever it goes away,
+/// somebody hears of it within 10 seconds, and also that it is back.
+#[tokio::test(start_paused = true)]
+async fn r32_a_start_says_within_ten_seconds_that_the_database_is_away() {
+    for lease in [30, 600] {
+        for away_after in (20_000..30_000).step_by(700) {
+            let (events, sim) = (Events::new(), Sim::new(1));
+            let store = Around::new(sim.process("a"), Silence::default());
+            let work = async |cx: Cx<SimTx>| {
+                let slow = async |_| {
+                    sleep(Duration::from_secs(100)).await;
+                    Ok(())
+                };
+                Ok(cx.step("slow").run(slow).await?)
+            };
+            let away = async {
+                sleep(Duration::from_millis(away_after)).await;
+                store.hook.begin();
+                sleep(Duration::from_secs(30)).await;
+                store.hook.end();
+            };
+            let job = Job::new("job", 1).lease(Duration::from_secs(lease));
+            let (ended, ()) = tokio::join!(job.run(&store, work), away);
+            assert!(ended.is_ok(), "it is back: {ended:?}");
+            let said = events.when("WARN the database does not answer");
+            let after = said[0] - away_after;
+            assert!(after < 10_000, "{lease}: {after} ms after {away_after} ms");
+            // One of these comes first, and the question for a sign of life only if it does.
+            for what in ["ask for a sign of life", "renew the leases"] {
+                let line = format!("the database does not answer what={what}");
+                let said = events.with(&line);
+                assert!(said.len() <= 1, "{said:?}");
+            }
+            let back = events.when("INFO the database answers again after_ms=");
+            let after = back[0] - away_after - 30_000;
+            assert!(back.len() == 1 && after < 12_000, "{after} ms");
+        }
+    }
+}
+
+/// The function is done, and its save waits for an answer for 100 seconds. Each call says so once, and the heartbeat, which is tried again all
+/// the time, once in all. Nobody has to hear the same of the question for a sign of life.
+#[tokio::test(start_paused = true)]
+async fn r32_a_start_does_not_say_again_and_again_that_the_database_is_away() {
+    let (events, sim) = (Events::new(), Sim::new(1));
+    let store = Around::new(sim.process("a"), Silence::default());
+    let work = async |cx: Cx<SimTx>| {
+        let one = async |tx: &mut SimTx| {
+            sleep(Duration::from_secs(5)).await;
+            tx.insert("rows", 1, "").await
+        };
+        Ok(cx.step("one").tx(one).await?)
+    };
+    let away = async {
+        // A moment after it has given a sign of life.
+        sleep(Duration::from_millis(4500)).await;
+        store.hook.begin();
+        sleep(Duration::from_secs(100)).await;
+        store.hook.end();
+    };
+    let (ended, ()) = tokio::join!(Job::new("job", 1).run(&store, work), away);
+    assert!(ended.is_ok(), "it is back: {ended:?}");
+    let said = events.with("WARN the database does not answer");
+    let calls = BTreeSet::from_iter(&said);
+    assert_eq!(calls.len(), 2, "{said:?}");
+    let count = |what| said.iter().filter(|line| line.contains(what)).count();
+    // A call is given up after 30 seconds, and then the next one is made.
+    assert_eq!(count("commit a transaction"), 1, "{said:?}");
+    assert_eq!(count("renew the leases"), 1, "{said:?}");
+    assert_eq!(events.with("the leases cannot be renewed").len(), 1);
+    assert_eq!(events.with("the leases are renewed again").len(), 1);
+    assert_eq!(events.with("the database answers again").len(), 1);
+}
+
+/// Every call goes to the database and back five times.
+#[derive(Debug, Clone)]
+struct RoundTrips;
+
+impl Hook for RoundTrips {
+    fn call<'a, T: Send + 'a>(&'a self, _: &'static str, call: Fut<'a, T>) -> Fut<'a, T> {
+        Box::pin(async move {
+            for _ in 0..5 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            call.await
+        })
+    }
+}
+
+/// A function computes, and only lets go of the thread for a moment now and then. So the calls of the step beside it take 750 milliseconds,
+/// which is half of the time that they have. But the database has answered at once each time.
+#[tokio::test]
+async fn r32_a_function_that_keeps_the_thread_is_not_taken_for_a_silent_database() {
+    let (events, sim) = (Events::new(), Sim::new(1));
+    let store = Around::new(Memory::new(), RoundTrips);
+    let work = async |cx: Cx<_>| {
+        let computes = async |_| {
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(150));
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        };
+        let load = cx.step("load").read(sim.process("a").numbers(1..=100));
+        let writes = load.chunks(1).write(async |_, _| Ok(()));
+        let computes = cx.step("computes").run(computes);
+        let (computed, written) = tokio::join!(computes, writes);
+        written?;
+        Ok(computed?)
+    };
+    let job = Job::new("job", 1).lease(Duration::from_secs(3));
+    let ended = job.run(&store, work).await;
+    assert!(ended.is_ok(), "nothing is wrong: {ended:?}");
+    assert_eq!(events.with("the database does not answer"), [""; 0]);
 }
 
 /// With a short lease the calls have less time, and so has this.

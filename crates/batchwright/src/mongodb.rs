@@ -2434,6 +2434,14 @@ impl Store for Mongo {
         })
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(async move {
+            let database = self.own.database(&self.database);
+            database.run_command(doc! { "ping": 1 }).await?;
+            Ok(())
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
             // The next owner ends what is still open, so the lease only forgets a session in which nothing is.

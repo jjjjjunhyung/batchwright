@@ -68,7 +68,7 @@ impl Notes {
     }
 }
 
-/// Nobody gets an answer any more once it is silent. Such a server is still there, but the way to it is not.
+/// A call gets no answer if it is made or still waits while it is silent. Such a server is still there, but the way to it is not.
 #[derive(Debug, Clone, Default)]
 pub struct Silence(watch::Sender<bool>);
 
@@ -76,6 +76,11 @@ impl Silence {
     /// From now on, also for the calls that are under way.
     pub fn begin(&self) {
         self.0.send_replace(true);
+    }
+
+    /// From now on calls are answered again, but not those that have waited.
+    pub fn end(&self) {
+        self.0.send_replace(false);
     }
 }
 
@@ -151,6 +156,7 @@ impl<S: Store, H: Hook> Store for Around<S, H> {
         rejected(at: &'a StepId) -> Result<u64>;
         fail(at: &'a StepId, start: i64, failure: &'a str, formerly: &'a [String]) -> Result<()>;
         beat(start: i64, lease: Duration, owners: &'a [(i64, Duration)]) -> Result<Beat>;
+        sign_of_life() -> Result<()>;
         release(owner: i64) -> Result<()>;
         room(is_urgent: bool) -> Room;
         begin(claim: &'a Claim) -> Result<Self::Tx>;

@@ -16,8 +16,9 @@
 
 ### Added
 
-- A start whose database goes away says so after 5 seconds, and not only once it gives up. In 0.1.0 nothing was in the log for 166 seconds
-  with PostgreSQL, and for 235 with MongoDB. It also says that its leases cannot be renewed, so that others can take it for dead.
+- A start whose database goes away says so within 10 seconds, also while only a function of the job works, and not only once it gives up.
+  In 0.1.0 nothing was in the log for 166 seconds with PostgreSQL, and for 235 with MongoDB. It also says that its leases cannot be renewed,
+  so that others can take it for dead, and that the database answers again.
 - `a part has failed` is in the log at that moment, and not only at the end of the step.
 - `at work` every 30 seconds: how much of a step was read, written and set aside, and how many records it reads each second.
 - `nothing was saved for a while` after a sixth of the `stall_limit`, which is 10 minutes unless set. So a function that hangs shows long

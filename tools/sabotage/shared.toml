@@ -761,6 +761,38 @@ replace = 'if std::mem::take(&mut has_failed) && false {'
 test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
 
 [[change]]
+rule = 'R32'
+what = 'a start says twice that the database is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if lock(&shared.slow).is_none_or(|slow| slow < answered) {'
+replace = 'if true {'
+test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database is back'
+file = 'crates/batchwright/src/shared.rs'
+find = 'info!(after_ms, "the database answers again");'
+replace = 'let _ = after_ms;'
+test = 'batchwright-testkit::events::r32_a_start_says_within_ten_seconds_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'a function that keeps the thread looks like a database that is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'const PARTS: u32 = 10;'
+replace = 'const PARTS: u32 = 1;'
+test = 'batchwright-testkit::events::r32_a_function_that_keeps_the_thread_is_not_taken_for_a_silent_database'
+
+[[change]]
+rule = 'R32'
+what = 'each try of the heartbeat says that the database is away'
+file = 'crates/batchwright/src/shared.rs'
+find = '        let renewed_now = match has_failed {'
+replace = '        let renewed_now = match false {'
+test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
+
+[[change]]
 rule = 'R38'
 what = 'the history is only written at the end'
 file = 'crates/batchwright/src/shared.rs'
