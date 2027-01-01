@@ -58,6 +58,10 @@ impl From<Pg> for PgPool {
 /// The key needs an index. With one, each page goes straight to its first row, however many come before it. Without one, the database
 /// reads and sorts all rows that are left, for every page.
 ///
+/// No page would show a row without a value in its key. So the database looks for one before the first page and after the last one. With
+/// an index for each column, or with `not null` from PostgreSQL 17 on, it knows at once that there is none. Otherwise it goes through
+/// all rows for that, which takes about a second for every ten million.
+///
 /// # The query
 ///
 /// It can be any `select`, also one with joins. The engine puts it into another one:

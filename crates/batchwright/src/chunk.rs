@@ -160,7 +160,7 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
     }
 
     /// Reads on while the items before are worked on or saved, in a task of its own. At most this many records are there that nobody
-    /// has asked for yet.
+    /// has asked for yet, for each part of a step.
     ///
     /// Without it the source waits until a chunk is saved, and the database waits until the next one is read. So this is for a
     /// source that takes its time, such as the pages of a table or of a service. If reading and writing take equally long, the step

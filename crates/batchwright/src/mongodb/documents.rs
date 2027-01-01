@@ -37,6 +37,9 @@ use std::marker::PhantomData;
 /// The key needs an index. With one, each page goes straight to its first document, however many come before it. Without one, MongoDB
 /// reads and sorts all that are left, for every page.
 ///
+/// No page would show a document without a value in its key. So for any other key than the `_id`, MongoDB goes through all of them before
+/// the first page and after the last one, which takes about a second for every million.
+///
 /// # The filter
 ///
 /// A run remembers the collection, the fields and operators of the filter, the keys, and a fingerprint of all values. It is not
