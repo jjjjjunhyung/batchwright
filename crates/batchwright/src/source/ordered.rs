@@ -78,9 +78,9 @@ impl<T: Send, Q: Query<T>> Ordered<Q, T> {
         // with it once more.
         let rows = self.query.after(self.last.as_deref(), self.page + 1);
         let rows = rows.await?;
-        self.is_over = rows.len() <= self.page;
+        let is_over = rows.len() <= self.page;
         // A row can have lost its key since.
-        if self.is_over && !is_first && self.query.has_gaps().await? {
+        if is_over && !is_first && self.query.has_gaps().await? {
             return Err(no_place(Q::GAP, &self.names).into());
         }
         let mut ready = Vec::with_capacity(rows.len());
@@ -93,6 +93,8 @@ impl<T: Send, Q: Query<T>> Ordered<Q, T> {
             ready.push((item, key));
         }
         ready.truncate(self.page);
+        // Nothing can fail any more. Before this, a call that has failed or was dropped would look like the end to the next one.
+        self.is_over = is_over;
         self.ready = ready.into_iter();
         Ok(())
     }
@@ -129,5 +131,68 @@ impl RowKey {
     /// The value of each key, in the order in which they were named.
     pub fn values(&self) -> &[String] {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ahead::tests::impatiently;
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    /// The numbers from 1 to 7. Every call takes its time, and one of several fails.
+    struct Numbers {
+        calls: usize,
+        fails: usize,
+    }
+
+    impl Numbers {
+        async fn call(&mut self) -> Result<()> {
+            sleep(Duration::from_millis(10)).await;
+            self.calls += 1;
+            match self.calls % self.fails {
+                0 => Err("the connection is gone".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Query<i64> for Numbers {
+        const GAP: &'static str = "a number without a value";
+
+        async fn after(
+            &mut self,
+            key: Option<&[String]>,
+            most: usize,
+        ) -> Result<Vec<Fetched<i64>>> {
+            self.call().await?;
+            let last = key.map_or(0, |key| key[0].parse().unwrap());
+            let rows = (last + 1..=7).take(most).map(|n: i64| Fetched {
+                item: Ok(n),
+                key: vec![Some(n.to_string())],
+                is_same: false,
+            });
+            Ok(rows.collect())
+        }
+
+        async fn has_gaps(&mut self) -> Result<bool> {
+            self.call().await?;
+            Ok(false)
+        }
+    }
+
+    /// Wherever a call was dropped or has failed, the next one does not take that for the end.
+    #[tokio::test(start_paused = true)]
+    async fn r35_no_row_gets_lost_if_nobody_waits_for_its_page() {
+        for page in 1..=8 {
+            for fails in 3..=6 {
+                let query = Numbers { calls: 0, fails };
+                let mut rows = Ordered::new(query, &["n".into()], page, None);
+                let all = impatiently(async || Ok(rows.next().await?.map(|(n, _)| n.unwrap())));
+                let all = all.await;
+                assert!(all.iter().copied().eq(1..=7), "{all:?}: {page}, {fails}");
+            }
+        }
     }
 }

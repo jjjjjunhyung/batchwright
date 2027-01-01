@@ -34,6 +34,7 @@ where
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
     const WORKS: bool = S::WORKS;
+    const AHEAD: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         if self.records == 0 {
@@ -668,20 +669,58 @@ pub(super) mod tests {
     /// The engine looks at the positions of a source that is not sure of them, also if there is another one around it.
     #[test]
     fn r26_a_source_around_another_one_is_only_as_sure_as_that_one() {
-        fn says<S: Source>(_: &S) -> [bool; 3] {
-            [S::EXACT, S::SURE, S::WORKS]
+        fn says<S: Source>(_: &S) -> [bool; 2] {
+            [S::EXACT, S::SURE]
         }
         let sure = || tape(1, |_| Does::Goes);
-        assert_eq!(says(&Ahead::new(sure(), 1)), [true, true, false]);
-        assert_eq!(says(&WithPosition(sure())), [true, true, false]);
-        assert_eq!(says(&Compute::new(sure(), 1, Ok)), [true, true, true]);
+        assert_eq!(says(&Ahead::new(sure(), 1)), [true; 2]);
+        assert_eq!(says(&WithPosition(sure())), [true; 2]);
+        assert_eq!(says(&Compute::new(sure(), 1, Ok)), [true; 2]);
         let unsure = || Unsure(sure());
-        assert_eq!(says(&Ahead::new(unsure(), 1)), [false; 3]);
-        assert_eq!(says(&WithPosition(unsure())), [false; 3]);
-        assert_eq!(says(&Compute::new(unsure(), 1, Ok)), [false, false, true]);
-        let computes = || Compute::new(unsure(), 1, Ok);
-        assert_eq!(says(&Ahead::new(computes(), 1)), [false, false, true]);
-        assert_eq!(says(&WithPosition(computes())), [false, false, true]);
+        assert_eq!(says(&Ahead::new(unsure(), 1)), [false; 2]);
+        assert_eq!(says(&WithPosition(unsure())), [false; 2]);
+        assert_eq!(says(&Compute::new(unsure(), 1, Ok)), [false; 2]);
+    }
+
+    /// Whether a function works on the items meanwhile, and whether a task reads on by itself.
+    #[test]
+    fn r17_a_source_around_another_one_says_what_goes_on_in_it() {
+        fn says<S: Source>(_: &S) -> [bool; 2] {
+            [S::WORKS, S::AHEAD]
+        }
+        let plain = || tape(1, |_| Does::Goes);
+        let ahead = || Ahead::new(plain(), 1);
+        let computes = || Compute::new(plain(), 1, Ok);
+        assert_eq!(says(&plain()), [false, false]);
+        assert_eq!(says(&WithPosition(plain())), [false, false]);
+        assert_eq!(says(&ahead()), [false, true]);
+        assert_eq!(says(&WithPosition(ahead())), [false, true]);
+        assert_eq!(says(&computes()), [true, true]);
+        assert_eq!(says(&WithPosition(computes())), [true, true]);
+        assert_eq!(says(&Ahead::new(computes(), 1)), [true, true]);
+        assert_eq!(says(&Compute::new(ahead(), 1, Ok)), [true, true]);
+    }
+
+    /// Reads to the end, but does not wait long for a record, and asks again after an error.
+    pub async fn impatiently<T>(mut next: impl AsyncFnMut() -> Result<Option<T>>) -> Vec<T> {
+        let mut all = vec![];
+        for wait in [1, 15, 25, 35].into_iter().cycle().take(1000) {
+            match timeout(Duration::from_millis(wait), next()).await {
+                Ok(Ok(Some(one))) => all.push(one),
+                Ok(Ok(None)) => return all,
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        panic!("it does not come to its end");
+    }
+
+    /// A chunk whose time is over does not wait for the source.
+    #[tokio::test(start_paused = true)]
+    async fn r26_a_record_that_nobody_waits_for_any_more_comes_with_the_next_call() {
+        let ahead = Ahead::new(tape(30, |_| Does::Waits(10)), 3);
+        let mut reader = ahead.open(None).await.unwrap();
+        let all = impatiently(async || Ok(reader.next().await?.map(|(_, position)| position)));
+        assert!(all.await.into_iter().eq(1..=30));
     }
 
     /// What it has given out comes again until it is saved. Read ahead it is never saved in time.

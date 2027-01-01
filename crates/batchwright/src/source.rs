@@ -60,6 +60,10 @@ pub trait Source: Send + Sync {
     /// [`tries`](crate::Reading::tries) is about them, too.
     #[doc(hidden)]
     const WORKS: bool = false;
+    /// Whether a task reads on by itself, as with `ahead` and `compute`. Then a call of `next` that waits can be dropped without a record
+    /// getting lost, so a chunk whose time is over does not have to wait for the source.
+    #[doc(hidden)]
+    const AHEAD: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
@@ -92,6 +96,8 @@ pub trait Reader: Send {
 
     /// The next record, or `None` at the end. An error out here is about the source. An error
     /// in the record is about this record only (R26).
+    ///
+    /// It can be called once more before the last records are saved.
     fn next(
         &mut self,
     ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
@@ -117,6 +123,7 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
     const WORKS: bool = S::WORKS;
+    const AHEAD: bool = S::AHEAD;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await
@@ -620,7 +627,11 @@ impl Fingerprint {
 
 #[cfg(test)]
 mod tests {
+    use super::ahead::tests::impatiently;
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::Duration;
+    use tokio::time::sleep;
 
     #[test]
     fn numbers_have_to_grow_and_texts_to_differ() {
@@ -681,6 +692,34 @@ mod tests {
         let error = reader.saved(&13).await.unwrap_err();
         assert_eq!(error.to_string(), "it was not taken");
         assert_eq!(reader.0.0, [7, 13]);
+    }
+
+    /// The next call goes on where the one before it was dropped or has failed, whatever it knew of the next page by then.
+    #[tokio::test(start_paused = true)]
+    async fn r27_no_item_gets_lost_if_nobody_waits_for_its_page() {
+        let texts: Vec<_> = (1..=7).map(|n| json!(format!("name {n}"))).collect();
+        for all in [(1..=7).map(|n| json!(n)).collect(), texts] {
+            for (limit, fails) in (1..=8).flat_map(|limit| [3, 4, 5, 6].map(|fails| (limit, fails)))
+            {
+                let calls = AtomicUsize::new(0);
+                let fetch = |last: Option<Value>| {
+                    let place = |last| all.iter().position(|key| *key == last);
+                    let rest = all.iter().skip(last.and_then(place).map_or(0, |at| at + 1));
+                    let (calls, page) = (&calls, rest.take(limit).cloned().collect());
+                    async move {
+                        sleep(Duration::from_millis(10)).await;
+                        match (calls.fetch_add(1, Relaxed) + 1) % fails {
+                            0 => Err("the connection is gone".into()),
+                            _ => Ok(page),
+                        }
+                    }
+                };
+                let source = pages("id", fetch, Value::clone);
+                let mut reader = source.open(None).await.unwrap();
+                let read = async || Ok(reader.next().await?.map(|(item, _)| item.unwrap()));
+                assert_eq!(impatiently(read).await, all, "{limit}, {fails}");
+            }
+        }
     }
 
     #[tokio::test]

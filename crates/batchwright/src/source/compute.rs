@@ -64,6 +64,7 @@ where
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
     const WORKS: bool = true;
+    const AHEAD: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         if self.threads == 0 {
@@ -92,6 +93,7 @@ where
         let task = tokio::spawn(hand_out(records, to, crew, threads).in_current_span());
         Ok(ComputeReader {
             from,
+            soon: None,
             now: vec![].into_iter(),
             end: None,
             hears,
@@ -108,6 +110,8 @@ type Piece<O, P> = Vec<Next<O, P>>;
 pub struct ComputeReader<O, P> {
     /// In the order of reading, whichever of them is ready first.
     from: mpsc::Receiver<JoinHandle<Piece<O, P>>>,
+    /// The next one, while somebody waits for it. It stays here if he gives up.
+    soon: Option<JoinHandle<Piece<O, P>>>,
     now: std::vec::IntoIter<Next<O, P>>,
     end: Option<End>,
     hears: Hears<P>,
@@ -151,8 +155,13 @@ impl<O: Send + 'static, P: Clone + Send + Sync + 'static> Reader for ComputeRead
                 };
                 return said(next);
             }
-            // That nothing comes any more is not the end. Only the source can say so.
-            let piece = self.from.recv().await.ok_or_else(cut_off)?.await;
+            let soon = match &mut self.soon {
+                Some(soon) => soon,
+                // That nothing comes any more is not the end. Only the source can say so.
+                none => none.insert(self.from.recv().await.ok_or_else(cut_off)?),
+            };
+            let piece = soon.await;
+            self.soon = None;
             let piece = piece.map_err(|e| match e.try_into_panic() {
                 Ok(panic) => resume_unwind(panic),
                 Err(_) => cut_off(),
@@ -255,7 +264,7 @@ impl<F> Crew<F> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ahead::tests::{Does, all, tape};
+    use super::super::ahead::tests::{Does, all, impatiently, tape};
     use super::*;
     use crate::error::find;
     use std::thread::sleep;
@@ -338,6 +347,18 @@ mod tests {
             let expected = expected.map(|(is, text)| (is, text.to_string()));
             assert_eq!(said, expected);
         }
+    }
+
+    /// A chunk whose time is over does not wait for the function.
+    #[tokio::test]
+    async fn r26_an_item_that_nobody_waits_for_any_more_comes_with_the_next_call() {
+        let source = Compute::new(tape(30, |_| Does::Goes), 2, |n| {
+            sleep(Duration::from_millis(4));
+            Ok(n)
+        });
+        let mut reader = source.open(None).await.unwrap();
+        let all = impatiently(async || Ok(reader.next().await?.map(|(_, position)| position)));
+        assert!(all.await.into_iter().eq(1..=30));
     }
 
     /// A thread cannot be cut off, but it does not go on with the next item that it has.

@@ -377,8 +377,9 @@ work on the records on several threads (`compute`). Both belong to reading, so t
 (R17). The records come in the same order and with the same positions, and no more of them are read ahead than set. An error
 or a panic comes at its place, after everything that was read before it. Only the source itself can say that it is at its end:
 if the task is gone without having said how it ended, that is an error. What the function of `compute` returns as an error is
-about the item (R21). The source hears of what is saved between two records, as it does without this. Nothing of it is stored,
-so the next start can read in another way.
+about the item (R21). The source hears of what is saved between two records, as it does without this. Who waits for the next
+record can give up, and it comes with the next call, so nobody has to wait for a source that is busy. Nothing of all this is
+stored, so the next start can read in another way.
 
 **R27. Keys of pages are unique and ascending.** `pages` looks at a whole page before it gives out an item of it. A number
 that does not grow, or a key that is there twice, ends the step with an error of the kind `Misuse`. A key of several fields

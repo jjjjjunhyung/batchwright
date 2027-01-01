@@ -359,7 +359,7 @@ test = 'batchwright::rows::r35_a_row_without_a_key_ends_every_start'
 rule = 'R35'
 what = 'nobody looks for rows without a key at the end'
 file = 'crates/batchwright/src/source/ordered.rs'
-find = 'if self.is_over && !is_first && self.query.has_gaps().await? {'
+find = 'if is_over && !is_first && self.query.has_gaps().await? {'
 replace = 'if false {'
 test = 'batchwright::rows::r35_a_row_that_loses_its_key_meanwhile_is_not_passed_over'
 
@@ -521,3 +521,51 @@ file = 'crates/batchwright/src/source/compute.rs'
 find = '    const SURE: bool = S::SURE;'
 replace = '    const SURE: bool = true;'
 test = 'batchwright::lib::source::ahead::tests::r26_a_source_around_another_one_is_only_as_sure_as_that_one'
+
+[[change]]
+rule = 'R26'
+what = 'what a thread is still busy with gets lost if nobody waits for it'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '            let soon = match &mut self.soon {'
+replace = '''
+            self.soon = None;
+            let soon = match &mut self.soon {'''
+test = 'batchwright::lib::source::compute::tests::r26_an_item_that_nobody_waits_for_any_more_comes_with_the_next_call'
+
+[[change]]
+rule = 'R17'
+what = 'nobody knows that a task reads on by itself'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '    const AHEAD: bool = true;'
+replace = '    const AHEAD: bool = S::AHEAD;'
+test = 'batchwright::lib::source::ahead::tests::r17_a_source_around_another_one_says_what_goes_on_in_it'
+
+[[change]]
+rule = 'R17'
+what = 'nobody knows that there is a function that computes while a source is read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '    const WORKS: bool = S::WORKS;'
+replace = '    const WORKS: bool = false;'
+test = 'batchwright::lib::source::ahead::tests::r17_a_source_around_another_one_says_what_goes_on_in_it'
+
+[[change]]
+rule = 'R35'
+what = 'a last page that could not be looked at passes for the end'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = '        let is_over = rows.len() <= self.page;'
+replace = '''
+        self.is_over = rows.len() <= self.page;
+        let is_over = self.is_over;'''
+test = 'batchwright::lib::source::ordered::tests::r35_no_row_gets_lost_if_nobody_waits_for_its_page'
+
+[[change]]
+rule = 'R27'
+what = 'a page that could not be looked at passes for the last one'
+file = 'crates/batchwright/src/source.rs'
+find = '''
+        self.is_over = page.items.is_empty();
+'''
+replace = '''
+        self.is_over = page.items.len() < 2;
+'''
+test = 'batchwright::lib::source::tests::r27_no_item_gets_lost_if_nobody_waits_for_its_page'

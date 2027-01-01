@@ -48,7 +48,18 @@ use std::marker::PhantomData;
 /// Each page shows the collection as it is at that moment. A document that appears behind the place where the job is by then is passed
 /// over, and nobody notices. This also happens with an `ObjectId`: every program makes its own, so a later one can be smaller. So give
 /// the filter an upper limit below which nothing can appear any more. It has to be the same in every start, so take it from the
-/// parameters or the key of the run, and not from the clock.
+/// parameters or the key of the run, and not from the clock:
+///
+/// ```no_run
+/// # use batchwright::{Cx, Result};
+/// # use batchwright::mongodb::{MongoTx, documents};
+/// # use mongodb::{Collection, bson::{DateTime, Document, doc}};
+/// # async fn job(cx: Cx<MongoTx>, collection: Collection<Document>, begin: DateTime, end: DateTime) -> Result<()> {
+/// // Both are made of the key of the run, which is a day. The job begins an hour after its end.
+/// let orders = documents(collection, doc! { "at": { "$gte": begin, "$lt": end } });
+/// # cx.step("copy").read(orders).write(async |tx, orders| Ok(())).await?;
+/// # Ok(()) }
+/// ```
 pub fn documents<T: Send + Sync>(collection: Collection<T>, filter: Document) -> Documents<T> {
     Documents {
         collection: collection.clone_with_type(),
