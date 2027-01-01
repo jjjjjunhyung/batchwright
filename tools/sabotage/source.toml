@@ -1,0 +1,75 @@
+# Changes to source.rs and the files in source/, for tools/sabotage.py.
+
+[[change]]
+rule = 'R26'
+what = 'the positions of all sources are taken for exact'
+file = 'crates/batchwright/src/source.rs'
+find = 'const EXACT: bool = false;'
+replace = 'const EXACT: bool = true;'
+test = 'batchwright-testkit::sources::r26_a_position_that_comes_back_as_another_one_ends_the_step_wherever_it_is'
+
+[[change]]
+rule = 'R27'
+what = 'the same key can come again'
+file = 'crates/batchwright/src/source.rs'
+find = '    matches!(order(last, next), None | Some(Ordering::Less))'
+replace = '    matches!(order(last, next), None | Some(Ordering::Less | Ordering::Equal))'
+test = 'batchwright-testkit::sources::r27_a_key_that_comes_twice_ends_the_step'
+
+[[change]]
+rule = 'R27'
+what = 'texts have to be in the order of Rust'
+file = 'crates/batchwright/src/source.rs'
+find = '        _ => match (object_id(a), object_id(b)) {'
+replace = '''
+        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        _ => match (object_id(a), object_id(b)) {'''
+test = 'batchwright-testkit::sources::r27_a_key_that_grows_or_is_another_text_is_fine'
+
+[[change]]
+rule = 'R27'
+what = 'large numbers are compared as if they had a fraction'
+file = 'crates/batchwright/src/source.rs'
+find = '            (Some(a), Some(b)) => Some(a.cmp(&b)),'
+replace = '            (Some(a), Some(b)) => (a as f64).partial_cmp(&(b as f64)),'
+test = 'batchwright-testkit::sources::r27_a_key_that_grows_or_is_another_text_is_fine'
+
+[[change]]
+rule = 'R27'
+what = 'only the first field of a key is compared'
+file = 'crates/batchwright/src/source.rs'
+find = '                    Ordering::Equal => {}'
+replace = '                    Ordering::Equal => return Some(Ordering::Less),'
+test = 'batchwright-testkit::sources::r27_a_key_that_does_not_grow_or_comes_twice_is_an_error'
+
+[[change]]
+rule = 'R27'
+what = 'numbers with a fraction are not compared'
+file = 'crates/batchwright/src/source.rs'
+find = '            _ => a.as_f64()?.partial_cmp(&b.as_f64()?),'
+replace = '            _ => None,'
+test = 'batchwright-testkit::sources::r27_a_key_that_does_not_grow_or_comes_twice_is_an_error'
+
+[[change]]
+rule = 'R27'
+what = 'the same key can come again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if !can_follow(&last, &next) {'
+replace = 'if last.is_null() && !can_follow(&last, &next) {'
+test = 'batchwright-testkit::sources::r27_a_key_that_comes_twice_ends_the_step'
+
+[[change]]
+rule = 'R27'
+what = 'pages whose texts are in the wrong order are used'
+file = 'crates/batchwright/src/source.rs'
+find = 'if !self.count.is_power_of_two() {'
+replace = 'if self.count > 0 {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'a page with a single text is used without a look at the next one'
+file = 'crates/batchwright/src/source.rs'
+find = 'if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {'
+replace = 'if !keys.windows(2).all(is_known) {'
+test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'

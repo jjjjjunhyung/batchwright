@@ -3,8 +3,8 @@
 What batchwright does and does not do, as rules that can be checked. The code and the tests are both
 written from this document. When they disagree, this document is right, or it is changed first.
 
-Every rule has a number that stays. A test names the rule it checks (`r12_...`), and
-`tools/sabotage.toml` lists changes to the code that break each rule, with the test that has to notice.
+Every rule has a number that stays. A test names the rule it checks (`r12_...`), and the files in
+`tools/sabotage` list changes to the code that break each rule, with the test that has to notice.
 
 ## The two promises
 

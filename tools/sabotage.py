@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Breaks the rules of docs/rules.md one after another, and checks that a test notices each time.
 
-tools/sabotage.toml has the changes. Each one is made in a copy of the repository, where the test it
-names then has to fail. All those tests have to pass without a change, and every rule needs at least
-one change.
+The files in tools/sabotage have the changes, one file for each area of the code. Each change is made in a
+copy of the repository, where the test it names then has to fail. The text in `find` has to be in the file
+exactly once. All those tests have to pass without a change, and every rule needs at least one change.
 
 Usage:
     python3 tools/sabotage.py [--jobs N] [R12 R16 ...]
@@ -74,16 +74,27 @@ def test(place, crate, target, names):
     return code == 0, output
 
 
+def read_changes():
+    """All the changes, each with the name of its area."""
+    areas = sorted((ROOT / "tools/sabotage").glob("*.toml"))
+    return [{**change, "area": path.stem} for path in areas for change in tomllib.loads(path.read_text())["change"]]
+
+
 def misfits(changes):
     """What is wrong with the changes that do not go together with the code any more."""
     code = [path.read_text() for path in ROOT.glob("crates/*/**/*.rs")]
     functions = set(re.findall(r"\bfn (\w+)", "\n".join(code)))
     for change in changes:
-        count = (ROOT / change["file"]).read_text().count(change["find"])
+        name = f"{change['area']}.toml  {change['rule']}  {change['what']}"
+        path = ROOT / change["file"]
+        if not path.is_file():
+            yield f"{name}: there is no file {change['file']}"
+            continue
+        count = path.read_text().count(change["find"])
         if count != 1:
-            yield f"{change['rule']}  {change['what']}: the text to change is there {count} times"
+            yield f"{name}: the text to change is there {count} times"
         if change["test"].split("::")[-1] not in functions:
-            yield f"{change['rule']}  {change['what']}: there is no test {change['test']}"
+            yield f"{name}: there is no test {change['test']}"
 
 
 def without_change(place, changes):
@@ -122,12 +133,13 @@ def main():
     parser.add_argument("--fits", action="store_true")
     options = parser.parse_args()
 
-    changes = tomllib.loads((ROOT / "tools/sabotage.toml").read_text())["change"]
+    changes = read_changes()
     rules = re.findall(r"^\*\*(R\d+)\.", (ROOT / "docs/rules.md").read_text(), re.M)
     if missing := [rule for rule in rules if not any(change["rule"] == rule for change in changes)]:
         sys.exit(f"no change breaks {', '.join(missing)}")
     if unknown := ({change["rule"] for change in changes} | set(options.rules)) - set(rules):
         sys.exit(f"docs/rules.md does not have {', '.join(sorted(unknown))}")
+    changes.sort(key=lambda change: rules.index(change["rule"]))
     if wrong := list(misfits(changes)):
         sys.exit("\n".join(wrong))
     if options.fits:

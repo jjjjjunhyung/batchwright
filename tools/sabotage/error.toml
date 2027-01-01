@@ -1,0 +1,33 @@
+# Changes to error.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R4'
+what = 'one error of several decides about the step'
+file = 'crates/batchwright/src/error.rs'
+find = '!errors.iter().all(Error::is_about_the_work);'
+replace = '!errors.iter().any(Error::is_about_the_work);'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_if_one_of_several_errors_is_not_about_the_work'
+
+[[change]]
+rule = 'R4'
+what = 'an error around several others hides one that is not about the work'
+file = 'crates/batchwright/src/error.rs'
+find = 'error.0.is_mixed = own.is_some_and(|own| own.0.is_mixed);'
+replace = 'error.0.is_mixed = false;'
+test = 'batchwright-testkit::runs::r4_an_error_around_several_others_hides_none_of_them'
+
+[[change]]
+rule = 'R22'
+what = 'what another job says about its items counts for the one that has run it'
+file = 'crates/batchwright/src/error.rs'
+find = 'let is_other = |e: &Error| e.0.step.is_some() || e.0.is_of_start;'
+replace = 'let is_other = |e: &Error| e.0.step.is_some() && e.0.is_of_start && false;'
+test = 'batchwright-testkit::sending::r22_what_another_job_says_about_its_items_is_not_said_about_this_one'
+
+[[change]]
+rule = 'R31'
+what = 'a job inside of a step hides the step around it'
+file = 'crates/batchwright/src/error.rs'
+find = '(self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);'
+replace = '(self.0.text, self.0.steps) = (Some(text), steps);'
+test = 'batchwright-testkit::runs::r31_the_error_of_a_job_inside_of_a_step_names_both_steps'

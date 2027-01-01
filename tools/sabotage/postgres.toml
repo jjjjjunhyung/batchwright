@@ -1,0 +1,839 @@
+# Changes to postgres.rs and the files in postgres/, for tools/sabotage.py.
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: two starts that want to be alone both begin'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let lock = if alone { "for no key update" } else { "" };'
+replace = 'let lock = "";'
+test = 'batchwright::postgres::r2_one_of_many_that_want_to_be_alone_is_written_down'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a dead start is in the way for a day'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+            " >= clock_timestamp()"
+'''
+replace = '''
+            " >= clock_timestamp() - interval '1 day'"
+'''
+test = 'batchwright::postgres::r2_a_start_that_wants_to_be_alone_does_not_wait_for_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a heartbeat does not say for how long the start is alive'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+set seen_at = clock_timestamp(), until = clock_timestamp() + make_interval(secs => $4)
+    where start = $1'''
+replace = '''
+set seen_at = clock_timestamp()
+    where start = $1 and $4 > 0::float8'''
+test = 'batchwright::postgres::r2_a_start_that_wants_to_be_alone_does_not_wait_for_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a start that asks again is let in, however late it is'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where start = $1 and run = $2 and until >= clock_timestamp())'
+replace = 'where start = $1 and run = $2)'
+test = 'batchwright::postgres::r2_a_start_that_asks_again_after_its_lease_can_be_refused'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a run is completed without a look at its steps'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let undone = undone(tx, known, run, "", begun).await?;'
+replace = 'let undone: Vec<String> = vec![];'
+test = 'batchwright::postgres::r4_a_run_is_completed_when_every_step_is_done'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step can come in while the run ends'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+b.ended_at is null for share of r
+'''
+replace = '''
+b.ended_at is null
+'''
+test = 'batchwright::postgres::r4_a_split_does_not_come_in_while_the_run_ends'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: the owner of a part of a failed step can still save'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'set owner = 0, done = true, sending = null where {its}'
+replace = 'set done = true, sending = null where {its}'
+test = 'batchwright::postgres::r4_a_step_that_has_failed_counts_as_done'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step ends with one whose name only begins in the same way'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+
+    and substr(step, length($2) + 1) ~ '^[[][0-9]+[]] > ')'''
+replace = ')'
+test = 'batchwright::postgres::r4_only_what_is_inside_of_a_step_ends_with_it'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step that is done fails with the one around it'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = ' where {ITS} and {undone}")'
+replace = ' where {ITS}{}", &undone[..0])'
+test = 'batchwright::postgres::r4_the_end_of_a_step_that_was_cut_off_is_brought_to_its_end'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step on which somebody works is taken out'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+            (.., true) => "has a part on which somebody works",
+'''
+replace = ''
+test = 'batchwright::postgres::r4_a_step_that_nobody_needs_is_taken_out'
+
+[[change]]
+rule = 'R5'
+what = 'PostgreSQL: the owners go on in a run that was given up'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+                "update batchwright_part set owner = 0 where run = $1 and not done",
+'''
+replace = ''
+test = 'batchwright::postgres::r5_nobody_can_save_in_a_run_that_was_given_up'
+
+[[change]]
+rule = 'R6'
+what = 'PostgreSQL: tables of another version are used'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+        VERSION => return Ok(()),
+        older'''
+replace = '''
+        _ if version > 0 => return Ok(()),
+        older'''
+test = 'batchwright::postgres::r6_tables_of_another_version_are_refused'
+
+[[change]]
+rule = 'R6'
+what = 'PostgreSQL: older tables are left as they are'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Some(Ok(done)) if done <= UPGRADES.len() => Ok(&UPGRADES[done..]),'
+replace = 'Some(Ok(done)) if done <= UPGRADES.len() => Ok(&[]),'
+test = 'batchwright::postgres::r6_older_tables_are_brought_up_to_date'
+
+[[change]]
+rule = 'R6'
+what = 'PostgreSQL: a version that never was ends the program'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'match version.checked_sub(1).map(usize::try_from) {'
+replace = 'match Some(usize::try_from(version - 1)) {'
+test = 'batchwright::postgres::r6_a_version_that_never_was_is_refused'
+
+[[change]]
+rule = 'R7'
+what = 'PostgreSQL: a step is not done while a part of it that is done still has a lease'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'join batchwright_part p on not p.done and (p.run'
+replace = 'join batchwright_part p on (p.run'
+test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
+
+[[change]]
+rule = 'R7'
+what = 'PostgreSQL: a part that is done is given away because nobody has its lease'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'join batchwright_part p on not p.done and p.run = l.run'
+replace = 'join batchwright_part p on p.run = l.run'
+test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: a step begins under its new name beside the old one'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(!names.contains(&false))'
+replace = 'Ok(names.len() < 999)'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: an older program begins a step that has another name now'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '(select distinct unnest($4::text[]) as name) as x'
+replace = '(select distinct unnest(($4::text[])[:0]) as name) as x'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: a step counts as done for a start that has come to it under an older name'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 's.step = seen.name and s.renamed_to is null'
+replace = 's.step = seen.name'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: the heartbeat waits for a connection of a part'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let mut own = self.connections.own(&self.connections.beats).await?;'
+replace = 'let mut own = self.lend().await?;'
+test = 'batchwright::postgres::r11_a_beat_needs_no_connection_of_the_job'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: the engine waits for a connection of the job'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'let mut connection = self.connect().await?;'
+replace = 'let mut connection = self.pool.acquire().await?.detach();'
+test = 'batchwright::postgres::r11_the_engine_needs_no_connection_of_the_job'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: the engine has more connections than it says'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'const OWN: usize = 2;'
+replace = 'const OWN: usize = 3;'
+test = 'batchwright::postgres::r11_the_engine_has_two_connections_more_than_the_pool_may_have'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a connection is thrown away after a commit'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+                    tx.connection.back();
+                    committed'''
+replace = '                    committed'
+test = 'batchwright::postgres::r11_the_engine_has_two_connections_more_than_the_pool_may_have'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a connection is used although it is too old for the pool'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'is_within(one.made.at, options.get_max_lifetime())'
+replace = 'is_within(one.since, options.get_max_lifetime().map(|limit| 100 * limit))'
+test = 'batchwright::postgres::connections_that_are_too_old_are_replaced'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a connection is used although it was idle for too long for the pool'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'is_within(one.since, options.get_idle_timeout())'
+replace = 'is_within(one.since, options.get_idle_timeout().map(|limit| 100 * limit))'
+test = 'batchwright::postgres::connections_that_are_too_old_are_replaced'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: the engine leaves out what the pool does with a new connection'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = '''
+        let options = options.min_connections(0).max_connections(1);
+'''
+replace = '''
+        let options = sqlx::postgres::PgPoolOptions::new().max_connections(1);
+'''
+test = 'batchwright::postgres::what_the_pool_does_with_a_new_connection_is_done_for_the_engine'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a part is taken from an owner who lives'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'or l.until < clock_timestamp()) and {vanished} < $7'
+replace = 'or l.until is not null) and {vanished} < $7'
+test = 'batchwright::postgres::r11_a_part_is_given_to_one_owner_only'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a start that has ended can take a part'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''r.state = 'open' and b.ended_at is null for share of r, b'''
+replace = '''r.state = 'open' for share of r, b'''
+test = 'batchwright::postgres::r11_a_start_that_has_ended_gets_nothing'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: a start that has ended can split a step'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+r.state = 'open' and b.ended_at is null for share of r
+'''
+replace = '''
+r.state = 'open' for share of r
+'''
+test = 'batchwright::postgres::r11_a_start_that_has_ended_gets_nothing'
+
+[[change]]
+rule = 'R11'
+what = 'PostgreSQL: anybody can split a step inside of a part'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = ' and ($6 = 0 or exists (select from around))'
+replace = ''
+test = 'batchwright::postgres::r11_only_the_owner_of_a_part_splits_a_step_inside_of_it'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: anybody saves'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'part = $3 and owner = $4 and seq = $5 - 1'
+replace = 'part = $3 and $4::bigint is not null and seq = $5 - 1'
+test = 'batchwright::postgres::r12_only_the_owner_saves'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a save does not have to follow the last one'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'part = $3 and owner = $4 and seq = $5 - 1'
+replace = 'part = $3 and owner = $4 and $5 > 0'
+test = 'batchwright::postgres::r12_only_the_next_save_is_accepted'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a step begins although one before it got lost'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where not exists (select from lost) and ('
+replace = 'where ('
+test = 'batchwright::postgres::r12_no_step_begins_if_one_before_it_got_lost'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a part is given away although a step before it got lost'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+from free l where not exists (select from lost)
+'''
+replace = '''
+from free l
+'''
+test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a step waits for others although one before it got lost'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'lost if lost.is_empty() => Take::Wait,'
+replace = 'lost if lost.len() < 100 => Take::Wait,'
+test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a step before it is there if another run has one of its name'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where s.run = $1 and s.step = seen.name and s.renamed_to is null'
+replace = 'where s.step = seen.name and s.renamed_to is null'
+test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R12'
+what = 'PostgreSQL: a step before it is not done if another run has one of its name that is not'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'or exists (select from {open} where l.run = $1 and l.step = seen.name)'
+replace = 'or exists (select from {open} where l.step = seen.name)'
+test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R13'
+what = 'PostgreSQL: vanished owners are not counted'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'else l.vanished + 1'
+replace = 'else l.vanished'
+test = 'batchwright::postgres::r13_a_part_is_given_up_after_five_owners'
+
+[[change]]
+rule = 'R13'
+what = 'PostgreSQL: of the parts that were taken before, the first one is taken again'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'order by own desc, 3, l.part'
+replace = 'order by own desc, l.part'
+test = 'batchwright::postgres::r13_parts_that_lost_fewer_owners_come_first'
+
+[[change]]
+rule = 'R13'
+what = 'PostgreSQL: a part that has lost its owners comes before new ones'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+order by own desc, vanished, part
+    limit 1
+), lost'''
+replace = '''
+order by own desc, vanished desc, part
+    limit 1
+), lost'''
+test = 'batchwright::postgres::r13_parts_that_lost_fewer_owners_come_first'
+
+[[change]]
+rule = 'R13'
+what = 'PostgreSQL: what was saved inside of a part does not count for it'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+    when p.seq + {inside} > l.seq then 0
+'''
+replace = ''
+test = 'batchwright::postgres::r13_what_is_saved_inside_of_a_part_counts'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: the transaction of a process that is frozen stays open'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'set local idle_in_transaction_session_timeout = {limit}"'
+replace = 'set local batchwright.limit = {limit}"'
+test = 'batchwright::postgres::r15_a_process_that_is_frozen_is_in_nobodys_way'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: the pool of the job waits for a silent connection for half a minute'
+file = 'crates/batchwright/src/postgres.rs'
+find = '.test_before_acquire(false)'
+replace = '.test_before_acquire(true)'
+test = 'batchwright::postgres::r15_the_pool_does_not_wait_long_for_a_connection_that_went_silent'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a silent connection keeps its place in the pool'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+        .after_release(|connection, _| Box::pin(answers(connection)))
+'''
+replace = ''
+test = 'batchwright::postgres::r15_a_connection_that_went_silent_does_not_keep_its_place'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a call waits for a silent connection until it is cut off'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'timeout(SIGN_OF_LIFE, ask(&mut connection, begin))'
+replace = 'timeout(10 * SIGN_OF_LIFE, ask(&mut connection, begin))'
+test = 'batchwright::postgres::r15_a_call_does_not_wait_long_for_connections_that_went_silent'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a call waits for every silent connection'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'self.0.idle().clear();'
+replace = 'let _ = self.0;'
+test = 'batchwright::postgres::r15_a_call_does_not_wait_long_for_connections_that_went_silent'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a call that is cut off while it asks a silent connection leaves the others to the next one'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = '''
+            let silent = Silent(self);
+            if let Ok(answer) = timeout(SIGN_OF_LIFE, ask(&mut connection, begin)).await {
+                std::mem::forget(silent);
+'''
+replace = '''
+            let answer = timeout(SIGN_OF_LIFE, ask(&mut connection, begin)).await;
+            if answer.is_err() {
+                drop(Silent(self));
+            }
+            if let Ok(answer) = answer {
+'''
+test = 'batchwright::postgres::r15_a_call_with_little_time_does_not_try_all_connections_that_went_silent'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: the heartbeat waits for the answer to the question about a transaction'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'self.connections.own(&self.connections.questions)'
+replace = 'self.connections.own(&self.connections.beats)'
+test = 'batchwright::postgres::r15_a_question_about_a_transaction_does_not_hold_up_the_heartbeat'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a call of an operator waits without an end'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'limited(changed).await.map_err(|e| error(what, e))'
+replace = 'changed.await.map_err(|e| error(what, e))'
+test = 'batchwright::postgres::r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: `prepare` waits without an end'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let prepared = limited(prepared).await;'
+replace = 'let prepared = prepared.await;'
+test = 'batchwright::postgres::r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: the heartbeat waits for a silent connection until it is cut off'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'timeout(SIGN_OF_LIFE, ask(&mut connection, None))'
+replace = 'timeout(10 * SIGN_OF_LIFE, ask(&mut connection, None))'
+test = 'batchwright::postgres::r15_a_call_does_not_wait_long_for_connections_that_went_silent'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a call that was cut off keeps its place'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = """
+        Lent {
+            connection,
+            made,
+            owner: Arc::clone(self),
+            _place: place,
+        }
+"""
+replace = """
+        std::mem::forget(place);
+        let _place = Arc::new(Semaphore::new(1)).try_acquire_owned().expect("one");
+        Lent {
+            connection,
+            made,
+            owner: Arc::clone(self),
+            _place,
+        }
+"""
+test = 'batchwright::postgres::r15_a_call_that_was_cut_off_does_not_keep_its_place'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: nobody asks whether the server still has a transaction'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'if let Ok(Ok(false)) = timeout(pause, self.has(process)).await {'
+replace = 'if let Ok(Ok(false)) = timeout(pause, std::future::ready(Ok::<_, sqlx::Error>(true))).await {'
+test = 'batchwright::postgres::r15_a_transaction_is_gone_when_its_server_has_vanished'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a transaction is gone when the question about it has no answer'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'if let Ok(Ok(false)) = timeout(pause, self.has(process)).await {'
+replace = 'if !matches!(timeout(pause, self.has(process)).await, Ok(Ok(true))) {'
+test = 'batchwright::postgres::r15_a_transaction_is_gone_when_its_server_has_vanished'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a transaction is there if another server has a process with its number'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '1000000)::bigint = $1'
+replace = '1000000)::bigint >= $1'
+test = 'batchwright::postgres::r15_a_transaction_is_gone_when_there_is_another_server'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a transaction is there although its process has ended'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'pg_stat_activity where pid = $2)'
+replace = 'pg_stat_activity where pid = $2 or true)'
+test = 'batchwright::postgres::r15_a_transaction_is_gone_when_its_function_waits_too_long'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a server that only reads says that a transaction is gone'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'select pg_is_in_recovery() or ('
+replace = 'select ('
+test = 'batchwright::postgres::r15_a_transaction_is_gone_when_there_is_another_server'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: functions can have every connection of the engine'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'places: Arc::new(Semaphore::new(rooms + OWN)),'
+replace = 'places: Arc::new(Semaphore::new(rooms)),'
+test = 'batchwright::postgres::r15_parts_that_wait_for_a_connection_do_not_fail'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: more functions work in a transaction than the program wants'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+Connections::new(pool, most)),
+            known: self.known,'''
+replace = '''
+Connections::new(pool, most + 9)),
+            known: self.known,'''
+test = 'batchwright::postgres::r15_the_functions_work_in_no_more_transactions_than_set'
+
+[[change]]
+rule = 'R18'
+what = 'PostgreSQL: a commit is looked up while it may still be under way'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'part = $3 for update";'
+replace = 'part = $3";'
+test = 'batchwright::postgres::r18_settle_waits_for_a_commit_under_way'
+
+[[change]]
+rule = 'R19'
+what = 'PostgreSQL: a statement of the engine that is over the time limit of the role ends the start'
+file = 'crates/batchwright/src/postgres/errors.rs'
+find = '''
+        Some("57014") => OfTheEngine(error).into(),
+'''
+replace = ''
+test = 'batchwright::postgres::r19_a_time_limit_for_statements_ends_no_start_that_only_waits'
+
+[[change]]
+rule = 'R19'
+what = 'PostgreSQL: the first question of a store is not asked again'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'known.map_err(of_the_engine)'
+replace = 'known'
+test = 'batchwright::postgres::r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done'
+
+[[change]]
+rule = 'R31'
+what = 'PostgreSQL: a statement of the engine that was too slow is an error of the function'
+file = 'crates/batchwright/src/postgres/errors.rs'
+find = 'OfTheEngine(error).into()'
+replace = 'crate::passing(error)'
+test = 'batchwright::postgres::r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: nobody notices that the user ended the transaction'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+
+        and current_setting('batchwright.tx', true) = 'open''''
+replace = ''
+test = 'batchwright::postgres::r20_a_transaction_that_the_user_ended_is_noticed'
+
+[[change]]
+rule = 'R5'
+what = 'PostgreSQL: a start that asks again in the next round stays in the last one'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'do update set run = excluded.run, seen_at'
+replace = 'do update set seen_at'
+test = 'batchwright::postgres::r5_a_start_that_asks_again_works_in_the_next_round'
+
+[[change]]
+rule = 'R5'
+what = 'PostgreSQL: a start is asked to stop although that was the round before'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'stop = batchwright_start.stop and batchwright_start.run = excluded.run'
+replace = 'stop = batchwright_start.stop'
+test = 'batchwright::postgres::r5_a_start_that_asks_again_works_in_the_next_round'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a commit is not noticed if something has failed after it'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(mark.as_ref() == Some(&self.mark))'
+replace = 'Ok(mark.is_none())'
+test = 'batchwright::postgres::r20_a_function_that_commits_and_then_fails_in_a_transaction_of_its_own_is_not_called_again'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a locked table hides that no transaction is open any more'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'self.setting("", "tx")'
+replace = 'self.setting("select from batchwright_lease;", "tx")'
+test = 'batchwright::postgres::r20_a_transaction_that_the_user_ended_is_noticed_without_a_table'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a locked table hides a commit if something has failed after it'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'self.setting("rollback; begin;", "mark")'
+replace = 'self.setting("rollback; begin; select from batchwright_lease;", "mark")'
+test = 'batchwright::postgres::r20_a_transaction_that_the_user_ended_is_noticed_without_a_table'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: the answer that a transaction has ended waits for a rollback'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'if !matches!(e, CommitError::Ended) {'
+replace = '{'
+test = 'batchwright::postgres::r20_the_answer_that_a_transaction_has_ended_comes_at_once'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a commit leaves no mark'
+file = 'crates/batchwright/src/postgres.rs'
+find = "set batchwright.mark = '{mark}'"
+replace = "set local batchwright.mark = '{mark}'"
+test = 'batchwright::postgres::r20_check_notices_a_transaction_that_the_function_has_begun_itself'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: every transaction has the same mark'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let mark = format!("{}/{}", claim.owner, TRANSACTIONS.fetch_add(1, Relaxed));'
+replace = 'let mark = format!("{}/{}", claim.owner, 0 * TRANSACTIONS.fetch_add(1, Relaxed));'
+test = 'batchwright::postgres::r20_check_notices_a_transaction_that_the_function_has_begun_itself'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: an error that a function hides after its commit is one of the database'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'e = why;'
+replace = 'let _ = why;'
+test = 'batchwright::postgres::r20_a_function_that_commits_and_hides_an_error_in_a_transaction_of_its_own_is_refused'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: the engine reads something in the transaction before the function does'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'format!("begin; {ABOUT}; commit; {begin}")'
+replace = 'format!("{begin}; {ABOUT}")'
+test = 'batchwright::postgres::r20_a_function_can_choose_the_isolation_level'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: nobody hears after an error that the part has another owner'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok((!asked.is_owned).then_some(CommitError::NotOwner))'
+replace = 'Ok((!asked.is_owned).then_some(CommitError::NotOwner).filter(|_| false))'
+test = 'batchwright::postgres::r21_check_notices_that_the_part_has_another_owner'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: nobody hears that the part has another owner if no statement has failed'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),'
+replace = 'Ok(asked) if !asked.is_owned => return Ok(()),'
+test = 'batchwright::postgres::r21_check_notices_that_the_part_has_another_owner'
+
+[[change]]
+rule = 'R21'
+what = '''PostgreSQL: a row that comes twice in an upsert is nobody's fault'''
+file = 'crates/batchwright/src/postgres/errors.rs'
+find = 'Some("21" | "22"'
+replace = 'Some("22"'
+test = 'batchwright::postgres::r21_errors_about_a_row_blame_the_data'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: above `read committed` nobody sees that the part has another owner'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(asked) if asked.is_now => return Ok(()),'
+replace = 'Ok(asked) if asked.is_now || asked.is_owned => return Ok(()),'
+test = 'batchwright::postgres::r21_check_notices_another_owner_whatever_the_isolation_level'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: items in doubt count for the limit of a step'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'select coalesce(sum(rejected), 0)::bigint from'
+replace = 'select coalesce(sum(rejected + in_doubt), 0)::bigint from'
+test = 'batchwright::postgres::r21_the_items_that_a_step_has_set_aside_are_counted'
+
+[[change]]
+rule = 'R28'
+what = 'PostgreSQL: a step that is not there is not named as unfinished'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+select begun.step, null, false from unnest($4::text[]) as begun (step)
+    where'''
+replace = '''
+select begun.step, null, false from unnest($4::text[]) as begun (step)
+    where false and'''
+test = 'batchwright::postgres::r28_steps_that_are_not_there_are_unfinished'
+
+[[change]]
+rule = 'R28'
+what = 'PostgreSQL: only open steps are found inside of a part'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'order by step limit 10'
+replace = '''
+and exists (select from batchwright_lease l where l.run = $1 and l.step = batchwright_step.step)
+order by step limit 10'''
+test = 'batchwright::postgres::r28_what_was_begun_inside_of_a_part_is_found'
+
+[[change]]
+rule = 'R28'
+what = 'PostgreSQL: the steps of another run are found inside of a part'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+select step from batchwright_step
+where run = $1 and'''
+replace = '''
+select step from batchwright_step
+where $1 > 0 and'''
+test = 'batchwright::postgres::r28_what_was_begun_inside_of_a_part_is_found'
+
+[[change]]
+rule = 'R29'
+what = 'PostgreSQL: a step is said to be done although a part of it is not'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'having count(*) filter (where done) = {all}'
+replace = 'having count(*) = {all}'
+test = 'batchwright::postgres::r29_whether_a_step_is_done_is_told_without_taking_a_part'
+
+[[change]]
+rule = 'R29'
+what = 'PostgreSQL: a start that has died counts among those that are asked to stop'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+                is_alive!()
+'''
+replace = '''
+                "ended_at is null"
+'''
+test = 'batchwright::postgres::r29_all_starts_at_work_are_asked_to_stop'
+
+[[change]]
+rule = 'R31'
+what = 'PostgreSQL: a server that refuses connections looks like a pool that is used up'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'Err(refused.unwrap_or(sqlx::Error::PoolTimedOut))'
+replace = '''
+{
+                    let _: Option<sqlx::Error> = refused;
+                    Err(sqlx::Error::PoolTimedOut)
+                }'''
+test = 'batchwright::postgres::r31_an_error_says_that_the_server_refuses_connections'
+
+[[change]]
+rule = 'R9'
+what = 'PostgreSQL: the last save changes the lease at every isolation level'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where $14 and is_low and (l.run'
+replace = 'where $14 and (l.run'
+test = 'batchwright::postgres::r9_a_function_can_take_long_whatever_its_isolation_level'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a function that has committed is forgotten if its part has another owner'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(asked) if !asked.is_open => return Err(CommitError::Ended),'
+replace = 'Ok(asked) if !asked.is_open && asked.is_owned => return Err(CommitError::Ended),'
+test = 'batchwright::postgres::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: what a function has set for the session reaches the next one'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = 'Ok(about) if about.settings == made.settings => {'
+replace = 'Ok(about) => {'
+test = 'batchwright::postgres::r20_what_a_function_sets_for_the_session_does_not_reach_the_next_one'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a start looks alive although its process is dead'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'select *, {is_alive} as is_alive from'
+replace = 'select *, b.ended_at is null as is_alive from'
+test = 'batchwright::postgres::r33_whoever_looks_at_a_run_sees_all_of_it'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a part that kills its processes looks like any other'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'not is_owned and vanished >= $2'
+replace = 'not is_owned and vanished > $2'
+test = 'batchwright::postgres::r33_whoever_looks_at_a_run_sees_all_of_it'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a run is deleted while it is open'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'from batchwright_run r where ended_at < clock_timestamp()'
+replace = 'from batchwright_run r where created_at < clock_timestamp()'
+test = 'batchwright::postgres::r33_old_runs_are_deleted_and_forgotten'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a start fails if its old run is deleted at this moment'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+query.fetch_optional(&mut *connection).await?;
+            // Somebody can have begun'''
+replace = '''
+Some(query.fetch_one(&mut *connection).await?);
+            // Somebody can have begun'''
+test = 'batchwright::postgres::r33_a_start_can_meet_the_moment_in_which_its_old_run_is_deleted'

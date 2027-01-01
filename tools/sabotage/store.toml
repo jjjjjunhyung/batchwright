@@ -1,0 +1,25 @@
+# Changes to store.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R13'
+what = 'a part is tried for ever'
+file = 'crates/batchwright/src/store.rs'
+find = 'pub const VANISHED_LIMIT: i32 = 5;'
+replace = 'pub const VANISHED_LIMIT: i32 = 30;'
+test = 'batchwright-testkit::parts::r13_a_part_that_kills_every_process_is_given_up_after_5_and_the_others_are_done'
+
+[[change]]
+rule = 'R15'
+what = 'a call of an operator may wait for longer than two minutes'
+file = 'crates/batchwright/src/store.rs'
+find = 'let limit = Duration::from_secs(120);'
+replace = 'let limit = Duration::from_secs(150);'
+test = 'batchwright::mongodb::r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end'
+
+[[change]]
+rule = 'R15'
+what = 'what is written about sent items waits for functions that take hours'
+file = 'crates/batchwright/src/store.rs'
+find = 'place = urgent.acquire_owned() => place,'
+replace = 'place = std::future::pending() => place,'
+test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
