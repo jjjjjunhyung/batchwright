@@ -426,7 +426,7 @@ what = 'MongoDB: a late call works on a step that has ended'
 file = 'crates/batchwright/src/mongodb.rs'
 find = '["closing", "failure"].map('
 replace = '["closing"].map('
-test = 'batchwright::mongodb::r4_a_step_whose_split_was_cut_off_ends_or_goes_on'
+test = 'batchwright::mongodb::r4_a_late_call_gets_no_part_of_a_step_that_has_ended'
 
 [[change]]
 rule = 'R4'

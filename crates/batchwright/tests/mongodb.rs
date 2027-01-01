@@ -208,6 +208,20 @@ impl MongoDb {
         changed.expect("nobody else has the row");
     }
 
+    /// The rows of one of our collections, as `docs/tables.md` has them.
+    async fn rows_like(&self, name: &str, like: Document) -> Vec<Value> {
+        let rows = self.of(&format!("batchwright_{name}")).find(like).await;
+        let rows: Vec<_> = rows.expect("no rows").try_collect().await.expect("no rows");
+        let rows = rows.into_iter().map(|mut row| {
+            // The key of a run and of a start is the number itself.
+            if let Some(number @ Bson::Int64(_)) = row.remove("_id") {
+                row.insert(name, number);
+            }
+            serde_json::to_value(row).expect("no JSON")
+        });
+        rows.collect()
+    }
+
     async fn index(&self, name: &str, keys: Document) {
         let index = IndexModel::builder().keys(keys).build();
         let made = self.of(name).create_index(index).await;
@@ -320,16 +334,12 @@ impl Database for MongoDb {
     }
 
     async fn table(&self, name: &str) -> Vec<Value> {
-        let rows = self.of(&format!("batchwright_{name}")).find(doc! {}).await;
-        let rows: Vec<_> = rows.expect("no rows").try_collect().await.expect("no rows");
-        let rows = rows.into_iter().map(|mut row| {
-            // The key of a run and of a start is the number itself.
-            if let Some(number @ Bson::Int64(_)) = row.remove("_id") {
-                row.insert(name, number);
-            }
-            serde_json::to_value(row).expect("no JSON")
-        });
-        rows.collect()
+        self.rows_like(name, doc! {}).await
+    }
+
+    async fn table_of(&self, name: &str, run: i64) -> Vec<Value> {
+        let number = if name == "run" { "_id" } else { "run" };
+        self.rows_like(name, doc! { number: run }).await
     }
 
     async fn set_version(&self, version: Option<i32>) {
@@ -1831,7 +1841,7 @@ fn r29_a_late_call_does_not_take_the_wish_to_stop_away() {
             let rows = db.of("batchwright_start");
             let row = rows.find_one(doc! { "_id": start }).await;
             let row = row.expect("no answer").expect("it is there");
-            assert_eq!(row.get_i64("run"), Ok(run));
+            assert_eq!(row.get_i64("run").expect("no run"), run);
             assert_eq!(open().await, run);
             let beat = near.beat(start, LONG, &[]).await.expect("no answer");
             assert!(beat.stop, "it does not hear of the wish");
@@ -3175,6 +3185,31 @@ fn r4_a_late_call_gets_no_part_of_a_step_that_is_being_ended() {
             let done = done.expect("it is over");
             assert_eq!(done.failure.as_deref(), Some("it is broken"));
         }
+    });
+}
+
+/// The same when it has the part already, and looks once more whether somebody ends the step. By then the step has ended.
+#[test]
+fn r4_a_late_call_gets_no_part_of_a_step_that_has_ended() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let words = [on!("findAndModify", part), on!("find", step)];
+        let (client, [part, step]) = db.lines(words).await;
+        let slow = db.store_of(&client);
+        part.hold();
+        let late = slow.take(&at, start, number(), LONG, &[], &[]);
+        let ends = async {
+            part.holds().await;
+            step.hold();
+            part.go();
+            step.holds().await;
+            let ended = near.fail(&at, start, "it is broken", &[]).await;
+            ended.expect("the step cannot be ended");
+            step.go();
+        };
+        let (late, ()) = join(late, ends).await;
+        assert_eq!(late.expect("no answer"), Take::Wait);
     });
 }
 

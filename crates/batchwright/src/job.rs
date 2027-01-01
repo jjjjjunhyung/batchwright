@@ -226,6 +226,9 @@ impl Job {
     /// Before the program ends, it has to [`stop`](Spawned::stop) the job and wait for it. Otherwise the job is cut off, and the
     /// next start waits for the [`lease`](Self::lease) of this one, as after a crash.
     ///
+    /// In a test with a paused clock, time goes by while the job works, so it can run into its time limits. [`run`](Self::run) does not
+    /// have that.
+    ///
     /// ```no_run
     /// # use batchwright::{Cx, Job, Result, store::Store};
     /// # async fn import<Tx: Send>(cx: Cx<Tx>, file: &str) -> Result<()> { Ok(()) }

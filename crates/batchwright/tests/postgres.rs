@@ -61,6 +61,15 @@ impl Postgres {
         .await;
     }
 
+    /// The rows of one of our tables, as `docs/tables.md` has them.
+    async fn rows_like(&self, name: &str, like: &str) -> Vec<Value> {
+        let sql = format!("select row_to_json(t)::text from batchwright_{name} t {like}");
+        let rows = sqlx::query_scalar(AssertSqlSafe(sql));
+        let rows: Vec<String> = rows.fetch_all(&self.pool).await.expect("no table");
+        let rows = rows.iter().map(|row| serde_json::from_str(row));
+        rows.collect::<Result<_, _>>().expect("no JSON")
+    }
+
     async fn run(&self, sql: &'static str) {
         let done = sqlx::raw_sql(sql).execute(&self.pool).await;
         done.expect(sql);
@@ -148,11 +157,11 @@ impl Database for Postgres {
     }
 
     async fn table(&self, name: &str) -> Vec<Value> {
-        let sql = format!("select row_to_json(t)::text from batchwright_{name} t");
-        let rows = sqlx::query_scalar(AssertSqlSafe(sql));
-        let rows: Vec<String> = rows.fetch_all(&self.pool).await.expect("no table");
-        let rows = rows.iter().map(|row| serde_json::from_str(row));
-        rows.collect::<Result<_, _>>().expect("no JSON")
+        self.rows_like(name, "").await
+    }
+
+    async fn table_of(&self, name: &str, run: i64) -> Vec<Value> {
+        self.rows_like(name, &format!("where run = {run}")).await
     }
 
     async fn set_version(&self, version: Option<i32>) {
