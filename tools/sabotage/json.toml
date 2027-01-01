@@ -34,8 +34,8 @@ test = 'batchwright-testkit::steps::r7_a_result_that_cannot_be_read_back_is_refu
 rule = 'R7'
 what = 'a number changes on its way through the database'
 file = 'Cargo.toml'
-find = 'serde_json = { version = "1.0.142", features = ["float_roundtrip"] }'
-replace = 'serde_json = "1.0.142"'
+find = 'features = ["float_roundtrip", "raw_value"] }'
+replace = 'features = ["raw_value"] }'
 test = 'batchwright::postgres::r2_a_completed_run_keeps_its_value'
 
 [[change]]

@@ -102,6 +102,8 @@ pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
+pub use files::json_array::{JsonArray, JsonArrayPosition, JsonArrayReader, json_array};
+pub use files::json_lines::{JsonLines, JsonLinesReader, json_lines};
 pub use files::lines::{LinePosition, Lines, LinesReader, lines};
 pub use files::packed::PackedFile;
 pub use files::pieces::Piece;

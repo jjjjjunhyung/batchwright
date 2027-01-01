@@ -31,6 +31,7 @@ macro_rules! skips_lines {
         }
     };
 }
+pub(super) use skips_lines;
 
 /// Reads the lines of a text file, each as a `String`.
 ///

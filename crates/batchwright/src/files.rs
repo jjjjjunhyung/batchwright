@@ -7,8 +7,10 @@
 
 #[cfg(feature = "csv")]
 pub(crate) mod csv;
-#[cfg(feature = "csv")]
 mod exact;
+mod json;
+pub(crate) mod json_array;
+pub(crate) mod json_lines;
 pub(crate) mod lines;
 pub(crate) mod packed;
 pub(crate) mod pieces;
