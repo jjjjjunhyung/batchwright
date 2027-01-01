@@ -852,14 +852,17 @@ enum Way {
     Write,
     Send(Doubt),
     SendEach(Doubt),
+    SendOne(Doubt),
 }
 
-const WAYS: [Way; 5] = [
+const WAYS: [Way; 7] = [
     Way::Write,
     Way::Send(Doubt::Resend),
     Way::Send(Doubt::Record),
     Way::SendEach(Doubt::Resend),
     Way::SendEach(Doubt::Record),
+    Way::SendOne(Doubt::Resend),
+    Way::SendOne(Doubt::Record),
 ];
 
 impl Way {
@@ -884,6 +887,10 @@ impl Way {
                     Ok(items.iter().map(|_| Ok(())).collect::<Vec<Result<()>>>())
                 };
                 items.send_each(doubt, send).await
+            }
+            Way::SendOne(doubt) => {
+                let send = async |item: &i64, again| p.deliver(&[*item], again).await;
+                items.send_one(doubt, send).await
             }
         }
     }

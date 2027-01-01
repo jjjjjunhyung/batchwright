@@ -85,6 +85,8 @@ pub trait Reader: Send {
     /// in the record is about this record only (R26).
     ///
     /// It can be called once more before the last records are saved, because the engine also looks at the position of the one behind them.
+    /// So a source that waits for something new, such as one for a queue, holds them up meanwhile. Let it end with `None` if nothing
+    /// comes for a while.
     fn next(
         &mut self,
     ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
