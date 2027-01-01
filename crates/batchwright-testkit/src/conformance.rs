@@ -6,10 +6,10 @@
 
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Inside, LEFT_IN_DOUBT, Opened, Other,
-    Reject, RunQuery, RunState, Save, Settled, StepId, Store, TAKEN_OUT, Take, Unfinished,
-    VANISHED_LIMIT,
+    Reject, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, Store, TAKEN_OUT, Take,
+    Unfinished, VANISHED_LIMIT, Work,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result};
+use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use futures_util::FutureExt;
 use futures_util::future::{join, join_all, join3};
 use serde_json::{Value, json};
@@ -63,6 +63,21 @@ pub trait Database: Sized {
 
     /// Gives the tables another version, or takes all of them away.
     fn set_version(&self, version: Option<i32>) -> impl Future<Output = ()>;
+
+    /// Says that so much was added to the tables since 0.1.0, whatever is in them.
+    fn set_additions(&self, additions: i32) -> impl Future<Output = ()>;
+
+    /// Puts the tables of 0.1.0 in the place of these, without any rows.
+    fn make_older(&self) -> impl Future<Output = ()>;
+
+    /// What a program calls before its first start.
+    fn prepare(store: &Self::Store) -> impl Future<Output = Result<(), Error>>;
+
+    /// Gives a run a state that this version of the crate does not know.
+    fn set_state(&self, run: i64, state: &'static str) -> impl Future<Output = ()>;
+
+    /// Takes out of a run what 0.1.0 does not write when it completes one.
+    fn forget_totals(&self, run: i64) -> impl Future<Output = ()>;
 
     /// Whether its clock has nothing to do with that of the computer.
     fn has_a_clock_of_its_own(&self) -> bool {
@@ -118,6 +133,7 @@ macro_rules! conformance {
             r11_a_lease_that_was_renewed_is_not_taken
             r11_a_beat_needs_no_connection_of_the_job
             r11_a_beat_does_not_wait_for_a_commit
+            r38_a_note_needs_no_connection_of_the_job
             r11_a_take_does_not_wait_for_a_commit
             r11_a_take_is_quick_although_there_are_many_parts
             r11_the_end_of_a_start_and_its_last_take_can_pass_each_other
@@ -137,6 +153,10 @@ macro_rules! conformance {
         $crate::conformance! { $database:
             r6_tables_of_another_version_are_refused
             r6_nobody_changes_a_run_in_tables_of_another_version
+            r6_a_program_that_misses_something_in_the_tables_says_so
+            r6_more_than_a_program_knows_is_in_nobodys_way
+            r6_twenty_processes_prepare_at_once
+            r6_a_run_in_a_state_that_nobody_knows_is_left_alone
             r15_a_transaction_that_is_there_is_not_gone
             r20_a_transaction_that_the_user_ended_is_noticed
             r20_check_notices_a_transaction_that_the_user_ended
@@ -175,6 +195,7 @@ macro_rules! conformance {
             r5_a_run_can_be_given_up_while_others_work_on_it
             r5_what_happens_to_a_run_is_nothing_to_another_one
             r5_what_does_not_fit_the_run_is_refused
+            r6_a_note_with_something_new_in_it_is_left_alone
             r5_a_run_is_begun_anew_once
             r5_there_are_never_two_open_rounds
             r5_a_start_that_asks_again_works_in_the_next_round
@@ -211,6 +232,7 @@ macro_rules! conformance {
             r13_a_part_is_given_up_after_five_owners
             r13_only_owners_that_saved_nothing_are_counted
             r13_what_is_saved_inside_of_a_part_counts
+            r13_whoever_looks_at_a_run_sees_when_it_was_unblocked
             r14_a_start_that_ended_has_no_parts
             r15_a_transaction_that_was_left_open_is_in_nobodys_way
             r16_rows_and_state_are_saved_together
@@ -227,10 +249,15 @@ macro_rules! conformance {
             r29_whether_a_step_is_done_is_told_without_taking_a_part
             r29_all_starts_at_work_are_asked_to_stop
             r29_a_wish_to_stop_is_about_one_round
-            r30_what_an_operator_asks_for_is_followed_or_refused
+            r30_what_an_operator_asks_for_is_followed
             r33_whoever_looks_at_a_run_sees_all_of_it
+            r33_a_run_that_somebody_works_on_says_so
+            r33_a_run_is_found_by_its_job_and_its_key
+            r33_a_run_says_what_was_left_out_in_it
             r33_old_runs_are_deleted_and_forgotten
             r33_no_run_has_the_number_of_a_deleted_one
+            r38_what_each_start_has_done_is_kept
+            r38_only_a_start_that_is_at_work_is_written_about
         }
     };
     ($database:path: $($check:ident)*) => {
@@ -579,6 +606,12 @@ impl<'a, D: Database> Start<'a, D> {
     async fn beat_for(&self, lease: Duration, owners: &[(i64, Duration)]) -> Beat {
         let beat = insist(&self.store, || self.store.beat(self.id, lease, owners)).await;
         beat.expect("`beat` failed")
+    }
+
+    /// Writes down what the start has done for its steps.
+    async fn note(&self, work: &[Work]) {
+        let noted = insist(&self.store, || self.store.note(self.run, self.id, work)).await;
+        noted.expect("`note` failed");
     }
 
     /// Ends a step because the job goes on without it.
@@ -1079,8 +1112,8 @@ pub async fn r5_what_does_not_fit_the_run_is_refused<D: Database>(db: &D) {
     }
 }
 
-/// A run that failed or was stopped is open, and its parts are where they were. The same if a start says that it has found the run
-/// completed, because a failover can have opened it again since then.
+/// A run that failed or was stopped is open, and its parts are where they were. The same after a start that was refused, and if one says
+/// that it has found the run completed, because a failover can have opened it again since then.
 pub async fn r5_a_failed_or_stopped_run_is_carried_on<D: Database>(db: &D) {
     let failure = "$set: \"it\" 'failed' \u{d55c}";
     let endings = [
@@ -1091,6 +1124,7 @@ pub async fn r5_a_failed_or_stopped_run_is_carried_on<D: Database>(db: &D) {
             json!(failure),
         ),
         (Ending::Failed(failure.into()), "failed", json!(failure)),
+        (Ending::Refused(failure.into()), "refused", json!(failure)),
         (Ending::AlreadyCompleted, "completed", Value::Null),
     ];
     let first = Start::new(db, "key").await;
@@ -1136,6 +1170,29 @@ pub async fn r6_tables_of_another_version_are_refused<D: Database>(db: &D) {
     }
 }
 
+/// What the calls of an operator say about tables that they refuse. Those that do not are in the list.
+async fn not_refused<S: Store>(store: &S, run: i64) -> Vec<String> {
+    let refused = |what: &str, answer: Option<Error>| match answer {
+        Some(error) if error.kind() == ErrorKind::Tables => None,
+        Some(error) => Some(format!("{what}: {error}")),
+        None => Some(format!("{what} does its work")),
+    };
+    let answers = [
+        refused("runs", store.runs(&RunQuery::new()).await.err()),
+        refused("find", store.find(JOB, "key").await.err()),
+        refused("starts", store.starts(run, 10).await.err()),
+        refused("steps", store.steps(run).await.err()),
+        refused("rejects", store.rejects(run, 0, 10).await.err()),
+        refused("stop", store.stop(JOB, "key").await.err()),
+        refused("drop_step", store.drop_step(JOB, "key", "step").await.err()),
+        refused("abandon", store.abandon(JOB, "key").await.err()),
+        refused("again", store.again(JOB, "key").await.err()),
+        refused("unblock", store.unblock(JOB, "key").await.err()),
+        refused("delete", store.delete(Duration::ZERO).await.err()),
+    ];
+    answers.into_iter().flatten().collect()
+}
+
 /// An operator with a program that is too old for the tables changes nothing in them, and is told so.
 pub async fn r6_nobody_changes_a_run_in_tables_of_another_version<D: Database>(db: &D) {
     let start = Start::new(db, "key").await;
@@ -1144,23 +1201,156 @@ pub async fn r6_nobody_changes_a_run_in_tables_of_another_version<D: Database>(d
     db.set_version(Some(3)).await;
     // A program that begins after that.
     let store = db.process().await;
-    let refused = |what: &str, answer: Option<Error>| match answer {
-        Some(error) if error.kind() == ErrorKind::Tables => None,
-        Some(error) => Some(format!("{what}: {error}")),
-        None => Some(format!("{what} does its work")),
+    assert_none(not_refused(&store, start.run).await);
+}
+
+/// The tables are those of 0.1.0. A program that needs more does nothing in them, but says what to call, also to an operator. Once
+/// somebody has called it, the same program goes on, and `prepare` can be called again.
+pub async fn r6_a_program_that_misses_something_in_the_tables_says_so<D: Database>(db: &D) {
+    db.make_older().await;
+    let (store, other) = (db.process().await, db.process().await);
+    for _ in 0..2 {
+        let opened = store
+            .open(JOB, "key", &Value::Null, number(), LONG, false)
+            .await;
+        let error = opened.expect_err("something is missing");
+        assert!(is(&error, ErrorKind::Tables), "{error:?}");
+        assert!(error.to_string().contains("prepare"), "{error}");
+        assert_none(not_refused(&store, 1).await);
+    }
+    for _ in 0..2 {
+        let prepared = D::prepare(&other).await;
+        prepared.expect("it adds what is missing");
+    }
+    let start = Start::by(db, store, "key").await;
+    let mut claim = start.own_step("step", LONG).await;
+    start.save(&mut claim, 1, done()).await;
+    start.finish(&Ending::Completed(Value::Null)).await;
+    let found = start.store.find(JOB, "key").await;
+    assert!(found.expect("nothing is missing").is_some());
+}
+
+/// A newer program has added something, and its number is another one. Who does not know it goes on, and leaves it as it is.
+pub async fn r6_more_than_a_program_knows_is_in_nobodys_way<D: Database>(db: &D) {
+    let before = Start::new(db, "key").await;
+    db.set_additions(99).await;
+    let store = db.process().await;
+    for _ in 0..2 {
+        let prepared = D::prepare(&store).await;
+        prepared.expect("nothing is missing");
+    }
+    let version = db.table("version").await;
+    assert_eq!(version.len(), 1, "{version:?}");
+    assert_eq!(version[0]["additions"], 99, "the number is another one now");
+    let start = Start::by(db, store, "key").await;
+    assert_eq!(start.run, before.run);
+    let mut claim = start.own_step("step", LONG).await;
+    start.save(&mut claim, 1, done()).await;
+    start.finish(&Ending::Completed(Value::Null)).await;
+    for store in [&start.store, &before.store] {
+        let found = store.find(JOB, "key").await;
+        assert!(found.expect("nothing is missing").is_some());
+    }
+}
+
+/// Every process calls it before its first start, and many begin at the same moment, in an empty database and in one with the tables of
+/// 0.1.0.
+pub async fn r6_twenty_processes_prepare_at_once<D: Database>(db: &D) {
+    for is_empty in [true, false] {
+        db.make_older().await;
+        if is_empty {
+            db.set_version(None).await;
+        }
+        let begins = (0..20).map(async |process: i32| {
+            let store = db.process().await;
+            let prepared = D::prepare(&store).await;
+            prepared.map_err(|e| format!("empty: {is_empty}, process {process}: {e:?}"))?;
+            let start = Start::by(db, store, "key").await;
+            start.finish(&Ending::Stopped(None)).await;
+            Ok(())
+        });
+        let wrong = join_all(begins).await.into_iter();
+        assert_none(wrong.filter_map(Result::<(), String>::err).collect());
+        assert_eq!(db.table("version").await.len(), 1);
+        assert_eq!(starts(db).await, 20);
+    }
+}
+
+/// A newer version can have states that this one does not know, and nobody can tell what it may do with such a run. It is shown as it is.
+pub async fn r6_a_run_in_a_state_that_nobody_knows_is_left_alone<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let mut claim = start.own_step("step", LONG).await;
+    start.save(&mut claim, 1, done()).await;
+    db.set_state(start.run, "paused").await;
+    let before = db.table("run").await;
+    let store = &start.store;
+    let opened = store
+        .open(JOB, "key", &Value::Null, number(), LONG, false)
+        .await;
+    let ended = start
+        .finish_after(&[], &Ending::Completed(Value::Null))
+        .await;
+    let refused = |what: &str, answer: Option<BoxError>| match answer {
+        Some(error) if is(&error, ErrorKind::Tables) && error.to_string().contains("`paused`") => {
+            None
+        }
+        answer => Some(format!("{what}: {answer:?}")),
     };
+    let of = |answer: Result<(), Error>| answer.err().map(Into::into);
     let answers = [
-        refused("runs", store.runs(&RunQuery::new()).await.err()),
-        refused("steps", store.steps(start.run).await.err()),
-        refused("rejects", store.rejects(start.run, 0, 10).await.err()),
-        refused("stop", store.stop(JOB, "key").await.err()),
-        refused("drop_step", store.drop_step(JOB, "key", "step").await.err()),
-        refused("abandon", store.abandon(JOB, "key").await.err()),
-        refused("again", store.again(JOB, "key").await.err()),
-        refused("unblock", store.unblock(JOB, "key").await.err()),
-        refused("delete", store.delete(Duration::ZERO).await.err()),
+        refused("open", opened.err()),
+        refused("finish", ended.err()),
+        refused("stop", of(store.stop(JOB, "key").await.map(drop))),
+        refused("drop_step", of(store.drop_step(JOB, "key", "step").await)),
+        refused("abandon", of(store.abandon(JOB, "key").await)),
+        refused("again", of(store.again(JOB, "key").await)),
+        refused("unblock", of(store.unblock(JOB, "key").await)),
     ];
     assert_none(answers.into_iter().flatten().collect());
+    assert_eq!(db.table("run").await, before, "something has changed");
+    let found = store.find(JOB, "key").await.expect("anybody can look");
+    assert_eq!(found.expect("it is there").state, "paused");
+    start.finish(&Ending::Stopped(None)).await;
+}
+
+/// A newer version can note more about the items on their way out. Whoever ends the step without them would have to know what became of
+/// them. So nobody does it who does not know it, and the part stays as it is.
+pub async fn r6_a_note_with_something_new_in_it_is_left_alone<D: Database>(db: &D) {
+    for way in Without::ALL {
+        let start = Start::new(db, way.reason()).await;
+        let files = start.split("files", 2).await;
+        let inside = "files[0] > send";
+        let mut part = start.own(&files, LONG).await;
+        start.save(&mut part, number(), chunk()).await;
+        start
+            .split_with(inside, &[Value::Null], Some(&part), &[])
+            .await;
+        let mut inner = start.own(&start.at(inside), LONG).await;
+        let note = Some(json!({ "maybe": [1], "later": [2] }));
+        let sends = Save {
+            sending: note.clone(),
+            ..chunk()
+        };
+        start.save(&mut inner, number(), sends).await;
+        for claim in [&part, &inner] {
+            start.release(claim).await;
+        }
+        for _ in 0..2 {
+            let ended = insist(&start.store, || way.end(&start)).await;
+            let error = ended.expect_err("nobody knows what this means");
+            assert!(is(&error, ErrorKind::Tables), "{way:?}: {error:?}");
+            assert!(error.to_string().contains("`later`"), "{error}");
+        }
+        assert_eq!(rejects_of(&start).await, [], "{way:?}");
+        assert_eq!(start.step_done(&files).await, None, "{way:?}");
+        // Whoever knows it goes on there.
+        let again = start.own(&start.at(inside), LONG).await;
+        assert_eq!((again.seq, again.sending), (1, note), "{way:?}");
+        let Take::Part(other) = start.take(&files, number(), LONG, &[0]).await else {
+            panic!("{way:?}: the other part is free");
+        };
+        assert_eq!(other.part, 1);
+    }
 }
 
 // ---------------------------------------------------------------- the end of a run
@@ -2433,6 +2623,18 @@ pub async fn r11_a_beat_needs_no_connection_of_the_job<D: Remote>(db: &D) {
     );
 }
 
+/// The history is written beside the heartbeat, so it does not wait for the job either.
+pub async fn r38_a_note_needs_no_connection_of_the_job<D: Remote>(db: &D) {
+    let (store, connections) = db.busy().await;
+    let start = Start::new(db, "key").await;
+    let work = [work("step", SHORT)];
+    let noted = timeout(LEASE, store.note(start.run, start.id, &work));
+    let noted = noted.await.expect("it waits for a connection of the job");
+    noted.expect("`note` failed");
+    drop(connections);
+    assert_eq!(db.table("work").await.len(), 1);
+}
+
 /// Leases are rows of their own, so that renewing them never waits for the transaction of a chunk.
 pub async fn r11_a_beat_does_not_wait_for_a_commit<D: Remote>(db: &D) {
     let mut slow = vec![];
@@ -2852,6 +3054,28 @@ pub async fn r13_a_part_is_given_up_after_five_owners<D: Database>(db: &D) {
         BTreeSet::new(),
         "`unblock` took a part from an owner that is alive"
     );
+}
+
+/// Who asks how often a run has failed in a row begins to count anew after that, so it has to be written down.
+pub async fn r13_whoever_looks_at_a_run_sees_when_it_was_unblocked<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let other = Start::new(db, "other").await;
+    let unblocked_at = async |run: i64| {
+        let rows = db.table("run").await;
+        let row = rows.into_iter().find(|row| row["run"] == run);
+        row.expect("the run is there")["unblocked_at"].clone()
+    };
+    assert_eq!(unblocked_at(start.run).await, Value::Null);
+    let mut last = Value::Null;
+    for _ in 0..2 {
+        sleep(Duration::from_millis(20)).await;
+        let unblocked = start.store.unblock(JOB, "key").await;
+        unblocked.expect("the run cannot be unblocked");
+        let now = unblocked_at(start.run).await;
+        assert_ne!(now, last, "it was unblocked once more");
+        last = now;
+    }
+    assert_eq!(unblocked_at(other.run).await, Value::Null);
 }
 
 /// What is given back does not count as vanished, and anything saved sets the count back.
@@ -3319,6 +3543,7 @@ pub async fn r16_every_field_of_a_save_comes_back<D: Database>(db: &D) {
     let all = Save {
         position: Some(nasty()),
         source: Some(json!({ "of": nasty() })),
+        settings: Some(json!({ "how": nasty() })),
         sending: Some(json!({ "maybe": [nasty()] })),
         counts: counts(1, 20, 300, 4_000),
         ..chunk()
@@ -3328,6 +3553,7 @@ pub async fn r16_every_field_of_a_save_comes_back<D: Database>(db: &D) {
     let expected = Claim {
         position: all.position,
         source: all.source,
+        settings: all.settings,
         sending: all.sending,
         counts: all.counts,
         ..claim.clone()
@@ -3363,8 +3589,8 @@ pub async fn r16_every_field_of_a_save_comes_back<D: Database>(db: &D) {
     start.save(&mut stored, 3, null).await;
     let found = start.reread(&stored).await;
     assert_eq!(
-        (found.position, found.sending, found.source),
-        (nothing.clone(), nothing, left.source),
+        (found.position, found.sending, found.source, found.settings),
+        (nothing.clone(), nothing, left.source, left.settings),
         "a position can be null, which is not the same as none"
     );
     let last = Save {
@@ -3391,17 +3617,22 @@ pub async fn r16_rejects_are_saved_with_their_chunk<D: Database>(db: &D) {
     let start = Start::new(db, "key").await;
     let mut claim = start.own_step("step", LONG).await;
     let reason = "\u{d55c}".repeat(4_000);
-    let reject = |kind, position, reason: &str| Reject {
+    let reject = |kind, position, reason: &str, item: Option<&str>| Reject {
         position,
         kind,
         reason: reason.into(),
-        item: None,
+        item: item.map(Into::into),
     };
     let rejects = vec![
-        reject("read", json!(1), "$no 'number'"),
-        reject("work", nasty(), &reason),
-        reject("write", json!(null), ""),
-        reject("doubt", json!([4]), "\"\\"),
+        reject(
+            "read",
+            json!(1),
+            "$no 'number'",
+            Some("1;$x;'y';\"z\"\r\n\t\\"),
+        ),
+        reject("work", nasty(), &reason, Some(&reason)),
+        reject("write", json!(null), "", Some("")),
+        reject("doubt", json!([4]), "\"\\", None),
     ];
     let save = Save {
         rejects: rejects.clone(),
@@ -3431,6 +3662,7 @@ pub async fn r16_rejects_are_saved_with_their_chunk<D: Database>(db: &D) {
             (&reject.position, &json!(reject.reason))
         );
         assert_eq!((&row["step"], &row["part"]), (&json!("step"), &json!(0)));
+        assert_eq!(row["item"], json!(reject.item), "{}", reject.kind);
     }
 }
 
@@ -5701,62 +5933,112 @@ pub async fn r29_a_wish_to_stop_is_about_one_round<D: Database>(db: &D) {
     assert!(!stops().await, "that was about the round before");
 }
 
-/// What an operator asks for is all there is or an error, so that nobody takes a list for a shorter one. One run is clean, in another one
-/// an item was set aside, somebody works on the third one, and nobody on the last one.
-pub async fn r30_what_an_operator_asks_for_is_followed_or_refused<D: Database>(db: &D) {
+/// The keys of these runs.
+async fn keys<S: Store>(store: &S, query: RunQuery) -> Vec<String> {
+    let runs = store.runs(&query).await.expect("the runs cannot be read");
+    runs.into_iter().map(|run| run.key).collect()
+}
+
+/// Everything that a query says holds, each by itself and all of it together. One run is clean. In another one an item was set aside, in
+/// the next one an item is in doubt, and one has gone on without a step. Two were given up. Somebody works on one, and nobody on the
+/// others: one was stopped, the process of another one has died, and one was begun anew and never started.
+pub async fn r30_what_an_operator_asks_for_is_followed<D: Database>(db: &D) {
     let store = db.process().await;
-    let mut starts = vec![];
-    for key in ["clean", "unclean", "at work", "idle"] {
+    for key in [
+        "clean", "rejected", "doubt", "left out", "given up", "broken", "at work", "stopped",
+        "dead", "anew",
+    ] {
         let start = Start::new(db, key).await;
-        if key == "unclean" {
-            let mut claim = start.own_step("step", LONG).await;
-            let save = Save {
-                counts: counts(1, 0, 1, 0),
-                ..done()
-            };
-            start.save(&mut claim, 1, save).await;
+        let reject = match key {
+            "rejected" | "broken" => Some("work"),
+            "doubt" => Some("doubt"),
+            _ => None,
+        };
+        let mut claim = start.own_step("step", LONG).await;
+        let save = Save {
+            rejects: reject.into_iter().map(|kind| set_aside(kind, 1)).collect(),
+            ..done()
+        };
+        start.save(&mut claim, start.run, save).await;
+        match key {
+            "left out" => start.fail(&start.at("prices"), "there is no file").await,
+            "dead" => drop(start.beat_for(SHORT, &[]).await),
+            _ => {}
         }
         match key {
-            "at work" => {}
-            "idle" => drop(start.finish(&Ending::Stopped(None)).await),
-            _ => drop(start.finish(&Ending::Completed(Value::Null)).await),
+            "at work" | "dead" => {}
+            "stopped" => drop(start.finish(&Ending::Stopped(None)).await),
+            "given up" | "broken" => store.abandon(JOB, key).await.expect("it is open"),
+            _ => assert_eq!(start.finish(&Ending::Completed(Value::Null)).await, [""; 0]),
         }
-        starts.push(start);
     }
-    sleep(Duration::from_millis(20)).await;
-    let is_refused = |error: Error| assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+    store.again(JOB, "anew").await.expect("it is completed");
+    sleep(SHORT * 2).await;
 
     let query = RunQuery::new;
-    let queries: [(RunQuery, &[&str]); 7] = [
-        (query(), &["idle", "at work", "unclean", "clean"]),
+    let (now, long) = (Duration::ZERO, LONG);
+    let queries: [(RunQuery, &[&str]); 21] = [
+        (
+            query(),
+            &[
+                "anew", "anew", "dead", "stopped", "at work", "broken", "given up", "left out",
+                "doubt", "rejected", "clean",
+            ],
+        ),
+        (query().limit(3), &["anew", "anew", "dead"]),
+        (query().limit(0), &[]),
+        (query().open(), &["anew", "dead", "stopped", "at work"]),
+        (query().open().limit(2), &["anew", "dead"]),
         (query().key("clean"), &["clean"]),
+        (query().key("anew"), &["anew", "anew"]),
+        (query().key("anew").open(), &["anew"]),
+        (query().key("nothing"), &[]),
+        (query().job(JOB).key("clean"), &["clean"]),
+        (query().job("another job"), &[]),
         (query().job("another job").key("clean"), &[]),
-        (query().idle(Duration::ZERO), &["idle"]),
-        (query().idle(LONG), &[]),
-        (query().unclean(), &["unclean"]),
-        (query().ended_before(Duration::ZERO), &["unclean", "clean"]),
+        (query().idle(now), &["anew", "dead", "stopped"]),
+        (query().idle(now).limit(1), &["anew"]),
+        (query().idle(long), &[]),
+        (query().unclean(), &["left out", "doubt", "rejected"]),
+        (query().unclean().limit(1), &["left out"]),
+        (query().unclean().open(), &[]),
+        (
+            query().ended_before(now),
+            &[
+                "anew", "broken", "given up", "left out", "doubt", "rejected", "clean",
+            ],
+        ),
+        (query().ended_before(now).unclean().key("doubt"), &["doubt"]),
+        (query().ended_before(long), &[]),
     ];
     for (query, expected) in queries {
-        match store.runs(&query).await {
-            Ok(runs) => {
-                let keys: Vec<_> = runs.iter().map(|run| &*run.key).collect();
-                assert_eq!(keys, expected, "{query:?}");
-            }
-            Err(error) => is_refused(error),
-        }
+        assert_eq!(keys(&store, query.clone()).await, expected, "{query:?}");
     }
-    for (key, expected) in [("clean", Some(starts[0].run)), ("nothing", None)] {
-        match store.find(JOB, key).await {
-            Ok(found) => assert_eq!(found.map(|run| run.run), expected, "{key}"),
-            Err(error) => is_refused(error),
-        }
-    }
-    match store.starts(starts[3].run, 9).await {
-        Ok(starts) => {
-            let endings = starts.iter().map(|start| start.ending.as_deref());
-            assert_eq!(endings.collect::<Vec<_>>(), [Some("stopped")]);
-        }
-        Err(error) => is_refused(error),
+
+    // For so long nobody has worked on them: the one that died was heard of, the other one was begun anew just now.
+    sleep(LEASE).await;
+    let stopped = Start::new(db, "stopped").await;
+    stopped.finish(&Ending::Stopped(None)).await;
+    store.abandon(JOB, "anew").await.expect("it is open");
+    store.again(JOB, "anew").await.expect("it was given up");
+    assert_eq!(keys(&store, query().idle(LEASE)).await, ["dead"]);
+    let idle = ["anew", "dead", "stopped"];
+    assert_eq!(keys(&store, query().idle(now)).await, idle);
+    let ended = keys(&store, query().ended_before(LEASE)).await;
+    assert_eq!(
+        ended.len(),
+        7,
+        "the one that was given up just now: {ended:?}"
+    );
+}
+
+/// An item that was set aside, with its number as the position.
+fn set_aside(kind: &'static str, position: i64) -> Reject {
+    Reject {
+        position: json!(position),
+        kind,
+        reason: format!("{kind} {position}"),
+        item: None,
     }
 }
 
@@ -5767,17 +6049,27 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
     let runs = async |query: RunQuery| store.runs(&query).await.expect("the runs cannot be read");
     assert_eq!(runs(RunQuery::new()).await, []);
 
-    let first = open(&store, "first", &nasty()).await;
+    let nasty = nasty();
+    let stops = number();
+    let first = insist(&store, || {
+        store.open(JOB, "first", &nasty, stops, LONG, false)
+    });
+    let first = first.await.expect("the run cannot be opened");
+    // Otherwise it would be the one that is at work.
+    let stopped = insist(&store, || {
+        store.finish(first.run, stops, &Ending::Stopped(None), &[])
+    });
+    stopped.await.expect("the start cannot end");
     let completes = Start::new(db, "first").await;
-    completes.finish(&Ending::Completed(nasty())).await;
+    completes.finish(&Ending::Completed(nasty.clone())).await;
     let start = Start::new(db, "second").await;
     let files = start.split("files", 4).await;
     let mut claim = start.own(&files, LONG).await;
     let set_aside = |n: i64| Reject {
-        position: nasty(),
+        position: nasty.clone(),
         kind: ["read", "work", "write", "send", "doubt"][n as usize],
         reason: format!("reason {n}"),
-        item: None,
+        item: (n < 2).then(|| format!("item {n}")),
     };
     let save = Save {
         counts: counts(9, 4, 4, 1),
@@ -5799,11 +6091,12 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
 
     let everything = async || {
         let mut rows = vec![];
-        for name in ["run", "start", "step", "part", "lease", "reject"] {
+        for name in ["run", "start", "step", "part", "lease", "reject", "work"] {
             rows.push(db.table(name).await);
         }
         rows
     };
+    start.note(&[work("files", LEASE)]).await;
     let before = everything().await;
     let all = runs(RunQuery::new()).await;
     for run in &all {
@@ -5811,6 +6104,10 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
         steps.expect("the steps cannot be read");
         let rejects = store.rejects(run.run, 0, 100).await;
         rejects.expect("the items cannot be read");
+        let starts = store.starts(run.run, 100).await;
+        starts.expect("the starts cannot be read");
+        let found = store.find(JOB, &run.key).await;
+        assert_eq!(found.expect("no answer").as_ref(), Some(run));
     }
     assert!(
         everything().await == before,
@@ -5827,12 +6124,12 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
     assert_eq!((completed.run, &*completed.job), (first.run, JOB));
     assert_same(
         completed.params.as_ref().expect("it has some"),
-        &nasty(),
+        &nasty,
         "the parameters",
     );
     assert_same(
         completed.value.as_ref().expect("it has one"),
-        &nasty(),
+        &nasty,
         "the value",
     );
     let last = completed.last_start.as_ref().expect("it was started");
@@ -5840,9 +6137,14 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
         (last.ending.as_deref(), last.is_alive),
         (Some("completed"), false)
     );
+    assert_eq!((completed.at_work, completed.starts), (0, 2));
+    assert!(completed.is_clean(), "{completed:?}");
     let last = second.last_start.as_ref().expect("it was started");
     assert_eq!((last.ending.as_deref(), last.is_alive), (None, true));
+    assert_eq!((last.start, &*last.steps), (start.id, &[][..]));
     assert_eq!((second.value.as_ref(), second.ended_at), (None, None));
+    assert_eq!((second.at_work, second.starts), (1, 1));
+    assert_eq!((second.counts, second.left_out), (counts(9, 4, 4, 1), 1));
     // The clock of the server can be another one, but not by much.
     let minute = Duration::from_secs(60);
     let is_now = |time: SystemTime| time > since - minute && time < SystemTime::now() + minute;
@@ -5912,10 +6214,12 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
             .map(|(kind, why)| (*kind, &**why))
             .collect::<Vec<_>>()
     );
+    let items: Vec<_> = all.iter().map(|reject| reject.item.as_deref()).collect();
+    assert_eq!(items, [Some("item 0"), Some("item 1"), None, None, None]);
     assert_eq!((&*all[0].step, all[0].part), ("files", 0));
     assert_same(
         &all[0].position,
-        &nasty(),
+        &nasty,
         "the position of an item that was set aside",
     );
     assert_eq!(rejects(1, 2).await, all[1..3]);
@@ -5944,6 +6248,291 @@ pub async fn r33_whoever_looks_at_a_run_sees_all_of_it<D: Database>(db: &D) {
     let new = &runs(RunQuery::new().limit(1)).await[0];
     assert_eq!((&*new.key, new.round, &*new.state), ("first", 2, "open"));
     assert_eq!((&new.params, &new.last_start), (&None, &None));
+    assert_eq!(
+        (new.at_work, new.starts, new.counts),
+        (0, 0, Counts::default())
+    );
+}
+
+/// A process works on a run, and the next start is refused or fails at once. Whoever looks sees the one that works, and not the one that
+/// began last. If there are several, it is the one that was heard of last, and if there is none the one that began last.
+pub async fn r33_a_run_that_somebody_works_on_says_so<D: Database>(db: &D) {
+    let store = db.process().await;
+    let look = async || {
+        let runs = store.runs(&RunQuery::new()).await;
+        let [run] = &runs.expect("the runs cannot be read")[..] else {
+            panic!("there is one run");
+        };
+        let last = run.last_start.as_ref().expect("it was started");
+        (last.start, last.is_alive, run.at_work, run.starts)
+    };
+    // The clock of a database can have a hundredth of a second between two times.
+    let soon = || sleep(Duration::from_millis(20));
+    let first = Start::new(db, "key").await;
+    soon().await;
+    let refused = Start::new(db, "key").await;
+    refused
+        .finish(&Ending::Refused("other parameters".into()))
+        .await;
+    assert_eq!(look().await, (first.id, true, 1, 2));
+    soon().await;
+    let second = Start::new(db, "key").await;
+    assert_eq!(look().await, (second.id, true, 2, 3));
+    soon().await;
+    first.beat(&[]).await;
+    assert_eq!(look().await, (first.id, true, 2, 3));
+
+    // It has died, and nobody has noted that.
+    first.beat_for(SHORT, &[]).await;
+    sleep(SHORT * 2).await;
+    assert_eq!(look().await, (second.id, true, 1, 3));
+    second.finish(&Ending::Failed("it is broken".into())).await;
+    assert_eq!(look().await, (second.id, false, 0, 3));
+    soon().await;
+    let last = Start::new(db, "key").await;
+    last.finish(&Ending::Refused("other parameters".into()))
+        .await;
+    let run = store.find(JOB, "key").await.expect("no answer");
+    let run = run
+        .expect("it is there")
+        .last_start
+        .expect("it was started");
+    assert_eq!((run.start, run.is_alive), (last.id, false));
+    assert_eq!(run.ending.as_deref(), Some("refused"));
+    assert_eq!(run.failure.as_deref(), Some("other parameters"));
+}
+
+/// Two jobs with the same keys. The last round is the one that counts.
+pub async fn r33_a_run_is_found_by_its_job_and_its_key<D: Database>(db: &D) {
+    let store = db.process().await;
+    let find = async |job: &str, key: &str| {
+        let found = store.find(job, key).await;
+        found.expect("no answer")
+    };
+    assert_eq!(find(JOB, "key").await, None);
+    let first = Start::new(db, "key").await;
+    let params = json!({ "of": "another job" });
+    let other = insist(&store, || {
+        store.open("another job", "key", &params, number(), LONG, false)
+    });
+    let other = other.await.expect("the run cannot be opened").run;
+    first.finish(&Ending::Completed(json!(1))).await;
+    store.again(JOB, "key").await.expect("it is completed");
+
+    let found = find(JOB, "key").await.expect("it is there");
+    assert_eq!((found.round, &*found.state), (2, "open"));
+    assert_ne!(found.run, first.run);
+    let listed = store.runs(&RunQuery::new().job(JOB)).await;
+    assert_eq!(listed.expect("no answer")[0], found);
+    let found = find("another job", "key").await.expect("it is there");
+    assert_eq!((found.run, found.round), (other, 1));
+    assert_eq!(found.params, Some(params));
+    for (job, key) in [(JOB, "KEY"), (JOB, ""), ("nothing", "key"), (JOB, "key ")] {
+        assert_eq!(find(job, key).await, None, "{job}/{key}");
+    }
+}
+
+/// A job goes on without a split step. In its parts are steps that have set something aside, which is not among the counts of the step
+/// around them, and one of them was left out before. All of it was left out in the run, and everything is counted once. It is the same
+/// before the run is completed and after that, also if 0.1.0 has completed it, which writes no numbers.
+pub async fn r33_a_run_says_what_was_left_out_in_it<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let store = &start.store;
+    let numbers = async || {
+        let run = store.find(JOB, "key").await.expect("no answer");
+        let run: RunInfo = run.expect("it is there");
+        let listed = store.runs(&RunQuery::new()).await.expect("no answer");
+        assert_eq!(listed, std::slice::from_ref(&run));
+        (run.counts, run.left_out, run.is_clean())
+    };
+    assert_eq!(numbers().await, (Counts::default(), 0, true));
+    let mut load = start.own_step("load", LONG).await;
+    let first = Save {
+        counts: counts(10, 9, 1, 0),
+        rejects: vec![set_aside("read", 1)],
+        ..done()
+    };
+    start.save(&mut load, 1, first).await;
+    // The name only begins like that of a step inside of a part.
+    let mut beside = start.own_step("files[old]", LONG).await;
+    let sent = Save {
+        counts: counts(5, 3, 0, 2),
+        rejects: vec![set_aside("doubt", 2), set_aside("doubt", 3)],
+        ..done()
+    };
+    start.save(&mut beside, 2, sent).await;
+    assert_eq!(numbers().await, (counts(15, 12, 1, 2), 0, false));
+
+    let files = start.split("files", 2).await;
+    let part = start.own(&files, LONG).await;
+    for (step, left_out) in [("files[0] > rows", false), ("files[0] > prices", true)] {
+        start
+            .split_with(step, &[Value::Null], Some(&part), &[])
+            .await;
+        let at = start.at(step);
+        let mut inner = start.own(&at, LONG).await;
+        let inside = Save {
+            counts: counts(100, 98, 2, 0),
+            rejects: vec![set_aside("work", 4), set_aside("write", 5)],
+            done: !left_out,
+            ..chunk()
+        };
+        start.save(&mut inner, number(), inside).await;
+        if left_out {
+            start.fail(&at, "there are no prices").await;
+        }
+    }
+    assert_eq!(numbers().await, (counts(15, 12, 5, 2), 1, false));
+    start.fail(&files, "the files are broken").await;
+    let expected = (counts(15, 12, 5, 2), 2, false);
+    assert_eq!(numbers().await, expected);
+
+    assert_eq!(start.finish(&Ending::Completed(json!(1))).await, [""; 0]);
+    assert_eq!(numbers().await, expected);
+    // Nobody has to add them up again, however many parts there are.
+    let run = &db.table_of("run", start.run).await[0];
+    let names = ["read", "written", "rejected", "in_doubt", "left_out"];
+    let stored = names.map(|name| run[name].as_u64());
+    assert_eq!(stored, [15, 12, 5, 2, 2].map(Some), "{run}");
+    db.forget_totals(start.run).await;
+    assert_eq!(numbers().await, expected, "0.1.0 has completed it");
+    let unclean = RunQuery::new().unclean();
+    assert_eq!(keys(store, unclean.clone()).await, ["key"]);
+
+    // The other way round: nothing was left out, whoever has completed it.
+    let clean = Start::new(db, "clean").await;
+    let mut claim = clean.own_step("step", LONG).await;
+    clean.save(&mut claim, 9, done()).await;
+    clean.finish(&Ending::Completed(json!(1))).await;
+    for _ in 0..2 {
+        assert_eq!(keys(store, unclean.clone()).await, ["key"]);
+        db.forget_totals(clean.run).await;
+    }
+}
+
+/// What a start has done for a step that it came to so long ago, with other numbers in every field.
+fn work(step: &str, began: Duration) -> Work {
+    let millis = Duration::from_millis;
+    let mut times = Times::default();
+    (times.read, times.work, times.write) = (millis(11), millis(12_000), millis(13));
+    (times.save, times.wait) = (millis(14), millis(15));
+    (times.chunks, times.tries) = (16, 17);
+    Work {
+        step: step.into(),
+        began,
+        ended: None,
+        ending: None,
+        failure: None,
+        parts: 2,
+        counts: counts(1, 20, 300, 4_000),
+        times,
+    }
+}
+
+/// Each start writes down what it has done for its steps, again and again. The last numbers count, and the time at which it came to a step
+/// stays. Whoever asks for the starts gets this with each of them, and the last start first.
+pub async fn r38_what_each_start_has_done_is_kept<D: Database>(db: &D) {
+    let store = db.process().await;
+    let starts = async |run, limit| -> Vec<StartInfo> {
+        let starts = store.starts(run, limit).await;
+        starts.expect("the starts cannot be read")
+    };
+    let first = Start::new(db, "key").await;
+    assert_eq!(starts(first.run, 9).await[0].steps, []);
+    let (load, mail) = ("$load 'it' > \"now\"", "mail");
+    // The clock of the simulation begins with the check.
+    sleep(SHORT * 3).await;
+    // The one that it has come to first is the last one in the call.
+    first
+        .note(&[work(mail, SHORT), work(load, SHORT * 3)])
+        .await;
+    let [start] = &starts(first.run, 9).await[..] else {
+        panic!("there is one start");
+    };
+    assert_eq!((start.start, start.is_alive), (first.id, true));
+    let steps: Vec<_> = start.steps.iter().map(|work| &*work.step).collect();
+    assert_eq!(steps, [load, mail]);
+    let before = start.steps[0].clone();
+    let sent = work(load, SHORT);
+    assert_eq!((before.parts, before.counts), (sent.parts, sent.counts));
+    assert_eq!(before.times, sent.times);
+    assert_eq!((&before.ending, &before.failure), (&None, &None));
+    assert_eq!(before.ended_at, None);
+    let ago = before.seen_at.duration_since(before.began_at);
+    let ago = ago.expect("it has come to the step before that");
+    assert!(ago >= SHORT * 3 - Duration::from_millis(1), "{ago:?}");
+
+    sleep(Duration::from_millis(20)).await;
+    let failure = "$set: \"it\" 'failed' \u{d55c}".repeat(150);
+    let mut now = work(load, SHORT);
+    (now.parts, now.counts) = (3, counts(5, 60, 700, 8_000));
+    (now.times.chunks, now.times.read) = (99, Duration::from_secs(3));
+    (now.ended, now.ending) = (Some(SHORT / 10), Some("failed"));
+    now.failure = Some(failure.clone());
+    first.note(&[now.clone()]).await;
+    let start = &starts(first.run, 9).await[0];
+    assert_eq!(start.steps.len(), 2, "{:?}", start.steps);
+    let after = &start.steps[0];
+    assert_eq!((&*after.step, after.began_at), (load, before.began_at));
+    assert_eq!((after.parts, after.counts), (now.parts, now.counts));
+    assert_eq!(after.times, now.times);
+    assert_eq!(after.ending.as_deref(), Some("failed"));
+    assert_eq!(after.failure.as_deref(), Some(&*failure));
+    assert!(after.seen_at > before.seen_at);
+    let ended_at = after.ended_at.expect("it has ended");
+    assert!(ended_at < after.seen_at, "{after:?}");
+    // The job has come to it once more.
+    first.note(&[work(load, SHORT)]).await;
+    let once_more = &starts(first.run, 9).await[0].steps[0];
+    assert_eq!((&once_more.ending, &once_more.failure), (&None, &None));
+    assert_eq!(once_more.ended_at, None);
+    first.finish(&Ending::Failed(failure.clone())).await;
+
+    sleep(Duration::from_millis(20)).await;
+    let second = Start::new(db, "key").await;
+    second.note(&[work(mail, SHORT)]).await;
+    let other = Start::new(db, "other").await;
+    other.note(&[work("other", SHORT)]).await;
+    let all = starts(first.run, 9).await;
+    let names = |start: &StartInfo| {
+        let steps = start.steps.iter().map(|work| work.step.clone());
+        (start.start, steps.collect::<Vec<_>>())
+    };
+    let expected = [
+        (second.id, texts(&[mail])),
+        (first.id, texts(&[load, mail])),
+    ];
+    assert_eq!(all.iter().map(names).collect::<Vec<_>>(), expected);
+    assert_eq!(all[1].ending.as_deref(), Some("failed"));
+    assert_eq!(all[1].failure.as_deref(), Some(&*failure));
+    assert_eq!(starts(first.run, 1).await, all[..1]);
+    assert_eq!(starts(first.run, 0).await, []);
+    assert_eq!(starts(-1, 9).await, []);
+}
+
+/// A call can arrive when its start has ended, or not know that the run was deleted since. Nothing comes of it then, and nothing of one
+/// that says nothing.
+pub async fn r38_only_a_start_that_is_at_work_is_written_about<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    start.note(&[]).await;
+    start.note(&[work("step", LEASE)]).await;
+    let mut late = [work("step", LEASE), work("another step", LEASE)];
+    late[0].counts = counts(9, 9, 9, 9);
+    for (run, id) in [(start.run, number()), (number(), start.id)] {
+        let noted = insist(&start.store, || start.store.note(run, id, &late)).await;
+        noted.expect("that is no error");
+    }
+    start.finish(&Ending::Completed(Value::Null)).await;
+    start.note(&late).await;
+    let works = db.table("work").await;
+    assert_eq!(works.len(), 1, "{works:?}");
+    let starts = start.store.starts(start.run, 9).await;
+    let steps = &starts.expect("no answer")[0].steps;
+    assert_eq!(steps[0].counts, work("step", LEASE).counts);
+    assert_eq!(
+        (works[0]["run"].as_i64(), works[0]["start"].as_i64()),
+        (Some(start.run), Some(start.id))
+    );
 }
 
 /// Those that ended long enough ago, with everything about them. A run that is open stays, however old it is.
@@ -5970,6 +6559,9 @@ pub async fn r33_old_runs_are_deleted_and_forgotten<D: Database>(db: &D) {
             ..done()
         };
         start.save(&mut claim, start.run, save).await;
+        start
+            .note(&[work("step", LEASE), work("rest", LEASE)])
+            .await;
         match key {
             "completed" => drop(start.finish(&Ending::Completed(Value::Null)).await),
             "given up" => {
@@ -5983,7 +6575,7 @@ pub async fn r33_old_runs_are_deleted_and_forgotten<D: Database>(db: &D) {
     let [completed, given_up, open] = &old[..] else {
         panic!("there are three");
     };
-    let tables = ["run", "start", "step", "part", "lease", "reject"];
+    let tables = ["run", "start", "step", "part", "lease", "reject", "work"];
     let rows = async |start: &Start<'_, D>| {
         let mut rows = vec![];
         for name in tables {
@@ -5998,13 +6590,13 @@ pub async fn r33_old_runs_are_deleted_and_forgotten<D: Database>(db: &D) {
         "none of them is that old"
     );
     assert_eq!(delete(Duration::MAX).await, 0, "nothing is that old");
-    assert_eq!(rows(completed).await, [1, 1, 1, 1, 0, 1]);
-    assert_eq!(rows(given_up).await, [1, 1, 2, 3, 2, 1]);
+    assert_eq!(rows(completed).await, [1, 1, 1, 1, 0, 1, 2]);
+    assert_eq!(rows(given_up).await, [1, 1, 2, 3, 2, 1, 2]);
     sleep(Duration::from_millis(20)).await;
     assert_eq!(delete(Duration::ZERO).await, 2);
-    assert_eq!(rows(completed).await, [0; 6]);
-    assert_eq!(rows(given_up).await, [0; 6]);
-    assert_eq!(rows(open).await, [1, 1, 1, 1, 0, 1]);
+    assert_eq!(rows(completed).await, [0; 7]);
+    assert_eq!(rows(given_up).await, [0; 7]);
+    assert_eq!(rows(open).await, [1, 1, 1, 1, 0, 1, 2]);
     assert_eq!(delete(Duration::ZERO).await, 0);
     // Nobody remembers that it was completed, so it is another run.
     let again = Start::new(db, "completed").await;

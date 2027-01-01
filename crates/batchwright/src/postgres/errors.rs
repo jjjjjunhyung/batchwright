@@ -33,6 +33,14 @@ pub(crate) fn severity(error: &sqlx::Error) -> Option<PgSeverity> {
     Some(error.try_downcast_ref::<PgDatabaseError>()?.severity())
 }
 
+/// Whether the server itself has said that the same can work the next time, such as after a deadlock.
+pub(crate) fn gives_way(error: &(dyn StdError + 'static)) -> bool {
+    let of_the_server = error
+        .downcast_ref()
+        .and_then(sqlx::Error::as_database_error);
+    of_the_server.is_some() && cause(error) == Some(Cause::Passing)
+}
+
 /// The first error of the database among all the causes counts.
 pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Option<Cause> {
     causes(error).find_map(of_one)

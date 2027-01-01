@@ -24,11 +24,13 @@ mod connections;
 mod errors;
 mod statements;
 
+use crate::progress::Times;
 use crate::shared::NoAnswer;
 use crate::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
     Reject, RejectInfo, Room, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
-    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, left_in_doubt, limited,
+    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host,
+    left_in_doubt, limited, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{CONNECT, Connections, Lent, Process};
@@ -39,7 +41,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSeverity};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use statements::{
     ALONE, AT_WORK, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DELETE, DONE, DOUBT, FAIL, FORGET, HAS,
-    MANY, NAMES, PLAN_ANEW, SAVE, START, WORKS, is_alive,
+    MANY, NAMES, NOTE, PLAN_ANEW, SAVE, START, WORKS, is_alive,
 };
 use std::collections::HashSet;
 use std::error::Error as StdError;
@@ -54,12 +56,40 @@ use tokio::time::{sleep, timeout};
 /// The version of the tables this crate works with.
 const VERSION: i32 = 2;
 
-/// The statements that make the tables, for databases that are changed by migrations only.
+/// The statements that make the tables, with everything in them that this version of the crate needs. [`Pg::prepare`] runs them. They
+/// are here for databases that are changed by migrations only.
+///
+/// ```
+/// use batchwright::postgres::{ADDITIONS, SCHEMA};
+///
+/// // A new database needs only this.
+/// std::fs::write(std::env::temp_dir().join("V1__batchwright.sql"), SCHEMA)?;
+/// // One with the tables of version 0.1 needs what came after them. The next number comes with a later version, if there is one.
+/// for (number, statements) in (1..).zip(ADDITIONS) {
+///     std::fs::write(std::env::temp_dir().join(format!("V2_{number}__batchwright.sql")), statements)?;
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub const SCHEMA: &str = include_str!("postgres/schema.sql");
 
 /// The statements that bring older tables up to date, one text for each version: the first one is for tables of version 1.
 /// [`Pg::prepare`] runs those that are missing. They are here for databases that are changed by migrations only.
+///
+/// A program with an older version of the crate refuses the tables after that. Version 2 is the one of 0.1.0, and everything since
+/// then is an [addition](ADDITIONS) to it, which shuts nobody out.
 pub const UPGRADES: &[&str] = &[include_str!("postgres/upgrade-2.sql")];
+
+/// The statements that add to the tables of version 2 what has come since 0.1.0, one text for each number in the column `additions` of
+/// `batchwright_version`: the first one is for tables without any. [`Pg::prepare`] runs those that are missing. They are here for
+/// databases that are changed by migrations only, see [`SCHEMA`] for an example.
+///
+/// Programs with an older version of the crate go on with the tables, also while these run. A program that needs one that is not there
+/// says so, before it does anything.
+pub const ADDITIONS: &[&str] = &[include_str!("postgres/addition-1.sql")];
+
+/// How long [`Pg::prepare`] waits for a lock. Everybody who wants to use the table waits behind it, and the server looks for a deadlock
+/// only after a second. So it is always this one that gives way, and never a job that is at work.
+const IMPATIENT: &str = "set local lock_timeout = '500ms'; set local statement_timeout = 0";
 
 /// Options for a pool that gets rid of connections that do not answer any more. They are for the functions
 /// of a job that use the pool themselves, for example to read from it. The engine has connections of its
@@ -119,10 +149,11 @@ async fn answers(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
     }
 }
 
-/// Runs in PostgreSQL. The tables are found through the `search_path` of the connections.
+/// Runs in PostgreSQL. The tables are found through the `search_path` of the connections, unless their [`schema`](Self::schema) is set.
 #[derive(Debug, Clone)]
 pub struct Pg {
     connections: Arc<Connections>,
+    schema: Option<Arc<str>>,
     known: Arc<OnceCell<Known>>,
 }
 
@@ -311,9 +342,9 @@ impl Pg {
     ///
     /// It takes no connection out of the pool, so a job can use it up. **It opens connections of its own**, with
     /// the options of the pool: one for each transaction in which a function of the job works, but no more than
-    /// [`max_transactions`](Self::max_transactions), and up to four more, for saving and taking parts, for the
-    /// heartbeat, and to ask whether a transaction is still there. So with a pool of 10 connections a process can have
-    /// 24 in all. They stay open until the `Pg` and its clones are dropped. A `before_acquire` and an `after_release`
+    /// [`max_transactions`](Self::max_transactions), and up to four more: two for saving and taking parts, one for the
+    /// heartbeat, and one to ask whether a transaction is still there and to write down what each start has done. So with a pool of
+    /// 10 connections a process can have 24 in all. They stay open until the `Pg` and its clones are dropped. A `before_acquire` and an `after_release`
     /// are not called for them.
     ///
     /// [`pool_options`] makes a pool that also gets over connections that have gone silent.
@@ -321,7 +352,31 @@ impl Pg {
         let most = pool.options().get_max_connections() as usize;
         Pg {
             connections: Arc::new(Connections::new(pool, most)),
+            schema: None,
             known: Arc::default(),
+        }
+    }
+
+    /// Keeps the tables in this schema, wherever the `search_path` of the connections leads. So they can be apart from those of the
+    /// program, or several programs can each have their own.
+    ///
+    /// It is only about the tables of the engine. A function of the job finds its own tables through the `search_path`, as before.
+    /// [`prepare`](Self::prepare) makes the schema as well, if it is not there.
+    ///
+    /// Call it before the first use.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Result, postgres::Pg};
+    /// # async fn example() -> Result<()> {
+    /// let store = Pg::connect("postgres://localhost/shop").await?.schema("batch");
+    /// store.prepare().await?; // makes the schema `batch` with `batch.batchwright_run` and the others
+    /// # Ok(()) }
+    /// ```
+    pub fn schema(self, name: &str) -> Self {
+        Pg {
+            schema: Some(name.into()),
+            known: Arc::default(),
+            ..self
         }
     }
 
@@ -336,7 +391,7 @@ impl Pg {
         let pool = self.pool().clone();
         Pg {
             connections: Arc::new(Connections::new(pool, most)),
-            known: self.known,
+            ..self
         }
     }
 
@@ -345,36 +400,99 @@ impl Pg {
         self.connections.pool()
     }
 
-    /// Creates the tables, or brings them up to date. Does nothing if they are.
+    /// Creates the tables, or adds what is missing in them. Does nothing if nothing is. So every program can call it before its first
+    /// start, also many at the same moment.
     ///
-    /// To change tables, this waits for the transactions that use them, and everybody else waits for this. If jobs of an
-    /// older version are at work, it can fail because of that, and can be called again. From then on their next start is
-    /// refused, so change the program first.
+    /// Jobs can be at work meanwhile, and programs with version 0.1.0 as well. They go on with the tables after that. To change a table
+    /// this waits for the transactions that use it, and whoever comes after waits for this. So it gives way after half a second, and
+    /// tries again. If something else keeps a table for two minutes, such as a backup, it fails with an error of the kind
+    /// [`Unavailable`](ErrorKind::Unavailable), has changed nothing, and can be called again.
+    ///
+    /// The role needs the right to create tables in the schema, and has to own those that are there. For a role that may not, somebody
+    /// else runs the statements in [`SCHEMA`] or [`ADDITIONS`]. If nothing is missing, this needs no more than the right to read
+    /// `batchwright_version`.
+    ///
+    /// Tables that a newer version of the crate has added to stay as they are. Those of version 1, from 0.0.1, are brought up to date
+    /// as well, and from then on programs with 0.0.1 are refused.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Result, postgres::Pg};
+    /// # async fn example() -> Result<()> {
+    /// let store = Pg::connect("postgres://localhost/shop").await?;
+    /// store.prepare().await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn prepare(&self) -> Result<(), Error> {
+        // Why it did not work the last time.
+        let mut reason = None;
         let prepared = async {
-            let mut tx = self.begin_own(BEGIN).await?;
-            let prepared = async {
-                // Others may be doing the same right now.
-                sqlx::query("select pg_advisory_xact_lock(hashtext('batchwright'))")
-                    .execute(&mut *tx)
-                    .await?;
-                // A function of a job can have changed the `search_path` of this connection.
-                let here = self.known.get().map_or(HERE, |known| &known.names);
-                let there = sqlx::query_scalar("select to_regclass($1 || 'version') is not null");
-                let statements = match there.bind(here).fetch_one(&mut *tx).await? {
-                    true => missing(names(&mut tx, here).await?.0)?,
-                    false => &[SCHEMA],
-                };
-                for sql in statements {
-                    sqlx::raw_sql(*sql).execute(&mut *tx).await?;
+            let mut pause = Duration::from_millis(20);
+            loop {
+                match self.add_what_is_missing().await {
+                    Err(e) if errors::gives_way(&*e) => reason = Some(e),
+                    done => return done,
                 }
-                Ok(())
-            };
-            let prepared = prepared.await;
-            tx.end(prepared).await
+                sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
         };
         let prepared = limited(prepared).await;
-        prepared.map_err(|e| error("prepare the tables", e))
+        prepared.map_err(|e| {
+            let reason = reason.filter(|_| e.is::<NoAnswer>());
+            error("prepare the tables", reason.unwrap_or(e))
+        })
+    }
+
+    async fn add_what_is_missing(&self) -> Result<()> {
+        let here = self.here();
+        // This is so each time but the first one, and then nobody has to wait for anybody.
+        let mut connection = self.lend().await?;
+        let found = Found::at(&mut connection, &here).await;
+        connection.back();
+        if let Some(found) = found?
+            && found.missing()?.is_empty()
+        {
+            return Ok(());
+        }
+        let mut tx = self.begin_own(&format!("{BEGIN}; {IMPATIENT}")).await?;
+        let added = async {
+            // Others may be doing the same right now.
+            sqlx::query("select pg_advisory_xact_lock(hashtext('batchwright'))")
+                .execute(&mut *tx)
+                .await?;
+            let found = Found::at(&mut tx, &here).await?;
+            // Everything has to be where the other tables are, also if the `search_path` begins with another schema.
+            let (schema, statements) = match &found {
+                Some(found) => (Some(&*found.schema), found.missing()?),
+                None => (self.schema.as_deref(), vec![SCHEMA]),
+            };
+            if let Some(schema) = schema {
+                // The server refuses `if not exists` to a role that may only make tables in it.
+                let there =
+                    "select exists (select from pg_catalog.pg_namespace where nspname = $1)";
+                let there = sqlx::query_scalar(there).bind(schema);
+                let make = match there.fetch_one(&mut *tx).await? {
+                    true => String::new(),
+                    false => format!("create schema if not exists {}; ", quoted(schema)),
+                };
+                let sql = format!("{make}set local search_path to {}", quoted(schema));
+                sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+            }
+            for sql in statements {
+                sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            }
+            Ok(())
+        };
+        let added = added.await;
+        tx.end(added).await
+    }
+
+    /// What the names of the tables begin with for somebody who looks for them.
+    fn here(&self) -> String {
+        match &self.schema {
+            Some(schema) => format!("{}.batchwright_", quoted(schema)),
+            None => "batchwright_".into(),
+        }
     }
 
     async fn lend(&self) -> Result<Lent, sqlx::Error> {
@@ -405,9 +523,12 @@ impl Pg {
     /// Asks on this connection, if nobody has done so before. It must not be in a transaction: the question about the setting
     /// would end that, because not every version has it.
     async fn known_on(&self, connection: &mut PgConnection) -> Result<&Known> {
+        let here = self.here();
         let find_out = async || {
-            let (version, names) = names(&mut *connection, HERE).await?;
-            is_up_to_date(version)?;
+            let found = Found::at(&mut *connection, &here).await?;
+            let found = found.ok_or_else(no_tables)?;
+            found.is_enough()?;
+            let names = format!("{}.batchwright_", quoted(&found.schema));
             // Not every version and not every system can do it.
             let set = "select set_config('client_connection_check_interval', '1000', true)";
             let watches = match sqlx::query(set).execute(&mut *connection).await {
@@ -437,6 +558,63 @@ impl Pg {
             .await?;
         own.back();
         Ok(has)
+    }
+
+    async fn note_on(
+        known: &Known,
+        connection: &mut PgConnection,
+        run: i64,
+        start: i64,
+        work: &[Work],
+    ) -> Result<()> {
+        let seconds = |time: Duration| time.as_secs_f64();
+        let number = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
+        let numbers = |one: fn(&Work) -> u64| -> Vec<i64> {
+            work.iter().map(|work| number(one(work))).collect()
+        };
+        let times = |one: fn(&Times) -> Duration| -> Vec<i64> {
+            let times = work.iter().map(|work| one(&work.times).as_millis());
+            times
+                .map(|time| i64::try_from(time).unwrap_or(i64::MAX))
+                .collect()
+        };
+        let parts = work
+            .iter()
+            .map(|work| i32::try_from(work.parts).unwrap_or(i32::MAX));
+        let query = sqlx::query(known.sql(NOTE))
+            .bind(run)
+            .bind(start)
+            .bind(work.iter().map(|work| &*work.step).collect::<Vec<_>>())
+            .bind(
+                work.iter()
+                    .map(|work| seconds(work.began))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                work.iter()
+                    .map(|work| work.ended.map(seconds))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(work.iter().map(|work| work.ending).collect::<Vec<_>>())
+            .bind(
+                work.iter()
+                    .map(|work| work.failure.as_deref())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(parts.collect::<Vec<_>>())
+            .bind(numbers(|work| work.counts.read))
+            .bind(numbers(|work| work.counts.written))
+            .bind(numbers(|work| work.counts.rejected))
+            .bind(numbers(|work| work.counts.in_doubt))
+            .bind(numbers(|work| work.times.chunks))
+            .bind(numbers(|work| work.times.tries))
+            .bind(times(|times| times.read))
+            .bind(times(|times| times.work))
+            .bind(times(|times| times.write))
+            .bind(times(|times| times.save))
+            .bind(times(|times| times.wait));
+        query.execute(connection).await?;
+        Ok(())
     }
 
     async fn beat_on(
@@ -507,7 +685,12 @@ impl Pg {
             order by round desc limit 1 for no key update";
         let query = sqlx::query_as(known.sql(sql)).bind(job).bind(key);
         let found: Option<(i64, String)> = query.fetch_optional(tx).await?;
-        found.ok_or_else(|| misuse(format!("there is no run `{key}` of `{job}`")))
+        let (run, state) =
+            found.ok_or_else(|| misuse(format!("there is no run `{key}` of `{job}`")))?;
+        match state.as_str() {
+            "open" | "completed" | "abandoned" => Ok((run, state)),
+            other => Err(unknown_state(other).into()),
+        }
     }
 
     /// For an operator who needs no lock on a run. Lets `read` have a connection.
@@ -542,21 +725,61 @@ fn is_open((job, key): (&str, &str)) -> BoxError {
     ))
 }
 
-/// What the names of the tables begin with where the `search_path` finds them.
-const HERE: &str = "batchwright_";
+/// The tables that are there.
+struct Found {
+    version: i32,
+    /// How much was added to them since 0.1.0.
+    additions: i32,
+    /// Where they are.
+    schema: String,
+}
 
-/// The version of the tables whose names begin like this, and what these begin with in any case.
-async fn names(connection: &mut PgConnection, here: &str) -> Result<(i32, String)> {
-    let sql = AssertSqlSafe(format!(
-        "select version, (
-            select quote_ident(n.nspname) from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = v.tableoid
-        ) from {here}version v"
-    ));
-    let found: Result<(i32, String), _> = sqlx::query_as(sql).fetch_one(connection).await;
-    match found {
-        Ok((version, schema)) => Ok((version, format!("{schema}.batchwright_"))),
-        Err(e) if code(&e).as_deref() == Some("42P01") => Err(no_tables()),
-        Err(e) => Err(e.into()),
+/// How many additions this crate needs.
+const NEEDED: i32 = ADDITIONS.len() as i32;
+
+impl Found {
+    /// Those whose names begin like this, if there are any.
+    async fn at(connection: &mut PgConnection, here: &str) -> Result<Option<Self>> {
+        // `to_regclass` alone goes by what the session has seen before, also after somebody has made the table. But a statement about a
+        // table takes notice of that.
+        let there = "select exists (select from pg_catalog.pg_class where oid = to_regclass($1 || 'version'))";
+        let there = sqlx::query_scalar(there).bind(here);
+        if !there.fetch_one(&mut *connection).await? {
+            return Ok(None);
+        }
+        let sql = AssertSqlSafe(format!(
+            "{}, (
+                select n.nspname::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = v.tableoid
+            ) from {here}version v",
+            statements::VERSION
+        ));
+        let found: Result<Option<(i32, Option<i32>, String)>, _> =
+            sqlx::query_as(sql).fetch_optional(connection).await;
+        match found {
+            Ok(found) => Ok(found.map(|(version, additions, schema)| Found {
+                version,
+                additions: additions.unwrap_or(0),
+                schema,
+            })),
+            // Somebody has removed them just now.
+            Err(e) if code(&e).as_deref() == Some("42P01") => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn is_enough(&self) -> Result<()> {
+        is_enough(self.version, self.additions)
+    }
+
+    /// What has to be done to these tables. The first upgrade is for those of version 1, and the first addition for those without any.
+    fn missing(&self) -> Result<Vec<&'static str>> {
+        let upgrades = match self.version.checked_sub(1).map(usize::try_from) {
+            Some(Ok(done)) if done <= UPGRADES.len() => &UPGRADES[done..],
+            _ => return self.is_enough().map(|()| vec![]),
+        };
+        let added = usize::try_from(self.additions).unwrap_or(0);
+        let additions = ADDITIONS.iter().skip(added);
+        Ok(upgrades.iter().chain(additions).copied().collect())
     }
 }
 
@@ -565,25 +788,31 @@ fn no_tables() -> BoxError {
     Error::new(ErrorKind::Tables, what).into()
 }
 
-/// Refuses tables of another version (R6).
-fn is_up_to_date(version: i32) -> Result<()> {
+/// Refuses tables of another version, and those in which something is missing. More than this program knows is no reason (R6).
+fn is_enough(version: i32, additions: i32) -> Result<()> {
     let what = match version {
-        VERSION => return Ok(()),
-        older if older < VERSION => "`Pg::prepare` brings them up to date",
-        _ => "It is too old for them",
+        VERSION if additions >= NEEDED => return Ok(()),
+        VERSION => format!(
+            "the tables of batchwright do not have everything that this program needs. Call `Pg::prepare`, which adds it. \
+             Programs with an older version can go on meanwhile and after that. They have {additions} additions, and it \
+             needs {NEEDED}"
+        ),
+        other => {
+            let what = match other < VERSION {
+                true => "`Pg::prepare` brings them up to date",
+                false => "It is too old for them",
+            };
+            format!(
+                "the tables of batchwright have version {other}, and this program works with {VERSION}. {what}"
+            )
+        }
     };
-    let what = format!(
-        "the tables of batchwright have version {version}, and this program works with {VERSION}. {what}"
-    );
     Err(Error::new(ErrorKind::Tables, what).into())
 }
 
-/// What has to be done to tables of this version. The first upgrade is for those of version 1.
-fn missing(version: i32) -> Result<&'static [&'static str]> {
-    match version.checked_sub(1).map(usize::try_from) {
-        Some(Ok(done)) if done <= UPGRADES.len() => Ok(&UPGRADES[done..]),
-        _ => is_up_to_date(version).map(|()| &[][..]),
-    }
+/// A name in the way that SQL has it, whatever is in it.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The names of the steps that are not done, of those from `within` on, and those of `begun` that are
@@ -638,7 +867,7 @@ async fn end_step(
     let notes: Vec<(String, i32, String)> = query.bind(step).fetch_all(&mut *connection).await?;
     let (mut steps, mut parts, mut rejects) = (vec![], vec![], vec![]);
     for (step, part, note) in notes {
-        for reject in left_in_doubt(&serde_json::from_str(&note)?) {
+        for reject in left_in_doubt(&serde_json::from_str(&note)?)? {
             steps.push(step.clone());
             parts.push(part);
             rejects.push(reject);
@@ -711,9 +940,15 @@ fn time_of(row: &PgRow, column: usize) -> Result<SystemTime> {
     Ok(time(row, column)?.unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
+/// A number that is never negative.
+fn count(row: &PgRow, column: usize) -> Result<u64> {
+    Ok(u64::try_from(row.try_get::<i64, _>(column)?)?)
+}
+
 /// An answer to [`statements::runs`].
 fn run_info(row: &PgRow) -> Result<RunInfo> {
-    let mut info = RunInfo {
+    let has_starts = row.try_get::<Option<i64>, _>(16)?.is_some();
+    Ok(RunInfo {
         run: row.try_get(0)?,
         job: row.try_get(1)?,
         key: row.try_get(2)?,
@@ -723,35 +958,64 @@ fn run_info(row: &PgRow) -> Result<RunInfo> {
         value: json(row.try_get(6)?)?,
         created_at: time_of(row, 7)?,
         ended_at: time(row, 8)?,
-        ..RunInfo::default()
-    };
-    if let Some(host) = row.try_get(9)? {
-        info.last_start = Some(StartInfo {
-            host,
-            began_at: time_of(row, 10)?,
-            seen_at: time_of(row, 11)?,
-            ended_at: time(row, 12)?,
-            is_alive: row.try_get(13)?,
-            ending: row.try_get(14)?,
-            failure: row.try_get(15)?,
-            ..StartInfo::default()
-        });
-    }
-    Ok(info)
+        counts: counts(row, 9)?,
+        left_out: count(row, 13)?,
+        at_work: count(row, 14)?,
+        starts: count(row, 15)?,
+        last_start: has_starts.then(|| start_info(row, 16)).transpose()?,
+    })
+}
+
+/// A start, with its columns from this one on.
+fn start_info(row: &PgRow, first: usize) -> Result<StartInfo> {
+    Ok(StartInfo {
+        start: row.try_get(first)?,
+        host: row.try_get(first + 1)?,
+        began_at: time_of(row, first + 2)?,
+        seen_at: time_of(row, first + 3)?,
+        ended_at: time(row, first + 4)?,
+        is_alive: row.try_get(first + 5)?,
+        ending: row.try_get(first + 6)?,
+        failure: row.try_get(first + 7)?,
+        steps: vec![],
+    })
+}
+
+/// An answer to [`statements::works`], behind the number of the start.
+fn work_info(row: &PgRow) -> Result<WorkInfo> {
+    let millis = |column| Ok::<_, BoxError>(Duration::from_millis(count(row, column)?));
+    Ok(WorkInfo {
+        step: row.try_get(1)?,
+        began_at: time_of(row, 2)?,
+        seen_at: time_of(row, 3)?,
+        ended_at: time(row, 4)?,
+        ending: row.try_get(5)?,
+        failure: row.try_get(6)?,
+        parts: count(row, 7)?,
+        counts: counts(row, 8)?,
+        times: Times {
+            chunks: count(row, 12)?,
+            tries: count(row, 13)?,
+            read: millis(14)?,
+            work: millis(15)?,
+            write: millis(16)?,
+            save: millis(17)?,
+            wait: millis(18)?,
+        },
+    })
 }
 
 /// An answer to [`statements::steps`].
 fn step_info(row: &PgRow) -> Result<StepInfo> {
-    let count = |column| -> Result<u64> { Ok(u64::try_from(row.try_get::<i64, _>(column)?)?) };
     Ok(StepInfo {
         step: row.try_get(0)?,
-        parts: count(1)?,
+        parts: count(row, 1)?,
         failure: row.try_get(2)?,
         created_at: time_of(row, 3)?,
-        done: count(4)?,
+        done: count(row, 4)?,
         counts: counts(row, 5)?,
         saved_at: time(row, 9)?,
-        owned: count(10)?,
+        owned: count(row, 10)?,
         given_up: row.try_get(11)?,
     })
 }
@@ -765,7 +1029,7 @@ fn reject_info(row: &PgRow) -> Result<RejectInfo> {
         kind: row.try_get(3)?,
         reason: row.try_get(4)?,
         created_at: time_of(row, 5)?,
-        ..RejectInfo::default()
+        item: row.try_get(6)?,
     })
 }
 
@@ -777,8 +1041,8 @@ fn counts(row: &PgRow, first: usize) -> Result<Counts> {
         &mut counts.rejected,
         &mut counts.in_doubt,
     ];
-    for (i, count) in all.into_iter().enumerate() {
-        *count = u64::try_from(row.try_get::<i64, _>(first + i)?)?;
+    for (i, number) in all.into_iter().enumerate() {
+        *number = count(row, first + i)?;
     }
     Ok(counts)
 }
@@ -793,12 +1057,11 @@ impl Pg {
         (start, lease, alone): (i64, Duration, bool),
     ) -> Result<Opened> {
         // Asked for every time, because another program can bring the tables up to date.
-        let version = known.sql("select version from batchwright_version");
-        match sqlx::query_scalar(version)
-            .fetch_one(&mut *connection)
-            .await
-        {
-            Ok(version) => is_up_to_date(version)?,
+        let version = format!("{} from batchwright_version v", statements::VERSION);
+        let version = sqlx::query_as(known.sql(&version));
+        let version: Result<(i32, Option<i32>), _> = version.fetch_one(&mut *connection).await;
+        match version {
+            Ok((version, additions)) => is_enough(version, additions.unwrap_or(0))?,
             Err(e) if code(&e).as_deref() == Some("42P01") => return Err(no_tables()),
             Err(e) => return Err(e.into()),
         }
@@ -833,7 +1096,7 @@ impl Pg {
         let state = match state.as_str() {
             "completed" => RunState::Completed(json(value)?.unwrap_or_default()),
             "abandoned" => RunState::Abandoned,
-            _ => {
+            "open" => {
                 let sql = if alone { ALONE } else { START };
                 let query = sqlx::query(known.sql(sql)).bind(start).bind(run);
                 let query = query.bind(host()).bind(lease.as_secs_f64());
@@ -846,6 +1109,7 @@ impl Pg {
                 }
                 RunState::Open
             }
+            other => return Err(unknown_state(other).into()),
         };
         Ok(Opened {
             run,
@@ -952,15 +1216,17 @@ impl Pg {
             (Ending::Completed(_), Some("abandoned")) => {
                 return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
             }
+            (Ending::Completed(_), Some(other)) if !["open", "completed"].contains(&other) => {
+                return Err(unknown_state(other).into());
+            }
             (Ending::Completed(value), Some(state)) => {
                 if state == "open" {
                     let undone = undone(tx, known, run, "", begun).await?;
                     if !undone.is_empty() {
                         return Ok(undone);
                     }
-                    let sql = "update batchwright_run set state = 'completed', value = $2::json,
-                        ended_at = clock_timestamp() where run = $1";
-                    let query = sqlx::query(known.sql(sql)).bind(run).bind(text(value));
+                    let query = sqlx::query(known.sql(&statements::complete()));
+                    let query = query.bind(run).bind(text(value));
                     query.execute(&mut *tx).await?;
                 }
                 ("completed", None)
@@ -1072,6 +1338,7 @@ impl Pg {
             claim.seq = row.try_get(1)?;
             claim.input = serde_json::from_str(row.try_get(2)?)?;
             claim.source = json(row.try_get(3)?)?;
+            claim.settings = json(row.try_get(14)?)?;
             claim.position = json(row.try_get(4)?)?;
             claim.sending = json(row.try_get(5)?)?;
             claim.counts = counts(&row, 6)?;
@@ -1079,8 +1346,9 @@ impl Pg {
             claim.lease = lease * 2_u32.pow(row.try_get::<i32, _>(11)?.try_into()?);
             claim.saves = row.try_get(12)?;
             claim.parts = row.try_get(13)?;
-            let parts = usize::try_from(claim.parts).unwrap_or(0);
-            known.large.is_there(at, parts);
+            known
+                .large
+                .is_there(at, usize::try_from(claim.parts).unwrap_or(0));
             return Ok(Take::Part(claim));
         }
         let query = sqlx::query_as(known.sql(&statements::left()))
@@ -1123,6 +1391,8 @@ impl Pg {
         let known = self.known().await.map_err(CommitError::Refused)?;
         let count = |n: u64| i64::try_from(n).map_err(|e| CommitError::Refused(e.into()));
         let (positions, (kinds, reasons)) = columns(&save.rejects);
+        let items = save.rejects.iter().map(|reject| reject.item.as_deref());
+        let items: Vec<_> = items.collect();
         let query = sqlx::query_as(known.sql(SAVE))
             .bind(claim.at.run)
             .bind(&*claim.at.step)
@@ -1140,7 +1410,9 @@ impl Pg {
             .bind(save.done)
             .bind(positions)
             .bind(kinds)
-            .bind(reasons);
+            .bind(reasons)
+            .bind(save.settings.as_ref().map(text))
+            .bind(items);
         let has_lease = match query.fetch_one(&mut **tx).await.map_err(refused)? {
             (true, _, has_lease) => has_lease,
             (_, true, _) => return Err(CommitError::NotOwner),
@@ -1379,6 +1651,21 @@ impl Store for Pg {
         })
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            if work.is_empty() {
+                return Ok(());
+            }
+            // Not the one of the heartbeat, which would have to wait if somebody has locked this table alone.
+            let mut own = self.connections.own(&self.connections.questions).await?;
+            let known = self.known_on(&mut own).await?;
+            let noted = Self::note_on(known, &mut own, run, start, work).await;
+            noted.map_err(of_the_engine)?;
+            own.back();
+            Ok(())
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
             let (known, mut connection) = self.lend_for_tables().await?;
@@ -1554,8 +1841,11 @@ impl Store for Pg {
 
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         let unblocked = self.change_run("unblock the run", (job, key), |_| {
-            Ok(&["update batchwright_lease set owner = 0, vanished = 0
-                where run = $1 and (owner = 0 or until < clock_timestamp())"])
+            Ok(&[
+                "update batchwright_run set unblocked_at = clock_timestamp() where run = $1",
+                "update batchwright_lease set owner = 0, vanished = 0
+                    where run = $1 and (owner = 0 or until < clock_timestamp())",
+            ])
         });
         Box::pin(async { unblocked.await.map(drop) })
     }
@@ -1592,13 +1882,51 @@ impl Store for Pg {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Box::pin(self.look("read the runs", async move |known, connection| {
-            query.refuse_new()?;
-            let runs = sqlx::query(known.sql(&statements::runs()));
-            let runs = runs.bind(query.of_job()).bind(query.is_open());
+            let seconds =
+                |time: Option<Duration>| time.map(|time| time.min(HUNDRED_YEARS).as_secs_f64());
+            let runs = sqlx::query(known.sql(&statements::runs(query)));
+            let runs = runs.bind(query.of_job()).bind(query.of_key());
+            let runs = runs
+                .bind(seconds(query.idle_for()))
+                .bind(seconds(query.ended_for()));
             let runs = runs.bind(i64::from(query.most()));
             let rows = runs.fetch_all(connection).await?;
             rows.iter().map(run_info).collect()
         }))
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        Box::pin(self.look("read the run", async move |known, connection| {
+            let run = sqlx::query(known.sql(&statements::find()))
+                .bind(job)
+                .bind(key);
+            let run = run.bind(None::<f64>).bind(None::<f64>).bind(1_i64);
+            let row = run.fetch_optional(connection).await?;
+            row.as_ref().map(run_info).transpose()
+        }))
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        Box::pin(self.look(
+            "read the starts of a run",
+            async move |known, connection| {
+                let starts = sqlx::query(known.sql(&statements::starts()))
+                    .bind(run)
+                    .bind(i64::from(limit));
+                let starts = starts.fetch_all(&mut *connection).await?;
+                let starts = starts.iter().map(|row| start_info(row, 0));
+                let mut starts = starts.collect::<Result<Vec<_>>>()?;
+                let all: Vec<_> = starts.iter().map(|start| start.start).collect();
+                let works = sqlx::query(known.sql(&statements::works())).bind(all);
+                for row in works.fetch_all(connection).await? {
+                    let start: i64 = row.try_get(0)?;
+                    if let Some(start) = starts.iter_mut().find(|its| its.start == start) {
+                        start.steps.push(work_info(&row)?);
+                    }
+                }
+                Ok(starts)
+            },
+        ))
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {

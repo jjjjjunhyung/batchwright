@@ -46,9 +46,10 @@
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Other, Reject, RejectInfo,
     Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, causes, failed_call, is_inside, left_in_doubt,
+    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, causes, failed_call, is_inside,
+    left_in_doubt, unknown_state,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result};
+use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
@@ -61,6 +62,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 /// The version of the engine's tables.
 const VERSION: i32 = 2;
+
+/// How much was added to them since 0.1.0.
+const ADDITIONS: i32 = 1;
 
 /// How many commits a failover can lose at most.
 const HISTORY: usize = 32;
@@ -135,12 +139,14 @@ enum Life {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Tables {
     version: Option<i32>,
+    additions: i32,
     runs: Vec<Run>,
     starts: Vec<Start>,
     steps: Vec<Step>,
     parts: Vec<Part>,
     leases: Vec<Lease>,
     rejects: Vec<Rejected>,
+    works: Vec<Worked>,
     rows: BTreeMap<RowKey, Row>,
 }
 
@@ -161,6 +167,9 @@ pub struct Run {
     pub value: Option<Value>,
     pub created_at: Duration,
     pub ended_at: Option<Duration>,
+    /// The counts and how many steps were left out, once it is completed.
+    pub totals: Option<(Counts, u64)>,
+    pub unblocked_at: Option<Duration>,
 }
 
 /// A row of `batchwright_start`. The times count from the beginning of the test.
@@ -178,9 +187,26 @@ pub struct Start {
     pub ended_at: Option<Duration>,
     /// Whether somebody wants it to stop.
     pub stop: bool,
-    /// `completed`, `stopped` or `failed`.
+    /// `completed`, `stopped`, `failed` or `refused`.
     pub ending: Option<&'static str>,
     pub failure: Option<String>,
+}
+
+/// A row of `batchwright_work`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub struct Worked {
+    pub start: i64,
+    pub step: String,
+    pub run: i64,
+    pub began_at: Duration,
+    pub seen_at: Duration,
+    pub ended_at: Option<Duration>,
+    pub ending: Option<&'static str>,
+    pub failure: Option<String>,
+    pub parts: u64,
+    pub counts: Counts,
+    pub times: Times,
 }
 
 /// A row of `batchwright_step`.
@@ -358,6 +384,7 @@ impl Sim {
             began,
             tables: Tables {
                 version: Some(VERSION),
+                additions: ADDITIONS,
                 ..Tables::default()
             },
             history: VecDeque::new(),
@@ -447,6 +474,11 @@ impl Sim {
         self.state().tables.rejects.clone()
     }
 
+    /// What each start has written down about its steps.
+    pub fn works(&self) -> Vec<Worked> {
+        self.state().tables.works.clone()
+    }
+
     /// Whether there is a run, and the last round of every run is completed.
     pub fn completed(&self) -> bool {
         let runs = self.runs();
@@ -477,6 +509,52 @@ impl Sim {
     /// Changes the version of the engine's tables. `None` stands for no tables at all (R6).
     pub fn set_version(&self, version: Option<i32>) {
         self.state().tables.version = version;
+    }
+
+    /// Changes how much was added to the engine's tables since 0.1.0.
+    pub fn set_additions(&self, additions: i32) {
+        self.state().tables.additions = additions;
+    }
+
+    /// How much was added to them.
+    pub fn additions(&self) -> i32 {
+        self.state().tables.additions
+    }
+
+    /// Puts the tables of 0.1.0 in the place of these, without any rows.
+    pub fn make_older(&self) {
+        self.state().tables = Tables {
+            version: Some(VERSION),
+            ..Tables::default()
+        };
+    }
+
+    /// Makes the engine's tables, or adds what is missing in them, as a program does before its first start.
+    pub fn prepare(&self) -> Result<(), Error> {
+        let mut s = self.state();
+        if s.tables.version.is_none_or(|version| version == VERSION) {
+            s.tables.version = Some(VERSION);
+            s.tables.additions = s.tables.additions.max(ADDITIONS);
+        }
+        s.version()
+    }
+
+    /// Takes away what 0.1.0 does not write into a run that it completes.
+    pub fn forget_totals(&self, run: i64) {
+        let mut s = self.state();
+        let mut runs = s.tables.runs.iter_mut();
+        if let Some(run) = runs.find(|r| r.run == run) {
+            run.totals = None;
+        }
+    }
+
+    /// Gives a run a state that only a newer version of the crate knows.
+    pub fn set_state(&self, run: i64, state: &'static str) {
+        let mut s = self.state();
+        let mut runs = s.tables.runs.iter_mut();
+        if let Some(run) = runs.find(|r| r.run == run) {
+            run.state = state;
+        }
     }
 
     /// From now on there can be so many transactions of functions at the same time, in all processes together (R15).
@@ -816,7 +894,11 @@ impl Tables {
     /// The same for an operator, to whom a run that is not there is an error.
     fn known(&mut self, job: &str, key: &str) -> Result<&mut Run, Error> {
         let missing = || misuse(format!("there is no run `{key}` of `{job}`"));
-        self.latest(job, key).ok_or_else(missing)
+        let run = self.latest(job, key).ok_or_else(missing)?;
+        match run.state {
+            "open" | "completed" | "abandoned" => Ok(run),
+            other => Err(unknown_state(other)),
+        }
     }
 
     fn part(&mut self, run: i64, step: &str, part: i32) -> Option<&mut Part> {
@@ -848,9 +930,24 @@ impl Tables {
         names.filter(move |step| step.starts_with(within) && self.is_undone(run, step))
     }
 
-    /// Ends a step without a result, with those inside of it that are not done (R4).
-    fn end_step(&mut self, run: i64, step: &str, failure: &str, now: Duration) {
+    /// Ends a step without a result, with those inside of it that are not done (R4). Nothing changes if that is not possible.
+    fn end_step(
+        &mut self,
+        run: i64,
+        step: &str,
+        failure: &str,
+        now: Duration,
+    ) -> Result<(), Error> {
         let is_its = |r: i64, name: &str| r == run && is_in(name, step);
+        for part in &self.parts {
+            if let Some(note) = part
+                .sending
+                .as_ref()
+                .filter(|_| is_its(part.run, &part.step) && !part.done)
+            {
+                left_in_doubt(note)?;
+            }
+        }
         let undone = self.leases.iter().filter(|l| is_its(l.run, &l.step));
         let undone: BTreeSet<_> = undone.map(|l| l.step.clone()).collect();
         let steps = self.steps.iter_mut();
@@ -861,13 +958,30 @@ impl Tables {
         for part in parts.filter(|p| is_its(p.run, &p.step) && !p.done) {
             (part.owner, part.done) = (0, true);
             let left = part.sending.take();
-            let left = left.map_or(vec![], |note| left_in_doubt(&note));
+            let left = left.map_or(Ok(vec![]), |note| left_in_doubt(&note))?;
             part.counts.in_doubt += left.len() as u64;
             let left = left.into_iter();
             self.rejects
                 .extend(left.map(|reject| rejected(run, &part.step, part.part, reject, now)));
         }
         self.leases.retain(|l| !is_its(l.run, &l.step));
+        Ok(())
+    }
+
+    /// The counts of a run, and how many of its steps were left out. Those that have set something aside inside of a part are not in the
+    /// counts of the step at the top if the job goes on without that one.
+    fn totals(&self, run: i64) -> (Counts, u64) {
+        let mut counts = Counts::default();
+        let at_the_top = self
+            .parts
+            .iter()
+            .filter(|p| p.run == run && !p.step.contains(" > "));
+        at_the_top.for_each(|part| counts += part.counts);
+        let rejects = || self.rejects.iter().filter(|r| r.run == run);
+        counts.in_doubt = rejects().filter(|r| r.kind == "doubt").count() as u64;
+        counts.rejected = rejects().count() as u64 - counts.in_doubt;
+        let steps = self.steps.iter().filter(|s| s.run == run);
+        (counts, steps.filter(|s| s.failure.is_some()).count() as u64)
     }
 
     /// Whether the run knows a step by one of its older names (R8).
@@ -1209,10 +1323,11 @@ impl State {
         part.is_some_and(|p| p.owner == claim.owner)
     }
 
-    /// Refuses tables that this version does not know (R6).
+    /// Refuses tables that this version does not know, and those in which something is missing (R6).
     fn version(&self) -> Result<(), Error> {
         let what = match self.tables.version {
-            Some(VERSION) => return Ok(()),
+            Some(VERSION) if self.tables.additions >= ADDITIONS => return Ok(()),
+            Some(VERSION) => "the tables do not have everything. Call `prepare`".into(),
             None => "there are no tables".into(),
             Some(other) => format!("the tables have version {other}, not {VERSION}"),
         };
@@ -1242,6 +1357,8 @@ impl State {
                     value: None,
                     created_at: now,
                     ended_at: None,
+                    totals: None,
+                    unblocked_at: None,
                 });
             }
             let run = tables.latest(job, key).expect("it was made above");
@@ -1250,7 +1367,8 @@ impl State {
                 state: match run.state {
                     "open" => RunState::Open,
                     "abandoned" => RunState::Abandoned,
-                    _ => RunState::Completed(run.value.clone().unwrap_or_default()),
+                    "completed" => RunState::Completed(run.value.clone().unwrap_or_default()),
+                    other => return Err(unknown_state(other)),
                 },
                 params: run.params.get_or_insert_with(|| kept(params)).clone(),
                 other: None,
@@ -1268,10 +1386,10 @@ impl State {
                         heard: other.seen_at.as_nanos() as i64,
                         left: other.until - now,
                     };
-                    return Opened {
+                    return Ok(Opened {
                         other: Some(other),
                         ..opened
-                    };
+                    });
                 }
                 // Its lease was over before it has asked again.
                 if let Some(known) = tables.starts.iter_mut().find(|s| s.start == start) {
@@ -1279,7 +1397,7 @@ impl State {
                     // It can be there from an earlier round, in which it has done nothing.
                     known.stop &= known.run == opened.run;
                     known.run = opened.run;
-                    return opened;
+                    return Ok(opened);
                 }
                 tables.starts.push(Start {
                     start,
@@ -1294,8 +1412,8 @@ impl State {
                     failure: None,
                 });
             }
-            opened
-        });
+            Ok(opened)
+        })?;
         self.last_run = self.last_run.max(opened.run);
         Ok(opened)
     }
@@ -1333,14 +1451,18 @@ impl State {
                     return Ok(undone);
                 }
             }
+            (Ending::Completed(_), Some(other)) if other != "completed" => {
+                Err(unknown_state(other))?;
+            }
             _ => {}
         }
         self.change(|tables| {
+            let totals = tables.totals(run);
             if let Ending::Completed(value) = ending {
                 let mut runs = tables.runs.iter_mut();
                 if let Some(run) = runs.find(|r| r.run == run && r.state == "open") {
                     (run.state, run.value) = ("completed", Some(kept(value)));
-                    run.ended_at = Some(now);
+                    (run.ended_at, run.totals) = (Some(now), Some(totals));
                 }
             }
             let leases = tables.leases.iter_mut();
@@ -1470,9 +1592,9 @@ impl State {
         start: i64,
         failure: &str,
         formerly: &[String],
-    ) -> Result<Result<(), SimError>, Duration> {
+    ) -> Result<Result<()>, Duration> {
         if let Err(error) = self.reach() {
-            return Ok(Err(error));
+            return Ok(Err(error.into()));
         }
         let (run, step, now) = (at.run, at.step.to_string(), self.now());
         if !self.tables.is_open(run) || !self.tables.is_at_work(run, start) {
@@ -1481,10 +1603,10 @@ impl State {
         if let Some(until) = self.saves_until(run, &step) {
             return Err(until);
         }
-        self.change(|tables| match tables.has_step(run, &step) {
+        let failed = self.change(|tables| match tables.has_step(run, &step) {
             true if tables.is_undone(run, &step) => tables.end_step(run, &step, failure, now),
-            true => {}
-            false if tables.is_known(run, &step, formerly) => {}
+            true => Ok(()),
+            false if tables.is_known(run, &step, formerly) => Ok(()),
             false => {
                 let step = Step {
                     run,
@@ -1497,9 +1619,10 @@ impl State {
                 };
                 tables.take_names(&step, formerly);
                 tables.steps.push(step);
+                Ok(())
             }
         });
-        Ok(Ok(()))
+        Ok(failed.map_err(Into::into))
     }
 
     fn take(
@@ -1687,6 +1810,8 @@ impl State {
             value: None,
             created_at: self.now(),
             ended_at: None,
+            totals: None,
+            unblocked_at: None,
             ..last
         };
         self.change(|tables| tables.runs.push(next));
@@ -1699,6 +1824,10 @@ impl State {
         self.change(|tables| {
             for lease in tables.leases.iter_mut().filter(free) {
                 (lease.owner, lease.vanished) = (0, 0);
+            }
+            let mut runs = tables.runs.iter_mut();
+            if let Some(run) = runs.find(|r| r.run == run) {
+                run.unblocked_at = Some(now);
             }
         });
         Ok(())
@@ -1746,42 +1875,121 @@ impl State {
             false => "is not one of them",
             true if !self.tables.is_undone(run, step) => "is done",
             true if is_owned => "has a part on which somebody works",
-            true => {
-                self.change(|tables| tables.end_step(run, step, TAKEN_OUT, now));
-                return Ok(Ok(()));
-            }
+            true => return Ok(self.change(|tables| tables.end_step(run, step, TAKEN_OUT, now))),
         };
         Ok(Err(misuse(format!(
             "of the steps of the run `{key}`, `{step}` cannot be taken out: it {why}"
         ))))
     }
 
-    fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
+    /// Whether a run is one of those that somebody asks for.
+    fn is_like(&self, run: &Run, query: &RunQuery) -> bool {
         let now = self.now();
+        let is_idle = |time: Duration| {
+            let mut starts = self.tables.starts.iter().filter(|s| s.run == run.run);
+            let is_over = |since: Duration| now.saturating_sub(since) >= time;
+            is_over(run.created_at)
+                && starts.all(|s| {
+                    let is_alive = s.ended_at.is_none() && s.until >= now;
+                    !is_alive && is_over(s.ended_at.map_or(s.seen_at, |at| at.max(s.seen_at)))
+                })
+        };
+        let has_ended =
+            |time: Duration| run.ended_at.is_some_and(|at| now.saturating_sub(at) > time);
+        let is_unclean = || {
+            let (counts, left_out) = run.totals.unwrap_or_else(|| self.tables.totals(run.run));
+            run.state == "completed" && counts.rejected + counts.in_doubt + left_out > 0
+        };
+        query.of_job().is_none_or(|job| run.job == job)
+            && query.of_key().is_none_or(|key| run.key == key)
+            && (!query.is_open() || run.state == "open")
+            && query.idle_for().is_none_or(is_idle)
+            && (!query.is_unclean() || is_unclean())
+            && query.ended_for().is_none_or(has_ended)
+    }
+
+    fn run_info(&self, r: &Run) -> RunInfo {
+        let (counts, left_out) = r.totals.unwrap_or_else(|| self.tables.totals(r.run));
+        let mut info = RunInfo::default();
+        (info.run, info.round) = (r.run, r.round);
+        (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
+        (info.params, info.value) = (r.params.clone(), r.value.clone());
+        (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
+        (info.counts, info.left_out) = (counts, left_out);
+        let starts = self.tables.starts.iter().filter(|s| s.run == r.run);
+        let starts: Vec<_> = starts.map(|s| self.start_info(s)).collect();
+        info.starts = starts.len() as u64;
+        info.at_work = starts.iter().filter(|s| s.is_alive).count() as u64;
+        // The last of those that are at work. If there is none, all of them are the same in this.
+        let last = starts.into_iter().enumerate();
+        let last = last.max_by_key(|(number, s)| (s.is_alive.then_some(s.seen_at), *number));
+        info.last_start = last.map(|(_, start)| start);
+        info
+    }
+
+    fn start_info(&self, s: &Start) -> StartInfo {
+        let mut start = StartInfo::default();
+        start.start = s.start;
+        start.host.clone_from(&s.process);
+        (start.began_at, start.seen_at) = (time(s.began_at), time(s.seen_at));
+        start.ended_at = s.ended_at.map(time);
+        start.is_alive = s.ended_at.is_none() && s.until >= self.now();
+        (start.ending, start.failure) = (s.ending.map(Into::into), s.failure.clone());
+        start
+    }
+
+    fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
         let runs = self.tables.runs.iter().rev();
-        let runs = runs.filter(|r| {
-            let is_its = query.of_job().is_none_or(|job| r.job == job);
-            is_its && (!query.is_open() || r.state == "open")
+        let runs = runs.filter(|run| self.is_like(run, query));
+        let runs = runs.take(query.most() as usize);
+        runs.map(|run| self.run_info(run)).collect()
+    }
+
+    fn start_infos(&self, run: i64, limit: u32) -> Vec<StartInfo> {
+        let starts = self.tables.starts.iter().rev().filter(|s| s.run == run);
+        let starts = starts.take(limit as usize).map(|s| {
+            let mut start = self.start_info(s);
+            let works = self.tables.works.iter().filter(|w| w.start == s.start);
+            start.steps = works.map(work_info).collect();
+            start
+                .steps
+                .sort_by(|a, b| (a.began_at, &a.step).cmp(&(b.began_at, &b.step)));
+            start
         });
-        let runs = runs.take(query.most() as usize).map(|r| {
-            let mut info = RunInfo::default();
-            (info.run, info.round) = (r.run, r.round);
-            (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
-            (info.params, info.value) = (r.params.clone(), r.value.clone());
-            (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
-            let last = self.tables.starts.iter().rfind(|s| s.run == r.run);
-            info.last_start = last.map(|s| {
-                let mut start = StartInfo::default();
-                start.host.clone_from(&s.process);
-                (start.began_at, start.seen_at) = (time(s.began_at), time(s.seen_at));
-                start.ended_at = s.ended_at.map(time);
-                start.is_alive = s.ended_at.is_none() && s.until >= now;
-                (start.ending, start.failure) = (s.ending.map(Into::into), s.failure.clone());
-                start
-            });
-            info
+        starts.collect()
+    }
+
+    /// Writes down what a start has done for its steps, unless it has ended. It has come to a step when it did so the first time.
+    fn note(&mut self, run: i64, start: i64, work: &[Work]) {
+        let now = self.now();
+        if !self.tables.is_at_work(run, start) {
+            return;
+        }
+        self.change(|tables| {
+            for work in work {
+                let row = Worked {
+                    start,
+                    step: work.step.to_string(),
+                    run,
+                    began_at: now.saturating_sub(work.began),
+                    seen_at: now,
+                    ended_at: work.ended.map(|ago| now.saturating_sub(ago)),
+                    ending: work.ending,
+                    failure: work.failure.clone(),
+                    parts: work.parts,
+                    counts: work.counts,
+                    times: work.times,
+                };
+                let mut works = tables.works.iter_mut();
+                match works.find(|w| (w.start, &w.step) == (start, &row.step)) {
+                    Some(known) => {
+                        let began_at = known.began_at;
+                        *known = Worked { began_at, ..row };
+                    }
+                    None => tables.works.push(row),
+                }
+            }
         });
-        runs.collect()
     }
 
     fn step_infos(&self, run: i64) -> Vec<StepInfo> {
@@ -1849,9 +2057,20 @@ impl State {
             tables.parts.retain(|p| !old.contains(&p.run));
             tables.leases.retain(|l| !old.contains(&l.run));
             tables.rejects.retain(|r| !old.contains(&r.run));
+            tables.works.retain(|w| !old.contains(&w.run));
         });
         old.len() as u64
     }
+}
+
+fn work_info(w: &Worked) -> WorkInfo {
+    let mut info = WorkInfo::default();
+    info.step.clone_from(&w.step);
+    (info.began_at, info.seen_at) = (time(w.began_at), time(w.seen_at));
+    (info.ended_at, info.ending) = (w.ended_at.map(time), w.ending.map(Into::into));
+    info.failure.clone_from(&w.failure);
+    (info.parts, info.counts, info.times) = (w.parts, w.counts, w.times);
+    info
 }
 
 /// The clock of the test begins with that of all computers.
@@ -1996,7 +2215,7 @@ impl Store for Sim {
             };
             self.note(format!("fail {}: {failure} -> {outcome}", at.step));
             self.travel().await;
-            Ok(failed?)
+            failed
         })
     }
 
@@ -2017,6 +2236,16 @@ impl Store for Sim {
             Beat { lost, .. } => format!("{} lost", s.owner_names(lost.iter().copied())),
         };
         Box::pin(self.call(what, beat, show))
+    }
+
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        let steps: Vec<_> = work.iter().map(|work| &*work.step).collect();
+        let what = format!("note {steps:?}");
+        let note = move |s: &mut State| {
+            s.note(run, start, work);
+            Ok(())
+        };
+        Box::pin(self.call(what, note, |_, ()| "ok".into()))
     }
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
@@ -2209,9 +2438,28 @@ impl Store for Sim {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
+            s.version().map(|()| s.run_infos(query))
+        })
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        Box::pin(async move {
+            let s = self.state();
             s.version()?;
-            query.refuse_new()?;
-            Ok(s.run_infos(query))
+            let rounds = s
+                .tables
+                .runs
+                .iter()
+                .filter(|r| r.job == job && r.key == key);
+            let last = rounds.max_by_key(|r| r.round);
+            Ok(last.map(|run| s.run_info(run)))
+        })
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        Box::pin(async move {
+            let s = self.state();
+            s.version().map(|()| s.start_infos(run, limit))
         })
     }
 

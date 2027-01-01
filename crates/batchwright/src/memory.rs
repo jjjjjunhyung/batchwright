@@ -37,7 +37,7 @@ use crate::step::INSIDE;
 use crate::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, Opened, Other, Reject,
     RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, is_inside, left_in_doubt,
+    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host, is_inside, left_in_doubt,
 };
 use crate::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
@@ -96,6 +96,7 @@ struct Run {
     params: Option<Value>,
     created: Moment,
     ended: Option<Moment>,
+    unblocked: Option<Moment>,
     /// In the order they began.
     starts: Vec<Start>,
     steps: BTreeMap<Arc<str>, Step>,
@@ -126,6 +127,8 @@ struct Start {
     ended: Option<Moment>,
     ending: Option<&'static str>,
     failure: Option<String>,
+    /// What it has done for its steps.
+    works: Vec<WorkInfo>,
 }
 
 struct Step {
@@ -201,8 +204,15 @@ impl Start {
         self.ended.is_none() && self.until >= Instant::now()
     }
 
+    /// How long ago it was heard of last.
+    fn silence(&self) -> Duration {
+        let ended = self.ended.map_or(self.seen.at, |ended| ended.at);
+        ended.max(self.seen.at).elapsed()
+    }
+
     fn info(&self) -> StartInfo {
         StartInfo {
+            start: self.start,
             host: self.host.clone(),
             began_at: self.began.time,
             seen_at: self.seen.time,
@@ -210,7 +220,41 @@ impl Start {
             is_alive: self.is_alive(),
             ending: self.ending.map(Into::into),
             failure: self.failure.clone(),
-            ..StartInfo::default()
+            steps: vec![],
+        }
+    }
+
+    /// The same with what it has done, in the order in which it came to the steps.
+    fn info_with_steps(&self) -> StartInfo {
+        let mut steps = self.works.clone();
+        steps.sort_by(|a, b| (a.began_at, &a.step).cmp(&(b.began_at, &b.step)));
+        StartInfo {
+            steps,
+            ..self.info()
+        }
+    }
+
+    /// Writes down what it has done for a step. It has come to the step when it did so the first time.
+    fn note(&mut self, work: &Work) {
+        let now = SystemTime::now();
+        let ago = |time: Duration| now.checked_sub(time).unwrap_or(now);
+        let info = WorkInfo {
+            step: work.step.to_string(),
+            began_at: ago(work.began),
+            seen_at: now,
+            ended_at: work.ended.map(ago),
+            ending: work.ending.map(Into::into),
+            failure: work.failure.clone(),
+            parts: work.parts,
+            counts: work.counts,
+            times: work.times,
+        };
+        match self.works.iter_mut().find(|its| its.step == info.step) {
+            Some(known) => {
+                let began_at = known.began_at;
+                *known = WorkInfo { began_at, ..info };
+            }
+            None => self.works.push(info),
         }
     }
 }
@@ -257,23 +301,34 @@ impl Step {
         };
     }
 
-    /// Ends what is left of a step that has failed. Returns the items in doubt, each with its part.
-    fn fail(&mut self, failure: &str) -> Vec<(i32, Reject)> {
+    /// The items of the parts that are left that are in doubt, each with its part.
+    fn in_doubt(&self) -> Result<Vec<(i32, Reject)>, Error> {
+        let mut in_doubt = vec![];
+        for &number in self.fresh.iter().chain(&self.used) {
+            if let Some(note) = &self.parts[number as usize].sending {
+                let left = left_in_doubt(note)?.into_iter();
+                in_doubt.extend(left.map(|reject| (number, reject)));
+            }
+        }
+        Ok(in_doubt)
+    }
+
+    /// Ends what is left of a step that has failed.
+    fn fail(&mut self, failure: &str, in_doubt: &[(i32, Reject)]) {
         self.failure = Some(failure.to_owned());
         let mut open = std::mem::take(&mut self.fresh);
         open.append(&mut self.used);
-        let mut in_doubt = vec![];
         for number in open {
-            let Some(part) = self.part(number) else {
-                continue;
-            };
-            (part.owner, part.lease.owner, part.done) = (0, 0, true);
-            let left = part.sending.take();
-            let left = left.map_or(vec![], |note| left_in_doubt(&note));
-            part.counts.in_doubt += left.len() as u64;
-            in_doubt.extend(left.into_iter().map(|reject| (number, reject)));
+            if let Some(part) = self.part(number) {
+                (part.owner, part.lease.owner, part.done) = (0, 0, true);
+                part.sending = None;
+            }
         }
-        in_doubt
+        for (number, _) in in_doubt {
+            if let Some(part) = self.part(*number) {
+                part.counts.in_doubt += 1;
+            }
+        }
     }
 }
 
@@ -292,6 +347,7 @@ impl Run {
             params: None,
             created: Moment::now(),
             ended: None,
+            unblocked: None,
             starts: vec![],
             steps: BTreeMap::new(),
             rejects: vec![],
@@ -325,15 +381,22 @@ impl Run {
         itself.into_iter().chain(inside).cloned().collect()
     }
 
-    /// Ends a step without a result, with those inside of it that are not done (R4).
-    fn end_step(&mut self, step: &str, failure: &str) {
+    /// Ends a step without a result, with those inside of it that are not done (R4). Nothing changes if that is not possible.
+    fn end_step(&mut self, step: &str, failure: &str) -> Result<(), Error> {
         let now = SystemTime::now();
-        for name in self.names_in(step) {
-            let step = self.steps.get_mut(&name).filter(|step| !step.is_done());
-            let in_doubt = step.map_or(vec![], |step| step.fail(failure)).into_iter();
-            let rejects = in_doubt.map(|(part, reject)| reject_info(&name, part, &reject, now));
+        let names = self.names_in(step).into_iter();
+        let undone = names.filter(|name| !self.steps[name].is_done());
+        let undone = undone.map(|name| Ok((self.steps[&name].in_doubt()?, name)));
+        for (in_doubt, name) in undone.collect::<Result<Vec<_>, Error>>()? {
+            if let Some(step) = self.steps.get_mut(&name) {
+                step.fail(failure, &in_doubt);
+            }
+            let rejects = in_doubt
+                .iter()
+                .map(|(part, reject)| reject_info(&name, *part, reject, now));
             self.rejects.extend(rejects);
         }
+        Ok(())
     }
 
     /// The names of the steps that are not done, of those whose names begin with `within`, in the order they were begun. After them
@@ -501,6 +564,7 @@ impl Tables {
             ended: None,
             ending: None,
             failure: None,
+            works: vec![],
         });
         opened
     }
@@ -743,10 +807,7 @@ impl Tables {
             None => "is not one of them",
             Some(step) if step.is_done() => "is done",
             _ if its.iter().any(is_owned) => "has a part on which somebody works",
-            _ => {
-                run.end_step(step, TAKEN_OUT);
-                return Ok(());
-            }
+            _ => return run.end_step(step, TAKEN_OUT),
         };
         let what = format!(
             "of the steps of the run `{key}` of `{job}`, `{step}` cannot be taken out: it {why}"
@@ -802,6 +863,12 @@ impl Run {
             State::Completed(value) => ("completed", Some(value.clone())),
             State::Abandoned => ("abandoned", None),
         };
+        let starts = || self.starts.iter();
+        // The last of those that are at work. If there is none, all of them are the same in this.
+        let last = starts().enumerate().max_by_key(|(number, start)| {
+            let seen = start.is_alive().then_some(start.seen.at);
+            (seen, *number)
+        });
         RunInfo {
             run: number,
             job: self.job.clone(),
@@ -812,9 +879,55 @@ impl Run {
             value,
             created_at: self.created.time,
             ended_at: self.ended.map(|ended| ended.time),
-            last_start: self.starts.last().map(Start::info),
-            ..RunInfo::default()
+            last_start: last.map(|(_, start)| start.info()),
+            at_work: starts().filter(|start| start.is_alive()).count() as u64,
+            starts: self.starts.len() as u64,
+            counts: self.counts(),
+            left_out: self.left_out(),
         }
+    }
+
+    /// What was read and written by the steps at the top, and how many items were set aside. Those that a step inside of a part has set
+    /// aside are not among the counts of the step at the top if the job goes on without that one.
+    fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        let at_the_top = self.steps.iter().filter(|(name, _)| !name.contains(INSIDE));
+        for (_, step) in at_the_top {
+            counts += step.done().counts;
+        }
+        let in_doubt = self
+            .rejects
+            .iter()
+            .filter(|reject| reject.kind == "doubt")
+            .count();
+        counts.in_doubt = in_doubt as u64;
+        counts.rejected = (self.rejects.len() - in_doubt) as u64;
+        counts
+    }
+
+    fn left_out(&self) -> u64 {
+        let failed = self.steps.values().filter(|step| step.failure.is_some());
+        failed.count() as u64
+    }
+
+    /// Whether it is one of those that somebody asks for.
+    fn is_like(&self, query: &RunQuery) -> bool {
+        let is_idle = |time: Duration| {
+            let mut starts = self.starts.iter();
+            self.created.at.elapsed() >= time
+                && starts.all(|start| !start.is_alive() && start.silence() >= time)
+        };
+        let has_ended = |time: Duration| self.ended.is_some_and(|ended| ended.at.elapsed() > time);
+        let is_unclean = || {
+            let is_clean = self.rejects.is_empty() && self.left_out() == 0;
+            matches!(self.state, State::Completed(_)) && !is_clean
+        };
+        query.of_job().is_none_or(|job| self.job == job)
+            && query.of_key().is_none_or(|key| self.key == key)
+            && (!query.is_open() || self.is_open())
+            && query.idle_for().is_none_or(is_idle)
+            && (!query.is_unclean() || is_unclean())
+            && query.ended_for().is_none_or(has_ended)
     }
 
     fn step_info(&self, name: &str, step: &Step) -> StepInfo {
@@ -877,7 +990,16 @@ impl Memory {
             steps().flat_map(|(run, _, step)| (0..).zip(&step.parts).map(move |part| (run, part)))
         };
         match table {
-            "run" => tables.runs.iter().map(|(run, row)| json!({ "run": run, "key": row.key })).collect(),
+            "run" => {
+                let rows = tables.runs.iter().map(|(run, row)| {
+                    let counts = row.counts();
+                    json!({
+                        "run": run, "key": row.key, "unblocked_at": row.unblocked.map(|at| at.time), "read": counts.read,
+                        "written": counts.written, "rejected": counts.rejected, "in_doubt": counts.in_doubt, "left_out": row.left_out(),
+                    })
+                });
+                rows.collect()
+            }
             "start" => {
                 let rows = tables.runs.iter().flat_map(|(run, row)| row.starts.iter().map(move |start| (run, start)));
                 let rows = rows.map(|(run, row)| {
@@ -904,10 +1026,15 @@ impl Memory {
                 let rows = rows.map(|(run, row)| {
                     json!({
                         "run": run, "step": row.step, "part": row.part, "position": row.position, "kind": row.kind,
-                        "reason": row.reason,
+                        "reason": row.reason, "item": row.item,
                     })
                 });
                 rows.collect()
+            }
+            "work" => {
+                let starts = tables.runs.iter().flat_map(|(run, row)| row.starts.iter().map(move |start| (run, start)));
+                let rows = starts.flat_map(|(run, row)| row.works.iter().map(move |work| (run, row.start, work)));
+                rows.map(|(run, start, work)| json!({ "run": run, "start": start, "step": work.step })).collect()
             }
             _ => vec![],
         }
@@ -1039,7 +1166,7 @@ impl Store for Memory {
             };
             match run.steps.get(&at.step).map(Step::is_done) {
                 Some(true) => {}
-                Some(false) => run.end_step(&at.step, failure),
+                Some(false) => run.end_step(&at.step, failure)?,
                 None if run.takes_names(&at.step, formerly) => {
                     run.begin(&at.step, &[], Some(failure));
                 }
@@ -1056,6 +1183,18 @@ impl Store for Memory {
         owners: &'a [(i64, Duration)],
     ) -> Fut<'a, Result<Beat>> {
         self.with(move |tables| Ok(tables.beat(start, lease, owners)))
+    }
+
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        self.with(move |tables| {
+            let starts = tables.runs.get_mut(&run).into_iter();
+            let mut starts = starts.flat_map(|run| &mut run.starts);
+            let start = starts.find(|its| its.start == start && its.ended.is_none());
+            if let Some(start) = start {
+                work.iter().for_each(|work| start.note(work));
+            }
+            Ok(())
+        })
     }
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
@@ -1163,6 +1302,7 @@ impl Store for Memory {
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         self.with(move |tables| {
             let (_, run) = tables.known(job, key)?;
+            run.unblocked = Some(Moment::now());
             run.free(|lease| {
                 let is_free = !lease.is_owned();
                 if is_free {
@@ -1197,14 +1337,27 @@ impl Store for Memory {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         self.with(move |tables| {
-            query.refuse_new()?;
             let runs = tables.runs.iter().rev();
-            let runs = runs.filter(|(_, run)| {
-                let is_its = query.of_job().is_none_or(|job| run.job == job);
-                is_its && (!query.is_open() || run.is_open())
-            });
+            let runs = runs.filter(|(_, run)| run.is_like(query));
             let runs = runs.take(query.most() as usize);
             Ok(runs.map(|(number, run)| run.info(*number)).collect())
+        })
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        self.with(move |tables| {
+            Ok(tables
+                .latest(job, key)
+                .map(|(number, run)| run.info(number)))
+        })
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        self.with(move |tables| {
+            let run = tables.runs.get(&run).into_iter();
+            let starts = run.flat_map(|run| run.starts.iter().rev());
+            let starts = starts.take(limit as usize).map(Start::info_with_steps);
+            Ok(starts.collect())
         })
     }
 
