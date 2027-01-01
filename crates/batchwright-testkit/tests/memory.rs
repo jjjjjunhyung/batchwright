@@ -255,5 +255,5 @@ async fn r22_random_jobs_send_every_item_as_they_say() {
 /// The same for both, with several processes for each, of which some vanish.
 #[test]
 fn r11_random_jobs_are_done_by_several_processes() {
-    random::many::many(random::seeds(40), 400, database());
+    random::many::many(random::seeds(40), 400, database);
 }

@@ -8,8 +8,8 @@ use crate::conformance::{Database, Tx};
 use batchwright::{Counts, Cx, ErrorKind};
 use futures_util::future::join_all;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
@@ -18,11 +18,15 @@ use tokio::time::sleep;
 /// The processes have a lease of a second, so nobody waits for longer than some of these.
 const LIMIT: Duration = Duration::from_secs(120);
 
+/// How many cases one database is for.
+const CASES: u64 = 500;
+
 /// Runs cases that write and cases that send, by turns, and at most so many of them at the same time. Does nothing if there is no database.
+/// `database` makes a new one now and then, so that there are never too many runs in it.
 pub fn many<D: Database + Sync>(
     seeds: Range<u64>,
     at_once: u64,
-    database: impl Future<Output = Option<D>>,
+    database: impl AsyncFn() -> Option<D>,
 ) {
     // Its connections have to work while this thread waits for the others.
     let runtime = Builder::new_multi_thread()
@@ -30,24 +34,33 @@ pub fn many<D: Database + Sync>(
         .enable_all()
         .build();
     let runtime = runtime.expect("no runtime");
-    let Some(database) = runtime.block_on(database) else {
-        return;
-    };
-    runtime.block_on(prepare(&database));
-    let wrong = run_many(seeds, at_once, &database);
-    runtime.block_on(database.remove());
-    if let Some(wrong) = wrong {
-        panic!("many, {wrong}");
+    let (count, mut vanished) = (seeds.end - seeds.start, 0);
+    for first in seeds.clone().step_by(CASES as usize) {
+        let Some(database) = runtime.block_on(database()) else {
+            return;
+        };
+        runtime.block_on(prepare(&database));
+        let some = first..seeds.end.min(first + CASES);
+        let ended = run_some(some, at_once, &database);
+        runtime.block_on(database.remove());
+        vanished += ended.unwrap_or_else(|wrong| panic!("many, {wrong}"));
     }
+    println!("many: {count} cases, in which {vanished} processes have vanished");
 }
 
-/// Returns what is wrong with the first case that goes wrong.
-fn run_many<D: Database + Sync>(seeds: Range<u64>, at_once: u64, database: &D) -> Option<Wrong> {
-    let (setting, at_once) = (
-        Setting::in_real_time(),
-        at_once.min(seeds.end - seeds.start),
-    );
-    let (count, next) = (seeds.end - seeds.start, Mutex::new(seeds));
+/// Returns how many processes have vanished, or what is wrong with the first case that goes wrong.
+fn run_some<D: Database + Sync>(
+    seeds: Range<u64>,
+    at_once: u64,
+    database: &D,
+) -> Result<usize, Wrong> {
+    let at_once = at_once.min(seeds.end - seeds.start);
+    // A process with a lease of a second can lose its part at any moment, also between the note about some items and the call for them.
+    let setting = Setting {
+        has_faults: true,
+        ..Setting::in_real_time()
+    };
+    let next = Mutex::new(seeds);
     let (wrong, vanished) = (Mutex::new(None::<Wrong>), AtomicUsize::new(0));
     thread::scope(|scope| {
         for _ in 0..at_once {
@@ -72,9 +85,10 @@ fn run_many<D: Database + Sync>(seeds: Range<u64>, at_once: u64, database: &D) -
             });
         }
     });
-    let vanished = vanished.into_inner();
-    println!("many: {count} cases, in which {vanished} processes have vanished");
-    wrong.into_inner().unwrap_or_else(PoisonError::into_inner)
+    match super::lock(&wrong).take() {
+        Some(wrong) => Err(wrong),
+        None => Ok(vanished.into_inner()),
+    }
 }
 
 /// The same as [`many`], one case after the other on a clock that goes on by itself. `database` makes one for the case with this seed.
