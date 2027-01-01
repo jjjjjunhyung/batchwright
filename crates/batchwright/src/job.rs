@@ -152,7 +152,7 @@ impl Job {
 
     /// How long to try again when the database cannot be reached, when a transaction lost
     /// against another one, or after a [`passing`](crate::passing) error. 2 minutes unless set. A
-    /// start whose database stays away for longer ends with an error.
+    /// start whose database stays away for longer ends with an error of the kind [`Unavailable`](ErrorKind::Unavailable).
     pub fn patience(mut self, patience: Duration) -> Self {
         self.settings.patience = patience;
         self

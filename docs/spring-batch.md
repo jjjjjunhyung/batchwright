@@ -31,7 +31,7 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | `RunIdIncrementer` | not needed. Another key is another run, and `again` repeats one |
 | `allowStartIfComplete` | not there. Code outside of a step runs in every start, but also in a second process that joins while the first one works. If it deletes something there, what the first one has written is gone, and both end well. So it must not change anything (R7). What a load has to clean up before it is a step of its own, `.tx(..)`, which is done once for the run |
 | `startLimit` | not there. A part whose processes vanish five times in a row is given up (R13) |
-| `JobLauncher`, `JobOperator.start`, command line runner | `Job::run(..)` in your own `main`. An error there makes the process exit with 1 |
+| `JobLauncher`, `JobOperator.start`, command line runner | `Job::run(..)` in your own `main`. An error there makes the process exit with 1, or with what `error.exit_code()` says |
 | a `TaskExecutor` for the job launcher, so that a request does not wait | `Job::spawn(..)` |
 | `JobExplorer`, `JobRepository.findRunningJobExecutions` | `store.runs(..)`, `store.steps(run)`, `store.rejects(run, ..)` |
 | scheduler | not there, as in Spring Batch: cron, a Kubernetes CronJob, or your own code |
