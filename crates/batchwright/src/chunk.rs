@@ -15,8 +15,9 @@ use send::nothing;
 use send_each::nothing_of_each;
 use std::fmt;
 
-/// What happens to an item between reading and writing.
-pub trait Process<I> {
+/// What happens to an item between reading and writing. Only the functions of [`Reading`] make one, such as
+/// [`map`](Reading::map). Nobody else can implement it, so that it can get more functions.
+pub trait Process<I>: sealed::Sealed {
     /// What it becomes.
     type Out;
     /// Whether it does anything. If not, [`at_once`](Reading::at_once) is refused.
@@ -26,9 +27,15 @@ pub trait Process<I> {
     async fn turn(&self, item: I) -> Result<Option<Self::Out>>;
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 /// Leaves items as they are.
 #[derive(Debug)]
 pub struct Keep;
+
+impl sealed::Sealed for Keep {}
 
 impl<I> Process<I> for Keep {
     type Out = I;
@@ -41,6 +48,8 @@ impl<I> Process<I> for Keep {
 /// Made by [`Reading::map`].
 #[derive(Debug)]
 pub struct Map<P, F>(P, F);
+
+impl<P, F> sealed::Sealed for Map<P, F> {}
 
 impl<I, P: Process<I>, O, F: AsyncFn(P::Out) -> Result<O>> Process<I> for Map<P, F> {
     type Out = O;
@@ -56,6 +65,8 @@ impl<I, P: Process<I>, O, F: AsyncFn(P::Out) -> Result<O>> Process<I> for Map<P,
 #[derive(Debug)]
 pub struct FilterMap<P, F>(P, F);
 
+impl<P, F> sealed::Sealed for FilterMap<P, F> {}
+
 impl<I, P: Process<I>, O, F: AsyncFn(P::Out) -> Result<Option<O>>> Process<I> for FilterMap<P, F> {
     type Out = O;
     async fn turn(&self, item: I) -> Result<Option<O>> {
@@ -69,6 +80,7 @@ impl<I, P: Process<I>, O, F: AsyncFn(P::Out) -> Result<Option<O>>> Process<I> fo
 /// What to do with items that may have been sent or not, because the process that sent them
 /// died before it could note the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Doubt {
     /// Send them again. Right for a receiver that recognizes what it already has. Give it a key for
     /// each item, and not one for the whole call: the same items can go out again in other chunks.

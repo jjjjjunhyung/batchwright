@@ -265,6 +265,7 @@ async fn r22_an_item_in_doubt_is_found_whatever_order_its_fields_have() {
         let (again, aside): (&[i64], &[i64]) = match doubt {
             Doubt::Resend => (&[4, 5, 6], &[]),
             Doubt::Record => (&[], &[4, 5, 6]),
+            _ => unreachable!("there are two kinds"),
         };
         let again = again.iter().map(|n| (*n, true));
         assert_eq!(
@@ -423,6 +424,7 @@ async fn is_5_recorded(next: Mail) {
     let (sent, recorded) = match next.doubt {
         Doubt::Resend => (vec![(4, true), (6, true), (7, false)], vec![5]),
         Doubt::Record => (vec![(7, false)], vec![4, 5, 6]),
+        _ => unreachable!("there are two kinds"),
     };
     assert_eq!(sent_by(&sim, "b"), sent, "{next:?}");
     let mut rejects = rejects(&sim);
@@ -637,6 +639,7 @@ async fn r22_the_items_of_a_frozen_process_are_in_doubt_for_the_next_one() {
                     assert_eq!(rejects(&sim), doubts(&[4, 5, 6]));
                     assert_eq!(counts(&sim), [7, 4, 0, 3]);
                 }
+                _ => unreachable!("there are two kinds"),
             }
         }
     }
@@ -829,6 +832,7 @@ async fn r23_an_error_from_sending_leaves_the_chunk_in_doubt() {
                 assert_eq!(sent_by(&sim, "b"), [(7, false)]);
                 assert_eq!(rejects(&sim), doubts(&[4, 5, 6]));
             }
+            _ => unreachable!("there are two kinds"),
         }
     }
 }
@@ -1035,6 +1039,7 @@ async fn r24_the_rows_are_saved_in_the_transaction_that_marks_the_chunk() {
         let expected = match doubt {
             Doubt::Resend => [vec![1, 2, 3, 4, 5, 6, 7], vec![]],
             Doubt::Record => [vec![1, 2, 3, 7], vec![4, 5, 6]],
+            _ => unreachable!("there are two kinds"),
         };
         assert_eq!(mails(&sim), expected);
         while !sim.parts().is_empty() {
@@ -1159,6 +1164,7 @@ async fn r24_a_chunk_whose_rows_fail_is_in_doubt() {
         match doubt {
             Doubt::Resend => assert_eq!(sent_by(&sim, "b")[..3], in_doubt),
             Doubt::Record => assert_eq!(rejects(&sim), doubts(&[4, 5, 6])),
+            _ => unreachable!("there are two kinds"),
         }
     }
 }
@@ -1238,6 +1244,7 @@ async fn r25_an_item_in_doubt_that_is_gone_is_recorded_at_the_end() {
                     assert_eq!(rejects(&sim), expected);
                     assert_eq!(counts(&sim), [7, 4, 1, 3]);
                 }
+                _ => unreachable!("there are two kinds"),
             }
         }
     }
@@ -1300,6 +1307,7 @@ async fn r25_an_item_in_doubt_is_known_at_another_place() {
                 recorded.sort();
                 assert_eq!(recorded, doubts(&[4, 5, 6]));
             }
+            _ => unreachable!("there are two kinds"),
         }
     }
 }
@@ -1674,6 +1682,7 @@ fn r22_every_item_has_one_end_whatever_happens() {
                 match doubt {
                     Doubt::Resend => assert!(times(n) >= 1, "{n} was not sent"),
                     Doubt::Record => assert!(times(n) <= 1, "{n} was sent twice"),
+                    _ => unreachable!("there are two kinds"),
                 }
                 assert!(is(n, "doubt") || times(n) >= 1, "{n} got lost");
             }
