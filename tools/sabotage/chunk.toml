@@ -478,9 +478,61 @@ test = 'batchwright-testkit::sending::r22_the_note_has_the_items_that_go_out_and
 rule = 'R22'
 what = 'an item that belongs to the next chunk is lost'
 file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'intake.early = Some(record);'
-replace = 'drop(record);'
+find = '''
+            } else if chunk.again != again {
+                intake.early = Some(record);
+'''
+replace = '''
+            } else if chunk.again != again {
+                drop(record);
+'''
 test = 'batchwright-testkit::sending::r22_a_chunk_has_only_items_that_are_in_doubt_or_none'
+
+[[change]]
+rule = 'R26'
+what = 'nobody notices that two records have the same position'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if !is_twin {'
+replace = 'if !is_twin || true {'
+test = 'batchwright-testkit::reading::r26_a_source_that_gives_the_same_position_twice_ends_every_start'
+
+[[change]]
+rule = 'R26'
+what = 'nobody looks at the record behind a chunk before that is saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if is_full && (S::SURE || intake.early.is_some()) {'
+replace = 'if is_full {'
+test = 'batchwright-testkit::reading::r26_one_pair_with_the_same_position_ends_every_start_wherever_it_is'
+
+[[change]]
+rule = 'R26'
+what = 'the record behind a chunk is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+            if is_full {
+                intake.early = Some(record);
+'''
+replace = '''
+            if is_full {
+                drop(record);
+'''
+test = 'batchwright-testkit::chunks::r16_data_position_counts_and_rejects_are_saved_in_one_transaction'
+
+[[change]]
+rule = 'R26'
+what = 'a source that begins at a position and not behind it is believed'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(None, Some(saved)) => self.json(now)? == *saved,'
+replace = '(None, Some(_)) => false,'
+test = 'batchwright-testkit::reading::r26_a_source_that_gives_the_last_record_again_ends_every_start'
+
+[[change]]
+rule = 'R26'
+what = 'a query for what is not done yet is asked once more before these are saved'
+file = 'crates/batchwright/src/source.rs'
+find = 'const SURE: bool = true;'
+replace = 'const SURE: bool = false;'
+test = 'batchwright-testkit::reading::r26_a_query_for_what_is_not_done_yet_comes_to_its_end'
 
 [[change]]
 rule = 'R22'

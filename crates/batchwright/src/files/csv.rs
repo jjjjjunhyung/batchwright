@@ -410,6 +410,7 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
     type Reader = CsvReader<T>;
     // It has nothing but whole numbers.
     const EXACT: bool = true;
+    const SURE: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         self.settings.check()?;

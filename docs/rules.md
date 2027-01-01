@@ -361,6 +361,15 @@ position ends the step, and so does a position that comes back from JSON as anot
 before it is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
 after it is inside of it. A file that was written without quotes is read with `quotes(false)`.
 
+Each record needs a position of its own, such as the number of a page together with that of the row on it. A start that goes on
+after the first of two records with the same position would pass over the second. So two in a row end the step with an error
+of the kind `Misuse`, and nothing of the chunk is saved, so that every start ends like this. The second one can be the first
+record of the next chunk. So the engine reads one record more before it saves a chunk, and looks at that one as well. It also
+compares the first record behind a position with that position, because a source could begin at it and not behind it. The
+sources of this crate see to this themselves, and are not asked for more than the chunk: a query of `pages` for what is not
+done yet gives other rows once these are saved. If a source fails in the place of the second record, nobody can look, and what
+was read before is saved (R16).
+
 No value of a file changes silently. A type that asks for any value, as `Decimal` does and what is behind `flatten`,
 gets a number only if that is worth exactly what the field says, and else the text. `007` is a text, too. What the type
 makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text.

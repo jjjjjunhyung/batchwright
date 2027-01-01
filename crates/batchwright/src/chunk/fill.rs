@@ -21,7 +21,8 @@ pub(super) struct Intake<'a, S: Source, P> {
     process: &'a P,
     /// Nothing until it is opened, and again after an error.
     reader: Option<S::Reader>,
-    /// A record that was read but belongs to the next chunk (R22).
+    /// A record that was read but belongs to the next chunk, because it is not in doubt as the others are (R22), or to see whether it has
+    /// a position of its own (R26).
     early: Option<Record<S::Item, S::Position>>,
 }
 
@@ -43,8 +44,9 @@ enum Halt {
     Again(Error, Option<u32>),
     /// Because of another error. What was read before it counts.
     End(Error),
-    /// The source is another one now, so nothing counts that was not saved before.
-    Changed(Error),
+    /// Nothing counts that was not saved before, so that every start ends like this: the source is another one now, or it gives a position
+    /// twice.
+    Nothing(Error),
 }
 
 impl From<Error> for Halt {
@@ -99,7 +101,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                     "it began to read from {first}, and now the source is {now}. Give it back what it began with, or \
                      give the run up with `abandon` and begin it anew with `again`. What it wrote stays there"
                 );
-                return Err(Halt::Changed(self.error(ErrorKind::Changed, what)));
+                return Err(Halt::Nothing(self.error(ErrorKind::Changed, what)));
             }
             Some(_) => {}
             None => self.source = Some(now),
@@ -138,7 +140,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
              `abandon` and begin it anew with `again`. What it wrote stays there",
             what.collect::<Vec<_>>().join(", ")
         );
-        Err(Halt::Changed(self.error(ErrorKind::Changed, what)))
+        Err(Halt::Nothing(self.error(ErrorKind::Changed, what)))
     }
 
     /// Begins to read after a position.
@@ -178,7 +180,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             let before = chunk.known();
             let (error, times) = match self.fill(&mut chunk, intake, doubt).await {
                 Ok(()) => return (chunk, None),
-                Err(Halt::Changed(error)) => return (Chunk::default(), Some(error)),
+                Err(Halt::Nothing(error)) => return (Chunk::default(), Some(error)),
                 Err(Halt::End(error)) => return (chunk, Some(error)),
                 Err(Halt::Again(error, times)) => (error, times),
             };
@@ -216,6 +218,30 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         Ok(next)
     }
 
+    /// Whoever goes on after a position begins behind the last record that has it. So if two in a row have the same one, a start would
+    /// pass over the second of them (R26). `before` is the one that was read before this one, if that is not saved yet.
+    fn is_new<S: Source>(
+        &self,
+        before: Option<&S::Position>,
+        now: &S::Position,
+    ) -> Result<(), Halt> {
+        let is_twin = match (before, &self.position) {
+            _ if S::SURE => false,
+            (Some(before), _) => before == now,
+            (None, Some(saved)) => self.json(now)? == *saved,
+            (None, None) => false,
+        };
+        if !is_twin {
+            return Ok(());
+        }
+        let what = format!(
+            "two records in a row have the position {}. Each needs one of its own, such as the number of a page together with \
+             that of the row on it. A start that goes on after the first of them would pass over the second",
+            self.json(now)?
+        );
+        Err(Halt::Nothing(self.error(ErrorKind::Misuse, what)))
+    }
+
     /// Reads until the chunk is full. All of its items are in doubt, or none is.
     async fn fill<S, P>(
         &mut self,
@@ -237,15 +263,21 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         let there = chunk.places.len();
         let mut is_first = there == 0;
         let mut ahead = std::mem::take(&mut chunk.ahead);
-        let (mut records, mut done, mut halted) = (vec![], false, None);
-        while there + records.len() < self.sizes.chunk {
+        let (mut records, mut done, mut halted) = (Vec::new(), false, None);
+        loop {
+            let is_full = there + records.len() >= self.sizes.chunk;
+            // The record behind the chunk is looked at as well, before this one is saved. Not that of a source which sees to it by itself:
+            // a query for what is not done yet gives other rows once these are saved.
+            if is_full && (S::SURE || intake.early.is_some()) {
+                break;
+            }
             let record = match self.next_record(intake).await {
                 Ok(Some(record)) => record,
                 Ok(None) => {
                     done = true;
                     break;
                 }
-                Err(Halt::Changed(error)) => return Err(Halt::Changed(error)),
+                Err(Halt::Nothing(error)) => return Err(Halt::Nothing(error)),
                 // What came before it is worked on first. Otherwise a source that has a passing
                 // error now and then could never fill a chunk.
                 Err(halt) => {
@@ -253,6 +285,14 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                     break;
                 }
             };
+            let before = records
+                .last()
+                .map(|((_, before), _): &(Record<_, _>, _)| before);
+            self.is_new::<S>(before.or(chunk.places.last()), &record.1)?;
+            if is_full {
+                intake.early = Some(record);
+                break;
+            }
             // Also one in the middle of a chunk, where an item may have to be set aside.
             let looked = match S::EXACT && self.maybe.is_empty() && self.settled.is_empty() {
                 true => Ok((false, false)),
