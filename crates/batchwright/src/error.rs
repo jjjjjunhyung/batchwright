@@ -4,6 +4,7 @@ use crate::steps::StepReport;
 use crate::store::{Cause, StepId};
 use std::any::Any;
 use std::error::Error as StdError;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{fmt, io};
 
 /// Any error at all.
@@ -305,6 +306,15 @@ pub fn causes<'a>(
     })
 }
 
+/// What stands for a text that the job cannot make (R31).
+const NOT_SHOWN: &str = "it cannot be shown, because the function for it has panicked";
+
+/// A text that code of the job makes: what an error of it says, or what it wants to have shown. If that panics, nothing else goes wrong
+/// because of it.
+pub(crate) fn or_why_not(text: impl FnOnce() -> String) -> String {
+    catch_unwind(AssertUnwindSafe(text)).unwrap_or_else(|_| NOT_SHOWN.into())
+}
+
 /// An error and its causes in one line. A cause that the text before it already ends with is
 /// not repeated. `words` can say better what one of them means.
 pub(crate) fn chain(
@@ -313,7 +323,8 @@ pub(crate) fn chain(
 ) -> String {
     let mut text = String::new();
     for cause in causes(error) {
-        let cause = words(cause).unwrap_or_else(|| cause.to_string());
+        let cause = || words(cause).unwrap_or_else(|| cause.to_string());
+        let cause = or_why_not(cause);
         if text.is_empty() {
             text = cause;
         } else if !text.ends_with(&cause) {
@@ -485,20 +496,27 @@ impl StdError for OfWork {
 
 /// A function of the job has panicked. The panic itself is kept for the end of the start.
 #[derive(Debug)]
-pub(crate) struct Panicked(String);
+pub(crate) struct Panicked {
+    text: String,
+    /// Tells it from the others that the start keeps.
+    pub number: i64,
+}
 
 impl Panicked {
     /// With the words of the panic, if it has some.
-    pub fn new(panic: &(dyn Any + Send)) -> Self {
+    pub fn new(panic: &(dyn Any + Send), number: i64) -> Self {
         let text = panic.downcast_ref::<String>().map(String::as_str);
         let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
-        Panicked(text.unwrap_or("without a text").into())
+        Panicked {
+            text: text.unwrap_or("without a text").into(),
+            number,
+        }
     }
 }
 
 impl fmt::Display for Panicked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the function panicked: {}", self.0)
+        write!(f, "the function panicked: {}", self.text)
     }
 }
 

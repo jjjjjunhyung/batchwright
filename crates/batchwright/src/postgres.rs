@@ -1668,6 +1668,15 @@ impl Store for Pg {
         })
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(async move {
+            let questions = &self.connections.questions;
+            // It has given one before it is there.
+            self.connections.own(questions).await?.back();
+            Ok(())
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
             let (known, mut connection) = self.lend_for_tables().await?;
@@ -1699,7 +1708,9 @@ impl Store for Pg {
                 set local idle_in_transaction_session_timeout = {limit}"
             );
             if self.known.get().is_some_and(|known| known.watches) {
-                sql += &format!("; set local client_connection_check_interval = {limit}");
+                // A statement that was cut off goes on until the server notices, and its locks hold up the next start.
+                let often = limit.min(2_000);
+                sql += &format!("; set local client_connection_check_interval = {often}");
             }
             let (connection, process) = self.connections.lend(Some(&sql)).await?;
             Ok(PgTx {

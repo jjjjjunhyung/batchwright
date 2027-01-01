@@ -951,6 +951,14 @@ replace = '''
 test = 'batchwright::postgres::r29_all_starts_at_work_are_asked_to_stop'
 
 [[change]]
+rule = 'R29'
+what = 'PostgreSQL: a statement that was cut off goes on for as long as a lease'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let often = limit.min(2_000);'
+replace = 'let often = limit;'
+test = 'batchwright::ends::on_postgres::r29_a_transaction_that_hangs_is_cut_off'
+
+[[change]]
 rule = 'R31'
 what = 'PostgreSQL: a server that refuses connections looks like a pool that is used up'
 file = 'crates/batchwright/src/postgres/connections.rs'

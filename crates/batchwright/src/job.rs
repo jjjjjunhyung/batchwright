@@ -2,9 +2,12 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
+use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::shared::{
-    JobAtWork, Mask, Settings, Shared, beat, names, pause, refused, stopped, unavailable,
+    JobAtWork, Mask, Settings, Shared, asks, beat, millis, names, pause, refused, shown, stopped,
+    unavailable,
 };
+use crate::signals::Signals;
 use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
 use crate::store::{Cause, Ending, Fut, HUNDRED_YEARS, Opened, RunState, Store};
@@ -13,7 +16,7 @@ use serde_json::Value;
 use std::error::Error as _;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::task::{Context, Poll};
@@ -32,7 +35,11 @@ pub struct Job {
     settings: Settings,
     alone: bool,
     mask: Option<Mask>,
+    mask_data: Option<Mask>,
+    watch: Option<Watch>,
     stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    signals: Option<Signals>,
+    within: Option<Duration>,
 }
 
 impl fmt::Debug for Job {
@@ -89,7 +96,11 @@ impl Job {
             settings,
             alone: false,
             mask: None,
+            mask_data: None,
+            watch: None,
             stop: None,
+            signals: None,
+            within: None,
         }
     }
 
@@ -118,6 +129,57 @@ impl Job {
     /// ```
     pub fn mask(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.mask = Some(Arc::new(mask));
+        self
+    }
+
+    /// Changes what others see of the data itself. The function gets each of these, and what it returns is shown instead:
+    ///
+    /// - the key of the run, in the log and in the errors of the engine,
+    /// - the position of an item, as JSON, in the log, in the errors of the engine and in the table of the items that were set aside,
+    /// - the raw text of a record that could not be read, if the step keeps it.
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// // The key of this run is the address of a customer.
+    /// let job = Job::new("export", "kim@example.org").mask_data(|data| match data.split_once('@') {
+    ///     Some((_, host)) => format!("***@{host}"),
+    ///     None => data.into(),
+    /// });
+    /// ```
+    ///
+    /// The engine needs the key and the positions to go on, so `batchwright_run` and `batchwright_part` have them as they are.
+    /// [`watch`](Self::watch) is a function of the program, and gets everything as it is, too. What the error of a function or of the
+    /// database says is not changed by this. For that there is [`mask`](Self::mask).
+    pub fn mask_data(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        self.mask_data = Some(Arc::new(mask));
+        self
+    }
+
+    /// Calls a function with what this start has done since the last time: after each save, when it is done with a step, and at its end. So
+    /// whoever adds the numbers up has all that the start has done (R38). Each process tells of its own work, and together it is all of
+    /// it.
+    ///
+    /// This is for metrics, or for a program that shows how far it has come:
+    ///
+    /// ```
+    /// # use batchwright::{Job, Progress};
+    /// use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    ///
+    /// static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    ///
+    /// let job = Job::new("import", "2026-12-27").watch(|new: &Progress| {
+    ///     let written = WRITTEN.fetch_add(new.counts.written, Relaxed) + new.counts.written;
+    ///     if let (Some(step), Some(ending)) = (&new.step, new.ending) {
+    ///         println!("{step} has {ending}, and {written} items are written in all");
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// It is called on the thread of the job, which does nothing else meanwhile, so it must be quick. If steps run in tasks of their own it
+    /// can be called several times at once. It gets everything as it is, also the key. If it panics there is a warning, and it is
+    /// not called any more. A start that finds the run completed does not call it.
+    pub fn watch(mut self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.watch = Some(Arc::new(watch));
         self
     }
 
@@ -180,7 +242,10 @@ impl Job {
     /// Whoever kills the process some time after the signal has to leave enough of it: for a
     /// chunk, and for half a lease if steps run side by side. Kubernetes waits for 30 seconds
     /// unless set. A [`run`](crate::Step::run) that takes longer can look at
-    /// [`Cx::stopping`](crate::Cx::stopping).
+    /// [`Cx::stopping`](crate::Cx::stopping), and [`stop_within`](Self::stop_within) cuts off what takes too long.
+    ///
+    /// For the usual signals there is [`stop_on_signals`](Self::stop_on_signals). This is for any other wish, and for a program that does
+    /// something else with the signals:
     ///
     /// ```no_run
     /// # use batchwright::Job;
@@ -198,6 +263,60 @@ impl Job {
         self
     }
 
+    /// Stops the start when the system asks the program to end: with SIGTERM, which Kubernetes, systemd and `docker stop` send, or with
+    /// Ctrl-C. The rest is as with [`stop_on`](Self::stop_on). It can be used together with that, and the first wish counts.
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// # use std::time::Duration;
+    /// // Kubernetes kills the program 30 seconds after the signal unless set.
+    /// let job = Job::new("import", "2026-12-27").stop_on_signals().stop_within(Duration::from_secs(25));
+    /// ```
+    ///
+    /// This is for a program whose work is the job. From the first call on these signals belong to the engine for as long as the
+    /// program lives:
+    ///
+    /// - The first one stops all starts with this setting, also those that begin later. Each of them says so in the log. What the program
+    ///   does after that is its own affair, so it should end by itself then.
+    /// - The next one ends the program at once, for example if a function hangs. So does one that comes while no such start is at work.
+    ///   The code is 143 after SIGTERM and 130 after Ctrl-C, as if nobody had listened. Another one within a second counts as the same,
+    ///   because some programs send each of them twice, such as `timeout`.
+    ///
+    /// So a server, which has other things to do when it is asked to end, uses `stop_on` or [`Spawned::stop`].
+    ///
+    /// Windows only has Ctrl-C. Needs the feature `signal`, which is on by default.
+    #[cfg(feature = "signal")]
+    pub fn stop_on_signals(mut self) -> Self {
+        self.signals = Some(Signals::listen());
+        self
+    }
+
+    /// How long the start may take to end after it was asked to stop, for whoever kills the program after some time. Without it a function
+    /// that is under way is waited for as long as it takes, and a database that does not answer for a whole
+    /// [`lease`](Self::lease).
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// # use std::time::Duration;
+    /// # async fn is_asked_to_end() {}
+    /// // `docker stop` kills the program after 10 seconds unless set.
+    /// let job = Job::new("import", "2026-12-27")
+    ///     .stop_on(is_asked_to_end())
+    ///     .stop_within(Duration::from_secs(8));
+    /// ```
+    ///
+    /// Nine tenths of the time are for the chunks and functions that are under way. What still works after that is cut off: its
+    /// transaction is undone, and items on their way out are in doubt, as after a crash. But its part is given back, so the next start goes on
+    /// at once, and the error of this one says what was cut off. The rest of the time is for that, also if the database does not
+    /// answer. So with less than some seconds there is hardly time for it, and the next start may have to wait for the lease.
+    ///
+    /// The time begins when this process hears of the wish. Only a function that computes without letting go of its thread can make it
+    /// longer.
+    pub fn stop_within(mut self, time: Duration) -> Self {
+        self.within = Some(time.min(HUNDRED_YEARS));
+        self
+    }
+
     /// Begins the run, carries it on, or joins the processes that work on it.
     ///
     /// The job function is called in every start that finds the run not completed. Code in
@@ -208,6 +327,14 @@ impl Job {
     /// off, and is not done.
     ///
     /// In a program that does other things as well, see [`spawn`](Self::spawn).
+    ///
+    /// # Panics
+    ///
+    /// If a function of the job has panicked. To the run that is an error like any other: the other parts of the step are finished, the
+    /// start is noted as failed with the text of the panic, and the next one goes on at once (R5). Only after that the panic goes on. It
+    /// does not if the job has got over it, because it has come to the step once more, or [goes on](crate::Cx::go_on_without) without it.
+    ///
+    /// With `panic = "abort"` in its profile the program ends at the panic, as if it had been killed.
     pub async fn run<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
     where
         S: Store + Clone,
@@ -215,7 +342,8 @@ impl Job {
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
         // On this level, because a program that only logs warnings has to hear which job they are about.
-        let span = error_span!("job", name = self.name, key = self.key);
+        let key = shown(&self.mask_data, &self.key);
+        let span = error_span!("job", job = self.name, key);
         self.run_here(store, work).instrument(span).await
     }
 
@@ -246,8 +374,8 @@ impl Job {
     ///
     /// # Panics
     ///
-    /// Outside of a tokio runtime, and if the system has no thread left. If a function of the job panics, waiting for the job
-    /// does as well.
+    /// Outside of a tokio runtime, and if the system has no thread left. If [`run`](Self::run) would panic, because a function of the job
+    /// has, waiting for the job does.
     pub fn spawn<S, T, W>(self, store: &S, work: W) -> Spawned<T>
     where
         S: Store + Clone,
@@ -261,7 +389,11 @@ impl Job {
             settings,
             alone,
             mask,
+            mask_data,
+            watch,
             stop: signal,
+            signals,
+            within,
         } = self;
         let (stop, asked) = tokio::sync::watch::channel(false);
         let signal = async move {
@@ -293,7 +425,11 @@ impl Job {
                 settings,
                 alone,
                 mask,
+                mask_data,
+                watch,
                 stop: Some(Box::pin(signal)),
+                signals,
+                within,
             };
             let run = || runtime.block_on(job.run(&store, work).instrument(span));
             let _ = send.send(catch_unwind(AssertUnwindSafe(run)));
@@ -308,7 +444,6 @@ impl Job {
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
-        let began = Instant::now();
         let Job {
             name,
             key,
@@ -316,12 +451,17 @@ impl Job {
             settings,
             alone,
             mask,
+            mask_data,
+            watch,
             stop,
+            signals,
+            within,
         } = self;
-        for (what, text) in [("name", &name), ("key", &key)] {
+        let shown_key = shown(&mask_data, &key);
+        for (what, text, shown) in [("name", &name, &name), ("key", &key, &shown_key)] {
             if text.is_empty() || text.len() > 200 || text.contains(char::is_control) {
                 let what = format!(
-                    "the {what} of a job has 1 to 200 bytes and no control characters: {text:?}"
+                    "the {what} of a job has 1 to 200 bytes and no control characters: {shown:?}"
                 );
                 return Err(Error::new(ErrorKind::Misuse, what));
             }
@@ -332,19 +472,36 @@ impl Job {
                 "a lease lasts from a second to a hundred years, and the `stall_limit` is not zero";
             return Err(Error::new(ErrorKind::Misuse, what));
         }
+        if within.is_some_and(|within| within.is_zero()) {
+            let what = "`stop_within(0)` would cut everything off at once";
+            return Err(Error::new(ErrorKind::Misuse, what));
+        }
         let unusable =
             |e| Error::new(ErrorKind::Misuse, "the parameters cannot be stored").because(e);
         let params = params.map_err(unusable)?;
 
-        let mut shared = Shared::new(Arc::new(store.clone()), settings);
-        shared.mask = mask;
+        let mut shared = Shared::new(Arc::new(store.clone()), &name, &key, settings);
+        (shared.mask, shared.mask_data, shared.watch) = (mask, mask_data, watch);
+        shared.within = within;
         let _stop = stop.map(|signal| {
             let stop = Arc::clone(&shared.stop);
             let wait = async move {
                 signal.await;
+                info!("the program has asked this start to stop");
                 stop.set();
             };
-            Task(tokio::spawn(wait).abort_handle())
+            Task(tokio::spawn(wait.in_current_span()).abort_handle())
+        });
+        // As long as this lives a signal finds a start that it can stop.
+        let listens = signals.map(Signals::start).transpose()?;
+        let _signals = listens.as_ref().map(|listens| {
+            let (stop, asked) = (Arc::clone(&shared.stop), listens.asked());
+            let wait = async move {
+                let signal = asked.await;
+                info!(signal, "a signal has asked this start to stop");
+                stop.set();
+            };
+            Task(tokio::spawn(wait.in_current_span()).abort_handle())
         });
         let start = shared.start;
         let tries = AtomicU32::new(0);
@@ -372,7 +529,11 @@ impl Job {
                 };
                 match other {
                     None => {
-                        info!(host = its.host, left = ?its.left, "waits to see whether another process is alive")
+                        let left_ms = millis(its.left);
+                        info!(
+                            host = its.host,
+                            left_ms, "waits to see whether another process is alive"
+                        )
                     }
                     Some(heard) if its.heard > heard => return Err(Error::is_running(&its.host)),
                     Some(_) => {}
@@ -387,18 +548,20 @@ impl Job {
                 }
             }
         };
-        let opened = opened.await.map_err(|e| shared.says_it_failed(began, e))?;
+        let opened = shared.asks_in_time(pin!(opened)).await;
+        let opened = opened.map_err(|e| shared.says_it_failed(e))?;
         shared.run = opened.run;
         let shared = Arc::new(shared);
         // Only an open run notes its starts. But if the answer to the first try was lost, the run can
         // have come to its end since then, and this start must not look like one that vanished (R5).
         let is_noted = opened.state == RunState::Open || tries.into_inner() > 1;
         let refused = if opened.state == RunState::Abandoned {
-            let what = format!("the run `{key}` of `{name}` was given up. `again` begins it anew");
+            let what =
+                format!("the run `{shown_key}` of `{name}` was given up. `again` begins it anew");
             Some(Error::new(ErrorKind::Abandoned, what))
         } else if opened.params != params {
             let what = format!(
-                "the run `{key}` of `{name}` was begun with {}, not with {params}. Start it with the first ones, or \
+                "the run `{shown_key}` of `{name}` was begun with {}, not with {params}. Start it with the first ones, or \
                  give it up with `abandon` and begin it anew with `again`",
                 opened.params
             );
@@ -407,11 +570,13 @@ impl Job {
             None
         };
         if let Some(refused) = refused {
-            let refused = match is_noted {
-                true => shared.end(Err(refused)).await,
-                false => Err(refused),
-            };
-            return refused.map_err(|e| shared.says_it_failed(began, e));
+            if is_noted {
+                // The error says more than one about noting it.
+                let ending = Ending::Refused(shared.reason(&refused));
+                let _ = shared.finish(&ending, Instant::now()).await;
+            }
+            let text = shared.text(&refused);
+            return Err(shared.says_it_failed(refused.of_start(text, vec![])));
         }
         if let RunState::Completed(stored) = opened.state {
             if is_noted {
@@ -425,11 +590,12 @@ impl Job {
                         use the new one";
             let value = serde_json::from_value(stored)
                 .map_err(|e| Error::new(ErrorKind::Changed, what).because(e))
-                .map_err(|e| shared.says_it_failed(began, e))?;
-            info!(run = shared.run, "the run was completed before");
+                .map_err(|e| shared.says_it_failed(e))?;
             // For whoever looks at the counts. An empty list would look as if nothing had been set aside.
-            let steps = shared.steps_of_the_run().await;
-            let steps = steps.map_err(|e| shared.says_it_failed(began, e))?;
+            let steps = shared.asks_in_time(pin!(shared.steps_of_the_run())).await;
+            let steps = steps.map_err(|e| shared.says_it_failed(e))?;
+            let (run, elapsed_ms) = (shared.run, millis(shared.began.elapsed()));
+            info!(run, start, elapsed_ms, "the run was completed before");
             let steps = steps.into_iter();
             let steps = steps.filter(|step| !step.step.contains(INSIDE));
             return Ok(Report {
@@ -437,28 +603,44 @@ impl Job {
                 value,
                 already_completed: true,
                 steps: steps.map(StepReport::of_the_past).collect(),
-                elapsed: began.elapsed(),
+                elapsed: shared.began.elapsed(),
             });
         }
         info!(run = shared.run, start, "the start begins");
         // Nobody would see that it does not work until a second process takes a part (R11).
         let beat_once = || -> Fut<'_, _> { Box::pin(shared.renew(None)) };
-        if let Err(e) = shared.call("renew leases", beat_once).await {
-            let ended = shared.end(Err(e)).await;
-            return ended.map_err(|e| shared.says_it_failed(began, e));
+        let beat_once = shared.call("renew leases", beat_once);
+        if let Err(e) = shared.asks_in_time(pin!(beat_once)).await {
+            return shared.over(Err(e)).await;
         }
         let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
         let _beat = Task(tokio::spawn(beats).abort_handle());
+        let asks = asks(Arc::downgrade(&shared)).in_current_span();
+        let _asks = Task(tokio::spawn(asks).abort_handle());
+        let tells = tells(Arc::downgrade(&shared)).in_current_span();
+        let _tells = Task(tokio::spawn(tells).abort_handle());
         let ended = {
             let _at_work = JobAtWork(&shared);
-            work(Cx(Arc::clone(&shared))).await
+            let cx = Cx(Arc::clone(&shared));
+            let work = async {
+                let value = work(cx).await?;
+                // In here, because that is code of the job as well.
+                Ok((stored(&value), value))
+            };
+            let work = pin!(shared.guard(work));
+            match shared.in_time(work).await {
+                Some(ended) => {
+                    ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e))
+                }
+                None => {
+                    let error = shared.cut_off();
+                    // Before the function goes away, or they would look as if the job had dropped them.
+                    shared.steps.leave("stopped");
+                    Err(error)
+                }
+            }
         };
-        let ended = ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e));
-        let ended = shared.end(ended).await;
-        let mut report = ended.map_err(|e| shared.says_it_failed(began, e))?;
-        report.elapsed = began.elapsed();
-        info!(elapsed = ?report.elapsed, "the run is completed");
-        Ok(report)
+        shared.over(ended).await
     }
 }
 
@@ -505,14 +687,49 @@ impl Drop for Task {
     }
 }
 
+/// What the function of the job has returned, and the same as JSON.
+type Returned<T> = (Result<Value, serde_json::Error>, T);
+
 impl<Tx: Send + 'static> Shared<Tx> {
-    /// Notes how the start ended, and says so.
-    async fn end<T: Serialize + DeserializeOwned>(
+    /// For what a start asks the database before its work. After the wish to stop it does not wait for the answer for longer than for the
+    /// work (R29).
+    async fn asks_in_time<T>(
         &self,
-        ended: Result<T, Error>,
-    ) -> Result<Report<T>, Error> {
+        answer: Pin<&mut impl Future<Output = Result<T, Error>>>,
+    ) -> Result<T, Error> {
+        self.in_time(answer).await.unwrap_or_else(|| {
+            let why = "the database has not answered until the time of `stop_within` was over";
+            Err(stopped().because(why))
+        })
+    }
+
+    /// For one of the calls at the end of the start. After the work there are four of these at least.
+    fn short_time(&self) -> Duration {
+        let usual = self.settings.lease / 10;
+        self.within.map_or(usual, |within| usual.min(within / 40))
+    }
+
+    /// Notes how a start ended that has begun, and tells everybody. If a function of the job has panicked, that goes on after this (R5).
+    async fn over<T>(&self, ended: Result<Returned<T>, Error>) -> Result<Report<T>, Error> {
+        let mut ended = self.end(ended).await;
+        if let Ok(report) = &mut ended {
+            report.elapsed = self.began.elapsed();
+            let (run, start, elapsed_ms) = (self.run, self.start, millis(report.elapsed));
+            info!(run, start, elapsed_ms, "the run is completed");
+        }
+        let ended = ended.map_err(|e| self.says_it_failed(e));
+        let how = ending_of(self, ended.as_ref().err()).0;
+        self.tell(None, None, Some(how), || self.steps.take_new());
+        if let Some(panic) = self.goes_on(&ended) {
+            resume_unwind(panic);
+        }
+        ended
+    }
+
+    /// Notes how the start ended.
+    async fn end<T>(&self, ended: Result<Returned<T>, Error>) -> Result<Report<T>, Error> {
         let since = Instant::now();
-        let mut ended = ended.and_then(|value| {
+        let mut ended = ended.and_then(|(stored, value)| {
             if let Some(misused) = self.misused() {
                 return Err(misused);
             }
@@ -520,7 +737,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 let what = "what the job returned cannot be kept as JSON";
                 Error::new(ErrorKind::Misuse, what).because(e)
             };
-            Ok((stored(&value).map_err(unusable)?, value))
+            Ok((stored.map_err(unusable)?, value))
         });
         // Something was left undone, whatever the job made of it (R29).
         if self.obeyed() {
@@ -535,6 +752,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => e,
         });
         ended = self.with_rest(ended);
+        self.steps.leave(match self.stop.is_set() {
+            true => "stopped",
+            false => "failed",
+        });
+        let limit = self.short_time();
+        let is_written = self.note(limit).await;
         if let Ok((stored, _)) = &ended {
             match self.finish(&Ending::Completed(stored.clone()), since).await {
                 Ok(undone) if undone.is_empty() => {}
@@ -558,6 +781,9 @@ impl<Tx: Send + 'static> Shared<Tx> {
         }
         let error = match ended {
             Ok((_, value)) => {
+                if !is_written {
+                    self.note(limit).await;
+                }
                 return Ok(Report {
                     run: self.run,
                     value,
@@ -573,36 +799,45 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => Ending::Failed(self.reason(&error)),
         };
         // The error of the job says more than one about noting it.
-        let _ = self.finish(&ending, since).await;
+        let noted = self.finish(&ending, since).await;
+        if !is_written && noted.is_ok() {
+            self.note(limit).await;
+        }
         let text = self.text(&error);
         Err(error.of_start(text, self.steps.reports()))
     }
 
     /// Notes the end of the start, which began at `since`. After the wish to stop there is half a
-    /// lease for this, also if the database does not answer (R29).
+    /// lease for this, or what is left of the time of `stop_within`, also if the database does not answer (R29).
     async fn finish(&self, ending: &Ending, since: Instant) -> Result<Vec<String>, Error> {
         let begun = self.steps.begun("");
         let finish = || self.store.finish(self.run, self.start, ending, &begun);
         let what = "note the end of the start";
         let mut patience = self.parting();
         // There is one more try at the end. This process can have been frozen until then.
-        let last = self.settings.lease / 10;
-        let mut left = self.settings.lease / 2 - last;
-        match ending {
+        let last = self.short_time();
+        let before = match ending {
             // If this cannot be noted, that has to be.
-            Ending::Completed(_) => left -= last * 2,
-            _ => patience = patience.counted_from(self.away()),
-        }
+            Ending::Completed(_) => last * 3,
+            _ => {
+                patience = patience.counted_from(self.away());
+                last
+            }
+        };
         let over = async {
             self.stop.wait().await;
             let asked = self.stop.since().unwrap_or(since);
-            sleep_until(asked.max(since) + left).await;
+            let until = match self.within {
+                Some(within) => asked + within,
+                None => asked.max(since) + self.settings.lease / 2,
+            };
+            sleep_until(until - before).await;
         };
         tokio::select! {
             biased;
             noted = self.insist(patience, what, finish) => noted,
             () = over => {
-                let noted = self.limited_to(last, finish()).await;
+                let noted = self.limited_to(what, last, finish()).await;
                 noted.map_err(|e| match self.cause(&e) {
                     Cause::Passing => stopped().because(unavailable(what, e)),
                     _ => refused(what, e),

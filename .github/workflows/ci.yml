@@ -83,7 +83,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: tools/databases.sh ${{ matrix.postgres }} ${{ matrix.mongodb }}
-      - run: cargo test -p batchwright --all-features --test postgres --test spawn --test mongodb
+      - run: cargo test -p batchwright --all-features --test postgres --test spawn --test mongodb --test ends
 
   upgrade:
     name: upgrade from 0.1.0

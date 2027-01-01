@@ -47,3 +47,11 @@ file = 'crates/batchwright/src/error.rs'
 find = 'Changed | GivenUp | Abandoned | Tables | Misuse => 78,'
 replace = 'Changed | GivenUp | Abandoned | Tables | Misuse => 75,'
 test = 'batchwright::lib::error::tests::r31_an_error_says_what_the_program_can_end_with'
+
+[[change]]
+rule = 'R31'
+what = 'an error without words ends the start'
+file = 'crates/batchwright/src/error.rs'
+find = 'let cause = or_why_not(cause);'
+replace = 'let cause = cause();'
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'

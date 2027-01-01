@@ -1630,8 +1630,8 @@ async fn r20_a_function_is_only_called_again_without_an_answer_if_the_connection
     }
 }
 
-/// The engine puts the error of the function into words, and the code of the job panics there. That ends its task, and the
-/// job comes to the step once more.
+/// The engine puts the error of the function into words, and the code of the job panics there. Nothing else ends because of that (R31), and
+/// the job comes to the step once more.
 #[tokio::test(start_paused = true)]
 async fn r20_nor_is_it_if_there_are_no_words_for_its_error() {
     #[derive(Debug)]
@@ -1669,12 +1669,23 @@ async fn r20_nor_is_it_if_there_are_no_words_for_its_error() {
         let error = LocalSet::new().run_until(a.start(program)).await.error();
         let text = format!("refused: {refused}, {error:?}\n{}", sim.log());
         assert_eq!(sim.keys("rows"), [1], "{text}");
-        let [first, second] = <[_; 2]>::try_from(ends.take()).expect("two calls");
-        assert!(first.is_err_and(|e| e.is_panic()), "{text}");
-        let second = second.expect("no panic").expect_err("it was refused");
-        assert_eq!(second.kind(), ErrorKind::Misuse, "{second:?}");
-        let why = "does not call its function again: it has ended its transaction, or may have";
-        assert!(format!("{second:?}").contains(why), "{second:?}");
+        let ends = ends.take().into_iter();
+        let ends = ends.map(|end| end.expect("no panic").expect_err("it has failed"));
+        let [first, second] = <[_; 2]>::try_from(Vec::from_iter(ends)).expect("two calls");
+        let (kind, why) = match refused {
+            true => (ErrorKind::Database, "cannot check a transaction"),
+            false => (ErrorKind::Misuse, "the function has ended the transaction"),
+        };
+        assert_eq!((first.kind(), second.kind()), (kind, ErrorKind::Misuse));
+        assert!(
+            format!("{second:?}").contains("does not call its function again"),
+            "{second:?}"
+        );
+        for error in [first, second] {
+            let error = format!("{error:?}");
+            let hidden = "it cannot be shown, because the function for it has panicked";
+            assert!(error.contains(why) && error.contains(hidden), "{error}");
+        }
     }
 }
 

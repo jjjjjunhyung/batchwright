@@ -3,7 +3,9 @@
 
 use crate::error::{
     BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
+    or_why_not,
 };
+use crate::progress::{Phase, Tally, Watch};
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
 use futures_util::FutureExt;
@@ -14,7 +16,7 @@ use std::error::Error as _;
 use std::fmt;
 use std::future::poll_fn;
 use std::panic::AssertUnwindSafe;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
@@ -22,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::error::Elapsed;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tracing::{Instrument, debug, info, warn};
 
 /// A part, by the name of its step and its number.
@@ -45,14 +47,27 @@ pub(crate) type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 pub(crate) struct Shared<Tx: Send + 'static> {
     pub store: Arc<dyn Store<Tx = Tx>>,
+    pub job: String,
+    pub key: String,
     pub run: i64,
     pub start: i64,
+    pub began: Instant,
     pub settings: Settings,
     pub mask: Option<Mask>,
     /// The same for what shows the data itself: the position of an item, and the key of the run.
     pub mask_data: Option<Mask>,
-    /// The first panic of a function of the job. It goes on once the start has noted its end (R20).
-    pub panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// How long the start may take to end after the wish to stop, if the job says so (R29).
+    pub within: Option<Duration>,
+    /// The function that wants to hear how far this start has come, until it panics (R38).
+    pub watch: Option<Watch>,
+    pub is_unwatched: AtomicBool,
+    /// Whoever writes down what was done for the steps has this.
+    pub noting: tokio::sync::Mutex<()>,
+    /// Whether somebody was told that this does not work, and whether it never will.
+    pub has_told_of_history: AtomicBool,
+    pub is_forgotten: AtomicBool,
+    /// The panics of functions of the job, in the order in which they came.
+    panics: Mutex<Vec<Panic>>,
     pub stop: Arc<Flag>,
     /// The steps that ended because of the wish to stop, and when the first one did.
     obeyed: Mutex<Option<(Instant, BTreeSet<Arc<str>>)>>,
@@ -68,6 +83,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub active: Mutex<Vec<Active>>,
     /// Since when no call has come through, if the last one did not.
     away: Mutex<Option<Instant>>,
+    /// When somebody has heard last that the database does not answer (R32).
+    silent: Mutex<Option<Instant>>,
     /// The first thing the program asked for that cannot be done.
     misused: Mutex<Option<String>>,
     pub steps: Arc<Steps>,
@@ -77,6 +94,17 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub over: Flag,
     /// How many parts are being worked on right now.
     busy: watch::Sender<usize>,
+    /// There is a part whose time is so short that [`tells`](crate::progress::tells) has to look for it earlier.
+    pub is_short: Arc<Notify>,
+}
+
+/// A panic of a function of the job, kept until the start has noted its end (R5).
+struct Panic {
+    /// The error about it has the same, see [`Panicked`].
+    number: i64,
+    /// The step in which it was, and those around that. None if it was outside of all steps.
+    steps: Vec<Arc<str>>,
+    with: Box<dyn Any + Send>,
 }
 
 /// What the heartbeat knows about a part.
@@ -84,11 +112,16 @@ pub(crate) struct Ownership {
     pub lease: Duration,
     pub owner: i64,
     pub step: Arc<str>,
+    pub part: i32,
+    /// For errors.
+    pub name: String,
     /// The parts around it.
     pub around: Vec<Arc<Ownership>>,
     pub lost: Flag,
     /// How long nothing was saved.
     pub still: Arc<Clock>,
+    /// The save since which this was so long that somebody was told of it (R32).
+    pub told: Mutex<Option<Instant>>,
     /// When the last call that renewed the lease began.
     pub renewed: Mutex<Option<Instant>>,
     /// Kept here and not with the function that works in the transaction, because the job can put that aside and never come back
@@ -108,14 +141,17 @@ enum Place {
 }
 
 impl Ownership {
-    pub fn new(claim: &Claim, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
+    pub fn new(claim: &Claim, name: String, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
         Ownership {
+            name,
             lease: claim.lease,
             owner: claim.owner,
             step: Arc::clone(&claim.at.step),
+            part: claim.part,
             around,
             lost: Flag::default(),
             still: Arc::new(Clock::new(limit)),
+            told: Mutex::default(),
             renewed: Mutex::default(),
             place: Mutex::new(Place::None),
         }
@@ -212,7 +248,7 @@ impl Drop for Stopped {
 
 /// How long it is since something happened, without the time in which it stood still. Once this was too long, it stays so.
 pub(crate) struct Clock {
-    limit: Duration,
+    pub limit: Duration,
     now: Mutex<Ticking>,
     goes_on: Notify,
 }
@@ -245,6 +281,12 @@ impl Clock {
     /// What it shows now, for [`reset`](Self::reset).
     pub fn now(&self) -> Instant {
         lock(&self.now).now()
+    }
+
+    /// What it showed when that happened, and how long ago that is.
+    pub fn since(&self) -> (Instant, Duration) {
+        let its = lock(&self.now);
+        (its.since, its.elapsed())
     }
 
     /// Whether it was too long.
@@ -393,6 +435,14 @@ impl std::error::Error for Gone {
     }
 }
 
+/// What others may see of the data itself, in a log or in a table (R31).
+pub(crate) fn shown(mask: &Option<Mask>, data: &str) -> String {
+    match mask {
+        Some(mask) => or_why_not(|| mask(data)),
+        None => data.into(),
+    }
+}
+
 /// The beginning of a text that is about to be stored. No database stores the character 0.
 pub(crate) fn short(text: &str) -> String {
     let start = text.chars().take(4_000);
@@ -402,15 +452,24 @@ pub(crate) fn short(text: &str) -> String {
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
-    pub fn new(store: Arc<dyn Store<Tx = Tx>>, settings: Settings) -> Self {
+    pub fn new(store: Arc<dyn Store<Tx = Tx>>, job: &str, key: &str, settings: Settings) -> Self {
         Shared {
             store,
+            job: job.into(),
+            key: key.into(),
             run: 0,
             start: random(),
+            began: Instant::now(),
             settings,
             mask: None,
             mask_data: None,
-            panic: Mutex::default(),
+            within: None,
+            watch: None,
+            is_unwatched: AtomicBool::new(false),
+            noting: tokio::sync::Mutex::default(),
+            has_told_of_history: AtomicBool::new(false),
+            is_forgotten: AtomicBool::new(false),
+            panics: Mutex::default(),
             stop: Arc::default(),
             obeyed: Mutex::default(),
             told: AtomicBool::new(false),
@@ -419,18 +478,20 @@ impl<Tx: Send + 'static> Shared<Tx> {
             never_again: Mutex::default(),
             active: Mutex::default(),
             away: Mutex::default(),
+            silent: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
             owned: Mutex::default(),
             over: Flag::default(),
             busy: watch::Sender::new(0),
+            is_short: Arc::default(),
         }
     }
 
     pub fn cause(&self, error: &BoxError) -> Cause {
         // What the program does wrong does not pass, also if such an error has a passing one in it or is marked as one.
         let mut own = causes(&**error).filter_map(|e| e.downcast_ref::<Error>());
-        if own.any(|e| e.kind() == ErrorKind::Misuse) {
+        if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {
             return Cause::Other;
         }
         if let Some(said) = find_own::<Said>(&**error) {
@@ -480,10 +541,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     /// For whoever watches the job (R32). Gives the error back.
-    pub fn says_it_failed(&self, since: Instant, error: Error) -> Error {
-        let (elapsed, is_stopped) = (since.elapsed(), error.kind() == ErrorKind::Stopped);
+    pub fn says_it_failed(&self, error: Error) -> Error {
+        let (run, start) = ((self.run != 0).then_some(self.run), self.start);
+        let elapsed_ms = millis(self.began.elapsed());
+        let is_stopped = error.kind() == ErrorKind::Stopped;
         if is_stopped && error.source().is_none() {
-            info!(?elapsed, "the start was stopped");
+            info!(run, start, elapsed_ms, "the start was stopped");
             return error;
         }
         let what = match is_stopped {
@@ -491,38 +554,90 @@ impl<Tx: Send + 'static> Shared<Tx> {
             true => "the start was stopped",
             false => "the start has failed",
         };
-        warn!(?elapsed, error = self.reason(&error), "{what}");
+        let error_text = self.reason(&error);
+        warn!(run, start, elapsed_ms, error = error_text, "{what}");
         error
     }
 
     /// What is stored for a text about an error.
     pub fn stored(&self, text: &str) -> String {
         match &self.mask {
-            Some(mask) => short(&mask(text)),
+            Some(mask) => short(&or_why_not(|| mask(text))),
             None => short(text),
         }
     }
 
     /// The position of an item as others may see it, in a log and in the table of what was set aside.
-    #[expect(dead_code, reason = "no job can set it yet")]
     pub fn shown(&self, position: &Value) -> Value {
-        let Some(mask) = &self.mask_data else {
+        if self.mask_data.is_none() {
             return position.clone();
-        };
-        let shown = mask(&position.to_string());
+        }
+        let shown = shown(&self.mask_data, &position.to_string());
         serde_json::from_str(&shown).unwrap_or(Value::String(shown))
     }
 
     /// Calls a function of the job. If it panics, that is an error of the function, and the panic is kept for the end of the start. Around
     /// each function, and not around the whole part, so that the engine can still ask what became of its transaction (R20).
-    #[expect(dead_code, reason = "no function is called through it yet")]
-    pub async fn guard<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let worked = AssertUnwindSafe(work).catch_unwind().await;
-        worked.unwrap_or_else(|panic| {
-            let error = Panicked::new(&*panic);
-            lock(&self.panic).get_or_insert(panic);
-            Err(error.into())
+    pub fn guard<T>(
+        &self,
+        work: impl Future<Output = Result<T>>,
+    ) -> impl Future<Output = Result<T>> {
+        let worked = self.caught(work);
+        worked.map(|worked| worked.unwrap_or_else(|panicked| Err(panicked.into())))
+    }
+
+    /// The same for work of the engine that has code of the job in it. Steps can be inside of steps, and an `async fn` would have room for
+    /// the work twice.
+    pub fn caught<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Result<T, Panicked>> {
+        let worked = AssertUnwindSafe(work).catch_unwind();
+        worked.map(|worked| {
+            worked.map_err(|with| {
+                let number = random();
+                let panicked = Panicked::new(&*with, number);
+                lock(&self.panics).push(Panic {
+                    number,
+                    steps: vec![],
+                    with,
+                });
+                panicked
+            })
         })
+    }
+
+    /// Notes in which step the panic was that an error is about, if it is about one. The first one to say so is the step itself.
+    pub fn panicked_in(&self, error: &Error, steps: impl Iterator<Item = Arc<str>>) {
+        let Some(Panicked { number, .. }) = find(error) else {
+            return;
+        };
+        let mut panics = lock(&self.panics);
+        let its = |panic: &&mut Panic| panic.number == *number && panic.steps.is_empty();
+        if let Some(panic) = panics.iter_mut().find(its) {
+            panic.steps = steps.collect();
+        }
+    }
+
+    /// The panic that goes on, now that the start has noted its end. None if the start was asked to stop, or if the job has gone on after
+    /// each of them: the step is done all the same, or the job does without it (R5).
+    pub fn goes_on<T>(&self, ended: &Result<T, Error>) -> Option<Box<dyn Any + Send>> {
+        let panics = std::mem::take(&mut *lock(&self.panics));
+        let is_over = |panic: &Panic| {
+            let mut steps = panic.steps.iter();
+            ended.is_ok() || steps.any(|step| self.steps.is_done(step))
+        };
+        let (over, left): (Vec<_>, Vec<_>) = panics.into_iter().partition(is_over);
+        if let Some(Panic { steps, with, .. }) = over.first() {
+            let error = self.stored(&Panicked::new(&**with, 0).to_string());
+            let step = steps.first().map(|step| &**step);
+            warn!(step, error, "a function panicked, and the job has gone on");
+        }
+        let was_stopped = |e: &Error| e.kind() == ErrorKind::Stopped;
+        let first = left.into_iter().next();
+        first
+            .filter(|_| !ended.as_ref().is_err_and(was_stopped))
+            .map(|panic| panic.with)
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen
@@ -579,22 +694,72 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// For the end of the start. Whoever asked it to stop may not wait for longer than that.
     pub fn parting(&self) -> Patience<'_> {
         Patience {
-            grace: Some(self.settings.lease / 2),
+            grace: Some(self.within.unwrap_or(self.settings.lease / 2)),
             ..self.patience()
         }
     }
 
-    /// One call to the database, with a time limit (R15).
-    pub async fn limited<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
-        self.limited_to(self.settings.lease, call).await
+    /// Until when the chunks that are being worked on have to come to their end, once the start was asked to stop (R29). The rest of the
+    /// time is for giving the parts back and for noting the end.
+    pub fn work_until(&self, asked: Instant) -> Instant {
+        match self.within {
+            Some(within) => asked + within * 9 / 10,
+            None => asked + self.settings.lease / 2,
+        }
+    }
+
+    /// Does this until the time for the work after the wish to stop is over, if the job has set one (R29). Nothing if it was not done by then.
+    pub async fn in_time<T>(&self, mut work: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+        let is_over = async {
+            self.stop.wait().await;
+            match self.stop.since() {
+                Some(asked) if self.within.is_some() => sleep_until(self.work_until(asked)).await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            worked = work.as_mut() => Some(worked),
+            () = is_over => None,
+        }
+    }
+
+    /// Says what is cut off now.
+    pub fn cut_off(&self) -> Error {
+        let owned: Vec<_> = lock(&self.owned).values().map(Arc::clone).collect();
+        let is_around = |part: &Arc<Ownership>| {
+            let mut around = owned.iter().flat_map(|inner| &inner.around);
+            around.any(|around| Arc::ptr_eq(around, part))
+        };
+        let parts = owned.iter().filter(|part| !is_around(part));
+        let mut all: Vec<_> = parts.map(|part| part.name.clone()).collect();
+        let called = self.steps.at_work().into_iter();
+        let called = called.filter(|step| step.is_called);
+        all.extend(called.map(|step| format!("the function for `{}`", step.step)));
+        all.sort();
+        let what = match all.is_empty() {
+            true => "the function of the job".into(),
+            false => list(all),
+        };
+        let time = self.within.unwrap_or_default();
+        let why = format!(
+            "{what} did not come to an end in time, and was cut off (`stop_within`, {time:?})"
+        );
+        stopped().because(why)
+    }
+
+    /// One call to the database, with a time limit (R15). `what` is the call in words that go behind "cannot".
+    pub async fn limited<T>(&self, what: &str, call: impl Future<Output = Result<T>>) -> Result<T> {
+        self.limited_to(what, self.settings.lease, call).await
     }
 
     pub async fn limited_to<T>(
         &self,
+        what: &str,
         limit: Duration,
         call: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let answer = timeout(limit, call)
+        let answer = timeout(limit, self.says_if_slow(what, limit, call))
             .await
             .unwrap_or_else(|_| Err(NoAnswer(limit).into()));
         match &answer {
@@ -604,6 +769,32 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => *lock(&self.away) = None,
         }
         answer
+    }
+
+    /// Waits for the answer to a call, and says so once if that takes long (R32). `limit` is when it is given up.
+    pub async fn says_if_slow<T>(
+        &self,
+        what: &str,
+        limit: Duration,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let (mut call, asked) = (pin!(call), Instant::now());
+        let long = LONG_FOR_A_CALL.min(limit / 2);
+        if let Some(answer) = waits_for(long, call.as_mut()).await {
+            return answer;
+        }
+        self.says_it_is_slow(what, asked);
+        call.await
+    }
+
+    fn says_it_is_slow(&self, what: &str, asked: Instant) {
+        let after_ms = millis(asked.elapsed());
+        if WAITING.contains(&what) {
+            warn!(what, after_ms, "waits for another transaction to end");
+        } else {
+            warn!(what, after_ms, "the database does not answer");
+            *lock(&self.silent) = Some(Instant::now());
+        }
     }
 
     /// Since when the database has been away, if the last call did not come through.
@@ -635,7 +826,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
         call: impl Fn() -> Fut<'a, Result<T>>,
     ) -> Result<T, Error> {
         loop {
-            match self.limited(call()).await {
+            match self.limited(what, call()).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) if self.cause(&e) == Cause::Passing => {
                     patience.wait(|| unavailable(what, e)).await?;
@@ -737,9 +928,13 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 steps.insert(Arc::clone(&at.step));
                 *since
             };
-            let left = (self.settings.lease / 2).saturating_sub(since.elapsed());
+            let until = match self.stop.since() {
+                // The function of the job ends with these steps then.
+                Some(asked) if self.within.is_some() => self.work_until(asked),
+                _ => since + self.settings.lease / 2,
+            };
             let mut busy = self.busy.subscribe();
-            let _ = timeout(left, busy.wait_for(|n| *n == 0)).await;
+            let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;
         }
         error.or_at(format_args!("step `{}`", at.step))
     }
@@ -863,18 +1058,23 @@ pub(crate) fn stopped() -> Error {
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
-    /// Calls a function of the job again and again for as long as its error is a passing one (R19).
+    /// Calls a function of the job again and again for as long as its error is a passing one (R19). `phase` is what it does.
     pub async fn persist<T>(
         &self,
+        (tally, phase): (&Tally, Phase),
         mut patience: Patience<'_>,
         what: impl Fn() -> String,
         mut work: impl AsyncFnMut() -> Result<T>,
     ) -> Result<T, Error> {
         loop {
-            match work().await {
+            let works = tally.measure(phase);
+            let worked = self.guard(work()).await;
+            drop(works);
+            match worked {
                 Ok(value) => return Ok(value),
                 Err(e) if self.cause(&e) == Cause::Passing => {
-                    patience.wait(|| self.stayed(what(), e)).await?;
+                    let wait = patience.wait(|| self.stayed(what(), e));
+                    tally.pause(wait).await?;
                 }
                 Err(e) => return Err(Error::from_work(what, e)),
             }
@@ -927,10 +1127,13 @@ fn got_no_answer(error: &(dyn std::error::Error + 'static)) -> bool {
         NetworkUnreachable,
         NetworkDown,
     ];
-    causes(error).any(|e| match e.downcast_ref::<std::io::Error>() {
-        // The standard library has a kind for a name that cannot be looked up, but does not let anybody see it.
-        Some(e) => lost.contains(&e.kind()) || e.to_string().starts_with(NO_SUCH_NAME),
-        None => e.is::<Elapsed>() || NO_ANSWER.contains(&e.to_string().as_str()) && !is_text(e),
+    causes(error).any(|e| {
+        let words = || or_why_not(|| e.to_string());
+        match e.downcast_ref::<std::io::Error>() {
+            // The standard library has a kind for a name that cannot be looked up, but does not let anybody see it.
+            Some(e) => lost.contains(&e.kind()) || words().starts_with(NO_SUCH_NAME),
+            None => e.is::<Elapsed>() || NO_ANSWER.contains(&&*words()) && !is_text(e),
+        }
     })
 }
 
@@ -948,6 +1151,21 @@ const NO_ANSWER: [&str; 2] = [
     "connection closed before message completed",
     "operation timed out",
 ];
+
+/// After this time somebody who watches the job hears that a call has no answer yet.
+const LONG_FOR_A_CALL: Duration = Duration::from_secs(5);
+/// A start asks for a sign of life so long after the last one. Together with the time above this is less than 10 seconds.
+const ASKS_AFTER: Duration = Duration::from_secs(4);
+
+pub(crate) const SETTLE: &str = "find out what became of a commit";
+pub(crate) const GO_ON: &str = "note that the job goes on without a step";
+/// These calls wait until another transaction has ended. That says nothing about the database.
+const WAITING: [&str; 2] = [SETTLE, GO_ON];
+
+/// How long something took, as a number for whoever watches the job.
+pub(crate) fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// The names of steps for an error, such as "`load`, `sum`".
 pub(crate) fn names<T: fmt::Display>(steps: impl IntoIterator<Item = T>) -> String {
@@ -1089,18 +1307,91 @@ impl<Tx: Send + 'static> Drop for JobAtWork<'_, Tx> {
     }
 }
 
+/// Waits for an answer, but not for longer than this. If a function keeps the thread meanwhile, so that nobody can look for the answer,
+/// that time does not count.
+async fn waits_for<T>(long: Duration, mut call: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+    const PARTS: u32 = 10;
+    for _ in 0..PARTS {
+        if let Ok(answer) = timeout(long / PARTS, call.as_mut()).await {
+            return Some(answer);
+        }
+    }
+    None
+}
+
+/// Asks the database for a sign of life every few seconds. A function of the job can take hours in which the engine has nothing to ask but
+/// the heartbeat, and that only comes every third of a lease. So nobody else would hear soon that the database is away (R32).
+pub(crate) async fn asks<Tx: Send + 'static>(shared: Weak<Shared<Tx>>) {
+    let mut answered = Instant::now();
+    loop {
+        sleep(ASKS_AFTER).await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let asked = Instant::now();
+        let answers = async {
+            // If there is no server any more, this fails at once.
+            let limit = LONG_FOR_A_CALL * 2;
+            while !matches!(
+                timeout(limit, shared.store.sign_of_life()).await,
+                Ok(Ok(()))
+            ) {
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let mut answers = pin!(answers);
+        if waits_for(LONG_FOR_A_CALL, answers.as_mut()).await.is_none() {
+            // A call that waits for its answer meanwhile has said the same.
+            if lock(&shared.silent).is_none_or(|said| said < answered) {
+                shared.says_it_is_slow("ask for a sign of life", asked);
+            }
+            answers.await;
+            let after_ms = millis(asked.elapsed());
+            info!(after_ms, "the database answers again");
+        }
+        answered = Instant::now();
+    }
+}
+
 /// Renews the leases of a start for as long as it lives (R11).
 pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Duration) {
-    let mut pause = lease / 3;
+    let (mut pause, mut renewed) = (lease / 3, Instant::now());
+    let mut has_failed = false;
     loop {
         sleep(pause).await;
         let Some(shared) = shared.upgrade() else {
             return;
         };
-        pause = if shared.renew(None).await.is_ok() {
-            lease / 3
-        } else {
-            lease / 10
+        let renews = shared.renew(None);
+        // Whoever has heard that it does not work need not hear it of every try.
+        let renewed_now = match has_failed {
+            true => renews.await,
+            false => {
+                shared
+                    .says_if_slow("renew the leases", lease / 3, renews)
+                    .await
+            }
+        };
+        pause = match renewed_now {
+            Ok(()) => {
+                if std::mem::take(&mut has_failed) {
+                    info!("the leases are renewed again");
+                }
+                renewed = Instant::now();
+                // In a task of its own, so that the next heartbeat does not wait for it.
+                if shared.noting.try_lock().is_ok() {
+                    let notes = Arc::clone(&shared);
+                    tokio::spawn(async move { notes.note(lease / 3).await }.in_current_span());
+                }
+                lease / 3
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut has_failed, true) {
+                    let (after_ms, error) = (millis(renewed.elapsed()), shared.reason(&*e));
+                    warn!(after_ms, error, "the leases cannot be renewed");
+                }
+                lease / 10
+            }
         };
     }
 }

@@ -1,9 +1,9 @@
 //! The steps a start has come to (R7).
 
-use crate::progress::Tally;
+use crate::progress::{Numbers, Tally, Times};
 use crate::shared::lock;
 use crate::step::INSIDE;
-use crate::store::{Counts, Done, StepInfo};
+use crate::store::{Counts, Done, StepInfo, Work};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
@@ -25,19 +25,32 @@ pub struct StepReport {
     /// How long this start was in the step, also while another process worked on it. Nothing for a step that another
     /// start has done before.
     pub elapsed: Duration,
+    /// Where the time of this start went, with that of all that is inside of the step. Its parts are added up, so this can be longer than
+    /// `elapsed`.
+    pub times: Times,
     /// Why the step has failed, if the job has gone on without it, see [`Cx::go_on_without`](crate::Cx::go_on_without).
     pub failure: Option<String>,
 }
 
 impl StepReport {
+    fn new(name: String) -> Self {
+        StepReport {
+            name,
+            done: false,
+            counts: Counts::default(),
+            elapsed: Duration::ZERO,
+            times: Times::default(),
+            failure: None,
+        }
+    }
+
     /// A step of a run that was completed before.
     pub(crate) fn of_the_past(step: StepInfo) -> Self {
         StepReport {
-            name: step.step,
             done: true,
             counts: step.counts,
-            elapsed: Duration::ZERO,
             failure: step.failure,
+            ..StepReport::new(step.step)
         }
     }
 
@@ -54,9 +67,7 @@ pub(crate) struct Steps(Mutex<Inner>);
 #[derive(Default)]
 struct Inner {
     /// In the order the program came to them.
-    reports: Vec<StepReport>,
-    states: Vec<State>,
-    tallies: Vec<Arc<Tally>>,
+    all: Vec<Known>,
     /// How often the program has come to a step.
     entered: usize,
     index: HashMap<Arc<str>, usize>,
@@ -67,10 +78,62 @@ struct Inner {
     beside: HashMap<String, Vec<usize>>,
 }
 
+/// A step that the program has come to.
+struct Known {
+    kind: Kind,
+    report: StepReport,
+    state: State,
+    tally: Arc<Tally>,
+    /// When the program has come to it the first time, and when it did last.
+    began: Instant,
+    since: Instant,
+    /// When the program has left it. Nothing as long as it is in it.
+    ended: Option<Instant>,
+    /// What had become of it then.
+    ending: Option<Ended>,
+    /// Whether this start has done anything for it.
+    has_begun: bool,
+    /// Whether a function of the job works for it that has no part: the one that splits it, or one of `each_start`.
+    is_called: bool,
+    /// Whether the history has its end (R38).
+    is_noted: bool,
+}
+
+/// What has such a name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
+    Step,
+    /// What each start does (R36). Nobody else has to hear of it, so it is not among the steps of the run.
+    EachStart,
+}
+
+/// How a start was done with a step: `completed`, `stopped` or `failed`, and why if it was not completed.
+pub(crate) type Ended = (&'static str, Option<String>);
+
+impl Known {
+    fn is_step(&self) -> bool {
+        self.kind == Kind::Step
+    }
+
+    /// Whether there is anything to say about what this start has done for it. Not for a step that was done before.
+    fn is_worth_a_word(&self) -> bool {
+        self.has_begun || self.ending.is_some() || self.tally.all() != Numbers::default()
+    }
+}
+
 impl Inner {
-    /// The steps whose names begin with this, but not those further in.
-    fn directly(&self, within: &str) -> &[usize] {
-        self.beside.get(within).map_or(&[], Vec::as_slice)
+    /// Those whose names begin with this, but not those further in.
+    fn directly(&self, within: &str) -> impl Iterator<Item = &Known> {
+        let at = self.beside.get(within).map_or(&[][..], Vec::as_slice);
+        at.iter().map(|at| &self.all[*at])
+    }
+
+    fn get(&self, name: &str) -> Option<&Known> {
+        self.index.get(name).map(|at| &self.all[*at])
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Known> {
+        self.index.get(name).map(|at| &mut self.all[*at])
     }
 }
 
@@ -89,6 +152,7 @@ impl Steps {
     /// it already, or was. What is done for it counts for the part `around` it as well.
     pub fn enter(
         self: &Arc<Self>,
+        kind: Kind,
         within: &str,
         name: &Arc<str>,
         around: Option<&Arc<Tally>>,
@@ -97,26 +161,31 @@ impl Steps {
         let name = &Arc::clone(steps.renamed.get(name).unwrap_or(name));
         steps.entered += 1;
         let running = State::Running(steps.entered);
-        let tally = match steps.index.get(name) {
-            Some(&at) if steps.states[at] != State::Free => return None,
-            Some(&at) => {
-                steps.states[at] = running;
-                Arc::clone(&steps.tallies[at])
+        let tally = match steps.get_mut(name) {
+            Some(step) if step.state != State::Free || step.kind != kind => return None,
+            Some(step) => {
+                (step.state, step.ended, step.ending) = (running, None, None);
+                (step.since, step.is_noted) = (Instant::now(), false);
+                Arc::clone(&step.tally)
             }
             None => {
-                let at = steps.reports.len();
+                let at = steps.all.len();
                 steps.index.insert(Arc::clone(name), at);
                 let beside = steps.beside.entry(within.to_owned()).or_default();
                 beside.push(at);
-                steps.states.push(running);
-                let tally = Tally::inside(around);
-                steps.tallies.push(Arc::clone(&tally));
-                steps.reports.push(StepReport {
-                    name: name.to_string(),
-                    done: false,
-                    counts: Counts::default(),
-                    elapsed: Duration::ZERO,
-                    failure: None,
+                let (tally, now) = (Tally::inside(around), Instant::now());
+                steps.all.push(Known {
+                    kind,
+                    report: StepReport::new(name.to_string()),
+                    state: running,
+                    tally: Arc::clone(&tally),
+                    began: now,
+                    since: now,
+                    ended: None,
+                    ending: None,
+                    has_begun: false,
+                    is_called: false,
+                    is_noted: false,
                 });
                 tally
             }
@@ -127,7 +196,6 @@ impl Steps {
             tally,
             running,
             state: State::Free,
-            since: Instant::now(),
             was_done: AtomicBool::new(false),
         })
     }
@@ -144,7 +212,7 @@ impl Steps {
         steps.index.insert(Arc::clone(name), at);
         let new = Arc::clone(&entered.name);
         steps.renamed.insert(new, Arc::clone(name));
-        steps.reports[at].name = name.to_string();
+        steps.all[at].report.name = name.to_string();
         debug_assert!(name.starts_with(within));
         entered.name = Arc::clone(name);
         true
@@ -152,82 +220,177 @@ impl Steps {
 
     /// Notes that the job goes on without a step that has failed.
     pub fn failed(&self, name: &str, done: &Done) {
-        let steps = &mut *lock(&self.0);
-        if let Some(at) = steps.index.get(name).copied() {
-            steps.states[at] = State::Done;
-            steps.reports[at].is_done(done);
+        if let Some(step) = lock(&self.0).get_mut(name) {
+            step.state = State::Done;
+            step.report.is_done(done);
         }
     }
 
     pub fn reached(&self, name: &str) -> bool {
-        lock(&self.0).index.contains_key(name)
+        lock(&self.0).get(name).is_some_and(Known::is_step)
     }
 
     /// Whether this start has seen the step done, and nothing went wrong after that.
     pub fn is_done(&self, name: &str) -> bool {
-        let steps = &*lock(&self.0);
-        let state = steps.index.get(name).map(|at| steps.states[*at]);
-        state == Some(State::Done)
+        let steps = lock(&self.0);
+        steps
+            .get(name)
+            .is_some_and(|step| step.state == State::Done)
     }
 
     /// Whether this start has seen the step done.
     pub fn was_done(&self, name: &str) -> bool {
-        let steps = &*lock(&self.0);
-        let report = steps.index.get(name).map(|at| &steps.reports[*at]);
-        report.is_some_and(|report| report.done)
+        lock(&self.0).get(name).is_some_and(|step| step.report.done)
     }
 
     /// The steps the program has come to, at the top or inside of a part, also when that was worked on
     /// before. What is further in goes with the one around it.
     pub fn begun(&self, within: &str) -> Vec<String> {
-        let steps = &*lock(&self.0);
-        let begun = steps.directly(within).iter();
-        begun.map(|at| steps.reports[*at].name.clone()).collect()
+        let steps = lock(&self.0);
+        let begun = steps.directly(within).filter(|step| step.is_step());
+        begun.map(|step| step.report.name.clone()).collect()
     }
 
     /// The steps this start has seen done, of all that can come before one inside of `within`: those
     /// beside it, and those beside the parts around it.
     pub fn seen_done(&self, within: &str) -> Vec<String> {
-        let steps = &*lock(&self.0);
+        let steps = lock(&self.0);
         let ends = within.match_indices(INSIDE);
         let ends = ends.map(|(at, inside)| at + inside.len());
         let levels = std::iter::once(0).chain(ends).map(|end| &within[..end]);
         let all = levels.flat_map(|level| steps.directly(level));
-        let all = all.map(|at| &steps.reports[*at]);
-        let done = all.filter(|report| report.done);
-        done.map(|report| report.name.clone()).collect()
+        let done = all.filter(|step| step.report.done);
+        done.map(|step| step.report.name.clone()).collect()
     }
 
     /// Lets the steps inside of a part be used again, because the part is worked on again.
     pub fn free(&self, within: &str) {
-        let steps = &mut *lock(&self.0);
+        let Inner { beside, all, .. } = &mut *lock(&self.0);
         // Those further in are freed when the part they are in is worked on.
-        for at in steps.beside.get(within).into_iter().flatten() {
-            steps.states[*at] = State::Free;
+        for at in beside.get(within).into_iter().flatten() {
+            all[*at].state = State::Free;
         }
     }
 
     /// The counts of the steps inside of a part.
     pub fn counts(&self, within: &str) -> Counts {
-        let steps = &*lock(&self.0);
+        let steps = lock(&self.0);
         let mut sum = Counts::default();
-        for at in steps.directly(within) {
-            sum += steps.reports[*at].counts;
+        for step in steps.directly(within) {
+            sum += step.report.counts;
         }
         sum
     }
 
     /// Adds what was saved for a step that goes on.
     pub fn saved(&self, name: &str, counts: Counts) {
-        let steps = &mut *lock(&self.0);
-        if let Some(at) = steps.index.get(name) {
-            steps.reports[*at].counts += counts;
+        if let Some(step) = lock(&self.0).get_mut(name) {
+            step.report.counts += counts;
         }
     }
 
     pub fn reports(&self) -> Vec<StepReport> {
-        lock(&self.0).reports.clone()
+        let steps = lock(&self.0);
+        let reports = steps.all.iter().filter(|step| step.is_step());
+        let reports = reports.map(|step| StepReport {
+            times: step.tally.all().times,
+            ..step.report.clone()
+        });
+        reports.collect()
     }
+
+    /// How long the program has been in the step.
+    pub fn elapsed(&self, name: &str) -> Duration {
+        let steps = lock(&self.0);
+        let elapsed = steps.get(name).map(|step| match step.state {
+            State::Running(_) => step.report.elapsed + step.since.elapsed(),
+            _ => step.report.elapsed,
+        });
+        elapsed.unwrap_or_default()
+    }
+
+    /// What was not told yet of the steps at the top, and inside of them (R38).
+    pub fn take_new(&self) -> Numbers {
+        let mut new = Numbers::default();
+        for step in lock(&self.0).directly("") {
+            new = new.and(step.tally.take_new());
+        }
+        new
+    }
+
+    /// What the history does not have yet of the steps at the top (R38). Once it has their end, they do not come again.
+    pub fn work(&self) -> Vec<Work> {
+        let (steps, now) = (&mut *lock(&self.0), Instant::now());
+        let mut all = vec![];
+        for at in steps.beside.get("").into_iter().flatten() {
+            let step = &mut steps.all[*at];
+            if step.is_noted || !step.is_worth_a_word() {
+                continue;
+            }
+            step.is_noted = step.ended.is_some();
+            let ago = |at: Instant| now.saturating_duration_since(at);
+            let (ending, failure) = step.ending.clone().unzip();
+            let Numbers {
+                parts,
+                counts,
+                times,
+            } = step.tally.all();
+            all.push(Work {
+                step: step.report.name.as_str().into(),
+                began: ago(step.began),
+                ended: step.ended.map(ago),
+                ending,
+                failure: failure.flatten(),
+                parts,
+                counts,
+                times,
+            });
+        }
+        all
+    }
+
+    /// The history did not get this, so it has to come again.
+    pub fn not_noted(&self, work: &[Work]) {
+        let steps = &mut *lock(&self.0);
+        for Work { step, .. } in work {
+            if let Some(step) = steps.get_mut(step) {
+                step.is_noted = false;
+            }
+        }
+    }
+
+    /// The start is over, so it is not in any of them any more. The job has not waited for those that are left.
+    pub fn leave(&self, ending: &'static str) {
+        let now = Instant::now();
+        for step in &mut lock(&self.0).all {
+            if step.ended.is_none() {
+                step.ended = Some(now);
+                step.ending.get_or_insert((ending, None));
+            }
+        }
+    }
+
+    /// The steps at the top that the program is in.
+    pub fn at_work(&self) -> Vec<AtWork> {
+        let steps = lock(&self.0);
+        let at_work = steps.directly("").filter(|step| step.ended.is_none());
+        let at_work = at_work.map(|step| AtWork {
+            step: step.report.name.clone(),
+            tally: Arc::clone(&step.tally),
+            began: step.began,
+            is_called: step.is_called,
+        });
+        at_work.collect()
+    }
+}
+
+/// How far a step has come that the program is in.
+pub(crate) struct AtWork {
+    pub step: String,
+    pub tally: Arc<Tally>,
+    pub began: Instant,
+    /// Whether a function works for it that has no part.
+    pub is_called: bool,
 }
 
 /// A step the program is in.
@@ -240,7 +403,6 @@ pub(crate) struct Entered {
     running: State,
     /// What comes after it.
     state: State,
-    since: Instant,
     /// Whether another start had done it before this one came to it.
     was_done: AtomicBool,
 }
@@ -248,8 +410,26 @@ pub(crate) struct Entered {
 impl Entered {
     pub fn done(&mut self, done: &Done) {
         self.state = State::Done;
-        let steps = &mut *lock(&self.steps.0);
-        steps.reports[steps.index[&self.name]].is_done(done);
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.report.is_done(done);
+        }
+    }
+
+    /// A function works for the step without having a part, for as long as the result of this lives.
+    pub fn calls(&self) -> Called<'_> {
+        self.is_called(true);
+        Called(self)
+    }
+
+    fn is_called(&self, is_called: bool) {
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.is_called = is_called;
+        }
+    }
+
+    /// For what each start does, which the database never hears of.
+    pub fn passed(&mut self) {
+        self.state = State::Done;
     }
 
     /// The database says so the first time that it is asked.
@@ -257,11 +437,30 @@ impl Entered {
         self.was_done.store(true, Relaxed);
     }
 
+    pub fn was_done_before(&self) -> bool {
+        self.was_done.load(Relaxed)
+    }
+
     /// How long the program has been in it. Asking whether it is done is no work on it.
     pub fn elapsed(&self) -> Duration {
-        match self.was_done.load(Relaxed) {
-            true => Duration::ZERO,
-            false => self.since.elapsed(),
+        let since = lock(&self.steps.0).get(&self.name).map(|step| step.since);
+        match since {
+            Some(since) if !self.was_done_before() => since.elapsed(),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// This start does something for it.
+    pub fn begins(&self) {
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.has_begun = true;
+        }
+    }
+
+    /// What has become of it in this start.
+    pub fn ends(&self, ended: Ended) {
+        if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            step.ending = Some(ended);
         }
     }
 
@@ -271,16 +470,29 @@ impl Entered {
     }
 }
 
+/// Made by [`Entered::calls`].
+pub(crate) struct Called<'a>(&'a Entered);
+
+impl Drop for Called<'_> {
+    fn drop(&mut self) {
+        self.0.is_called(false);
+    }
+}
+
 impl Drop for Entered {
     fn drop(&mut self) {
+        let elapsed = self.elapsed();
         let steps = &mut *lock(&self.steps.0);
-        let Some(at) = steps.index.get(&self.name).copied() else {
-            return;
-        };
         // The job can have left this behind, and another step has the name by now.
-        if steps.states[at] == self.running {
-            steps.states[at] = self.state;
-            steps.reports[at].elapsed += self.elapsed();
+        let own = |step: &&mut Known| step.state == self.running;
+        if let Some(step) = steps.get_mut(&self.name).filter(own) {
+            step.state = self.state;
+            step.report.elapsed += elapsed;
+            step.ended = Some(Instant::now());
+            // The job has dropped it. But a step that was done before is not worth a word.
+            if step.is_worth_a_word() {
+                step.ending.get_or_insert(("failed", None));
+            }
         }
     }
 }
@@ -288,7 +500,6 @@ impl Drop for Entered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::progress::Numbers;
 
     /// A step that is tried again goes on with its numbers, and what is done inside of its parts is among them.
     #[test]
@@ -300,9 +511,11 @@ mod tests {
             ..Numbers::default()
         };
         for tries in 1..=2 {
-            let outer = steps.enter("", &outer, None).unwrap();
+            let outer = steps.enter(Kind::Step, "", &outer, None).unwrap();
             let part = Tally::inside(Some(&outer.tally));
-            let inner = steps.enter("files[0] > ", &inner, Some(&part)).unwrap();
+            let within = "files[0] > ";
+            let inner = steps.enter(Kind::Step, within, &inner, Some(&part));
+            let inner = inner.unwrap();
             inner.tally.add(one);
             assert_eq!(inner.tally.all().parts, tries);
             assert_eq!(outer.tally.all().parts, tries);

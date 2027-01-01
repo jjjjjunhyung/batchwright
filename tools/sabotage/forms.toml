@@ -98,8 +98,8 @@ test = 'batchwright-testkit::forms::r22_a_note_of_0_1_0_is_read'
 rule = 'R6'
 what = 'the input of a part is stored as a text'
 file = 'crates/batchwright/src/step.rs'
-find = 'let inputs = inputs.iter().map(stored).collect::<Result<_, _>>();'
-replace = 'let inputs = inputs.iter().map(|input| stored(input).map(|input| input.to_string().into())).collect::<Result<_, _>>();'
+find = 'inputs.iter().map(stored).collect::<Result<_, _>>()'
+replace = 'inputs.iter().map(|input| stored(input).map(|input| input.to_string().into())).collect::<Result<_, _>>()'
 test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
 
 [[change]]
