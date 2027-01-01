@@ -84,6 +84,34 @@ jobs:
       - run: tools/databases.sh ${{ matrix.postgres }} ${{ matrix.mongodb }}
       - run: cargo test -p batchwright --all-features --test postgres --test spawn --test mongodb
 
+  upgrade:
+    name: upgrade from 0.1.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
+      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+    defaults:
+      run:
+        # It is a workspace of its own, so the other jobs leave it out.
+        working-directory: crates/batchwright-upgrade
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/batchwright-upgrade
+      - run: cargo fmt --check
+      # Without `--locked`, because this lock file also has what the crate of the repository needs, and that can have changed. It
+      # keeps 0.1.0, also if that is yanked.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: ../../tools/databases.sh
+      # Processes with both versions share their runs and are killed, in the same 150 cases on each database.
+      - run: cargo test -- --nocapture
+
   msrv:
     name: ${{ matrix.features }} on Rust ${{ matrix.rust }}
     strategy:
