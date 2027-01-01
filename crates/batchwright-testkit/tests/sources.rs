@@ -370,7 +370,8 @@ async fn r26_an_error_without_a_position_ends_the_step() {
     assert_eq!(error.kind(), ErrorKind::Function, "{text}");
     assert!(text.contains("load"), "{text}");
     assert!(text.contains("the call failed"), "{text}");
-    assert_eq!(sim.parts()[0].position, Some(4.into()));
+    // The last item of the first page waits for the second one (R27).
+    assert_eq!(sim.parts()[0].position, Some(3.into()));
     sim.process("b").start(load).await.completed();
     assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
     assert!(sim.rejects().is_empty());
@@ -1488,7 +1489,7 @@ async fn r27_a_key_that_comes_twice_ends_the_step() {
 }
 
 /// The query has `>=`, and the keys are texts, or tuples with one. This is found before the first item
-/// is used, however few there are in a page. For numbers no other page is needed.
+/// is used, however few there are in a page. A number that comes again is only a mistake once it is saved.
 #[tokio::test(start_paused = true)]
 async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
     fn number(n: &i64) -> Value {
@@ -1522,9 +1523,11 @@ async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
             let text = format!("{error:?}");
             assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
             assert!(text.contains("came after"), "{text}");
-            let (used, read) = match of {
-                0 => ((1..=size as i64).collect(), 2),
-                _ => (vec![], 2),
+            let (used, read) = match (of, size) {
+                (0, _) => ((1..=size as i64).collect(), 3),
+                (_, 1) => (vec![], 2),
+                // The third one shows that the query looks at the key.
+                _ => (vec![], 3),
             };
             assert_eq!(sim.keys("rows"), used, "{of}, {size}");
             assert_eq!(pages_read.into_inner(), read, "{of}, {size}");

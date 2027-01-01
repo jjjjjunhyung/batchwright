@@ -92,7 +92,7 @@ pub const UPGRADES: &[&str] = &[include_str!("postgres/upgrade-2.sql")];
 ///     let pool = pool.clone();
 ///     async move {
 ///         let page = sqlx::query_as("select id, text from orders where id > $1 order by id limit 500")
-///             .bind(after.unwrap_or(0))
+///             .bind(after.unwrap_or(i64::MIN))
 ///             .fetch_all(&pool);
 ///         Ok(timeout(Duration::from_secs(60), page).await.map_err(passing)??)
 ///     }

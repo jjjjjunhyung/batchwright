@@ -1,0 +1,19 @@
+### Added
+
+- `pages(..).of("orders of 2026-12-27")`: says in words what the query asks for. A start that says something else than the first
+  one is refused, because the rows would be a mix of both.
+
+### Changed
+
+- The last item of a page of `pages` waits until the next page was fetched, which begins with it. So a page has one new item
+  less than before, and a table costs one query more at its end. Keys that are texts cost fewer queries than before.
+- A query for what is not done yet (`where not done`) works with every size of chunks. What was given out comes again with it until
+  it is saved, so a chunk ends with the page. Before, the step failed if a chunk was larger than a page.
+
+### Fixed
+
+- `pages` with a query that has no `order by`, or has the same key twice, lost rows, and the run was completed. Only the
+  first start ended with an error, and the next one, or another process, went on behind the mistake. Two rows with the same
+  key on both sides of a border between two pages were not even noticed the first time. Now every start ends with the same
+  error, before it uses an item of such a page. Look at the queries of your jobs: if the rows come without an order, not every
+  mistake can be seen (R27).

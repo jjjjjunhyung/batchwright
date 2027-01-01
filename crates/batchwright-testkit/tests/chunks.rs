@@ -858,11 +858,9 @@ async fn r19_any_other_error_ends_the_step_at_once() {
         let calls = a.points().iter().filter(|p| p.name == "written").count();
         assert!(calls <= 2, "{point} was tried again");
         assert!(sim.elapsed() < Duration::from_secs(1));
-        // The first page has the items 1 to 4.
-        let there = if point == "page" { 4 } else { 3 };
-        assert_eq!(sim.keys("rows"), (1..=there).collect::<Vec<_>>());
-        let counts = (there as u64, there as u64, 0);
-        assert_eq!(read_written_rejected(&sim), counts);
+        // The first page has the items 1 to 4, and the last one of them waits for the second page (R27).
+        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+        assert_eq!(read_written_rejected(&sim), (3, 3, 0));
     }
 }
 

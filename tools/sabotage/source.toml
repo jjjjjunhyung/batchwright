@@ -51,30 +51,6 @@ replace = '            _ => None,'
 test = 'batchwright-testkit::sources::r27_a_key_that_does_not_grow_or_comes_twice_is_an_error'
 
 [[change]]
-rule = 'R27'
-what = 'the same key can come again'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !can_follow(&last, &next) {'
-replace = 'if last.is_null() && !can_follow(&last, &next) {'
-test = 'batchwright-testkit::sources::r27_a_key_that_comes_twice_ends_the_step'
-
-[[change]]
-rule = 'R27'
-what = 'pages whose texts are in the wrong order are used'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !self.count.is_power_of_two() {'
-replace = 'if self.count > 0 {'
-test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
-
-[[change]]
-rule = 'R27'
-what = 'a page with a single text is used without a look at the next one'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {'
-replace = 'if !keys.windows(2).all(is_known) {'
-test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
-
-[[change]]
 rule = 'R28'
 what = 'the content of a file does not count'
 file = 'crates/batchwright/src/source.rs'
@@ -89,3 +65,89 @@ file = 'crates/batchwright/src/source.rs'
 find = 'self.0.settings()'
 replace = 'Value::Null'
 test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R27'
+what = 'an item is used before the rest of its page was looked at'
+file = 'crates/batchwright/src/source.rs'
+find = 'self.pages.look_at(&page.keys)?'
+replace = 'self.pages.look_at(&page.keys[..page.keys.len().min(1)])?'
+test = 'batchwright-testkit::pages::r27_a_query_without_an_order_ends_every_start'
+
+[[change]]
+rule = 'R27'
+what = 'the last item of a page does not wait for the next page'
+file = 'crates/batchwright/src/source.rs'
+find = '''
+        self.held = items.pop();
+        self.gives(items);
+'''
+replace = '''
+        self.held = None;
+        self.gives(std::mem::take(&mut items));
+'''
+test = 'batchwright-testkit::pages::r27_two_rows_with_the_same_key_end_every_start'
+
+[[change]]
+rule = 'R27'
+what = 'an item that does not come again gets lost'
+file = 'crates/batchwright/src/source.rs'
+find = 'if comes_first && page.place_of(&key).is_none() {'
+replace = 'if comes_first && page.place_of(&key).is_none() && page.keys.is_empty() {'
+test = 'batchwright-testkit::pages::r27_an_item_that_does_not_come_again_is_given_out_all_the_same'
+
+[[change]]
+rule = 'R27'
+what = 'a page with a single text is used without a look at the next one'
+file = 'crates/batchwright/src/source.rs'
+find = 'let mut is_known = keys.iter().all(has_order);'
+replace = 'let mut is_known = true;'
+test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'texts that were in front of the one before the last can come again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if let Some(again) = next.keys.iter().find(|key| there.contains(key)) {'
+replace = 'if let Some(again) = next.keys.iter().find(|key| there.len() == 1 && there.contains(key)) {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'nobody asks what is behind the last text if it does not come again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if next.place_of(&page.keys[last]).is_none() {'
+replace = 'if next.place_of(&page.keys[last]).is_none() && !next.keys.is_empty() {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'a query with a wrong comparison of texts passes for one that does not look at the key'
+file = 'crates/batchwright/src/source.rs'
+find = 'behind.place_of(&page.keys[last]).is_some_and(|at| at > 0)'
+replace = 'behind.place_of(&page.keys[last]).is_some()'
+test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'a query for what is not done yet counts as a mistake'
+file = 'crates/batchwright/src/source.rs'
+find = '            return self.comes_again(self.pages.unsorted(again, &last));'
+replace = '            return Err(self.pages.unsorted(again, &last));'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R27'
+what = 'a source that wants everything to be saved first is asked again before it is'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) => return (chunk, None),'
+replace = 'Err(Halt::Save) => continue,'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R28'
+what = 'pages do not hand on what their query asks for'
+file = 'crates/batchwright/src/source.rs'
+find = 'Some(what) => json!({ "of": what }),'
+replace = 'Some(what) => json!({ "of": what.len() }),'
+test = 'batchwright-testkit::pages::r28_pages_can_say_what_their_query_asks_for'

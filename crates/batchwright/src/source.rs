@@ -1,7 +1,6 @@
 //! Where the items of a step come from.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
-use crate::json;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -131,38 +130,90 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 /// A key of several fields is a tuple. In a struct their order would get lost, and the engine
 /// could not tell whether the pages are sorted.
 ///
-/// The step fails if the pages are not sorted, because it would pass items over. Only numbers and the ids
-/// of MongoDB are compared here. How texts are sorted is up to the database. So if the key is one, the
-/// page behind the first is fetched before the first is used, and no key may be in both. The same is
-/// done for fewer and fewer pages later.
-///
 /// ```no_run
 /// # use batchwright::{Result, pages};
 /// # struct User { id: i64 }
 /// # async fn users_after(id: i64) -> Result<Vec<User>> { Ok(vec![]) }
 /// // select ... from users where id > $1 order by id limit 1000
-/// let users = pages("id", |after: Option<i64>| users_after(after.unwrap_or(0)), |user| user.id);
+/// let users = pages("id", |after: Option<i64>| users_after(after.unwrap_or(i64::MIN)), |user| user.id);
 /// ```
+///
+/// **The query needs its `order by`**, also if it looks right without one. A test does not show that it is missing, because the rows
+/// of a small table come in their order until one of them is updated. Then rows are passed over. The engine looks at each page before
+/// it uses an item of it, and if the keys are not sorted, or if two are the same, every start ends with an error. But a row that comes
+/// too late, when the key is further already, is not in the answer of the query, and nobody can see that it is missing.
+/// In PostgreSQL and MongoDB the functions `postgres::rows` and `mongodb::documents` write the order themselves.
+///
+/// Three more things pass over rows, and nobody notices:
+/// - a first key that is not the smallest one, such as 0 if there are negative ones,
+/// - rows that `fetch` leaves out after the query. If a page is empty because of that, it counts as the end. Leave them out in the
+///   query, or with [`filter_map`](crate::Reading::filter_map),
+/// - two rows with the same key, if a page has only one row.
+///
+/// The last item of a page waits until the next page is there, which is fetched after the one before it. So the pages overlap by one
+/// row, and two rows with the same key are found wherever a page ends. At the end there are two more queries than full pages.
+///
+/// A query for what is not done yet can leave the key out, such as `where not done order by id limit 1000`. What was given out and is
+/// not saved comes again with it, so a chunk ends with each page. It does not go together with [`ahead`](crate::Reading::ahead).
 pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,
     R: Future<Output = Result<Vec<T>>>,
 {
-    Pages { name, fetch, key }
+    Pages {
+        name,
+        fetch,
+        key,
+        of: None,
+    }
 }
 
 /// Made by [`pages`].
-#[derive(Clone)]
 pub struct Pages<T, K, F> {
     name: &'static str,
     fetch: F,
     key: fn(&T) -> K,
+    /// What the query asks for, in words.
+    of: Option<String>,
+}
+
+impl<T, K, F> Pages<T, K, F> {
+    /// Says in words what the query asks for, such as the values in its `where`.
+    ///
+    /// Nobody can see what is in `fetch`. So if the query is another one when a run is carried on, the rows are a mix of both, and the
+    /// run is completed. With this a start that says something else than the first one is refused, before it reads anything (R28).
+    ///
+    /// ```no_run
+    /// # use batchwright::{Result, pages};
+    /// # struct Order { id: i64 }
+    /// # async fn orders_of(day: &str, after: i64) -> Result<Vec<Order>> { Ok(vec![]) }
+    /// # let day = "2026-12-27";
+    /// // select ... from orders where day = $1 and id > $2 order by id limit 1000
+    /// let fetch = |after: Option<i64>| orders_of(day, after.unwrap_or(i64::MIN));
+    /// let orders = pages("id", fetch, |order| order.id).of(format!("orders of {day}"));
+    /// ```
+    pub fn of(mut self, what: impl Into<String>) -> Self {
+        self.of = Some(what.into());
+        self
+    }
+}
+
+impl<T, K, F: Clone> Clone for Pages<T, K, F> {
+    fn clone(&self) -> Self {
+        Pages {
+            name: self.name,
+            fetch: self.fetch.clone(),
+            key: self.key,
+            of: self.of.clone(),
+        }
+    }
 }
 
 impl<T, K, F> fmt::Debug for Pages<T, K, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pages")
             .field("key", &self.name)
+            .field("of", &self.of)
             .finish_non_exhaustive()
     }
 }
@@ -170,10 +221,39 @@ impl<T, K, F> fmt::Debug for Pages<T, K, F> {
 /// Reads [`Pages`].
 pub struct PagesReader<T, K, F> {
     pages: Pages<T, K, F>,
+    /// The key of the last item that was given out, or of the one that reading goes on after.
     last: Option<K>,
-    page: std::vec::IntoIter<T>,
-    /// How many pages were read.
-    count: u64,
+    /// What can be given out.
+    ready: std::vec::IntoIter<T>,
+    /// The last item of that page. Another one with the same key can be behind the border, so it waits for the next page, which is
+    /// fetched after the item before it.
+    held: Option<T>,
+    /// The next page, if it was fetched already.
+    next: Option<Page<T>>,
+    /// Whether nothing comes after what is ready.
+    is_over: bool,
+    /// What shows that the query does not look at the key, such as one for what is not done yet.
+    blind: Option<String>,
+    /// Whether everything that was given out is saved.
+    is_saved: bool,
+}
+
+/// What `fetch` has returned.
+struct Page<T> {
+    items: Vec<T>,
+    /// The key of each item as JSON, to compare them.
+    keys: Vec<Value>,
+}
+
+impl<T> Page<T> {
+    /// The first key here that cannot come after this one.
+    fn again(&self, last: &Value) -> Option<&Value> {
+        self.keys.iter().find(|key| !can_follow(last, key))
+    }
+
+    fn place_of(&self, key: &Value) -> Option<usize> {
+        self.keys.iter().position(|its| its == key)
+    }
 }
 
 impl<T, K, F> fmt::Debug for PagesReader<T, K, F> {
@@ -194,23 +274,77 @@ where
     type Item = T;
     type Position = K;
     type Reader = PagesReader<T, K, F>;
+    const SURE: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         Ok(json!({ "key": self.name }))
     }
 
+    fn settings(&self) -> Value {
+        match &self.of {
+            Some(what) => json!({ "of": what }),
+            None => Value::Null,
+        }
+    }
+
     async fn open(&self, after: Option<K>) -> Result<Self::Reader> {
-        let pages = Pages {
-            name: self.name,
-            fetch: self.fetch.clone(),
-            key: self.key,
-        };
         Ok(PagesReader {
-            pages,
+            pages: self.clone(),
             last: after,
-            page: Vec::new().into_iter(),
-            count: 0,
+            ready: vec![].into_iter(),
+            held: None,
+            next: None,
+            is_over: false,
+            blind: None,
+            is_saved: false,
         })
+    }
+}
+
+impl<T, K, F, R> Pages<T, K, F>
+where
+    K: Serialize,
+    F: Fn(Option<K>) -> R,
+    R: Future<Output = Result<Vec<T>>>,
+{
+    async fn after(&self, key: Option<K>) -> Result<Page<T>> {
+        let items = (self.fetch)(key).await?;
+        let keys = items.iter().map(|item| self.key_of(item));
+        let keys = keys.collect::<Result<_, _>>()?;
+        Ok(Page { items, keys })
+    }
+}
+
+impl<T, K: Serialize, F> Pages<T, K, F> {
+    fn key_of(&self, item: &T) -> serde_json::Result<Value> {
+        serde_json::to_value((self.key)(item))
+    }
+
+    fn unsorted(&self, next: &Value, last: &Value) -> BoxError {
+        let name = self.name;
+        let what = format!(
+            "`{name}` {next} came after {last}: it has to be unique, and every page sorted by it, the smallest first"
+        );
+        Error::new(ErrorKind::Misuse, what).into()
+    }
+
+    /// Looks at the keys of a page beside each other. Returns whether all of them can be put in order here.
+    fn look_at(&self, keys: &[Value]) -> Result<bool> {
+        let mut is_known = keys.iter().all(has_order);
+        for pair in keys.windows(2) {
+            match order(&pair[0], &pair[1]) {
+                Some(Ordering::Less) => {}
+                Some(_) => return Err(self.unsorted(&pair[1], &pair[0])),
+                None => is_known = false,
+            }
+        }
+        if !is_known {
+            let mut there = HashSet::with_capacity(keys.len());
+            if let Some(twice) = keys.iter().find(|key| !there.insert(*key)) {
+                return Err(self.unsorted(twice, twice));
+            }
+        }
+        Ok(is_known)
     }
 }
 
@@ -221,44 +355,141 @@ where
     F: Fn(Option<K>) -> R + Send + Sync,
     R: Future<Output = Result<Vec<T>>> + Send,
 {
-    /// The page after the last item (R27).
-    async fn turn(&mut self) -> Result<Vec<T>> {
-        let page = (self.pages.fetch)(self.last.clone()).await?;
-        self.count += 1;
-        // Fewer and fewer of them, so that it costs next to nothing.
-        if !self.count.is_power_of_two() {
-            return Ok(page);
+    /// Gets the next items ready (R27). All of a page is looked at before an item of it is given out, and what comes before an error
+    /// is saved. So the next start fetches the same page, and ends with the same error.
+    async fn turn(&mut self) -> Result<()> {
+        if self.blind.is_some() && !self.is_saved {
+            return Err(self.save_first());
         }
-        let keys = self.pages.keys(&page)?;
-        let is_known = |pair: &[Value]| order(&pair[0], &pair[1]).is_some();
-        if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {
-            // Here they cannot be put in order. But what the database gives after the last of them
-            // cannot have one of the others, no matter what other processes write meanwhile.
-            let behind = (self.pages.fetch)(page.last().map(self.pages.key)).await?;
-            let there: HashSet<_> = keys.iter().map(json::key).collect();
-            let behind = self.pages.keys(&behind)?;
-            if let Some(key) = behind.iter().find(|key| there.contains(&json::key(key))) {
-                return Err(self.pages.unsorted(key, &keys[keys.len() - 1]));
+        let page = match self.next.take() {
+            Some(page) => page,
+            None => self.pages.after(self.last.clone()).await?,
+        };
+        let is_known = self.pages.look_at(&page.keys)?;
+        if let Some(last) = &self.last {
+            let last = serde_json::to_value(last)?;
+            if let Some(again) = page.again(&last) {
+                return self.comes_again(self.pages.unsorted(again, &last));
+            }
+        }
+        let page = self.with_held(page)?;
+        self.is_over = page.items.is_empty();
+        if self.blind.is_some() || self.is_over {
+            self.gives(page.items);
+            return Ok(());
+        }
+        if is_known && page.items.len() > 1 {
+            self.holds_the_last(page.items);
+            return Ok(());
+        }
+        self.look_ahead(page, is_known).await
+    }
+
+    /// What was given out is in the next page as well. That is fine as long as it is not saved: the query does not look at the key then.
+    /// So no page has a border behind which something could get lost.
+    fn comes_again(&mut self, seen: BoxError) -> Result<()> {
+        if self.is_saved {
+            return Err(seen);
+        }
+        self.blind = Some(seen.to_string());
+        match self.held.take() {
+            Some(held) => self.gives(vec![held]),
+            None => return Err(self.save_first()),
+        }
+        Ok(())
+    }
+
+    /// The same page with the item that was held, if it is not there again. Somebody has deleted it meanwhile.
+    fn with_held(&mut self, mut page: Page<T>) -> Result<Page<T>> {
+        if let Some(held) = self.held.take() {
+            let key = self.pages.key_of(&held)?;
+            let comes_first = page
+                .keys
+                .first()
+                .is_none_or(|first| can_follow(&key, first));
+            if comes_first && page.place_of(&key).is_none() {
+                page.items.insert(0, held);
+                page.keys.insert(0, key);
             }
         }
         Ok(page)
     }
-}
 
-impl<T, K: Serialize, F> Pages<T, K, F> {
-    fn keys(&self, page: &[T]) -> Result<Vec<Value>> {
-        let keys = page.iter().map(self.key).map(serde_json::to_value);
-        Ok(keys.collect::<Result<_, _>>()?)
+    /// For a page with one item, and for keys that only the database can put in order. What it gives after a key cannot have that one,
+    /// nor any before it, no matter what other processes write meanwhile.
+    async fn look_ahead(&mut self, page: Page<T>, is_known: bool) -> Result<()> {
+        let (last, before) = (page.items.len() - 1, page.items.len().saturating_sub(2));
+        let [asked, end] = [before, last].map(|at| (self.pages.key)(&page.items[at]));
+        let wrong = |again: &Value, last: usize| self.pages.unsorted(again, &page.keys[last]);
+        let next = self.pages.after(Some(asked)).await?;
+
+        if let Some(at) = next.place_of(&page.keys[before]) {
+            // A query with `>=` for `>` begins with the key it was asked for. One that does not look at the key also gives those before it.
+            let is_blind = is_known
+                || at > 0
+                || last > before && {
+                    let behind = self.pages.after(Some(end)).await?;
+                    behind.place_of(&page.keys[last]).is_some_and(|at| at > 0)
+                };
+            let seen = wrong(&page.keys[before], before);
+            if !is_blind {
+                return Err(seen);
+            }
+            self.blind = Some(seen.to_string());
+            self.gives(page.items);
+            return Ok(());
+        }
+        if last == before {
+            self.is_over = next.items.is_empty();
+            self.gives(page.items);
+        } else {
+            let mut there: HashSet<_> = page.keys[..last].iter().collect();
+            if let Some(again) = next.keys.iter().find(|key| there.contains(key)) {
+                return Err(wrong(again, before));
+            }
+            if next.place_of(&page.keys[last]).is_none() {
+                // Somebody has deleted it meanwhile, or the order is another one.
+                there.insert(&page.keys[last]);
+                let behind = self.pages.after(Some(end)).await?;
+                if let Some(again) = behind.keys.iter().find(|key| there.contains(key)) {
+                    return Err(wrong(again, last));
+                }
+            }
+            self.holds_the_last(page.items);
+        }
+        self.next = Some(next);
+        Ok(())
     }
 
-    fn unsorted(&self, next: &Value, last: &Value) -> BoxError {
-        let name = self.name;
-        let what = format!(
-            "`{name}` {next} came after {last}: it has to be unique, and every page sorted by it, the smallest first"
-        );
-        Error::new(ErrorKind::Misuse, what).into()
+    fn gives(&mut self, items: Vec<T>) {
+        self.ready = items.into_iter();
+        self.is_saved = false;
+    }
+
+    /// The last one waits for the page that is fetched after the one before it.
+    fn holds_the_last(&mut self, mut items: Vec<T>) {
+        self.held = items.pop();
+        self.gives(items);
+    }
+
+    fn save_first(&mut self) -> BoxError {
+        self.is_saved = true;
+        SaveFirst(self.blind.clone().unwrap_or_default()).into()
     }
 }
+
+/// What a reader says if it can only go on once everything is saved that it has given out. The engine does that and asks again. For
+/// whoever reads by himself it is an error like any other.
+#[derive(Debug)]
+pub(crate) struct SaveFirst(String);
+
+impl fmt::Display for SaveFirst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SaveFirst {}
 
 impl<T, K, F, R> Reader for PagesReader<T, K, F>
 where
@@ -271,21 +502,17 @@ where
     type Position = K;
 
     async fn next(&mut self) -> Result<Option<Record<T, K>>> {
-        if self.page.len() == 0 {
-            self.page = self.turn().await?.into_iter();
-        }
-        let Some(item) = self.page.next() else {
-            return Ok(None);
-        };
-        let key = (self.pages.key)(&item);
-        if let Some(last) = &self.last {
-            let (last, next) = (serde_json::to_value(last)?, serde_json::to_value(&key)?);
-            if !can_follow(&last, &next) {
-                return Err(self.pages.unsorted(&next, &last));
+        loop {
+            if let Some(item) = self.ready.next() {
+                let key = (self.pages.key)(&item);
+                self.last = Some(key.clone());
+                return Ok(Some((Ok(item), key)));
             }
+            if self.is_over {
+                return Ok(None);
+            }
+            self.turn().await?;
         }
-        self.last = Some(key.clone());
-        Ok(Some((Ok(item), key)))
     }
 }
 

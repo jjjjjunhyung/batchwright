@@ -6,7 +6,7 @@ use super::{Doubt, Process};
 use crate::error::{BoxError, Error, ErrorKind, Result, bad, has};
 use crate::json;
 use crate::shared::stopped;
-use crate::source::{Reader, Record, Source};
+use crate::source::{Reader, Record, SaveFirst, Source};
 use crate::store::Cause;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
@@ -45,6 +45,8 @@ enum Halt {
     End(Error),
     /// The source is another one now, so nothing counts that was not saved before.
     Changed(Error),
+    /// The source gives nothing more until all of this is saved.
+    Save,
 }
 
 impl From<Error> for Halt {
@@ -79,6 +81,9 @@ pub(super) fn tried(times: u32, error: BoxError) -> BoxError {
 
 impl<Tx: Send + 'static> Flow<'_, Tx> {
     fn halt(&self, what: impl fmt::Display, error: BoxError) -> Halt {
+        if has::<SaveFirst>(&*error) {
+            return Halt::Save;
+        }
         match self.held.shared.cause(&error) {
             Cause::Passing => Halt::Again(self.stayed(what, error), None),
             _ => Halt::End(self.failed(what, error)),
@@ -180,6 +185,9 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                 Ok(()) => return (chunk, None),
                 Err(Halt::Changed(error)) => return (Chunk::default(), Some(error)),
                 Err(Halt::End(error)) => return (chunk, Some(error)),
+                // If nothing is there to be saved, it is asked again.
+                Err(Halt::Save) if chunk.places.is_empty() => continue,
+                Err(Halt::Save) => return (chunk, None),
                 Err(Halt::Again(error, times)) => (error, times),
             };
             (intake.reader, intake.early) = (None, None);

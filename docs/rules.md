@@ -372,12 +372,24 @@ whether a row begins there. If it is a comment behind some rows, the step ends t
 settings is a bad one. The function for `decode` can say that somebody else is to blame, as any other (R19, R21).
 Whoever goes on needs the same settings, and nobody notices others.
 
-**R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
-across two pages. A number that does not grow, or a text that is the same as the last one, ends the step
-with an error. A key of several fields is a tuple, and is compared field by field. Texts are not put in order
-here, because a database may sort them differently. Instead the page behind the first one is fetched before
-an item of the first one is used, also if there is only one, and a key that is in both ends the step. The
-same is done for the pages 2, 4, 8 and so on, and for every other key that is no number and no id of MongoDB.
+**R27. Keys of pages are unique and ascending.** `pages` looks at a whole page before it gives out an item of it. A number
+that does not grow, or a key that is there twice, ends the step with an error of the kind `Misuse`. A key of several fields
+is a tuple, and is compared field by field. What was read before the page is saved, and nothing of the page is. So every
+later start and every other process that gets the part come to the same page and end with the same error, whatever was
+saved before.
+
+The last item of a page is only given out once the next page is there. That one is fetched after the item before the last, so
+it begins with the last one again, and two items with the same key are found on both sides of a border as well. If an item
+is not there again, because somebody has deleted it meanwhile, it is given out all the same.
+
+Texts are not put in order here, because a database may sort them differently, and neither is any other key that is no
+number and no id of MongoDB. For these the next page is fetched before an item of the page is given out at all. What the
+database gives after a key cannot have that key, nor one that came before it in the page. If it does, the step ends.
+
+A query that does not look at the key, such as one for what is not done yet, gives items again that were given out before. This
+is no mistake as long as they are not saved. So nothing more is read until they are, and the chunk ends there, with fewer
+items than set. An item that comes again after that ends the step. If the key is no number and no id, this needs pages of
+two items at least. With one item a page looks the same as if the query took `>=` for `>`.
 
 **R28. A part remembers what it reads from.** The source describes itself: the name of the key, or the
 size and a fingerprint of the file, or its size and its time if that was asked for with `by_time`. The
@@ -473,16 +485,23 @@ with everything about them. A start with the same key does its work again after 
   give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
   `net.ipv4.tcp_retries2 = 8` Linux gives up in less than two minutes.
 - A value that changes the result but is neither among the parameters nor part of the source's own
-  description, such as a changed `where` clause.
+  description, such as a changed `where` clause of a query for `pages` that does not say what it asks for (`of`, R28).
 - That a quote was forgotten in a file, if a later field has quotes. The first of these closes it, and the rows in
   between are a part of one value.
 - That a column of a file is left out, because the type has no field for it, or because it is a map and two columns have
   the same name.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
+- That a query for pages has no `order by`, as long as the rows still seem to come in order. PostgreSQL gives a row behind all
+  others once it was updated. If the key is further than this row by then, the row is not in the answer, and the run is
+  completed without it. No test shows that, because nothing was updated there. The same goes for texts that are out of order
+  inside of one page (R27): if a process dies in the middle of the page, the next one passes over some of them or does
+  them again. `rows` and `documents` write the order themselves (R35).
+- Two rows with the same key, if a page of `pages` has only one row. And rows that `fetch` leaves out itself, if a page gets
+  empty by that: it counts as the end.
 - A query for pages that sorts texts by other rules than it compares them, such as another collation. The
   rows in between are passed over. The same goes for `{ _id: { $gt: last } }` in MongoDB if the `_id`s have
-  several types.
+  several types. `rows` and `documents` do both by the same rules.
 - Whether the outside acted on a request whose answer was lost. That is what `Doubt` is for.
 - That a step was renamed after it was done, if it does not say so (`.formerly`). Its new name is a new step, and its
   work is done again.
