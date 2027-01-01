@@ -39,7 +39,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         let mut work = target.begin()?;
         let uses = Uses {
             one: P::WORKS,
-            each: P::SAYS,
+            each: P::SAYS || S::WORKS,
             sends: Some(doubt),
         };
         sizes.check(uses, &work, name)?;

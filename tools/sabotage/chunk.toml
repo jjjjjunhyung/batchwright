@@ -1337,3 +1337,11 @@ file = 'crates/batchwright/src/chunk/fill.rs'
 find = 'Ok(results) if results.len() == count => {'
 replace = 'Ok(results) if results.len() != usize::MAX => {'
 test = 'batchwright-testkit::map_chunk::r30_the_function_for_a_chunk_has_to_return_one_result_for_each_item'
+
+[[change]]
+rule = 'R30'
+what = '`tries` is refused although the source has a function of its own'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'each: P::SAYS || S::WORKS,'
+replace = 'each: P::SAYS,'
+test = 'batchwright::lib::chunk::tests::the_function_of_a_source_has_its_tries'

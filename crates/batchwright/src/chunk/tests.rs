@@ -1,7 +1,7 @@
 //! What only this crate can see of a chunk: where its time goes, and what is said about a position that nobody may see.
 
 use super::*;
-use crate::error::{BoxError, not_sent, passing, raw};
+use crate::error::{BoxError, OfWork, not_sent, passing, raw};
 use crate::memory::{Memory, MemoryTx};
 use crate::progress::{Numbers, Times};
 use crate::shared::{Dice, Mask, Pauses, Shared};
@@ -230,6 +230,65 @@ async fn the_counts_of_a_step_are_those_of_its_saves() {
         in_doubt: 1,
     };
     assert_eq!((all.counts, all.times.chunks), (expected, 2));
+}
+
+/// A source with a function of its own, which has no time for 2, and does not like 3.
+struct Computes(Letters);
+
+struct ComputesReader<'a>(LettersReader<'a>);
+
+impl<'a> Source for &'a Computes {
+    type Item = i64;
+    type Position = String;
+    type Reader = ComputesReader<'a>;
+    const WORKS: bool = true;
+
+    async fn describe(&self) -> Result<Value> {
+        Ok("computes".into())
+    }
+
+    async fn open(&self, after: Option<String>) -> Result<ComputesReader<'a>> {
+        (&self.0).open(after).await.map(ComputesReader)
+    }
+}
+
+impl Reader for ComputesReader<'_> {
+    type Item = i64;
+    type Position = String;
+
+    async fn next(&mut self) -> Result<Option<Record<i64, String>>> {
+        let next = self.0.next().await?;
+        Ok(next.map(|(item, position)| {
+            let item = match item {
+                Ok(2) => Err(OfWork(passing("busy")).into()),
+                Ok(3) => Err(OfWork(raw("number 3", "it is not wanted")).into()),
+                item => item,
+            };
+            (item, position)
+        }))
+    }
+}
+
+/// The function of such a source has as many tries as any other one, also if the step has none. Its errors are none of reading.
+#[tokio::test(start_paused = true)]
+async fn the_function_of_a_source_has_its_tries() {
+    let store = Memory::new();
+    let cx = begin(&store, None).await;
+    let source = Computes(Letters::new(5));
+    let items = cx.step("step").read(&source).with_position();
+    let items = items.keep_rejected(|(n, _)| format!("number {n}"));
+    let written = items.tries(3).max_rejects(2).write(async |_, _| Ok(()));
+    let written = written.await.unwrap();
+    assert_eq!((written.written, written.rejected), (3, 2));
+    let rejects = store.rejects(cx.0.run, 0, 100).await.unwrap();
+    let rejects = rejects.into_iter().map(|r| (r.kind, r.reason, r.item));
+    let expected = [
+        ("work", "it was tried 3 times: busy", None),
+        ("work", "it is not wanted", Some("number 3")),
+    ];
+    let expected =
+        expected.map(|(kind, reason, item)| (kind.into(), reason.into(), item.map(Into::into)));
+    assert_eq!(rejects.collect::<Vec<_>>(), expected);
 }
 
 /// Loads or sends the numbers 1 to 9 in chunks of 4. What happens to 6 or to its chunk is up to the test.

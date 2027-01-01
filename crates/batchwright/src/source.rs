@@ -48,6 +48,9 @@ pub trait Source: Send + Sync {
     /// meanwhile, once its time is over (R17). For any other source the engine waits until the call comes back.
     #[doc(hidden)]
     const LETS_GO: bool = false;
+    /// Whether a function of the job works on each item while it is read, as with `compute`. Then `tries` is about that one as well (R21).
+    #[doc(hidden)]
+    const WORKS: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
@@ -107,6 +110,7 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
     const LETS_GO: bool = S::LETS_GO;
+    const WORKS: bool = S::WORKS;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await
