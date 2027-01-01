@@ -59,15 +59,16 @@
 mod errors;
 
 use crate::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Room, Rooms, RunState, Save,
-    Settled, StepId, Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
+    Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
+    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, left_in_doubt, limited,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 pub(crate) use errors::cause;
 use errors::{error, there_already};
 use futures_util::TryStreamExt;
 use futures_util::future::{join, join3};
-use mongodb::bson::{DateTime, Document, doc};
+use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::error::TRANSIENT_TRANSACTION_ERROR;
 use mongodb::options::{
     ClientOptions, CollectionOptions, IndexOptions, ReadConcern, ReadPreference, ReturnDocument,
@@ -78,11 +79,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The version of the collections this crate works with.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 /// How many leases are looked at together to find a part to take.
 const SOME: usize = 100;
@@ -327,6 +329,16 @@ impl MongoTx {
     }
 }
 
+/// What has become of an open round.
+enum Round {
+    /// It is the last one.
+    Last,
+    /// It was below another one, and is the next one now.
+    Moved,
+    /// It has changed since it was read.
+    Changed,
+}
+
 /// A part that nobody works on.
 struct Free {
     lease: Document,
@@ -445,8 +457,10 @@ impl Mongo {
         &self.client
     }
 
-    /// Creates the collections and their indexes. Does nothing for those that are there. Fails if the server has no
-    /// transactions, because it is not in a replica set.
+    /// Creates the collections and their indexes, or brings them up to date. Does nothing if they are. Fails if the server
+    /// has no transactions, because it is not in a replica set.
+    ///
+    /// Once they are newer, the next start of a program with an older version is refused, so change the program first.
     pub async fn prepare(&self) -> Result<(), Error> {
         limited(self.prepare_all())
             .await
@@ -454,44 +468,56 @@ impl Mongo {
     }
 
     async fn prepare_all(&self) -> Result<()> {
+        // Some are unique only among the rows of which this is true. An owner has one part, but there can be many without an
+        // owner.
+        let owned = doc! { "owner": { "$gt": 0_i64 } };
+        // Whoever begins a round at the same moment as somebody else, there are never two (R5).
+        let open = doc! { "state": "open" };
         let indexes = [
-            ("run", true, doc! { "job": 1, "key": 1, "round": 1 }),
-            ("start", false, doc! { "run": 1 }),
-            ("step", true, doc! { "run": 1, "step": 1 }),
-            ("step", false, doc! { "run": 1, "ready": 1 }),
+            ("run", true, doc! { "job": 1, "key": 1, "round": 1 }, None),
+            ("run", true, doc! { "job": 1, "key": 1 }, Some(open)),
+            ("start", false, doc! { "run": 1 }, None),
+            ("step", true, doc! { "run": 1, "step": 1 }, None),
+            ("step", false, doc! { "run": 1, "ready": 1 }, None),
             (
                 "part",
                 false,
                 doc! { "run": 1, "step": 1, "done": 1, "part": 1 },
+                None,
             ),
-            ("part", false, doc! { "run": 1, "done": 1 }),
+            ("part", false, doc! { "run": 1, "done": 1 }, None),
             (
                 "lease",
                 false,
                 doc! { "run": 1, "step": 1, "vanished": 1, "part": 1 },
+                None,
             ),
-            ("lease", true, doc! { "owner": 1 }),
-            ("reject", false, doc! { "run": 1, "step": 1, "part": 1 }),
+            ("lease", true, doc! { "owner": 1 }, Some(owned)),
+            (
+                "reject",
+                false,
+                doc! { "run": 1, "step": 1, "part": 1 },
+                None,
+            ),
         ];
         self.has_transactions().await?;
-        // Those of another version stay as they are.
-        self.is_prepared().await?;
+        // Those that are newer stay as they are. In older ones only the number is another one: what is missing in a row
+        // counts as empty.
+        if self.found().await?.is_some_and(|version| version > VERSION) {
+            return self.version().await;
+        }
         // An index makes its collection, so that no transaction has to.
-        for (name, unique, keys) in indexes {
-            // An owner has one part. But there can be many without an owner.
-            let owned = keys
-                .contains_key("owner")
-                .then(|| doc! { "owner": { "$gt": 0_i64 } });
+        for (name, unique, keys, only) in indexes {
             let options = IndexOptions::builder()
                 .unique(unique)
-                .partial_filter_expression(owned)
+                .partial_filter_expression(only)
                 .build();
             let index = IndexModel::builder().keys(keys).options(options).build();
             self.of(name).create_index(index).await?;
         }
-        let first = doc! { "$setOnInsert": { "version": VERSION } };
+        let up_to_date = doc! { "$max": { "version": VERSION } };
         self.of("version")
-            .update_one(doc! { "_id": "tables" }, first)
+            .update_one(doc! { "_id": "tables" }, up_to_date)
             .upsert(true)
             .await?;
         self.version().await
@@ -511,27 +537,27 @@ impl Mongo {
         Err(misuse(what.into()))
     }
 
-    /// Whether there are collections. Refuses those that this version does not know (R6).
-    async fn is_prepared(&self) -> Result<bool> {
-        let Some(found) = self.of("version").find_one(doc! {}).await? else {
-            return Ok(false);
-        };
-        match found.get_i32("version")? {
-            VERSION => Ok(true),
-            found => {
-                let what = format!(
-                    "the collections of batchwright have version {found}, and this program works with {VERSION}"
-                );
-                Err(Error::new(ErrorKind::Tables, what).into())
-            }
-        }
+    /// The version of the collections, if there are any.
+    async fn found(&self) -> Result<Option<i32>> {
+        let found = self.of("version").find_one(doc! {}).await?;
+        Ok(found.map(|found| found.get_i32("version")).transpose()?)
     }
 
+    /// Refuses collections that this version does not know (R6).
     async fn version(&self) -> Result<()> {
-        if self.is_prepared().await? {
-            return Ok(());
-        }
-        let what = "there are no collections of batchwright. `Mongo::prepare` creates them";
+        let what = match self.found().await? {
+            Some(VERSION) => return Ok(()),
+            None => "there are no collections of batchwright. `Mongo::prepare` creates them".into(),
+            Some(found) => {
+                let what = match found < VERSION {
+                    true => "`Mongo::prepare` brings them up to date",
+                    false => "It is too old for them",
+                };
+                format!(
+                    "the collections of batchwright have version {found}, and this program works with {VERSION}. {what}"
+                )
+            }
+        };
         Err(Error::new(ErrorKind::Tables, what).into())
     }
 
@@ -614,10 +640,87 @@ impl Mongo {
         Ok(rounds.await?)
     }
 
-    /// The same for one that is there.
+    /// The same once it is sure, so that no failover takes it back. Right after one what is sure can look older than what was
+    /// acknowledged before that. So this waits until it is the last state as well.
+    async fn sure_run(&self, job: &str, key: &str) -> Result<Option<Document>> {
+        self.version().await?;
+        let what = |run: &Option<Document>| {
+            let run = run.as_ref()?;
+            Some(["_id", "round", "state"].map(|name| run.get(name).cloned()))
+        };
+        loop {
+            let new = self.find_run(job, key, ReadConcern::local());
+            let sure = self.find_run(job, key, ReadConcern::majority());
+            let (new, sure) = join(new, sure).await;
+            let sure = sure?;
+            if what(&new?) == what(&sure) {
+                return Ok(sure);
+            }
+            pause().await;
+        }
+    }
+
+    /// The highest round of a run that is there.
     async fn known_run(&self, job: &str, key: &str, read: ReadConcern) -> Result<Document> {
+        self.version().await?;
         let found = self.find_run(job, key, read).await?;
-        found.ok_or_else(|| misuse(format!("there is no run `{key}` of `{job}`")))
+        found.ok_or_else(|| is_unknown(job, key))
+    }
+
+    /// Makes sure that nobody goes on with the rounds of a run that were given up, and notes that. Whoever gave one up may have died
+    /// before this.
+    async fn leaves(&self, job: &str, key: &str) -> Result<()> {
+        let runs = self.of("run");
+        let given_up = async |read: ReadConcern| -> Result<Vec<i64>> {
+            let given_up =
+                doc! { "job": job, "key": key, "state": "abandoned", "left": { "$ne": true } };
+            let given_up = runs.find(given_up).projection(doc! { "_id": 1 });
+            let given_up: Vec<_> = given_up.read_concern(read).await?.try_collect().await?;
+            let given_up = given_up.iter().map(|run| run.get_i64("_id"));
+            Ok(given_up.collect::<Result<_, _>>()?)
+        };
+        loop {
+            // As new as it gets, so that none is missing. But a failover can take one back that is not sure yet. Then the run is open
+            // again, and can be given up once more. So only what is sure is noted.
+            let new = given_up(ReadConcern::local()).await?;
+            let sure = match new.is_empty() {
+                true => vec![],
+                false => given_up(ReadConcern::majority()).await?,
+            };
+            for &run in &sure {
+                self.dispossess(doc! { "run": run }).await?;
+                let left = doc! { "$set": { "left": true } };
+                runs.update_one(doc! { "_id": run }, left).await?;
+            }
+            if new.iter().all(|run| sure.contains(run)) {
+                return Ok(());
+            }
+            pause().await;
+        }
+    }
+
+    /// Sees to it that an open round is the last one (R5). While a new one is on its way to the server, others can complete later rounds
+    /// and delete the ones before them. No start comes to it then, so it becomes the next round. It can also be the one of somebody
+    /// who has died before this.
+    async fn comes_last(&self, open: &Document) -> Result<Round> {
+        let (id, round) = (open.get_i64("_id")?, open.get_i32("round")?);
+        let (job, key) = (open.get_str("job")?, open.get_str("key")?);
+        let runs = self.of("run");
+        let others = runs.find_one(doc! { "job": job, "key": key, "_id": { "$ne": id } });
+        let last = others.sort(doc! { "round": -1 });
+        let Some(last) = last.read_concern(ReadConcern::local()).await? else {
+            return Ok(Round::Last);
+        };
+        let number = last.get_i32("round")?;
+        if number < round {
+            return Ok(Round::Last);
+        }
+        let late = doc! { "_id": id, "state": "open", "round": round };
+        let next = doc! { "$set": { "round": number + 1 } };
+        Ok(match runs.update_one(late, next).await?.matched_count {
+            0 => Round::Changed,
+            _ => Round::Moved,
+        })
     }
 
     /// Not as new as it gets. Once this says no, what `left` finds after it must not be older.
@@ -641,15 +744,24 @@ impl Mongo {
         Ok(known? && open?)
     }
 
-    /// Takes the parts of a run that was given up from their owners.
-    async fn dispossess(&self, run: i64) -> Result<()> {
+    /// The same for a step that somebody may be closing, or has closed.
+    async fn is_closed(&self, at: &StepId) -> Result<bool> {
+        let marks = ["closing", "failure"].map(|mark| doc! { mark: { "$exists": true } });
+        let closed = doc! { "_id": step_id(at), "$or": marks.to_vec() };
+        self.is_there("step", closed).await
+    }
+
+    /// Takes the parts of a run that was given up from their owners, or of some steps that are being ended. `these` are the
+    /// rows of the run or of the steps.
+    async fn dispossess(&self, these: Document) -> Result<()> {
         let leases = self.of("lease");
-        leases.update_many(doc! { "run": run }, nobody()).await?;
+        leases.update_many(these.clone(), nobody()).await?;
         // After this no owner gets a transaction any more. A late call can still take a part, but its owner looks at the run
         // before it goes on under the `turn` of that call. So every transaction in which something can be locked is named in
         // a lease now, and none of these sessions goes back to its driver any more. One whose process hangs would be waited
         // for until the limit of the server.
-        let begun = doc! { "run": run, "session": { "$exists": true } };
+        let mut begun = these.clone();
+        begun.insert("session", doc! { "$exists": true });
         // As new as it gets. What an owner has given back before is in use for something else.
         let begun = leases.find(begun).read_concern(ReadConcern::local());
         let begun: Vec<_> = begun.await?.try_collect().await?;
@@ -660,9 +772,387 @@ impl Mongo {
             self.kill(begun).await?;
         }
         // Waits for the chunks that are being committed. After this the owners cannot save.
-        let undone = doc! { "run": run, "done": false };
+        let mut undone = these;
+        undone.insert("done", false);
         self.of("part").update_many(undone, nobody()).await?;
         Ok(())
+    }
+
+    /// Ends a step without a result (R4), after somebody has written into it why: `closing` is what its failure will be.
+    /// Since then nobody gets a part of it any more.
+    ///
+    /// Every call changes only what is not over yet, and the mark goes away last. So whoever comes to the step next can do
+    /// this again if it was cut off, two can do it at the same time, and one that is late changes nothing. A step whose last
+    /// part was done before its owner has lost it stays as it is.
+    ///
+    /// Somebody else can be about to make the parts of a step right now. So one that has not all of them fails in a single
+    /// change. Nobody has worked on it, and what is made after that is of no use. All parts of the others are there then.
+    ///
+    /// The steps inside of its parts go the same way. They come second, because one can be split there until the parts have no
+    /// owner any more.
+    async fn close(&self, step: &Document) -> Result<()> {
+        let (steps, parts) = (self.of("step"), self.of("part"));
+        // A failover can take back that somebody wants this, and the whole step with it. Then the next one can be another one.
+        let sure = steps.find_one(doc! { "_id": step.get_str("_id")? }).await?;
+        let Some(step) = sure.filter(|step| step.contains_key("closing")) else {
+            pause().await;
+            return Ok(());
+        };
+        let (run, name) = (step.get_i64("run")?, step.get_str("step")?);
+        let failure = step.get_str("closing")?;
+        if !step.get_bool("ready")? && !self.takes_names(&step).await? {
+            return Ok(());
+        }
+        let failed = doc! {
+            "$set": { "failure": failure, "ready": true }, "$unset": { "inputs": "", "formerly": "" },
+        };
+        let not_made = |these: &Document| {
+            let mut these = these.clone();
+            these.insert("ready", false);
+            steps.update_many(these, failed.clone())
+        };
+        let itself = doc! { "run": run, "step": name };
+        not_made(&itself).await?;
+        self.dispossess(itself.clone()).await?;
+        let inside = doc! { "run": run, "step": inside_of_step(name) };
+        let closing = doc! { "$set": { "closing": failure } };
+        steps.update_many(inside.clone(), closing).await?;
+        not_made(&inside).await?;
+        self.dispossess(inside.clone()).await?;
+
+        // Now the parts only change by those who do the same as this.
+        let all = its(run, name);
+        let mut undone = all.clone();
+        undone.insert("done", false);
+        let open = [
+            doc! { "$match": undone.clone() },
+            doc! { "$group": { "_id": "$step" } },
+        ];
+        let open = parts.aggregate(open).read_concern(ReadConcern::local());
+        let open: Vec<_> = open.await?.try_collect().await?;
+        let open = open.iter().map(|step| step.get_str("_id"));
+        let open = open.collect::<Result<Vec<_>, _>>()?;
+        if open.contains(&name) {
+            // Whoever sees that the step has failed gets the last counts with it.
+            self.record_doubts(run, &undone).await?;
+            // The step itself comes second: whoever sees that it has failed may look at what is inside of it.
+            for these in [inside, itself] {
+                let is_open = doc! { "step": { "$in": &open }, "failure": { "$exists": false } };
+                let these = doc! { "$and": [these, is_open] };
+                steps.update_many(these, failed.clone()).await?;
+            }
+            // Everybody knows it by now. This is for whoever looks at the rows.
+            let done = doc! { "$set": { "done": true, "owner": 0_i64 } };
+            parts.update_many(undone, done).await?;
+        }
+        self.of("lease").delete_many(all.clone()).await?;
+        let over = doc! { "$unset": { "closing": "" } };
+        steps.update_many(all, over).await?;
+        Ok(())
+    }
+
+    /// Records the items of these parts that may have been sent (R22). The parts only change by those who do the same. So
+    /// the name of a row is the same for all of them, and the note goes away after that, together with the count.
+    async fn record_doubts(&self, run: i64, undone: &Document) -> Result<()> {
+        let (parts, rejects) = (self.of("part"), self.of("reject"));
+        let mut noted = undone.clone();
+        noted.insert("sending", doc! { "$type": "string" });
+        let noted = parts
+            .find(noted)
+            .sort(doc! { "step": 1, "part": 1 })
+            .projection(doc! { "step": 1, "part": 1, "sending": 1 })
+            .read_concern(ReadConcern::local());
+        let noted: Vec<_> = noted.await?.try_collect().await?;
+        for part in noted {
+            let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
+            let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?);
+            let rows = reject_rows(run, step, number, &in_doubt).enumerate();
+            let rows = rows.map(|(place, mut row)| {
+                row.insert("_id", format!("{id}/{place:06}"));
+                row
+            });
+            let rows: Vec<_> = rows.collect();
+            for some in rows.chunks(ROWS) {
+                match rejects.insert_many(some).ordered(false).await {
+                    Err(e) if !there_already(&e) => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            let as_read = doc! { "_id": id, "sending": note };
+            let count = i64::try_from(rows.len())?;
+            let counted = doc! { "$inc": { "in_doubt": count }, "$set": { "sending": null } };
+            parts.update_one(as_read, counted).await?;
+        }
+        Ok(())
+    }
+
+    /// Begins to end a step without a result, unless that has begun already.
+    async fn mark(&self, at: &StepId, failure: &str) -> Result<bool> {
+        let absent = doc! { "$exists": false };
+        let free = doc! {
+            "_id": step_id(at), "closing": &absent, "failure": &absent, "renamed_to": &absent,
+        };
+        let closing = doc! { "$set": { "closing": failure } };
+        let marked = self.of("step").update_one(free, closing).await?;
+        Ok(marked.matched_count == 1)
+    }
+
+    /// Whether somebody works on a step or inside of it.
+    async fn is_owned(&self, run: i64, name: &str) -> Result<bool> {
+        let mut owned = its(run, name);
+        owned.insert("owner", doc! { "$ne": 0_i64 });
+        owned.insert("$expr", doc! { "$gte": ["$until", "$$NOW"] });
+        self.is_there("lease", owned).await
+    }
+
+    /// Another start that is at work on the run (R2). Of two that want to be alone, only one writes itself into the run, and the
+    /// other one finds that here. As long as the first one is not among the starts, this has to do. It can be there from an
+    /// earlier try, whose answer it has never got.
+    async fn in_the_way(&self, run: &Document, start: i64) -> Result<Option<Other>> {
+        let number = run.get_i64("_id")?;
+        let left = |row: &str| doc! { "$subtract": [alive_until(row), "$$NOW"] };
+        // This comes first. Once it is among the starts, the others are looked at after that.
+        let mut others = vec![];
+        if let Ok(claim) = run.get_document("alone")
+            && let first = claim.get_i64("start")?
+            && let since = doc! { "$gt": *claim.get_datetime("seen_at")? }
+            && let there = doc! { "_id": first, "run": number, "seen_at": since }
+            && first != start
+            && self.newest("start", there).await?.is_none()
+        {
+            let claim = [
+                doc! { "$match": { "_id": number, "alone.start": first } },
+                doc! { "$replaceWith": { "$mergeObjects": ["$alone", { "left": left("alone.") }] } },
+            ];
+            let runs = self.of("run");
+            let runs = runs.aggregate(claim).read_concern(ReadConcern::local());
+            others = runs.await?.try_collect::<Vec<Document>>().await?;
+        }
+        let at_work = [
+            doc! { "$match": {
+                "run": number, "_id": { "$ne": start }, "ended_at": null, "$expr": { "$gte": [alive_until(""), "$$NOW"] },
+            } },
+            doc! { "$sort": { "seen_at": -1 } },
+            doc! { "$limit": 1 },
+            doc! { "$set": { "left": left("") } },
+        ];
+        let starts = self.of("start");
+        let at_work = starts.aggregate(at_work).read_concern(ReadConcern::local());
+        let at_work = at_work.await?;
+        others.extend(at_work.try_collect::<Vec<Document>>().await?);
+        let others = others.iter().map(|other| {
+            Ok(Other {
+                host: other.get_str("host")?.into(),
+                heard: other.get_datetime("seen_at")?.timestamp_millis(),
+                left: Duration::from_millis(other.get_i64("left")?.max(0).unsigned_abs()),
+            })
+        });
+        let others: Vec<_> = others.collect::<Result<_>>()?;
+        let others = others.into_iter().filter(|other| !other.left.is_zero());
+        Ok(others.max_by_key(|other| other.heard))
+    }
+
+    /// Writes down that this start works on the run. If it wants to be alone, only if no other one is in its way.
+    ///
+    /// Such a start writes itself into the run before that, and both look at what the other one has written after they have
+    /// written something themselves. So also if one of them stands still in between for as long as it likes, they do not
+    /// both go on.
+    async fn begin_start(
+        &self,
+        number: i64,
+        (start, call): (i64, i64),
+        lease: Duration,
+        alone: bool,
+    ) -> Result<Option<Other>> {
+        let until = doc! { "$add": ["$$NOW", millis(lease)?] };
+        // If the answer to the last call was lost, it is there already. Others can only have come later, unless its lease is over.
+        let known = doc! {
+            "_id": start, "run": number, "ended_at": null, "$expr": { "$gte": ["$until", "$$NOW"] },
+        };
+        let mut is_claimed = !alone || self.is_there("start", known).await?;
+        let starts = self.of("start");
+        let this = doc! { "_id": start, "call": call };
+        loop {
+            if !std::mem::take(&mut is_claimed)
+                && let Some(other) = self.claim_alone(number, start, &until).await?
+            {
+                return Ok(Some(other));
+            }
+            // It can be there from an earlier round, in which it has done nothing. If it was asked to stop, its row says in which one.
+            let began = vec![
+                doc! { "$set": {
+                    "run": number, "host": { "$literal": host() }, "began_at": "$$NOW", "seen_at": "$$NOW", "until": &until,
+                    "call": call,
+                } },
+                doc! { "$unset": ["ended_at", "ending"] },
+            ];
+            // An earlier call does not write over it, and takes nothing back but what it has written itself.
+            let not_later = doc! { "_id": start, "call": { "$not": { "$gt": call } } };
+            while let Err(e) = starts
+                .update_one(not_later.clone(), began.clone())
+                .upsert(true)
+                .await
+            {
+                if !there_already(&e) {
+                    return Err(e.into());
+                }
+                // A later one has written it, or an earlier one has made the row at the same moment.
+                let later = doc! { "_id": start, "call": { "$gt": call } };
+                if self.is_there("start", later).await? {
+                    break;
+                }
+            }
+            if !alone {
+                return Ok(None);
+            }
+            let own = doc! { "_id": number, "alone.start": start };
+            let soon = doc! { "$add": ["$$NOW", millis(lease / 2)?] };
+            let alive = doc! { "_id": start, "$expr": { "$gte": ["$until", soon] } };
+            if self.is_there("run", own).await? && self.is_there("start", alive).await? {
+                return Ok(None);
+            }
+            // Another one has taken its place. Or it has stood still for so long that another one can do that before it is heard of
+            // again. So it is no start any more until it has looked once more. But if somebody has asked it to stop, it has to hear
+            // of that then.
+            let mut gone = this.clone();
+            gone.insert("stop", doc! { "$exists": false });
+            if starts.delete_one(gone).await?.deleted_count == 0 {
+                let ended = vec![doc! { "$set": { "ended_at": "$$NOW", "ending": "stopped" } }];
+                starts.update_one(this.clone(), ended).await?;
+            }
+        }
+    }
+
+    /// Writes into the run that this start wants to be alone, unless another one is in its way.
+    async fn claim_alone(
+        &self,
+        number: i64,
+        start: i64,
+        until: &Document,
+    ) -> Result<Option<Other>> {
+        let runs = self.of("run");
+        let run = async || -> Result<Document> {
+            let run = self.newest("run", doc! { "_id": number }).await?;
+            // The next try makes another one.
+            run.ok_or_else(|| crate::passing("somebody has completed the run and deleted it"))
+        };
+        loop {
+            // First the claim, and then the starts. Whoever has made one is among the starts by then, or is not there yet, and
+            // the claim says so.
+            let found = run().await?;
+            if let Some(other) = self.in_the_way(&found, start).await? {
+                return Ok(Some(other));
+            }
+            // Exactly this one. The same start can have taken it back and made another one since.
+            let last = found.get_document("alone");
+            let last = last.and_then(|claim| claim.get_i64("call"));
+            let as_found = doc! { "_id": number, "alone.call": last.ok() };
+            let claim = doc! {
+                "start": start, "call": random(), "host": { "$literal": host() }, "seen_at": "$$NOW", "until": until,
+            };
+            let claimed = runs.update_one(as_found, vec![doc! { "$set": { "alone": claim } }]);
+            if claimed.await?.matched_count == 0 {
+                continue;
+            }
+            // The last one can have written itself down since we looked.
+            let other = self.in_the_way(&run().await?, start).await?;
+            if other.is_some() {
+                let own = doc! { "_id": number, "alone.start": start };
+                let gone = doc! { "$unset": { "alone": "" } };
+                runs.update_one(own, gone).await?;
+            }
+            return Ok(other);
+        }
+    }
+
+    /// Makes the older names of a step into other names for it, before its parts are made (R8). If it has to become another name itself,
+    /// `false` is returned. Can be done twice, or halfway and then again.
+    ///
+    /// Each name has one row, so it leads to one step only. The step itself comes first: whoever comes next finds the older names
+    /// in its row and goes on with them. Once all of them lead to it, they go out of the row, and from then on it stays a step.
+    ///
+    /// Several versions of a program can do this at the same moment, each with names of the others. Of two steps that still have
+    /// older names in their rows the first one by the alphabet stays, and the other one becomes another name for it. So a name
+    /// leads to one that comes before it, or to a step that stays one. It never leads in a circle, and at its end there always is a step.
+    ///
+    /// That holds after a failover as well, because nothing is decided here by what it could take back. So `step` has to be sure, too.
+    async fn takes_names(&self, step: &Document) -> Result<bool> {
+        let Ok(names) = step.get_array("formerly") else {
+            return Ok(true);
+        };
+        let steps = self.of("step");
+        let (run, own) = (step.get_i64("run")?, step.get_str("step")?);
+        for name in names.iter().filter_map(Bson::as_str) {
+            loop {
+                let other = doc! {
+                    "_id": format!("{run}/{name}"), "run": run, "step": name, "parts": 0, "ready": true,
+                    "start": step.get_i64("start")?, "created_at": DateTime::now(), "renamed_to": own,
+                };
+                match steps.insert_one(other).await {
+                    Err(e) if !there_already(&e) => return Err(e.into()),
+                    Err(_) => {}
+                    Ok(_) => break,
+                }
+                let Some(other) = self.its_step(run, name).await? else {
+                    pause().await;
+                    continue;
+                };
+                let its = other.get_str("step")?;
+                if its == own {
+                    break;
+                }
+                let stays = own < its && other.contains_key("formerly");
+                let (from, to) = if stays { (its, own) } else { (own, its) };
+                // Before this, so that whoever is about to complete the run looks again, and finds the step that this leads to.
+                self.counts(run).await?;
+                let open = doc! { "_id": format!("{run}/{from}"), "formerly": { "$exists": true } };
+                let now = doc! {
+                    "$set": { "renamed_to": to, "parts": 0, "ready": true },
+                    "$unset": { "inputs": "", "formerly": "", "closing": "" },
+                };
+                steps.update_one(open, now).await?;
+                if !stays {
+                    return Ok(false);
+                }
+            }
+        }
+        let this = doc! { "_id": format!("{run}/{own}"), "renamed_to": { "$exists": false } };
+        let settled = doc! { "$unset": { "formerly": "" } };
+        Ok(steps.update_one(this, settled).await?.matched_count == 1)
+    }
+
+    /// The step that a name leads to (R8), if there is such a name for sure.
+    async fn its_step(&self, run: i64, name: &str) -> Result<Option<Document>> {
+        let mut name = name.to_owned();
+        loop {
+            let row = doc! { "_id": format!("{run}/{name}") };
+            let row = self.of("step").find_one(row).await?;
+            match row.as_ref().map(|row| row.get_str("renamed_to")) {
+                Some(Ok(its)) => name = its.into(),
+                _ => return Ok(row),
+            }
+        }
+    }
+
+    /// The same once it is sure that it stays a step. Nobody hears of it before that.
+    async fn settled_step(&self, run: i64, name: &str) -> Result<Option<Document>> {
+        loop {
+            let Some(step) = self.its_step(run, name).await? else {
+                return Ok(None);
+            };
+            if self.takes_names(&step).await? {
+                return Ok(Some(step));
+            }
+        }
+    }
+
+    /// Whoever is about to complete the run looks again if this number has changed. False if the run is not open any more.
+    async fn counts(&self, run: i64) -> Result<bool> {
+        let open = doc! { "_id": run, "state": "open" };
+        let count = doc! { "$inc": { "steps": 1_i64 } };
+        let counted = self.of("run").update_one(open, count).await?;
+        Ok(counted.matched_count == 1)
     }
 
     /// Makes the parts from the split that is stored in the step. Can be done twice, or halfway
@@ -673,11 +1163,7 @@ impl Mongo {
             step.get_i64("run")?,
             step.get_str("step")?,
         );
-        // Whoever is about to complete the run looks again if this number has changed.
-        let open = doc! { "_id": run, "state": "open" };
-        let count = doc! { "$inc": { "steps": 1_i64 } };
-        let counted = self.of("run").update_one(open, count).await?;
-        if counted.matched_count == 0 {
+        if !self.counts(run).await? {
             return Ok(false);
         }
         let inputs = step.get_array("inputs")?;
@@ -718,10 +1204,16 @@ impl Mongo {
         let steps = self.of("step");
         let made = steps.update_one(doc! { "_id": id }, ready).await?;
         if made.modified_count == 0 {
-            // Somebody else was faster, so that a part can be done by now. Its lease was gone, and we
-            // have made it again.
-            let done = doc! { "run": run, "step": name, "done": true };
             let parts = self.of("part");
+            // Somebody has ended the step meanwhile. Nobody works on what was made after that.
+            let failed = doc! { "_id": id, "failure": { "$exists": true } };
+            if self.is_there("step", failed).await? {
+                let undone = doc! { "run": run, "step": name, "done": false };
+                let over = doc! { "$set": { "done": true, "owner": 0_i64 } };
+                parts.update_many(undone, over).await?;
+            }
+            // Or somebody was faster, so that a part can be done by now. Its lease was gone, and we have made it again.
+            let done = doc! { "run": run, "step": name, "done": true };
             let done = parts.find(done).projection(doc! { "_id": 1 });
             let done: Vec<_> = done.await?.try_collect().await?;
             let done: Vec<_> = done.iter().filter_map(|part| part.get("_id")).collect();
@@ -783,8 +1275,25 @@ impl Mongo {
         all.collect()
     }
 
-    /// Those of these leases whose parts are not done, as `owner` finds them.
+    /// Those of these leases whose parts are not done, as `owner` finds them. The others are left over, and go away.
     async fn look_at(&self, leases: Vec<Document>, owner: i64) -> Result<Vec<Free>> {
+        let (found, over) = self.sort_out(leases, owner).await?;
+        for id in over {
+            // Their owners did not come to it. But if a failover takes the end back, the part needs its lease.
+            let part = doc! { "_id": &id, "done": true };
+            if self.of("part").find_one(part).await?.is_some() {
+                self.of("lease").delete_one(doc! { "_id": &id }).await?;
+            }
+        }
+        Ok(found)
+    }
+
+    /// The same without any change, and with the names of those that are left over.
+    async fn sort_out(
+        &self,
+        leases: Vec<Document>,
+        owner: i64,
+    ) -> Result<(Vec<Free>, Vec<String>)> {
         let ids = leases.iter().map(|lease| lease.get_str("_id"));
         let ids = ids.collect::<Result<Vec<_>, _>>()?;
         // Read as new as it gets. Whatever comes of it is only written if it still holds then.
@@ -795,18 +1304,14 @@ impl Mongo {
             .read_concern(ReadConcern::local());
         let parts: Vec<_> = parts.await?.try_collect().await?;
         let inside = self.inside(&leases).await?;
-        let mut found = vec![];
+        let (mut found, mut over) = (vec![], vec![]);
         for (lease, inside) in leases.into_iter().zip(inside) {
             let id = lease.get_str("_id")?;
             let Some(part) = parts.iter().find(|part| is_text(part, "_id", id)) else {
                 continue;
             };
             if part.get_bool("done")? {
-                // Its owner did not come to it. But if a failover takes the end back, the part needs its lease.
-                let part = doc! { "_id": id, "done": true };
-                if self.of("part").find_one(part).await?.is_some() {
-                    self.of("lease").delete_one(doc! { "_id": id }).await?;
-                }
+                over.push(id.into());
                 continue;
             }
             let saves = part.get_i64("seq")? + inside;
@@ -824,7 +1329,7 @@ impl Mongo {
                 last: part.get_i64("owner")?,
             });
         }
-        Ok(found)
+        Ok((found, over))
     }
 
     /// One of the first `among` parts that `owner` can take, but none that has lost more owners than the
@@ -878,6 +1383,18 @@ impl Mongo {
 
     /// What there is if nothing could be taken.
     async fn left(&self, step: &Document, at: &StepId, except: &[i32], open: bool) -> Result<Take> {
+        if step.contains_key("renamed_to") {
+            let its = self.settled_step(at.run, &at.step).await?;
+            let its = its.as_ref().map(|its| its.get_str("step")).transpose()?;
+            return Ok(match its {
+                Some(its) if its != &*at.step => Take::Done(Done {
+                    renamed_to: Some(its.into()),
+                    ..Done::default()
+                }),
+                // That it has become one is not sure yet, or a failover has taken it back.
+                _ => Take::Wait,
+            });
+        }
         let this = doc! { "run": at.run, "step": &*at.step };
         let (leases, parts) = (self.of("lease"), self.of("part"));
         // The leases first, because they go away after their parts are done.
@@ -894,12 +1411,22 @@ impl Mongo {
             "_id": null, "done": { "$sum": { "$cond": ["$done", 1_i64, 0_i64] } }, "read": { "$sum": "$read" },
             "written": { "$sum": "$written" }, "rejected": { "$sum": "$rejected" }, "in_doubt": { "$sum": "$in_doubt" },
         };
-        let sums = parts.aggregate([doc! { "$match": this }, doc! { "$group": sums }]);
-        let sums: Vec<_> = sums.await?.try_collect().await?;
+        let sum = async || -> Result<Option<Document>> {
+            let sums = [doc! { "$match": &this }, doc! { "$group": &sums }];
+            Ok(parts.aggregate(sums).await?.try_next().await?)
+        };
+        let mut sums = sum().await?;
         let all = step.get_i32("parts")?;
-        let done = sums.first().map_or(Ok(0), |sums| sums.get_i64("done"))?;
+        let done = sums.as_ref().map_or(Ok(0), |sums| sums.get_i64("done"))?;
         let undone = i64::from(all) - done;
-        if undone == 0 {
+        // Whoever ends a step without a result says so first, and marks the parts as done after that. So this is asked last.
+        let row = self.newest("step", doc! { "_id": step_id(at) }).await?;
+        let failure = row.as_ref().and_then(|row| row.get_str("failure").ok());
+        if failure.is_some() {
+            // Everything that was saved, and what is in doubt, was there before this.
+            sums = sum().await?;
+        }
+        if undone == 0 || failure.is_some() {
             let output = match all {
                 1 => parts.find_one(doc! { "_id": id(at, 0) }).await?,
                 _ => None,
@@ -908,7 +1435,9 @@ impl Mongo {
                 output: output
                     .map_or(Ok(None), |part| json(&part, "output"))?
                     .unwrap_or_default(),
-                counts: sums.first().map_or(Ok(Counts::default()), counts)?,
+                counts: sums.as_ref().map_or(Ok(Counts::default()), counts)?,
+                failure: failure.map(Into::into),
+                renamed_to: None,
             }));
         }
         if !open {
@@ -943,31 +1472,58 @@ impl Mongo {
 
     /// The names of the steps that are not done, of those that begin with `within`, in the order
     /// they were begun. After them those of `begun` that are not there.
-    async fn undone(&self, run: i64, within: &str, begun: &[String]) -> Result<Vec<String>> {
+    ///
+    /// This takes several reads. In one `session` none of them is older than the one before, also if a failover comes in between.
+    async fn undone(
+        &self,
+        session: &mut ClientSession,
+        read: ReadConcern,
+        run: i64,
+        within: &str,
+        begun: &[String],
+    ) -> Result<Vec<String>> {
         let (steps, parts) = (self.of("step"), self.of("part"));
         let here = beginning_with(within);
         // First those whose parts are not made yet. The others have all of theirs by then.
         let made = steps.find(doc! { "run": run, "step": here.clone(), "ready": false });
-        let mut undone: Vec<_> = made.await?.try_collect().await?;
+        let made = made.read_concern(read.clone()).session(&mut *session);
+        let made: Vec<_> = made.await?.stream(session).try_collect().await?;
+        let mut undone = vec![];
+        for step in made {
+            // As long as it has older names it can become another name itself. Then the step that it leads to is what is left.
+            let its = match step.contains_key("formerly") {
+                true => self.settled_step(run, step.get_str("step")?).await?,
+                false => None,
+            };
+            let step = its.unwrap_or(step);
+            if !step.get_bool("ready")? {
+                undone.push(step);
+            }
+        }
         let open = [
             doc! { "$match": { "run": run, "step": here, "done": false } },
             doc! { "$group": { "_id": "$step" } },
         ];
-        let open: Vec<_> = parts.aggregate(open).await?.try_collect().await?;
+        let open = parts.aggregate(open).read_concern(read.clone());
+        let mut open = open.session(&mut *session).await?;
+        let open: Vec<_> = open.stream(session).try_collect().await?;
         let open: Vec<_> = open.iter().map(|step| step.get_str("_id")).collect();
         let open = open.into_iter().collect::<Result<Vec<_>, _>>()?;
         let mut missing: Vec<&str> = begun.iter().map(String::as_str).collect();
         if !(open.is_empty() && missing.is_empty()) {
             let names = [&open[..], &missing[..]].concat();
             let there = steps
-                .find(doc! { "run": run, "step": { "$in": names } })
-                .projection(doc! { "run": 1, "step": 1, "created_at": 1 });
-            let there: Vec<_> = there.await?.try_collect().await?;
+                .find(doc! { "run": run, "step": { "$in": names }, "renamed_to": { "$exists": false } })
+                .projection(doc! { "run": 1, "step": 1, "created_at": 1, "failure": 1 })
+                .read_concern(read);
+            let mut there = there.session(&mut *session).await?;
+            let there: Vec<_> = there.stream(session).try_collect().await?;
             let is = |step: &Document, name: &str| is_text(step, "step", name);
             missing.retain(|name| !there.iter().any(|step| is(step, name)));
-            let more = there
-                .into_iter()
-                .filter(|step| open.iter().any(|name| is(step, name)));
+            // A process that was frozen can have made the parts of one that has failed since.
+            let more = there.into_iter().filter(|step| {
+                open.iter().any(|name| is(step, name)) && !step.contains_key("failure")
+            });
             undone.extend(more);
         }
         self.leave_out_of_done(&mut undone).await?;
@@ -1001,7 +1557,9 @@ impl Mongo {
             let names = rows.aggregate(names).read_concern(ReadConcern::local());
             Ok(names.await?.try_collect().await?)
         };
-        let made = doc! { "run": run, "step": { "$in": steps }, "ready": true };
+        let made = doc! {
+            "run": run, "step": { "$in": steps }, "ready": true, "renamed_to": { "$exists": false },
+        };
         let open = doc! { "run": run, "step": { "$in": steps }, "done": false };
         let (made, open) = join(names("step", made), names("part", open)).await;
         let (made, open) = (made?, open?);
@@ -1009,7 +1567,15 @@ impl Mongo {
             |names: &[Document], step: &str| names.iter().any(|name| is_text(name, "_id", step));
         let lost = steps.iter();
         let lost = lost.filter(|step| !has(&made, step) || has(&open, step));
-        Ok(lost.cloned().collect())
+        let mut lost: Vec<_> = lost.cloned().collect();
+        if !lost.is_empty() {
+            // One that has failed counts as done.
+            let failed =
+                doc! { "run": run, "step": { "$in": &lost }, "failure": { "$exists": true } };
+            let failed = names("step", failed).await?;
+            lost.retain(|step| !has(&failed, step));
+        }
+        Ok(lost)
     }
 
     /// Leaves out the steps inside of parts that are done. A process that was frozen in the middle
@@ -1034,10 +1600,19 @@ impl Mongo {
     }
 
     /// Marks the run as completed, unless there is something left to do in it.
-    async fn complete(&self, run: i64, value: &Value, begun: &[String]) -> Result<Vec<String>> {
+    async fn complete(
+        &self,
+        session: &mut ClientSession,
+        run: i64,
+        value: &Value,
+        begun: &[String],
+    ) -> Result<Vec<String>> {
         let runs = self.of("run");
         loop {
-            let found = runs.find_one(doc! { "_id": run }).await?;
+            // Only what is sure, because a failover could come before the run is completed. It can also come between two of these
+            // reads, and then a step could be missing that is counted here. But in a session none is older than the one before.
+            let found = runs.find_one(doc! { "_id": run });
+            let found = found.session(&mut *session).await?;
             let found = found.unwrap_or_default();
             match found.get_str("state") {
                 Ok("completed") => break,
@@ -1046,7 +1621,8 @@ impl Mongo {
                     return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
                 }
             }
-            let undone = self.undone(run, "", begun).await?;
+            let sure = ReadConcern::majority();
+            let undone = self.undone(session, sure, run, "", begun).await?;
             if !undone.is_empty() {
                 return Ok(undone);
             }
@@ -1090,20 +1666,46 @@ impl Mongo {
         let Some(step) = self.newest("step", this.clone()).await? else {
             return Ok(if open { Take::NotSplit } else { Take::Closed });
         };
-        if !open {
-            return self.left(&step, at, except, open).await;
+        if step.contains_key("closing") {
+            // Whoever has begun with that may have died.
+            self.close(&step).await?;
+            return Ok(Take::Wait);
         }
+        if !open || step.contains_key("failure") || step.contains_key("renamed_to") {
+            let left = self.left(&step, at, except, open).await?;
+            if !open
+                && let Take::Done(Done {
+                    renamed_to: Some(its),
+                    ..
+                }) = &left
+            {
+                // Others can have ended the run before that step was done, or had its parts.
+                let its = StepId {
+                    run: at.run,
+                    step: its.as_str().into(),
+                };
+                if self.done(&its).await?.is_none() {
+                    return Ok(Take::Closed);
+                }
+            }
+            return Ok(left);
+        }
+        let mut step = step;
         if !step.get_bool("ready")? {
             // Whoever stored the split died before that, or came so late with it that the part around the
             // step has another owner, who may do without it.
             if !self.has_around(at, start).await? {
                 return Ok(Take::NotSplit);
             }
-            // A failover can still take it back, and then the next split can be another one.
-            if self.of("step").find_one(this).await?.is_none() {
+            // A failover can still take it back, and then the next split can be another one. So this goes on with what is sure.
+            step = match self.of("step").find_one(this).await? {
+                Some(sure) if !sure.contains_key("closing") => sure,
+                _ => return Ok(Take::Wait),
+            };
+            if !self.takes_names(&step).await? {
                 return Ok(Take::Wait);
             }
-            if !self.unfold(&step).await? {
+            if !step.get_bool("ready")? && !self.unfold(&step).await? {
                 return Ok(Take::Closed);
             }
         }
@@ -1187,12 +1789,14 @@ impl Mongo {
                 // If it is done, the next look at our lease deletes it.
                 continue;
             };
-            if !self.goes_on(at.run, start).await? {
+            let (goes_on, closed) = join(self.goes_on(at.run, start), self.is_closed(at)).await;
+            let (goes_on, closed) = (goes_on?, closed?);
+            if !goes_on || closed {
                 // The lease still names its session. If an earlier call with this number was quicker, the owner can be in a
                 // transaction there.
                 let mine = doc! { "_id": id, "owner": owner };
                 leases.update_one(mine, nobody()).await?;
-                return Ok(Take::Closed);
+                return Ok(if goes_on { Take::Wait } else { Take::Closed });
             }
             let mut claim = Claim::new(at.clone(), part.get_i32("part")?, owner);
             claim.seq = part.get_i64("seq")?;
@@ -1238,20 +1842,21 @@ impl Mongo {
             return Err(CommitError::NotOwner);
         }
         if !save.rejects.is_empty() {
-            let now = DateTime::now();
-            let rows = save.rejects.iter().map(|reject| {
-                doc! {
-                    "run": claim.at.run, "step": &*claim.at.step, "part": claim.part,
-                    "position": reject.position.to_string(), "kind": reject.kind, "reason": &reject.reason,
-                    "created_at": now,
-                }
-            });
+            let rows = reject_rows(claim.at.run, &claim.at.step, claim.part, &save.rejects);
             let rejects = rejects.insert_many(rows).session(&mut **tx);
             rejects.await.map_err(refused)?;
         }
         // From here on nobody else can take the part and begin a step inside of it.
         if let Some(inside) = &save.inside {
-            let undone = self.undone(claim.at.run, &inside.within, &inside.begun);
+            // As new as it gets. Right after a failover the other reads can be older than what was acknowledged before. What a
+            // failover would take back of this, it takes back together with the transaction.
+            let new = ReadConcern::local();
+            let undone = async {
+                let mut session = self.client.start_session().await?;
+                let (run, within) = (claim.at.run, &inside.within);
+                let undone = self.undone(&mut session, new, run, within, &inside.begun);
+                undone.await
+            };
             let undone = undone.await.map_err(CommitError::Refused)?;
             if !undone.is_empty() {
                 return Err(CommitError::Undone(undone));
@@ -1259,6 +1864,22 @@ impl Mongo {
         }
         Ok(())
     }
+}
+
+/// The rows for items of a part that were set aside.
+fn reject_rows<'a>(
+    run: i64,
+    step: &'a str,
+    part: i32,
+    rejects: &'a [Reject],
+) -> impl Iterator<Item = Document> + 'a {
+    let now = DateTime::now();
+    rejects.iter().map(move |reject| {
+        doc! {
+            "run": run, "step": step, "part": part, "position": reject.position.to_string(), "kind": reject.kind,
+            "reason": &reject.reason, "created_at": now,
+        }
+    })
 }
 
 /// What a save changes in the row of its part.
@@ -1308,6 +1929,22 @@ fn inside_of(lease: &Document) -> Result<String> {
     Ok(format!("{step}[{part}] > "))
 }
 
+/// The names of the steps inside of the parts of a step, such as `files[3] > load`. The range is for the index, and the
+/// backslash is the character after the bracket. Others can be in it as well, such as a step `files[old]` at the top.
+fn inside_of_step(step: &str) -> Document {
+    // Between `\Q` and `\E` no character means anything else.
+    let name = step.replace(r"\E", r"\E\\E\Q");
+    doc! {
+        "$gte": format!("{step}["), "$lt": format!("{step}\\"),
+        "$regex": format!(r"^\Q{name}\E\[[0-9]+\] > "),
+    }
+}
+
+/// The rows of a step and of those inside of its parts.
+fn its(run: i64, step: &str) -> Document {
+    doc! { "run": run, "$or": [{ "step": step }, { "step": inside_of_step(step) }] }
+}
+
 /// For the names of the steps in a part. `within` ends with a space or is empty.
 fn beginning_with(within: &str) -> Document {
     match within.strip_suffix(' ') {
@@ -1315,6 +1952,11 @@ fn beginning_with(within: &str) -> Document {
         Some(start) => doc! { "$gte": within, "$lt": format!("{start}!") },
         None => doc! { "$gte": "" },
     }
+}
+
+/// Before another look at something that is about to change.
+async fn pause() {
+    tokio::time::sleep(Duration::from_millis(10)).await;
 }
 
 fn is_completed(run: Document) -> bool {
@@ -1368,8 +2010,26 @@ fn counts(row: &Document) -> Result<Counts> {
     })
 }
 
+/// A time as BSON has it.
+fn millis(time: Duration) -> Result<i64> {
+    Ok(i64::try_from(time.as_millis())?)
+}
+
+/// A time that has to be there.
+fn time(row: &Document, name: &str) -> Result<SystemTime> {
+    Ok(row.get_datetime(name)?.to_system_time())
+}
+
 fn misuse(what: String) -> BoxError {
     Error::new(ErrorKind::Misuse, what).into()
+}
+
+fn is_unknown(job: &str, key: &str) -> BoxError {
+    misuse(format!("there is no run `{key}` of `{job}`"))
+}
+
+fn is_not_open(job: &str, key: &str) -> BoxError {
+    misuse(format!("the run `{key}` of `{job}` is not open"))
 }
 
 /// The answer to `again` for a run that is open.
@@ -1378,6 +2038,15 @@ fn is_open(job: &str, key: &str) -> BoxError {
         "the run `{key}` of `{job}` is open, and its next start goes on with it. To begin it anew all the same, give it \
          up with `abandon` first"
     ))
+}
+
+/// Until when a start counts as alive. A process of version 0.0.1 can still be at work after the collections were brought up to date.
+/// It only says when it was heard of, and most have the usual lease. One that says more can be heard of after that once more: if it
+/// was about to end and has died, it is dead all the same.
+fn alive_until(row: &str) -> Document {
+    let [until, seen] = ["until", "seen_at"].map(|name| format!("${row}{name}"));
+    let usual = doc! { "$add": [&seen, 30_000_i64] };
+    doc! { "$ifNull": [until, usual] }
 }
 
 /// A number that nobody has had before.
@@ -1395,19 +2064,26 @@ impl Store for Mongo {
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>> {
         Box::pin(async move {
-            self.version().await?;
+            // What was sent for a call that was cut off can still arrive. So the calls have numbers, and the last one counts.
+            static CALLS: AtomicI64 = AtomicI64::new(1);
+            let call = CALLS.fetch_add(1, Relaxed);
             let runs = self.of("run");
-            // What others have just written can be there without being found yet.
             let (number, run) = loop {
-                let run = self.find_run(job, key, ReadConcern::majority());
-                let Some(run) = run.await? else {
-                    let new = doc! {
-                        "_id": start, "job": job, "key": key, "round": 1, "state": "open", "params": params.to_string(),
-                        "steps": 0_i64, "created_at": DateTime::now(),
-                    };
-                    match runs.insert_one(new).await {
+                let Some(run) = self.sure_run(job, key).await? else {
+                    // The server looks once more in the same call. By then others can have made the run, begun it anew and
+                    // deleted the first round.
+                    let these = doc! { "job": job, "key": key };
+                    // Not the number of the start, which can ask again after the run was deleted. Whatever is still on its way to that one
+                    // must not reach the next one.
+                    let new = doc! { "$setOnInsert": {
+                        "_id": random(), "round": 1, "state": "open", "params": params.to_string(), "steps": 0_i64,
+                        "created_at": DateTime::now(),
+                    } };
+                    match runs.update_one(these, new).upsert(true).await {
                         Err(e) if !there_already(&e) => return Err(e.into()),
                         _ => continue,
                     }
@@ -1421,17 +2097,17 @@ impl Store for Mongo {
                 runs.update_one(doc! { "_id": number, "params": null }, first)
                     .await?;
             };
+            let mut other = None;
             let state = match run.get_str("state")? {
                 "completed" => RunState::Completed(json(&run, "value")?.unwrap_or_default()),
                 "abandoned" => RunState::Abandoned,
                 _ => {
-                    let began = vec![
-                        doc! { "$set": { "run": number, "host": host(), "began_at": "$$NOW", "seen_at": "$$NOW" } },
-                    ];
-                    self.of("start")
-                        .update_one(doc! { "_id": start }, began)
-                        .upsert(true)
-                        .await?;
+                    // Nobody works in a round as long as an earlier one that was given up has an owner.
+                    if run.get_i32("round")? > 1 {
+                        self.leaves(job, key).await?;
+                    }
+                    let start = (start, call);
+                    other = self.begin_start(number, start, lease, alone).await?;
                     RunState::Open
                 }
             };
@@ -1439,6 +2115,7 @@ impl Store for Mongo {
                 run: number,
                 state,
                 params: json(&run, "params")?.unwrap_or_default(),
+                other,
             })
         })
     }
@@ -1451,13 +2128,14 @@ impl Store for Mongo {
         begun: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            // Written and not only read. Whatever is read after this is not older.
+            let mut session = self.client.start_session().await?;
+            // Written and not only read. Whatever is read after this in the session is not older.
             let starts = self.of("start");
             let known = starts.update_one(
                 doc! { "_id": start, "run": run },
                 vec![doc! { "$set": { "seen_at": "$$NOW" } }],
             );
-            let known = known.await?.matched_count == 1;
+            let known = known.session(&mut session).await?.matched_count == 1;
             let (ending, failure) = match ending {
                 Ending::Completed(_) if !known => {
                     let what = "the database does not know this start any more, so it has lost its last commits";
@@ -1465,12 +2143,13 @@ impl Store for Mongo {
                 }
                 _ if !known => return Ok(vec![]),
                 Ending::Completed(value) => {
-                    let undone = self.complete(run, value, begun).await?;
+                    let undone = self.complete(&mut session, run, value, begun).await?;
                     if !undone.is_empty() {
                         return Ok(undone);
                     }
                     ("completed", None)
                 }
+                Ending::AlreadyCompleted => ("completed", None),
                 Ending::Stopped(why) => ("stopped", why.as_ref()),
                 Ending::Failed(failure) => ("failed", Some(failure)),
             };
@@ -1495,7 +2174,10 @@ impl Store for Mongo {
         begun: &'a [String],
     ) -> Fut<'a, Result<Vec<Unfinished>>> {
         Box::pin(async move {
-            let mut steps = self.undone(run, within, begun).await?;
+            let mut session = self.client.start_session().await?;
+            let sure = ReadConcern::majority();
+            let steps = self.undone(&mut session, sure, run, within, begun);
+            let mut steps = steps.await?;
             steps.retain(|step| !step[within.len()..].contains(" > "));
             // A process that was frozen in the middle of a split can leave a step in a run that others
             // have completed.
@@ -1546,6 +2228,7 @@ impl Store for Mongo {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
             if !self.goes_on(at.run, start).await? {
@@ -1574,10 +2257,13 @@ impl Store for Mongo {
                     inputs.len()
                 )));
             }
-            let step = doc! {
+            let mut step = doc! {
                 "_id": step_id(at), "run": at.run, "step": &*at.step, "parts": i32::try_from(inputs.len())?,
                 "inputs": texts, "ready": false, "start": start, "created_at": DateTime::now(),
             };
+            if !formerly.is_empty() {
+                step.insert("formerly", formerly);
+            }
             // One write and no transaction, so that a process that dies here holds nobody up.
             match self.of("step").insert_one(&step).await {
                 Err(e) if there_already(&e) => {}
@@ -1586,7 +2272,9 @@ impl Store for Mongo {
                 // step. Every later one finds it.
                 Ok(_) if !has_around().await? => {}
                 Ok(_) => {
-                    self.unfold(&step).await?;
+                    if self.takes_names(&step).await? {
+                        self.unfold(&step).await?;
+                    }
                 }
             }
             Ok(vec![])
@@ -1608,28 +2296,121 @@ impl Store for Mongo {
     fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>> {
         Box::pin(async move {
             let steps = self.of("step");
-            let Some(step) = steps.find_one(doc! { "_id": step_id(at) }).await? else {
-                return Ok(None);
-            };
-            // In a run that is not open any more nothing else is of interest.
-            Ok(match self.left(&step, at, &[], false).await? {
-                Take::Done(done) => Some(done),
-                _ => None,
-            })
+            loop {
+                // What is sure, once that is the last state as well. Right after a failover it can look older than what was
+                // acknowledged before.
+                let this = doc! { "_id": step_id(at) };
+                let (new, sure) = (self.newest("step", this.clone()), steps.find_one(this));
+                let (new, sure) = join(new, sure.into_future()).await;
+                let sure = sure?;
+                if new? != sure {
+                    pause().await;
+                    continue;
+                }
+                let Some(step) = sure else {
+                    return Ok(None);
+                };
+                if step.contains_key("closing") {
+                    // Whoever has begun with that may have died. It can have no parts, and is not done all the same.
+                    self.close(&step).await?;
+                    continue;
+                }
+                match self.left(&step, at, &[], false).await? {
+                    Take::Done(done) => return Ok(Some(done)),
+                    // It is another name, and where that leads to is about to change.
+                    Take::Wait if step.contains_key("renamed_to") => {}
+                    // In a run that is not open any more nothing else is of interest.
+                    _ => return Ok(None),
+                }
+            }
         })
     }
 
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>> {
+        Box::pin(async move {
+            // As new as it gets, because the other parts of the step count as well.
+            let sum = [
+                doc! { "$match": { "run": at.run, "step": &*at.step } },
+                doc! { "$group": { "_id": null, "rejected": { "$sum": "$rejected" } } },
+            ];
+            let parts = self.of("part");
+            let sum = parts.aggregate(sum).read_concern(ReadConcern::local());
+            let sum: Vec<_> = sum.await?.try_collect().await?;
+            let sum = sum.first().map_or(Ok(0), |sum| sum.get_i64("rejected"))?;
+            Ok(sum.try_into()?)
+        })
+    }
+
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            if !self.goes_on(at.run, start).await? {
+                return Ok(());
+            }
+            let steps = self.of("step");
+            loop {
+                let this = doc! { "_id": step_id(at) };
+                let Some(step) = self.newest("step", this.clone()).await? else {
+                    let mut step = doc! {
+                        "_id": step_id(at), "run": at.run, "step": &*at.step, "parts": 0, "start": start,
+                        "created_at": DateTime::now(),
+                    };
+                    // With older names it is like one whose split was cut off, and that somebody is about to end.
+                    step.extend(match formerly.is_empty() {
+                        true => doc! { "ready": true, "failure": failure },
+                        false => doc! { "ready": false, "formerly": formerly, "closing": failure },
+                    });
+                    match steps.insert_one(&step).await {
+                        Err(e) if there_already(&e) => continue,
+                        made => made?,
+                    };
+                    if !formerly.is_empty() {
+                        self.close(&step).await?;
+                    }
+                    return Ok(());
+                };
+                if step.contains_key("closing") {
+                    self.close(&step).await?;
+                    continue;
+                }
+                if let Take::Done(_) = self.left(&step, at, &[], false).await? {
+                    return Ok(());
+                }
+                self.mark(at, failure).await?;
+            }
+        })
+    }
+
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>> {
         Box::pin(async move {
             let (starts, leases) = (self.with(&self.own, "start"), self.with(&self.own, "lease"));
-            let seen = vec![doc! { "$set": { "seen_at": "$$NOW" } }];
-            starts.update_one(doc! { "_id": start }, seen).await?;
+            let until = doc! { "$add": ["$$NOW", millis(lease)?] };
+            let seen = vec![doc! { "$set": { "seen_at": "$$NOW", "until": until } }];
+            let start = starts
+                .find_one_and_update(doc! { "_id": start }, seen)
+                .await?;
+            let stop = start.is_some_and(|start| {
+                let asked = start.get_array("stop").map(Vec::as_slice);
+                let run = start.get_i64("run").ok();
+                let asked = asked.unwrap_or_default().iter();
+                run.is_some() && asked.map(Bson::as_i64).any(|asked| asked == run)
+            });
             let mut by_length = BTreeMap::<_, Vec<i64>>::new();
             for (owner, lease) in owners {
                 by_length.entry(*lease).or_default().push(*owner);
             }
             for (lease, owners) in by_length {
-                let until = doc! { "$add": ["$$NOW", i64::try_from(lease.as_millis())?] };
+                let until = doc! { "$add": ["$$NOW", millis(lease)?] };
                 let new = vec![doc! { "$set": { "until": until } }];
                 leases
                     .update_many(doc! { "owner": { "$in": owners } }, new)
@@ -1642,7 +2423,8 @@ impl Store for Mongo {
                 held.iter()
                     .any(|lease| lease.get_i64("owner").is_ok_and(|is| is == *owner))
             };
-            Ok(all.into_iter().filter(|owner| !is_held(owner)).collect())
+            let lost = all.into_iter().filter(|owner| !is_held(owner)).collect();
+            Ok(Beat { lost, stop })
         })
     }
 
@@ -1823,7 +2605,7 @@ impl Store for Mongo {
         })
     }
 
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause {
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         errors::cause(error)
     }
 
@@ -1843,7 +2625,7 @@ impl Store for Mongo {
                 if given_up.matched_count == 0 {
                     return Err(misuse(format!("the run `{key}` of `{job}` is completed")));
                 }
-                self.dispossess(run).await
+                self.dispossess(doc! { "run": run }).await
             };
             limited(abandoned)
                 .await
@@ -1852,29 +2634,53 @@ impl Store for Mongo {
     }
 
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let begun = async {
-                // A failover can still take back what is newer. If there is another round by now, this one cannot be stored.
-                let old = self.known_run(job, key, ReadConcern::majority()).await?;
-                match old.get_str("state")? {
-                    "open" => return Err(is_open(job, key)),
-                    // Whoever gave it up may have died before this.
-                    "abandoned" => self.dispossess(old.get_i64("_id")?).await?,
-                    _ => {}
+        let begun = async move {
+            loop {
+                let old = self.sure_run(job, key).await?;
+                let old = old.ok_or_else(|| is_unknown(job, key))?;
+                // Also if it is open. Whoever has begun it may have died before this.
+                self.leaves(job, key).await?;
+                if is_text(&old, "state", "open") {
+                    return Err(is_open(job, key));
                 }
+                let (next, round) = (random(), old.get_i32("round")? + 1);
                 let new = doc! {
-                    "_id": random(), "job": job, "key": key, "round": old.get_i32("round")? + 1, "state": "open",
-                    "params": null, "steps": 0_i64, "created_at": DateTime::now(),
+                    "_id": next, "job": job, "key": key, "round": round, "state": "open", "params": null, "steps": 0_i64,
+                    "created_at": DateTime::now(),
                 };
-                match self.of("run").insert_one(new).await {
-                    // Somebody else has done it at the same moment.
-                    Err(e) if there_already(&e) => Err(is_open(job, key)),
-                    begun => Ok(begun.map(|_| ())?),
+                // If the old one was deleted since we looked, this is as if that had come after it.
+                let made = self.of("run").insert_one(&new).await;
+                let (is_new, open) = match made {
+                    Ok(_) => (true, Some(new)),
+                    Err(e) if there_already(&e) => {
+                        let open = doc! { "job": job, "key": key, "state": "open" };
+                        (false, self.newest("run", open).await?)
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let Some(open) = open else {
+                    // Somebody else has begun this round, and it is over by now.
+                    pause().await;
+                    continue;
+                };
+                let is_begun = match self.comes_last(&open).await? {
+                    Round::Last if !is_new => return Err(is_open(job, key)),
+                    Round::Last | Round::Moved => true,
+                    // Somebody else has made it the next round. Or others have worked in it, and it is over by now.
+                    Round::Changed => {
+                        let moved = doc! { "_id": next, "round": { "$ne": round } };
+                        is_new && !self.is_there("run", moved).await?
+                    }
+                };
+                if is_begun {
+                    // The old one can have been deleted since we looked, and another one begun and given up.
+                    return self.leaves(job, key).await;
                 }
-            };
-            limited(begun)
-                .await
-                .map_err(|e| error("begin the run anew", e))
+            }
+        };
+        Box::pin(async {
+            let begun = limited(begun).await;
+            begun.map_err(|e| error("begin the run anew", e))
         })
     }
 
@@ -1893,6 +2699,291 @@ impl Store for Mongo {
                 .map_err(|e| error("unblock the run", e))
         })
     }
+
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>> {
+        let asked = async move {
+            let run = self.known_run(job, key, ReadConcern::local()).await?;
+            if !is_text(&run, "state", "open") {
+                return Err(is_not_open(job, key));
+            }
+            let run = run.get_i64("_id")?;
+            let at_work = doc! {
+                "run": run, "ended_at": null, "$expr": { "$gte": [alive_until(""), "$$NOW"] },
+            };
+            // Not only that it was asked, because a late call can write the start into another round. And beside what others have
+            // asked of it, because this can come late as well.
+            let stop = doc! { "$addToSet": { "stop": run } };
+            let asked = self.of("start").update_many(at_work, stop).await?;
+            Ok(asked.matched_count)
+        };
+        Box::pin(async { limited(asked).await.map_err(|e| error("stop the run", e)) })
+    }
+
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>> {
+        let dropped = async move {
+            let run = self.known_run(job, key, ReadConcern::local()).await?;
+            if !is_text(&run, "state", "open") {
+                return Err(is_not_open(job, key));
+            }
+            let run = run.get_i64("_id")?;
+            let at = StepId {
+                run,
+                step: step.into(),
+            };
+            let this = doc! { "_id": step_id(&at) };
+            // Whether the step was marked by this call or by one that has died.
+            let mut is_marked = false;
+            let why = loop {
+                let Some(row) = self.newest("step", this.clone()).await? else {
+                    break "is not one of them";
+                };
+                if row.contains_key("closing") {
+                    is_marked |= is_text(&row, "closing", TAKEN_OUT);
+                    self.close(&row).await?;
+                    continue;
+                }
+                if is_marked && is_text(&row, "failure", TAKEN_OUT) {
+                    return Ok(());
+                }
+                if row.contains_key("renamed_to") {
+                    break "is not one of them";
+                }
+                if let Take::Done(_) = self.left(&row, &at, &[], false).await? {
+                    break "is done";
+                }
+                if self.is_owned(run, step).await? {
+                    break "has a part on which somebody works";
+                }
+                is_marked = self.mark(&at, TAKEN_OUT).await?;
+            };
+            let what = format!(
+                "of the steps of the run `{key}` of `{job}`, `{step}` cannot be taken out: it {why}"
+            );
+            Err(misuse(what))
+        };
+        Box::pin(async {
+            let dropped = limited(dropped).await;
+            dropped.map_err(|e| error("take a step out of the run", e))
+        })
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
+        let found = async move {
+            self.version().await?;
+            let (job, open, limit) = query.parts();
+            let mut these = Document::new();
+            these.extend(job.map(|job| ("job".to_owned(), Bson::from(job))));
+            these.extend(open.then(|| ("state".to_owned(), Bson::from("open"))));
+            if limit == 0 {
+                return Ok(vec![]);
+            }
+            let runs = self.of("run");
+            let runs = runs.find(these).sort(doc! { "created_at": -1, "_id": -1 });
+            let runs: Vec<_> = runs.limit(limit.into()).await?.try_collect().await?;
+            let numbers = runs.iter().map(|run| run.get_i64("_id"));
+            let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
+            let is_alive = doc! { "$and": [
+                { "$eq": [{ "$type": "$ended_at" }, "missing"] }, { "$gte": [alive_until(""), "$$NOW"] },
+            ] };
+            let last = [
+                doc! { "$match": { "run": { "$in": numbers } } },
+                doc! { "$sort": { "began_at": -1, "_id": -1 } },
+                doc! { "$group": { "_id": "$run", "last": { "$first": "$$ROOT" } } },
+                doc! { "$replaceWith": "$last" },
+                doc! { "$set": { "is_alive": is_alive } },
+            ];
+            let last: Vec<_> = self
+                .of("start")
+                .aggregate(last)
+                .await?
+                .try_collect()
+                .await?;
+            let last = last
+                .iter()
+                .map(|start| Ok((start.get_i64("run")?, start_info(start)?)));
+            let mut last = last.collect::<Result<HashMap<_, _>>>()?;
+            let runs = runs.iter().map(|run| {
+                let info = run_info(run)?;
+                let last_start = last.remove(&info.run);
+                Ok(RunInfo { last_start, ..info })
+            });
+            runs.collect()
+        };
+        Box::pin(async { limited(found).await.map_err(|e| error("read the runs", e)) })
+    }
+
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
+        let found = async move {
+            self.version().await?;
+            let steps = self.of("step");
+            let steps = steps
+                .find(doc! { "run": run, "renamed_to": { "$exists": false } })
+                .sort(doc! { "created_at": 1, "step": 1 });
+            let steps: Vec<_> = steps.await?.try_collect().await?;
+            let sums = [
+                doc! { "$match": { "run": run } },
+                doc! { "$group": {
+                    "_id": "$step", "done": { "$sum": { "$cond": ["$done", 1_i64, 0_i64] } }, "read": { "$sum": "$read" },
+                    "written": { "$sum": "$written" }, "rejected": { "$sum": "$rejected" }, "in_doubt": { "$sum": "$in_doubt" },
+                    "saved_at": { "$max": "$saved_at" },
+                } },
+            ];
+            let sums: Vec<_> = self.of("part").aggregate(sums).await?.try_collect().await?;
+            // Those that somebody has or had. There can be thousands of others.
+            let owned =
+                doc! { "$and": [{ "$ne": ["$owner", 0_i64] }, { "$gte": ["$until", "$$NOW"] }] };
+            let leases = [
+                doc! { "$match": { "run": run, "$or": [{ "owner": { "$ne": 0_i64 } }, { "vanished": { "$gt": 0 } }] } },
+                doc! { "$set": { "owned": owned } },
+            ];
+            let leases = self.of("lease").aggregate(leases).await?;
+            let leases: Vec<_> = leases.try_collect().await?;
+            let mut held = BTreeMap::<String, (u64, Vec<i32>)>::new();
+            for some in leases.chunks(SOME) {
+                for free in self.sort_out(some.to_vec(), 0).await?.0 {
+                    let (owned, given_up) =
+                        held.entry(free.lease.get_str("step")?.into()).or_default();
+                    match free.lease.get_bool("owned")? {
+                        true => *owned += 1,
+                        false if free.vanished >= VANISHED_LIMIT => {
+                            given_up.push(free.lease.get_i32("part")?);
+                        }
+                        false => {}
+                    }
+                }
+            }
+            let steps = steps.iter().map(|step| {
+                let name = step.get_str("step")?;
+                let sums = sums.iter().find(|sums| is_text(sums, "_id", name));
+                let (owned, mut given_up) = held.remove(name).unwrap_or_default();
+                given_up.sort_unstable();
+                Ok(StepInfo {
+                    step: name.into(),
+                    parts: step.get_i32("parts")?.try_into()?,
+                    done: sums
+                        .map_or(Ok(0), |sums| sums.get_i64("done"))?
+                        .try_into()?,
+                    owned,
+                    given_up,
+                    counts: sums.map_or(Ok(Counts::default()), counts)?,
+                    failure: step.get_str("failure").ok().map(Into::into),
+                    created_at: time(step, "created_at")?,
+                    saved_at: sums.and_then(|sums| time(sums, "saved_at").ok()),
+                })
+            });
+            steps.collect()
+        };
+        Box::pin(async {
+            limited(found)
+                .await
+                .map_err(|e| error("read the steps of a run", e))
+        })
+    }
+
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
+        let found = async move {
+            self.version().await?;
+            if limit == 0 {
+                return Ok(vec![]);
+            }
+            let rows = self.of("reject");
+            let rows = rows
+                .find(doc! { "run": run })
+                .sort(doc! { "created_at": 1, "_id": 1 });
+            let rows: Vec<_> = rows
+                .skip(skip)
+                .limit(limit.into())
+                .await?
+                .try_collect()
+                .await?;
+            let rows = rows.iter().map(|row| {
+                Ok(RejectInfo {
+                    step: row.get_str("step")?.into(),
+                    part: row.get_i32("part")?,
+                    position: json(row, "position")?.unwrap_or_default(),
+                    kind: row.get_str("kind")?.into(),
+                    reason: row.get_str("reason")?.into(),
+                    created_at: time(row, "created_at")?,
+                })
+            });
+            rows.collect()
+        };
+        let what = "read the items of a run that were set aside";
+        Box::pin(async move { limited(found).await.map_err(|e| error(what, e)) })
+    }
+
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
+        Box::pin(async move {
+            let mut deleted = 0;
+            loop {
+                let some = async {
+                    self.version().await?;
+                    let before = doc! { "$subtract": ["$$NOW", millis(ended.min(HUNDRED_YEARS))?] };
+                    let old = doc! { "ended_at": { "$ne": null }, "$expr": { "$lt": ["$ended_at", before] } };
+                    let runs = self.of("run");
+                    let old = runs.find(old).projection(doc! { "_id": 1 }).limit(10);
+                    let old: Vec<_> = old.await?.try_collect().await?;
+                    let old: Vec<_> = old.iter().filter_map(|run| run.get("_id")).collect();
+                    if old.is_empty() {
+                        return Ok(0);
+                    }
+                    let theirs = doc! { "run": { "$in": &old } };
+                    // A late call can have put a start back into one of them, and then it still has to hear that it was asked to stop
+                    // in another one.
+                    let mut starts = theirs.clone();
+                    let other = doc! { "$elemMatch": { "$nin": &old } };
+                    starts.insert("stop", doc! { "$not": other });
+                    self.of("start").delete_many(starts).await?;
+                    for rows in ["step", "lease", "part", "reject"] {
+                        self.of(rows).delete_many(theirs.clone()).await?;
+                    }
+                    // The run comes last, so that this can be done again if it was cut off.
+                    let gone = runs.delete_many(doc! { "_id": { "$in": &old } });
+                    Ok(gone.await?.deleted_count)
+                };
+                match limited(some)
+                    .await
+                    .map_err(|e| error("delete old runs", e))?
+                {
+                    0 => return Ok(deleted),
+                    some => deleted += some,
+                }
+            }
+        })
+    }
+}
+
+fn run_info(run: &Document) -> Result<RunInfo> {
+    Ok(RunInfo {
+        run: run.get_i64("_id")?,
+        job: run.get_str("job")?.into(),
+        key: run.get_str("key")?.into(),
+        round: run.get_i32("round")?,
+        state: run.get_str("state")?.into(),
+        params: json(run, "params")?,
+        value: json(run, "value")?,
+        created_at: time(run, "created_at")?,
+        ended_at: time(run, "ended_at").ok(),
+        last_start: None,
+    })
+}
+
+fn start_info(start: &Document) -> Result<StartInfo> {
+    let text = |name| start.get_str(name).ok().map(Into::into);
+    Ok(StartInfo {
+        host: start.get_str("host")?.into(),
+        began_at: time(start, "began_at")?,
+        seen_at: time(start, "seen_at")?,
+        ended_at: time(start, "ended_at").ok(),
+        is_alive: start.get_bool("is_alive")?,
+        ending: text("ending"),
+        failure: text("failure"),
+    })
 }
 
 #[cfg(test)]

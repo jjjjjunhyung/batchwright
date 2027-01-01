@@ -3,12 +3,15 @@
 //! `BATCHWRIGHT_PG` is the address of a server on which the tests make databases of their own.
 
 use batchwright::postgres::{Pg, PgTx, pool_options};
-use batchwright::store::{Cause, Claim, CommitError, Fut, Save, StepId, Store, Take};
-use batchwright::{Cx, Error, ErrorKind, Job, Result, pages};
+use batchwright::store::{
+    Cause, Claim, CommitError, Ending, Fut, RunQuery, RunState, Save, StepId, Store, Take,
+};
+use batchwright::{Cx, Error, ErrorKind, Job, Part, Result, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,
 };
+use futures_util::future::join;
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -58,6 +61,15 @@ impl Postgres {
         .await;
     }
 
+    /// The rows of one of our tables, as `docs/tables.md` has them.
+    async fn rows_like(&self, name: &str, like: &str) -> Vec<Value> {
+        let sql = format!("select row_to_json(t)::text from batchwright_{name} t {like}");
+        let rows = sqlx::query_scalar(AssertSqlSafe(sql));
+        let rows: Vec<String> = rows.fetch_all(&self.pool).await.expect("no table");
+        let rows = rows.iter().map(|row| serde_json::from_str(row));
+        rows.collect::<Result<_, _>>().expect("no JSON")
+    }
+
     async fn run(&self, sql: &'static str) {
         let done = sqlx::raw_sql(sql).execute(&self.pool).await;
         done.expect(sql);
@@ -68,6 +80,20 @@ impl Postgres {
         let mut connection = self.connect().await;
         let done = sqlx::raw_sql(sql).execute(&mut connection).await;
         done.expect_err(sql)
+    }
+
+    /// The processes of the server that wait for a lock in this database.
+    async fn waiting(&self) -> Vec<i32> {
+        let sql = "select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+        let waiting = sqlx::query_scalar(sql).fetch_all(&self.pool);
+        waiting.await.expect(sql)
+    }
+
+    /// Waits until there is another one than these.
+    async fn another_waits(&self, before: &[i32]) {
+        while self.waiting().await.iter().all(|pid| before.contains(pid)) {
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn connect(&self) -> PgConnection {
@@ -131,11 +157,11 @@ impl Database for Postgres {
     }
 
     async fn table(&self, name: &str) -> Vec<Value> {
-        let sql = format!("select row_to_json(t)::text from batchwright_{name} t");
-        let rows = sqlx::query_scalar(AssertSqlSafe(sql));
-        let rows: Vec<String> = rows.fetch_all(&self.pool).await.expect("no table");
-        let rows = rows.iter().map(|row| serde_json::from_str(row));
-        rows.collect::<Result<_, _>>().expect("no JSON")
+        self.rows_like(name, "").await
+    }
+
+    async fn table_of(&self, name: &str, run: i64) -> Vec<Value> {
+        self.rows_like(name, &format!("where run = {run}")).await
     }
 
     async fn set_version(&self, version: Option<i32>) {
@@ -326,11 +352,11 @@ async fn begin(store: &Pg, lease: Duration) -> PgTx {
 
 /// Takes the only part of a new step.
 async fn own(store: &Pg) -> Claim {
-    let opened = store.open("job", "1", &Value::Null, 1).await;
+    let opened = store.open("job", "1", &Value::Null, 1, MINUTE, false).await;
     let run = opened.expect("no run").run;
     let step = "step".into();
     let at = StepId { run, step };
-    let split = store.split(&at, 1, &[Value::Null], None, &[]).await;
+    let split = store.split(&at, 1, &[Value::Null], None, &[], &[]).await;
     split.expect("no part");
     let taken = store.take(&at, 1, 1, MINUTE, &[], &[]).await;
     match taken.expect("nothing was taken") {
@@ -368,11 +394,11 @@ fn r15_a_call_does_not_wait_long_for_connections_that_went_silent() {
         let (pool, line) = db.line(PgPoolOptions::new().max_connections(4));
         let store = Pg::new(pool);
         processes(&store, 4).await;
-        store.beat(1, &[]).await.expect("no heartbeat");
+        store.beat(1, MINUTE, &[]).await.expect("no heartbeat");
         line.silence();
         let (found, beat) = tokio::join!(
             timeout(SOON, store.unfinished(1, "", &[])),
-            timeout(SOON, store.beat(1, &[])),
+            timeout(SOON, store.beat(1, MINUTE, &[])),
         );
         let found = found.expect("the call waits for a server that is not there");
         found.expect("no answer");
@@ -442,7 +468,7 @@ fn r15_a_question_about_a_transaction_does_not_hold_up_the_heartbeat() {
         let tx = begin(&store, Duration::from_secs(6)).await;
         let beat = async {
             sleep(Duration::from_millis(2500)).await;
-            timeout(Duration::from_secs(1), store.beat(1, &[])).await
+            timeout(Duration::from_secs(1), store.beat(1, MINUTE, &[])).await
         };
         tokio::select! {
             why = store.gone(&tx) => panic!("nobody has said that: {why}"),
@@ -460,7 +486,7 @@ fn r15_a_question_about_a_transaction_does_not_hold_up_the_heartbeat() {
 fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
     run_for(60 * MINUTE, database(), async |db: &Postgres| {
         let store = db.process().await;
-        let opened = store.open("job", "1", &Value::Null, 1).await;
+        let opened = store.open("job", "1", &Value::Null, 1, MINUTE, false).await;
         opened.expect("no run");
         let mut other = db.connect().await;
         let lock = "begin; select pg_advisory_xact_lock(hashtext('batchwright')); select from batchwright_run for update";
@@ -472,9 +498,13 @@ fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
             store.unblock("job", "1"),
         ];
         for mut call in calls {
+            // The server can still be at work on the last one.
+            let before = db.waiting().await;
             let since = Instant::now();
-            let early = timeout(5 * SHORT, &mut call).await;
-            assert!(early.is_err(), "it did not wait: {early:?}");
+            tokio::select! {
+                early = &mut call => panic!("it did not wait: {early:?}"),
+                () = db.another_waits(&before) => {}
+            }
             // Nothing happens any more but that time goes by.
             tokio::time::pause();
             let end = timeout(3 * MINUTE, &mut call).await;
@@ -984,7 +1014,7 @@ fn r6_tables_are_made_once() {
         prepared.expect("several processes cannot make the tables at the same time");
         assert_eq!(db.table("version").await.len(), 1);
 
-        one.open("job", "key", &Value::Null, 1)
+        one.open("job", "key", &Value::Null, 1, MINUTE, false)
             .await
             .expect("no run");
         one.prepare().await.expect("the tables are there");
@@ -1065,6 +1095,42 @@ fn r6_older_tables_are_brought_up_to_date() {
     });
 }
 
+/// A process of version 0.0.1 is at work while somebody brings the tables up to date, and is heard of all the time, as that version
+/// does it. A start that wants to be alone is refused beside it, and whoever looks at the run sees that it is worked on.
+#[test]
+fn r6_a_process_of_an_older_version_still_counts_as_alive_after_the_upgrade() {
+    run(database(), async |db: &Postgres| {
+        db.set_version(None).await;
+        db.run(include_str!("tables-1.sql")).await;
+        db.run(
+            "insert into batchwright_run (job, key, params) values ('job', '1', 'null');
+             insert into batchwright_start (start, run, host) values (7, 1, 'old')",
+        )
+        .await;
+        let store = db.process().await;
+        store.prepare().await.expect("the tables cannot be changed");
+        let old = async {
+            loop {
+                db.run("update batchwright_start set seen_at = clock_timestamp() where start = 7")
+                    .await;
+                sleep(SHORT).await;
+            }
+        };
+        let new = async {
+            let runs = store.runs(&RunQuery::new()).await.expect("no runs");
+            let last = runs[0].last_start.clone().expect("it has begun");
+            let job = Job::new("job", 1).alone().lease(Duration::from_secs(1));
+            let alone = job.run(&store, async |_| Ok(())).await;
+            (last.is_alive, alone.map(drop).map_err(|e| e.kind()))
+        };
+        let seen = tokio::select! {
+            seen = new => seen,
+            () = old => unreachable!("it goes on for ever"),
+        };
+        assert_eq!(seen, (true, Err(ErrorKind::Running)));
+    });
+}
+
 /// Nobody writes these, but the table takes them.
 #[test]
 fn r6_a_version_that_never_was_is_refused() {
@@ -1074,6 +1140,38 @@ fn r6_a_version_that_never_was_is_refused() {
             let refused = db.process().await.prepare().await;
             let refused = refused.expect_err("there is no such version");
             assert_eq!(refused.kind(), ErrorKind::Tables, "{version}: {refused:?}");
+        }
+    });
+}
+
+/// A start has seen that there is a run, and somebody deletes that before the start has read it. So it makes the run.
+#[test]
+fn r5_a_start_makes_a_run_that_was_deleted_just_now() {
+    run(database(), async |db: &Postgres| {
+        let store = db.process().await;
+        let open = async |store: &Pg, start: i64, alone: bool| {
+            let opened = store.open("job", "key", &Value::Null, start, MINUTE, alone);
+            opened.await.expect("the run cannot be opened")
+        };
+        for (first, late, alone) in [(1, 2, false), (3, 4, true)] {
+            let old = open(&store, first, false).await.run;
+            let ending = Ending::Completed(Value::Null);
+            let undone = store.finish(old, first, &ending, &[]).await;
+            assert_eq!(undone.expect("no answer"), [""; 0]);
+            let (pool, line) = db.line_of(PgPoolOptions::new(), "params::text");
+            let slow = Pg::new(pool);
+            line.hold();
+            let delete = async {
+                line.holds().await;
+                let deleted = store.delete(Duration::ZERO).await;
+                line.go();
+                deleted.expect("the run cannot be deleted")
+            };
+            let (opened, deleted) = join(open(&slow, late, alone), delete).await;
+            assert_eq!((deleted, opened.state), (1, RunState::Open));
+            assert_ne!(opened.run, old);
+            store.abandon("job", "key").await.expect("it is open");
+            store.delete(Duration::ZERO).await.expect("no answer");
         }
     });
 }
@@ -1228,6 +1326,106 @@ fn r15_parts_that_wait_for_a_connection_do_not_fail() {
         let _ = done.expect("the database is healthy");
         assert_eq!(db.rows().await, (1..=8).collect::<Vec<_>>());
         assert!(since.elapsed() > 31 * SHORT, "more than two at once");
+    });
+}
+
+/// Every tenth row is there already. With a savepoint for each item the function finds them itself, and each chunk is saved once.
+#[test]
+fn r21_a_function_finds_the_bad_rows_with_savepoints() {
+    run(database(), async |db: &Postgres| {
+        db.run("insert into rows select generate_series(10, 200, 10)")
+            .await;
+        let store = db.store(PgPoolOptions::new());
+        let page = async |after: Option<i64>| {
+            let next = after.unwrap_or(0) + 1;
+            Ok::<_, batchwright::BoxError>((next..=200).take(100).collect::<Vec<_>>())
+        };
+        let work = async |cx: Cx<PgTx>| {
+            let items = cx.step("step").read(pages("id", page, |id| *id));
+            let items = items.chunks(100).max_rejects(20);
+            let write = async |tx: &mut PgTx, items: &[i64]| {
+                let mut results = vec![];
+                for id in items {
+                    let mut savepoint = tx.begin().await?;
+                    let insert = sqlx::query("insert into rows values ($1)").bind(id);
+                    let written = insert.execute(&mut *savepoint).await;
+                    match written {
+                        Ok(_) => savepoint.commit().await?,
+                        Err(_) => savepoint.rollback().await?,
+                    }
+                    results.push(written.map(drop).map_err(Into::into));
+                }
+                Ok(results)
+            };
+            Ok(items.write_each(write).await?)
+        };
+        let done = Job::new("job", 1).run(&store, work).await;
+        let counts = done.expect("the good rows can be written").value;
+        assert_eq!(
+            (counts.read, counts.written, counts.rejected),
+            (200, 180, 20)
+        );
+        assert_eq!(db.rows().await, (1..=200).collect::<Vec<_>>());
+        let rejects = db.table("reject").await;
+        assert!(rejects.iter().all(|r| r["kind"] == "write"), "{rejects:?}");
+        let reason = rejects[0]["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("(id)=(10) already exists"), "{reason}");
+        assert_eq!(
+            db.table("part").await[0]["seq"],
+            3,
+            "two chunks and the end"
+        );
+    });
+}
+
+/// The pool may have ten connections, and the job may work in one transaction only. The function reads over the pool meanwhile.
+#[test]
+fn r15_the_functions_work_in_no_more_transactions_than_set() {
+    run(database(), async |db: &Postgres| {
+        for most in [1, 3] {
+            let store = db.store(PgPoolOptions::new().max_connections(10));
+            let store = store.max_transactions(most);
+            let (now, highest) = (AtomicI64::new(0), AtomicI64::new(0));
+            let work = async |cx: Cx<PgTx>| {
+                let parts = cx.step("step").parts(async || Ok((0..6).collect()));
+                let each = async |part: Part<PgTx>, _: i64| {
+                    let work = async |_: &mut PgTx| {
+                        highest.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                        sqlx::query("select pg_sleep(0.05)")
+                            .execute(store.pool())
+                            .await?;
+                        now.fetch_sub(1, Relaxed);
+                        Ok(())
+                    };
+                    Ok(part.tx(work).await?)
+                };
+                parts.each(6, each).await?;
+                Ok(())
+            };
+            let done = Job::new("job", most).run(&store, work).await;
+            let _ = done.expect("the database is healthy");
+            assert_eq!(highest.into_inner(), most as i64);
+        }
+    });
+}
+
+/// The short way to a store, and what it says if there is nothing at the address.
+#[test]
+fn a_store_is_made_from_an_address() {
+    run(database(), async |db: &Postgres| {
+        let address = std::env::var("BATCHWRIGHT_PG").expect("there is a server");
+        let (server, _) = address.rsplit_once('/').expect("it names a database");
+        let store = Pg::connect(&format!("{server}/{}", db.name)).await;
+        let store = store.expect("the server is there");
+        store.prepare().await.expect("the tables are there");
+        let found: i64 = sqlx::query_scalar("select count(*) from rows")
+            .fetch_one(store.pool())
+            .await
+            .expect("the pool works");
+        assert_eq!(found, 0);
+        let refused = Pg::connect("postgres://postgres@127.0.0.1:1/nothing").await;
+        let refused = refused.expect_err("there is no server");
+        assert_eq!(refused.kind(), ErrorKind::Database, "{refused:?}");
     });
 }
 
@@ -1521,5 +1719,29 @@ fn r21_the_last_change_counts_if_a_row_comes_twice_in_an_upsert() {
         let read: Vec<(i64, i64)> = read.expect("no answer");
         let last: BTreeMap<i64, i64> = (0..1000).map(|n| (n * 7 % 101, n)).collect();
         assert_eq!(read, last.into_iter().collect::<Vec<_>>());
+    });
+}
+
+/// Somebody deletes the old run with the same key at this moment. The start that wants to be alone waits for that, and then there is
+/// no such run any more. So it begins a new one, as it would a moment later.
+#[test]
+fn r33_a_start_can_meet_the_moment_in_which_its_old_run_is_deleted() {
+    run(database(), async |db: &Postgres| {
+        let store = db.process().await;
+        let job = || Job::new("job", 1).alone();
+        let done = job().run(&store, async |_| Ok(1)).await;
+        let _ = done.expect("the first run");
+        // What `delete` does, which takes long if the run has many parts.
+        let mut delete = db.pool.begin().await.expect("no transaction");
+        let deleted = sqlx::query("delete from batchwright_run where ended_at < clock_timestamp()");
+        deleted.execute(&mut *delete).await.expect("no run");
+        let next = job().run(&store, async |_| Ok(2));
+        let ends = async {
+            sleep(Duration::from_millis(300)).await;
+            delete.commit().await.expect("it is deleted");
+        };
+        let (next, ()) = tokio::join!(next, ends);
+        let next = next.expect("the next run");
+        assert_eq!((next.value, next.already_completed), (2, false));
     });
 }

@@ -1,10 +1,14 @@
 # Tables
 
-Version 2 in PostgreSQL. The names of the tables are the same in every database. In MongoDB they are collections, and
-the few things that are different there are [below](#in-mongodb). They still have version 1.
+Version 2. The names of the tables are the same in every database. In MongoDB they are collections, and
+the few things that are different there are [below](#in-mongodb).
 
 `prepare` creates the tables, and brings those of an older version up to date (R6). For a database that is changed by
 migrations only, the statements are in the constants `SCHEMA` and `UPGRADES` of the module `postgres`.
+
+From version 2 on, which came with 0.1.0, every later version of the crate can bring the tables up to date, and a run that is
+open then can be carried on. An older version of the crate refuses newer tables. So when an upgrade is rolled out, no process of the
+old version can begin a start any more, and one that is at work should be asked to stop before (`store.stop(..)`).
 
 `batchwright_version`: one row.
 
@@ -33,17 +37,21 @@ migrations only, the statements are in the constants `SCHEMA` and `UPGRADES` of 
 | host | text | where it ran, with the number of the process |
 | began_at, seen_at, ended_at | time | `seen_at` moves three times per lease while the process lives |
 | ending | text, empty | `completed`, `stopped` or `failed`. Empty and not seen for a while: it vanished (R5) |
-| failure | text, empty | the error and what caused it, at most 4,000 characters, also of a start that was stopped if something else went wrong in it (R29). It can contain data of an item |
+| failure | text, empty | the error and what caused it, at most 4,000 characters, also of a start that was stopped if something else went wrong in it (R29). It can contain data of an item, unless the job takes that out with `Job::mask` (R31) |
+| until | time | until when the start counts as alive (R2). It moves together with `seen_at` |
+| stop | bool | somebody has asked it to stop (R29) |
 
 `batchwright_step`: one row per step. Key: run, step.
 
 | Column | Type | Meaning |
 |---|---|---|
 | run | bigint | |
-| step | text | name of the step. A step inside of a part is called `files[3] > load` |
+| step | text | name of the step. A step inside of a part is called `files[3] > load`. No step at the top has ` > ` in its name, so `files[3]` and `files[old]` are steps of their own beside `files` |
 | parts | int | number of parts (R10) |
 | start | bigint | the start that began it |
 | created_at | time | |
+| failure | text, empty | why it has no result, if the job has gone on without it or somebody has taken it out of the run (R4). Its parts then count as done |
+| renamed_to | text, empty | the name of the step that this is only an older name for (R8). Such a row has no parts, and nobody begins a step under it |
 
 `batchwright_part`: one row per part. Key: run, step, part.
 
@@ -55,8 +63,8 @@ migrations only, the statements are in the constants `SCHEMA` and `UPGRADES` of 
 | seq | bigint | number of times something was saved. A save has to be the next one (R12) |
 | source | json, empty | what the part reads from (R28) |
 | position | json, empty | where reading goes on (R16) |
-| sending | json, empty | items on their way out: `{"maybe": [positions]}` (R22) |
-| read, written, rejected, in_doubt | bigint | counts over all starts. An item in doubt that was sent again counts as written |
+| sending | json, empty | items on their way out: `{"maybe": [positions]}`. If each item has a result of its own, `settled` has those behind the position with which everything was done (R22). If the step ends without a result, each position in `maybe` becomes a row in `batchwright_reject`, and the note goes away |
+| read, written, rejected, in_doubt | bigint | counts over all starts. A record counts as read once something has become of it. An item in doubt that was sent again counts as written |
 | output | json, empty | result of a step that is not split (R7) |
 | done | bool | |
 | saved_at | time, empty | when something was saved last |
@@ -82,8 +90,8 @@ moment, the row can stay for a while. The lease of a part that is done means not
 |---|---|---|
 | run, step, part | | |
 | position | json | of the item |
-| kind | text | `read`, `work`, `write` or `doubt` (R21, R22) |
-| reason | text | the error, at most 4,000 characters. It can contain data of the item |
+| kind | text | `read`, `work`, `write`, `send` or `doubt` (R21, R22) |
+| reason | text | the error, at most 4,000 characters. It can contain data of the item, unless the job takes that out with `Job::mask` (R31) |
 | created_at | time | |
 | id | bigint, key | |
 
@@ -96,20 +104,22 @@ keys, and the fields that are only there:
 | Collection | `_id` | More fields |
 |---|---|---|
 | `batchwright_version` | `tables` | |
-| `batchwright_run` | number of the run. There is no field `run` | `steps`: how often steps were split. Whoever completes the run sees by it that no new one has come |
-| `batchwright_start` | number of the start. There is no field `start` | |
-| `batchwright_step` | `run/step` | `ready`: whether the parts are made. Until then the split is in `inputs` |
+| `batchwright_run` | number of the run. There is no field `run`. Of the runs that are open, each has another job and key, which an index makes sure of | `steps`: goes up whenever a step is split, or is about to become another name. Whoever completes the run sees by it that nothing has changed since it has looked. `alone`: the last start that wanted to be alone, which is in the way of the next one until it is among the starts itself (R2). Its `call` is another number each time that this is written. `left`: nobody goes on with this round, which was given up (R5) |
+| `batchwright_start` | number of the start. There is no field `start` | `call`: the number of the call that has written the row last. What an earlier one has sent can arrive after it, and changes nothing then (R2). `stop` has the numbers of the runs in which somebody has asked it to stop, so that this is about no other round (R29) |
+| `batchwright_step` | `run/step` | `ready`: whether the parts are made. Until then the split is in `inputs`. `closing`: somebody has begun to end the step without a result, and this is what its `failure` will be. Whoever comes to the step next brings this to its end (R4). `formerly`: the older names, as long as not all of them are other names for this one. Nobody makes its parts before that, and from then on it stays a step. Of two steps that have this field and a name in common, the first one by the alphabet stays, and the other one becomes another name for it (R8) |
 | `batchwright_part` | `run/step/part` | `settled`: how often somebody looked up what became of a commit (R18) |
 | `batchwright_lease` | `run/step/part` | `session`: what the owner's last transaction ran in, so that others can end it. `by`: the owner number that began it. `turn`: another number whenever somebody takes the part, or another process looks up what became of its commit (R18). Both end what runs in `session`. So does whoever gives the run up, once none of its parts has an owner any more. If the number stays the same until the owner gives the part back, nobody has done that. Then the lease forgets the session, and the driver of its process can use it for something else. `marks`: one number for each process that is about to take the part. A failover that takes a step away takes them away as well, and then the part is not taken (R12) |
-| `batchwright_reject` | made by the driver | |
+| `batchwright_reject` | made by the driver. For an item that was in doubt when its step ended without a result (R22) it is `run/step/part/` and the place in the note, so that two who do this at the same time record it once | |
 
 ## What to ask
 
-These are for PostgreSQL. Runs that are open although nobody works on them, and how their last start ended.
+A program asks with the calls of `Store`: `runs(..)` for the runs and how the last start of each has ended, `steps(run)` for how far
+the steps are, and `rejects(run, ..)` for the items that were set aside. They are the same for every database.
+
+The rest is for somebody with a client of the database, here for PostgreSQL. Runs that are open although nobody works on them, and how their last start ended.
 Without an `ending` its process vanished, and without a `host` nobody has started the run since `again`. A
 start that was refused, for example because of other parameters, is here as well, although nothing is wrong
-with the run. A process counts as gone if it was not seen for a minute. For jobs with a longer `lease` than
-that, write the lease there:
+with the run:
 
 ```sql
 select r.job, r.key, s.ending, s.failure, s.host, s.seen_at
@@ -119,7 +129,7 @@ left join lateral (
 ) s on true
 where r.state = 'open' and not exists (
     select from batchwright_start a
-    where a.run = r.run and a.ending is null and a.seen_at > now() - interval '1 minute'
+    where a.run = r.run and a.ending is null and a.until > now()
 )
 order by s.seen_at desc;
 ```
@@ -171,9 +181,7 @@ db.batchwright_run.aggregate([
     } },
     { $lookup: {
         from: "batchwright_start", localField: "_id", foreignField: "run", as: "alive",
-        pipeline: [{ $match: {
-            ending: null, $expr: { $gt: ["$seen_at", { $subtract: ["$$NOW", 60000] }] },
-        } }],
+        pipeline: [{ $match: { ending: null, $expr: { $gt: ["$until", "$$NOW"] } } }],
     } },
     { $match: { alive: [] } },
     { $project: { job: 1, key: 1, "last.ending": 1, "last.failure": 1, "last.host": 1, "last.seen_at": 1 } },
@@ -182,20 +190,28 @@ db.batchwright_run.aggregate([
 
 ## What to do
 
-Do not change the tables by hand while a run is open. There are three calls for it, on every `Store`:
+Do not change the tables by hand while a run is open. There are calls for it, on every `Store`:
 
 | Call | When |
 |---|---|
+| `stop(job, key)` | the processes that work on the run shall end soon. They finish the chunk they are at, and the next start goes on there (R29) |
 | `unblock(job, key)` | parts were given up, because the processes that worked on them vanished (R13), and the reason is gone |
-| `abandon(job, key)` | the run is not wanted any more, or its steps, its parameters or its input have changed (R5). If the call fails, make it again: only then can no process go on with the run |
+| `drop_step(job, key, step)` | the program does not have a step any more that is not done, and the run cannot be completed because of it (R4). The step counts as done after that, and what it has saved stays. A program that still comes to it gets an error |
+| `abandon(job, key)` | the run is not wanted any more, or its parameters or its input have changed (R5). If the call fails, make it again: only then can no process go on with the run |
 | `again(job, key)` | a run that is completed or was given up shall be done once more (R5). The next start does everything again, and what the earlier round wrote is still there. Make the first step of the job delete it, if that matters. If the call fails, look at the run before you repeat it: the new round can be there all the same, and once it is completed this would begin one more |
 
 [operate_postgres.rs](../crates/batchwright/examples/operate_postgres.rs) is a small program for them.
 
 ## Delete old runs
 
-A run that is deleted is forgotten: a start with the same key does its work again. In PostgreSQL the other
-tables follow the run:
+A run that is deleted is forgotten: a start with the same key does its work again. `store.delete(..)` takes the time that has to have
+gone by since a run ended:
+
+```rust
+store.delete(Duration::from_secs(90 * 24 * 60 * 60)).await?;
+```
+
+By hand, in PostgreSQL the other tables follow the run:
 
 ```sql
 delete from batchwright_run where state <> 'open' and ended_at < now() - interval '90 days';

@@ -13,6 +13,7 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 # The driver of MongoDB turns this on for the whole program, and objects with the same fields can be

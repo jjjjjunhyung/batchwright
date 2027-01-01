@@ -2,9 +2,13 @@
 
 use crate::shared::lock;
 use crate::step::INSIDE;
-use crate::store::Counts;
+use crate::store::{Counts, Done, StepInfo};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// What a start knows about a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +21,30 @@ pub struct StepReport {
     pub done: bool,
     /// The counts of all starts and processes if the step is done, else what this start saved.
     pub counts: Counts,
+    /// How long this start was in the step, also while another process worked on it. Nothing for a step that another
+    /// start has done before.
+    pub elapsed: Duration,
+    /// Why the step has failed, if the job has gone on without it, see [`Cx::go_on_without`](crate::Cx::go_on_without).
+    pub failure: Option<String>,
+}
+
+impl StepReport {
+    /// A step of a run that was completed before.
+    pub(crate) fn of_the_past(step: StepInfo) -> Self {
+        StepReport {
+            name: step.step,
+            done: true,
+            counts: step.counts,
+            elapsed: Duration::ZERO,
+            failure: step.failure,
+        }
+    }
+
+    /// What the database has about a step that is done, with all that earlier starts have saved for it.
+    fn is_done(&mut self, done: &Done) {
+        (self.done, self.counts) = (true, done.counts);
+        self.failure.clone_from(&done.failure);
+    }
 }
 
 #[derive(Default)]
@@ -30,6 +58,8 @@ struct Inner {
     /// How often the program has come to a step.
     entered: usize,
     index: HashMap<Arc<str>, usize>,
+    /// Those that go on under an old name, and which one that is.
+    renamed: HashMap<Arc<str>, Arc<str>>,
     /// Those beside each other, by what their names begin with. There can be thousands of parts with
     /// steps of their own, and nobody looks through all of them for the ones in one part.
     beside: HashMap<String, Vec<usize>>,
@@ -57,6 +87,7 @@ impl Steps {
     /// it already, or was.
     pub fn enter(self: &Arc<Self>, within: &str, name: &Arc<str>) -> Option<Entered> {
         let steps = &mut *lock(&self.0);
+        let name = &Arc::clone(steps.renamed.get(name).unwrap_or(name));
         steps.entered += 1;
         let running = State::Running(steps.entered);
         match steps.index.get(name) {
@@ -72,6 +103,8 @@ impl Steps {
                     name: name.to_string(),
                     done: false,
                     counts: Counts::default(),
+                    elapsed: Duration::ZERO,
+                    failure: None,
                 });
             }
         }
@@ -80,7 +113,36 @@ impl Steps {
             name: Arc::clone(name),
             running,
             state: State::Free,
+            since: Instant::now(),
+            was_done: AtomicBool::new(false),
         })
+    }
+
+    /// The step goes on under the name that it had when the run came to it first. False if the program is in a step of this name.
+    pub fn rename(&self, within: &str, entered: &mut Entered, name: &Arc<str>) -> bool {
+        let steps = &mut *lock(&self.0);
+        if steps.index.contains_key(name) {
+            return false;
+        }
+        let Some(at) = steps.index.remove(&entered.name) else {
+            return false;
+        };
+        steps.index.insert(Arc::clone(name), at);
+        let new = Arc::clone(&entered.name);
+        steps.renamed.insert(new, Arc::clone(name));
+        steps.reports[at].name = name.to_string();
+        debug_assert!(name.starts_with(within));
+        entered.name = Arc::clone(name);
+        true
+    }
+
+    /// Notes that the job goes on without a step that has failed.
+    pub fn failed(&self, name: &str, done: &Done) {
+        let steps = &mut *lock(&self.0);
+        if let Some(at) = steps.index.get(name).copied() {
+            steps.states[at] = State::Done;
+            steps.reports[at].is_done(done);
+        }
     }
 
     pub fn reached(&self, name: &str) -> bool {
@@ -157,18 +219,34 @@ impl Steps {
 /// A step the program is in.
 pub(crate) struct Entered {
     steps: Arc<Steps>,
-    name: Arc<str>,
+    /// The one that the run knows it by.
+    pub name: Arc<str>,
     running: State,
     /// What comes after it.
     state: State,
+    since: Instant,
+    /// Whether another start had done it before this one came to it.
+    was_done: AtomicBool,
 }
 
 impl Entered {
-    pub fn done(&mut self, counts: Counts) {
+    pub fn done(&mut self, done: &Done) {
         self.state = State::Done;
         let steps = &mut *lock(&self.steps.0);
-        let report = &mut steps.reports[steps.index[&self.name]];
-        (report.done, report.counts) = (true, counts);
+        steps.reports[steps.index[&self.name]].is_done(done);
+    }
+
+    /// The database says so the first time that it is asked.
+    pub fn was_done(&self) {
+        self.was_done.store(true, Relaxed);
+    }
+
+    /// How long the program has been in it. Asking whether it is done is no work on it.
+    pub fn elapsed(&self) -> Duration {
+        match self.was_done.load(Relaxed) {
+            true => Duration::ZERO,
+            false => self.since.elapsed(),
+        }
     }
 
     /// For a step that is done and returns an error all the same. The job may come to it once more.
@@ -180,10 +258,13 @@ impl Entered {
 impl Drop for Entered {
     fn drop(&mut self) {
         let steps = &mut *lock(&self.steps.0);
-        let state = steps.index.get(&self.name).map(|at| &mut steps.states[*at]);
+        let Some(at) = steps.index.get(&self.name).copied() else {
+            return;
+        };
         // The job can have left this behind, and another step has the name by now.
-        if let Some(state) = state.filter(|state| **state == self.running) {
-            *state = self.state;
+        if steps.states[at] == self.running {
+            steps.states[at] = self.state;
+            steps.reports[at].elapsed += self.elapsed();
         }
     }
 }

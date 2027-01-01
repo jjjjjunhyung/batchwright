@@ -112,10 +112,8 @@ fn said(error: &mongodb::error::Error) -> Vec<(i32, String)> {
 }
 
 /// The first error of the database among all the causes counts.
-pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Cause {
-    causes(error)
-        .find_map(|e| e.downcast_ref())
-        .map_or(Cause::Other, of_one)
+pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Option<Cause> {
+    causes(error).find_map(|e| e.downcast_ref()).map(of_one)
 }
 
 fn of_one(error: &mongodb::error::Error) -> Cause {
@@ -207,11 +205,12 @@ mod tests {
     #[test]
     fn only_errors_of_the_database_are_judged() {
         let lost = || io::Error::from(io::ErrorKind::ConnectionReset);
-        assert_eq!(cause(&mongodb::error::Error::from(lost())), Cause::Passing);
-        assert_eq!(cause(&lost()), Cause::Other);
+        let of_the_driver = mongodb::error::Error::from(lost());
+        assert_eq!(cause(&of_the_driver), Some(Cause::Passing));
+        assert_eq!(cause(&lost()), None);
         let around =
             Error::new(ErrorKind::Function, "no rows").because(mongodb::error::Error::from(lost()));
-        assert_eq!(cause(&around), Cause::Passing);
+        assert_eq!(cause(&around), Some(Cause::Passing));
     }
 
     /// A router that cannot reach one of its servers has told it all the same. An answer that nobody can read says nothing.
@@ -239,10 +238,10 @@ mod tests {
             let error = serde_json::from_value(said(code)).expect("no such error");
             mongodb::error::Error::from(Kind::Write(WriteFailure::WriteError(error)))
         };
-        assert_eq!(cause(&write(54)), Cause::Data);
-        assert_eq!(cause(&write(61)), Cause::Data);
+        assert_eq!(cause(&write(54)), Some(Cause::Data));
+        assert_eq!(cause(&write(61)), Some(Cause::Data));
         let command: CommandError = serde_json::from_value(said(61)).expect("no such error");
         let command = mongodb::error::Error::from(Kind::Command(command));
-        assert_eq!(cause(&command), Cause::Other);
+        assert_eq!(cause(&command), Some(Cause::Other));
     }
 }

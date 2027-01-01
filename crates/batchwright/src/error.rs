@@ -1,6 +1,7 @@
 //! The errors of the engine, and the ones the functions of a job return.
 
 use crate::steps::StepReport;
+use crate::store::{Cause, StepId};
 use std::error::Error as StdError;
 use std::{fmt, io};
 
@@ -28,6 +29,28 @@ struct Inner {
     placed: bool,
     /// Whether what it is about counts as done all the same, so that no later start will see it.
     late: bool,
+    /// The step that has ended with it.
+    step: Option<OfStep>,
+    /// Whether it is one of several, and one of them is not about the work of the step.
+    is_mixed: bool,
+    /// The same if one of them says that it is no use to go on.
+    is_the_end: bool,
+    /// Whether a start has ended with it. What its functions have said is about its own work, and not about that of a start around it.
+    is_of_start: bool,
+}
+
+/// The step that has ended with an error.
+#[derive(Debug, Clone)]
+pub(crate) struct OfStep {
+    pub at: StepId,
+    /// The names that it has in older versions of the program.
+    pub formerly: Vec<String>,
+    /// The start that was in it. Its number is random, so that a run in another database is not taken for this one.
+    pub start: i64,
+    /// Whether the job has gone on without the step before.
+    pub is_settled: bool,
+    /// Whether all of the step is done, and the error came after that.
+    pub is_done: bool,
 }
 
 /// What went wrong, for code that has to tell one from another.
@@ -47,6 +70,8 @@ pub enum ErrorKind {
     GivenUp,
     /// Somebody gave the run up, so nothing can be saved any more.
     Abandoned,
+    /// Another process works on the run, and this start is one that wants to be [`alone`](crate::Job::alone).
+    Running,
     /// Nothing was saved for longer than the time limit.
     TimeLimit,
     /// The tables are missing, or older or newer than this version of the crate.
@@ -74,7 +99,16 @@ impl Error {
     /// where it was.
     pub(crate) fn of_start(mut self, text: String, steps: Vec<StepReport>) -> Self {
         (self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);
+        self.0.is_of_start = true;
         self
+    }
+
+    /// Whether a run was refused because another process works on it.
+    pub(crate) fn is_running(other: &str) -> Self {
+        let what = format!(
+            "another process works on this run ({other}), and this start wants to be alone"
+        );
+        Error::new(ErrorKind::Running, what)
     }
 
     /// An error that the engine takes for one of its own: from the code that connects a
@@ -89,7 +123,57 @@ impl Error {
             text: None,
             placed: false,
             late: false,
+            step: None,
+            is_mixed: false,
+            is_the_end: false,
+            is_of_start: false,
         }))
+    }
+
+    /// One with which a step has ended.
+    pub(crate) fn of_step(mut self, step: OfStep) -> Self {
+        self.0.step = Some(step);
+        self
+    }
+
+    pub(crate) fn step(&self) -> Option<OfStep> {
+        self.0.step.clone()
+    }
+
+    /// Whether a step has ended with it because of its work, and because of nothing else (R4).
+    pub(crate) fn is_about_the_work(&self) -> bool {
+        use ErrorKind::{Function, GivenUp, TimeLimit};
+        [Function, TimeLimit, GivenUp].contains(&self.0.kind) && !self.0.is_mixed
+    }
+
+    /// Whether a function of this start has said that it is no use to go on, however deep inside of the step it was.
+    pub(crate) fn is_the_end(&self) -> bool {
+        for cause in causes(self) {
+            if let Some(own) = cause.downcast_ref::<Error>() {
+                if own.0.is_of_start || own.0.is_the_end {
+                    return !own.0.is_of_start;
+                }
+            } else if let Some(said) = cause.downcast_ref::<Said>() {
+                return said.cause == Cause::Other;
+            }
+        }
+        false
+    }
+
+    /// One that says what all of these say.
+    pub(crate) fn of(mut self, errors: &[Error]) -> Self {
+        self.0.is_mixed = !errors.iter().all(Error::is_about_the_work);
+        self.0.is_the_end = errors.iter().any(Error::is_the_end);
+        self
+    }
+
+    /// The same for the one with which the step ends, and for others that nobody else hears of.
+    pub(crate) fn and<'a>(mut self, others: impl IntoIterator<Item = &'a Error>) -> Self {
+        for other in others {
+            self.0.is_mixed |= !(self.is_about_the_work() && other.is_about_the_work());
+            self.0.is_the_end |= self.is_the_end() || other.is_the_end();
+        }
+        self
     }
 
     /// One whose message says which step it is about, or that is about none.
@@ -135,8 +219,11 @@ impl Error {
             Ok(own) if own.0.placed => *own,
             Ok(own) => own.or_at(what()),
             Err(other) => {
-                let kind = find::<Error>(&*other).map_or(ErrorKind::Function, Error::kind);
-                Error::new(kind, what()).because(other).placed()
+                let own = find::<Error>(&*other);
+                let kind = own.map_or(ErrorKind::Function, Error::kind);
+                let mut error = Error::new(kind, what());
+                error.0.is_mixed = own.is_some_and(|own| own.0.is_mixed);
+                error.because(other).placed()
             }
         }
     }
@@ -208,8 +295,8 @@ pub(crate) fn chain(
 /// `tokio::time::timeout`. This is for the others: a service that is busy, and the errors of an HTTP client. Many of
 /// those have a type of their own that says nothing to the engine.
 ///
-/// If such an error is about the item all the same, such as a host that only this one names, return it as a text:
-/// `.map_err(|e| e.to_string())`.
+/// If such an error is about the item all the same, such as a host that only this one names, say so with [`bad`]. How often
+/// an item is tried can also have [a limit](crate::Reading::tries).
 ///
 /// | Returned by | What is tried again |
 /// |---|---|
@@ -233,21 +320,75 @@ pub(crate) fn chain(
 /// }
 /// ```
 pub fn passing(error: impl Into<BoxError>) -> BoxError {
-    Box::new(Passing(error.into()))
+    said(Cause::Passing, error)
 }
 
-#[derive(Debug)]
-pub(crate) struct Passing(BoxError);
+/// Says that an item is to blame, whatever the error looks like. It is set aside, up to the
+/// [`limit`](crate::Reading::max_rejects).
+///
+/// Any error of a function that gets one item is one about this item, unless it is a [`passing`] one. So there this is only for
+/// an error that looks like one, such as a connection that is refused by a host that only this item names.
+///
+/// A writer gets many items, and with this it says that one of them is bad, as the database does. The engine looks for the
+/// item in the same way: it gives the writer fewer of them, until one is alone.
+///
+/// ```no_run
+/// # use batchwright::{Result, bad};
+/// # struct Tx;
+/// # async fn update(tx: &mut Tx, account: i64) -> Result<u64> { Ok(1) }
+/// async fn save(tx: &mut Tx, accounts: &[i64]) -> Result<()> {
+///     for account in accounts {
+///         if update(tx, *account).await? == 0 {
+///             return Err(bad(format!("there is no account {account}")));
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
+pub fn bad(error: impl Into<BoxError>) -> BoxError {
+    said(Cause::Data, error)
+}
 
-impl fmt::Display for Passing {
+/// Says that it is no use to go on: no item is to blame, and the same will not work the next time. The step ends at once, also if
+/// items may be set aside or others wait for another try. If it has [`parts`](crate::Step::parts), this start begins no other one.
+///
+/// ```
+/// # use batchwright::{Result, bad, fatal, passing};
+/// /// What becomes of an item whose request was answered like this.
+/// fn check(status: u16) -> Result<()> {
+///     match status {
+///         200 => Ok(()),
+///         401 | 403 => Err(fatal("the password is wrong")), // it would be for all of them
+///         429 | 503 => Err(passing("the service is busy")),
+///         status => Err(bad(format!("status {status}"))),
+///     }
+/// }
+/// ```
+pub fn fatal(error: impl Into<BoxError>) -> BoxError {
+    said(Cause::Other, error)
+}
+
+/// What a function of the job says about its error. It counts more than what the error looks like.
+#[derive(Debug)]
+pub(crate) struct Said {
+    pub cause: Cause,
+    error: BoxError,
+}
+
+fn said(cause: Cause, error: impl Into<BoxError>) -> BoxError {
+    let error = error.into();
+    Box::new(Said { cause, error })
+}
+
+impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.error.fmt(f)
     }
 }
 
-impl StdError for Passing {
+impl StdError for Said {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(&*self.0)
+        Some(&*self.error)
     }
 }
 
@@ -256,6 +397,16 @@ pub(crate) fn find<'a, E: StdError + 'static>(
     error: &'a (dyn StdError + 'static),
 ) -> Option<&'a E> {
     causes(error).find_map(|e| e.downcast_ref())
+}
+
+/// The same, but only of what a function has said itself. What is behind the error of another step or job was said there, and about
+/// something else.
+pub(crate) fn find_own<'a, E: StdError + 'static>(
+    error: &'a (dyn StdError + 'static),
+) -> Option<&'a E> {
+    let is_other = |e: &Error| e.0.step.is_some() || e.0.is_of_start;
+    let mut own = causes(error).take_while(|e| !e.downcast_ref().is_some_and(is_other));
+    own.find_map(|e| e.downcast_ref())
 }
 
 pub(crate) fn has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bool {
@@ -343,10 +494,12 @@ mod tests {
     #[test]
     fn marks_are_found_in_both_orders_and_not_seen() {
         for error in [passing(not_sent("busy")), not_sent(passing("busy"))] {
-            assert!(has::<Passing>(&*error) && has::<NotSent>(&*error));
+            assert!(has::<Said>(&*error) && has::<NotSent>(&*error));
             assert_eq!(chain(&*error, |_| None), "nothing was sent: busy");
         }
         let inside = Error::new(ErrorKind::Function, "no answer").because(passing("busy"));
-        assert!(has::<Passing>(&inside) && !has::<NotSent>(&inside));
+        assert!(has::<Said>(&inside) && !has::<NotSent>(&inside));
+        let first = find::<Said>(&*bad(passing("busy"))).map(|said| said.cause);
+        assert_eq!(first, Some(Cause::Data), "the last word counts");
     }
 }

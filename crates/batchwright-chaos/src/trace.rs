@@ -2,8 +2,8 @@
 
 use batchwright::Result;
 use batchwright::store::{
-    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Room, Save, Settled, StepId, Store, Take,
-    Unfinished,
+    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
+    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
@@ -114,8 +114,11 @@ impl<S: Store> Store for Traced<S> {
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>> {
-        traced("open", key, self.0.open(job, key, params, start))
+        let open = self.0.open(job, key, params, start, lease, alone);
+        traced("open", key, open)
     }
 
     fn finish<'a>(
@@ -150,11 +153,12 @@ impl<S: Store> Store for Traced<S> {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         let around_it = around.map(part).unwrap_or_default();
         let parts = inputs.len();
         let what = format!("{} into {parts}, in {around_it:?} after {seen:?}", at.step);
-        let split = self.0.split(at, start, inputs, around, seen);
+        let split = self.0.split(at, start, inputs, around, seen, formerly);
         traced("split", what, split)
     }
 
@@ -176,9 +180,29 @@ impl<S: Store> Store for Traced<S> {
         traced("done", &at.step, self.0.done(at))
     }
 
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>> {
+        traced("rejected", &at.step, self.0.rejected(at))
+    }
+
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>> {
+        let what = format!("{}: {failure}", at.step);
+        traced("fail", what, self.0.fail(at, start, failure, formerly))
+    }
+
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>> {
         let what = format!("{owners:?}");
-        traced("beat", what, self.0.beat(start, owners))
+        traced("beat", what, self.0.beat(start, lease, owners))
     }
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
@@ -240,7 +264,7 @@ impl<S: Store> Store for Traced<S> {
         traced("settle", what, self.0.settle(claim, seq))
     }
 
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause {
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         let cause = self.0.cause(error);
         line(format_args!("? {cause:?}: {error:?}"));
         cause
@@ -260,6 +284,35 @@ impl<S: Store> Store for Traced<S> {
 
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         self.0.unblock(job, key)
+    }
+
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>> {
+        self.0.stop(job, key)
+    }
+
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>> {
+        self.0.drop_step(job, key, step)
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
+        self.0.runs(query)
+    }
+
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
+        self.0.steps(run)
+    }
+
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
+        self.0.rejects(run, skip, limit)
+    }
+
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
+        self.0.delete(ended)
     }
 }
 

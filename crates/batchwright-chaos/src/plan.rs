@@ -75,6 +75,8 @@ pub struct Case {
     pub unique: bool,
     /// In milliseconds.
     pub lease: u64,
+    /// Whether the functions that write and send have a result for each row.
+    pub each: bool,
 }
 
 /// What is different in each process of a case, as after a new release.
@@ -299,6 +301,8 @@ impl Plan {
             parts: parts as i64,
             unique: dice.percent(50),
             lease: dice.roll(1000, 2000),
+            // With dice of its own, so that the seeds of earlier findings still mean the same.
+            each: Dice::new(!seed).percent(50),
         };
         if kind == Kind::Parts && harm == Harm::Kill && dice.percent(40) {
             return Plan::one_by_one(case, dice);

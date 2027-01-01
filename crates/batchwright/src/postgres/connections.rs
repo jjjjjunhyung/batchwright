@@ -15,7 +15,7 @@ const SIGN_OF_LIFE: Duration = Duration::from_secs(5);
 
 /// How long it takes at most to find out that there is no way to the server. It is less than the usual lease, so that the
 /// reason is known before the engine gives the call up.
-const CONNECT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT: Duration = Duration::from_secs(20);
 
 /// How many connections there are beside those for the functions of the job. One of them is for what a function writes about
 /// items that were sent, if there is no other. So the engine always has one for its calls.
@@ -30,8 +30,8 @@ pub(crate) struct Connections {
     pool: PgPool,
     /// For everything that takes a connection from here. No call of the engine keeps one for long.
     places: Arc<Semaphore>,
-    /// For the transactions in which a function of the job works, as many as the pool may have. One can take hours, so there
-    /// are fewer of these than places. Otherwise nothing could be saved or given back until one of them ends (R15).
+    /// For the transactions in which a function of the job works, as many as the pool may have unless set. One can take hours, so
+    /// there are fewer of these than places. Otherwise nothing could be saved or given back until one of them ends (R15).
     rooms: Rooms,
     /// Those that nobody uses, the last one that was used at the end.
     idle: Mutex<Vec<Idle>>,
@@ -91,8 +91,8 @@ pub(crate) struct Lent {
 }
 
 impl Connections {
-    pub fn new(pool: PgPool) -> Self {
-        let rooms = pool.options().get_max_connections().max(1) as usize;
+    pub fn new(pool: PgPool, rooms: usize) -> Self {
+        let rooms = rooms.clamp(1, Semaphore::MAX_PERMITS - OWN);
         Connections {
             pool,
             places: Arc::new(Semaphore::new(rooms + OWN)),
@@ -101,6 +101,10 @@ impl Connections {
             beats: Own::default(),
             questions: Own::default(),
         }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     /// Room for one more transaction in which a function of the job works.
@@ -275,6 +279,17 @@ impl Lent {
             Err(_) => self.rollback().await,
         }
         worked
+    }
+
+    /// The same, but it is also undone if the work says that nothing of it is to stay.
+    pub async fn keep_if(self, worked: Result<bool>) -> Result<()> {
+        match worked {
+            Ok(false) => {
+                self.rollback().await;
+                Ok(())
+            }
+            worked => self.end(worked.map(|_| ())).await,
+        }
     }
 
     /// Undoes the transaction. If this fails the connection is broken, and the transaction ends with it.

@@ -2,7 +2,7 @@
 //!
 //! ```no_run
 //! use batchwright::{Cx, Job, Result};
-//! use batchwright::postgres::{Pg, PgTx, pool_options};
+//! use batchwright::postgres::{Pg, PgTx};
 //!
 //! async fn job(cx: Cx<PgTx>) -> Result<()> {
 //!     cx.step("old orders").tx(async |tx| {
@@ -13,7 +13,7 @@
 //! }
 //!
 //! # async fn start() -> Result<()> {
-//! let store = Pg::new(pool_options().connect("postgres://localhost/shop").await?);
+//! let store = Pg::connect("postgres://localhost/shop").await?;
 //! store.prepare().await?; // creates the tables, if they are not there
 //! let report = Job::new("clean-up", "2026-12-27").run(&store, job).await?;
 //! println!("{report:?}");
@@ -24,24 +24,29 @@ mod connections;
 mod errors;
 mod statements;
 
+use crate::shared::NoAnswer;
 use crate::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Room, RunState, Save, Settled,
-    StepId, Store, Take, Unfinished, VANISHED_LIMIT, host, limited,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
+    Reject, RejectInfo, Room, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
+    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, left_in_doubt, limited,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
-use connections::{Connections, Lent, Process};
+use connections::{CONNECT, Connections, Lent, Process};
 pub(crate) use errors::cause;
 use errors::{code, error, of_the_engine, severity};
 use serde_json::Value;
-use sqlx::postgres::{PgPoolOptions, PgRow, PgSeverity};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSeverity};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
-use statements::{ANALYZE, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DONE, FORGET, HAS, MANY, SAVE};
+use statements::{
+    ALONE, ANALYZE, AT_WORK, BEAT, BEGIN, BEGIN_TO_WAIT, BEGUN, DELETE, DONE, DOUBT, FAIL, FORGET,
+    HAS, MANY, NAMES, SAVE, START, WORKS, is_alive,
+};
 use std::error::Error as StdError;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
 
@@ -249,24 +254,62 @@ impl DerefMut for PgTx {
 }
 
 impl Pg {
+    /// Keeps the runs in the database with this address, such as `postgres://user:password@host/name`.
+    ///
+    /// The functions of a job can use the [`pool`](Self::pool), which has the [`pool_options`]. The engine has connections of
+    /// its own, see [`new`](Self::new).
+    ///
+    /// Fails at once if the server refuses the connection.
+    pub async fn connect(address: &str) -> Result<Self, Error> {
+        let connected = async {
+            let options: PgConnectOptions = address.parse()?;
+            // A pool would try again for half a minute, and not say what is wrong after that.
+            let connection = timeout(CONNECT, PgConnection::connect_with(&options)).await;
+            let connection = connection.map_err(|_| NoAnswer(CONNECT))??;
+            let _ = connection.close().await;
+            Ok(Self::new(pool_options().connect_lazy_with(options)))
+        };
+        connected
+            .await
+            .map_err(|e| error("connect to the database", e))
+    }
+
     /// Keeps the runs in the database of this pool.
     ///
-    /// It takes no connection out of the pool, so a job can use it up. It opens connections of its own, with
-    /// the options of the pool: one for each transaction in which a function of the job works, but no more than the
-    /// pool may have, and up to four more, for saving and taking parts, for the heartbeat, and to ask whether a
-    /// transaction is still there. They stay open until the `Pg` and its clones are dropped. A
-    /// `before_acquire` and an `after_release` are not called for them.
-    ///
-    /// If more parts work in transactions than the pool may have connections, the others wait for as long as it takes. They
-    /// keep their parts meanwhile, which another process could work on. So let [`each`](crate::Parts::each) work on no more
-    /// of them at once than that.
+    /// It takes no connection out of the pool, so a job can use it up. **It opens connections of its own**, with
+    /// the options of the pool: one for each transaction in which a function of the job works, but no more than
+    /// [`max_transactions`](Self::max_transactions), and up to four more, for saving and taking parts, for the
+    /// heartbeat, and to ask whether a transaction is still there. So with a pool of 10 connections a process can have
+    /// 24 in all. They stay open until the `Pg` and its clones are dropped. A `before_acquire` and an `after_release`
+    /// are not called for them.
     ///
     /// [`pool_options`] makes a pool that also gets over connections that have gone silent.
     pub fn new(pool: PgPool) -> Self {
+        let most = pool.options().get_max_connections() as usize;
         Pg {
-            connections: Arc::new(Connections::new(pool)),
+            connections: Arc::new(Connections::new(pool, most)),
             known: Arc::default(),
         }
+    }
+
+    /// In how many transactions the functions of a job can work at the same time in this process, 1 at least. As many as the
+    /// pool may have connections unless set.
+    ///
+    /// If more parts than this work in transactions, the others wait for as long as it takes. They keep their parts meanwhile,
+    /// which another process could work on. So let [`each`](crate::Parts::each) work on no more of them at once than that.
+    ///
+    /// Call it before the first use. The connections that were opened before are left to the clones made before.
+    pub fn max_transactions(self, most: usize) -> Self {
+        let pool = self.pool().clone();
+        Pg {
+            connections: Arc::new(Connections::new(pool, most)),
+            known: self.known,
+        }
+    }
+
+    /// The pool, for the functions of a job that read from the database themselves.
+    pub fn pool(&self) -> &PgPool {
+        self.connections.pool()
     }
 
     /// Creates the tables, or brings them up to date. Does nothing if they are.
@@ -361,10 +404,10 @@ impl Pg {
     async fn beat_on(
         known: &Known,
         connection: &mut PgConnection,
-        start: i64,
+        (start, lease): (i64, Duration),
         owners: &[(i64, Duration)],
-    ) -> Result<Vec<i64>> {
-        let (mut left, mut lost) = (owners.to_vec(), vec![]);
+    ) -> Result<Beat> {
+        let (mut left, mut beat) = (owners.to_vec(), Beat::default());
         // If another process has locked a lease, because it is just taking the part, that is over in
         // a moment. If it was the owner, whose last save is being committed, it can take long.
         for wait in [0, 5, 15, 30] {
@@ -376,51 +419,81 @@ impl Pg {
             let query = sqlx::query_as(known.sql(BEAT))
                 .bind(start)
                 .bind(ids)
-                .bind(leases);
-            let rows: Vec<(i64, bool)> = query.fetch_all(&mut *connection).await?;
-            left.retain(|(owner, _)| rows.contains(&(*owner, true)));
-            lost.extend(rows.iter().filter(|row| !row.1).map(|row| row.0));
+                .bind(leases)
+                .bind(lease.as_secs_f64());
+            let (stop, busy, lost): (bool, Vec<i64>, Vec<i64>) =
+                query.fetch_one(&mut *connection).await?;
+            left.retain(|(owner, _)| busy.contains(owner));
+            beat.stop = stop;
+            beat.lost.extend(lost);
             if left.is_empty() {
                 break;
             }
         }
-        Ok(lost)
+        Ok(beat)
     }
 
     /// For the calls of an operator. Finds the highest round of the run and locks it, does something
-    /// with its number and its state, and commits.
+    /// with its number and its state, and commits. Returns how many rows the last statement has changed.
     async fn change_run(
         &self,
         what: &str,
         (job, key): (&str, &str),
         statements: impl FnOnce(&str) -> Result<&'static [&'static str]> + Send,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let changed = async {
             let known = self.known().await?;
             let mut tx = self.begin_own(BEGIN_TO_WAIT).await?;
             let changed = async {
-                let sql = "select run, state from batchwright_run where job = $1 and key = $2
-                    order by round desc limit 1 for no key update";
-                let query = sqlx::query_as(known.sql(sql)).bind(job).bind(key);
-                let found: Option<(i64, String)> = query.fetch_optional(&mut *tx).await?;
-                let Some((run, state)) = found else {
-                    return Err(misuse(format!("there is no run `{key}` of `{job}`")));
-                };
+                let (run, state) = Self::lock_run(known, &mut tx, (job, key)).await?;
+                let mut changed = 0;
                 for sql in statements(&state)? {
                     let query = sqlx::query(known.sql(sql)).bind(run);
-                    query.execute(&mut *tx).await?;
+                    changed = query.execute(&mut *tx).await?.rows_affected();
                 }
-                Ok(())
+                Ok(changed)
             };
             let changed = changed.await;
             tx.end(changed).await
         };
         limited(changed).await.map_err(|e| error(what, e))
     }
+
+    /// The highest round of a run and its state. Nobody can take or split anything in it until the end of this transaction.
+    async fn lock_run(
+        known: &Known,
+        tx: &mut PgConnection,
+        (job, key): (&str, &str),
+    ) -> Result<(i64, String)> {
+        let sql = "select run, state from batchwright_run where job = $1 and key = $2
+            order by round desc limit 1 for no key update";
+        let query = sqlx::query_as(known.sql(sql)).bind(job).bind(key);
+        let found: Option<(i64, String)> = query.fetch_optional(tx).await?;
+        found.ok_or_else(|| misuse(format!("there is no run `{key}` of `{job}`")))
+    }
+
+    /// For an operator who needs no lock on a run. Lets `read` have a connection.
+    async fn look<T>(
+        &self,
+        what: &str,
+        read: impl AsyncFnOnce(&Known, &mut PgConnection) -> Result<T>,
+    ) -> Result<T, Error> {
+        let looked = async {
+            let (known, mut connection) = self.lend_for_tables().await?;
+            let read = read(known, &mut connection).await;
+            connection.back();
+            read
+        };
+        limited(looked).await.map_err(|e| error(what, e))
+    }
 }
 
 fn misuse(what: String) -> BoxError {
     Error::new(ErrorKind::Misuse, what).into()
+}
+
+fn is_not_open((job, key): (&str, &str)) -> BoxError {
+    misuse(format!("the run `{key}` of `{job}` is not open"))
 }
 
 /// The answer to `again` for a run that is open.
@@ -489,6 +562,71 @@ async fn undone(
     query.fetch_all(connection).await
 }
 
+/// Lets nobody save anything for this step or inside of it any more until the transaction ends.
+async fn hold(
+    connection: &mut PgConnection,
+    known: &Known,
+    run: i64,
+    step: &str,
+) -> Result<(), sqlx::Error> {
+    let query = sqlx::query(known.sql(&statements::hold()));
+    query.bind(run).bind(step).execute(connection).await?;
+    Ok(())
+}
+
+/// Whether a step is there, whether it is done, and whether somebody works on it or inside of it.
+async fn state_of_step(
+    connection: &mut PgConnection,
+    known: &Known,
+    run: i64,
+    step: &str,
+) -> Result<(bool, bool, bool), sqlx::Error> {
+    let query = sqlx::query_as(known.sql(&statements::state_of_step()));
+    query.bind(run).bind(step).fetch_one(connection).await
+}
+
+/// Ends a step that is not done without a result, with what is inside of it. Nobody saves anything for it, see [`hold`].
+async fn end_step(
+    connection: &mut PgConnection,
+    known: &Known,
+    run: i64,
+    step: &str,
+    failure: &str,
+) -> Result<()> {
+    let query = sqlx::query(known.sql(&statements::fail_all()));
+    let query = query.bind(run).bind(step).bind(failure);
+    query.execute(&mut *connection).await?;
+    let query = sqlx::query_as(known.sql(&statements::notes())).bind(run);
+    let notes: Vec<(String, i32, String)> = query.bind(step).fetch_all(&mut *connection).await?;
+    let (mut steps, mut parts, mut rejects) = (vec![], vec![], vec![]);
+    for (step, part, note) in notes {
+        for reject in left_in_doubt(&serde_json::from_str(&note)?) {
+            steps.push(step.clone());
+            parts.push(part);
+            rejects.push(reject);
+        }
+    }
+    if !rejects.is_empty() {
+        let (positions, (kinds, reasons)) = columns(&rejects);
+        let query = sqlx::query(known.sql(DOUBT)).bind(run);
+        let query = query.bind(steps).bind(parts).bind(positions);
+        let query = query.bind(kinds).bind(reasons);
+        query.execute(&mut *connection).await?;
+    }
+    for sql in statements::close() {
+        let query = sqlx::query(known.sql(&sql)).bind(run).bind(step);
+        query.execute(&mut *connection).await?;
+    }
+    Ok(())
+}
+
+/// The positions of items that were set aside, and what kind they are of and why.
+fn columns(rejects: &[Reject]) -> (Vec<String>, (Vec<&'static str>, Vec<&str>)) {
+    let each = rejects.iter();
+    each.map(|r| (text(&r.position), (r.kind, &*r.reason)))
+        .unzip()
+}
+
 /// The first text after all those that begin with `within`, which ends with a space.
 fn end_of(within: &str) -> String {
     match within.strip_suffix(' ') {
@@ -510,6 +648,84 @@ fn done(row: &PgRow) -> Result<Done> {
     Ok(Done {
         output: json(row.try_get(0)?)?.unwrap_or_default(),
         counts: counts(row, 1)?,
+        failure: row.try_get(5)?,
+        renamed_to: row.try_get(6)?,
+    })
+}
+
+/// A time that the database has given in microseconds.
+fn time(row: &PgRow, column: usize) -> Result<Option<SystemTime>> {
+    let time = |micros: i64| {
+        let distance = Duration::from_micros(micros.unsigned_abs());
+        match micros < 0 {
+            true => SystemTime::UNIX_EPOCH.checked_sub(distance),
+            false => SystemTime::UNIX_EPOCH.checked_add(distance),
+        }
+    };
+    let micros: Option<i64> = row.try_get(column)?;
+    let time = micros
+        .map(|micros| time(micros).ok_or("the database has a time that this system does not know"));
+    Ok(time.transpose()?)
+}
+
+/// The same for one that is always there.
+fn time_of(row: &PgRow, column: usize) -> Result<SystemTime> {
+    Ok(time(row, column)?.unwrap_or(SystemTime::UNIX_EPOCH))
+}
+
+/// An answer to [`statements::runs`].
+fn run_info(row: &PgRow) -> Result<RunInfo> {
+    let mut info = RunInfo {
+        run: row.try_get(0)?,
+        job: row.try_get(1)?,
+        key: row.try_get(2)?,
+        round: row.try_get(3)?,
+        state: row.try_get(4)?,
+        params: json(row.try_get(5)?)?,
+        value: json(row.try_get(6)?)?,
+        created_at: time_of(row, 7)?,
+        ended_at: time(row, 8)?,
+        last_start: None,
+    };
+    if let Some(host) = row.try_get(9)? {
+        info.last_start = Some(StartInfo {
+            host,
+            began_at: time_of(row, 10)?,
+            seen_at: time_of(row, 11)?,
+            ended_at: time(row, 12)?,
+            is_alive: row.try_get(13)?,
+            ending: row.try_get(14)?,
+            failure: row.try_get(15)?,
+        });
+    }
+    Ok(info)
+}
+
+/// An answer to [`statements::steps`].
+fn step_info(row: &PgRow) -> Result<StepInfo> {
+    let count = |column| -> Result<u64> { Ok(u64::try_from(row.try_get::<i64, _>(column)?)?) };
+    Ok(StepInfo {
+        step: row.try_get(0)?,
+        parts: count(1)?,
+        failure: row.try_get(2)?,
+        created_at: time_of(row, 3)?,
+        done: count(4)?,
+        counts: counts(row, 5)?,
+        saved_at: time(row, 9)?,
+        owned: count(10)?,
+        given_up: row.try_get(11)?,
+    })
+}
+
+/// An answer to [`statements::rejects`].
+fn reject_info(row: &PgRow) -> Result<RejectInfo> {
+    Ok(RejectInfo {
+        step: row.try_get(0)?,
+        part: row.try_get(1)?,
+        position: json(row.try_get(2)?)?.unwrap_or_default(),
+        kind: row.try_get(3)?,
+        reason: row.try_get(4)?,
+        created_at: time_of(row, 5)?,
     })
 }
 
@@ -534,7 +750,7 @@ impl Pg {
         connection: &mut PgConnection,
         (job, key): (&str, &str),
         params: &Value,
-        start: i64,
+        (start, lease, alone): (i64, Duration, bool),
     ) -> Result<Opened> {
         // Asked for every time, because another program can bring the tables up to date.
         let version = known.sql("select version from batchwright_version");
@@ -559,26 +775,35 @@ impl Pg {
                     .bind(text(params));
                 query.execute(&mut *connection).await?;
             }
-            let sql = "select run, state, params::text, value::text from batchwright_run where job = $1 and key = $2
-                order by round desc limit 1";
-            let query = sqlx::query_as(known.sql(sql)).bind(job).bind(key);
-            let found: (i64, String, Option<String>, Option<String>) =
-                query.fetch_one(&mut *connection).await?;
-            // Somebody can have begun the run anew since the update.
-            if let (run, state, Some(params), value) = found {
+            // Of two starts that want to be alone, the second one waits here until the first one is written down.
+            let lock = if alone { "for no key update" } else { "" };
+            let sql = format!(
+                "select run, state, params::text, value::text from batchwright_run where job = $1 and key = $2
+                order by round desc limit 1 {lock}"
+            );
+            let query = sqlx::query_as(known.sql(&sql)).bind(job).bind(key);
+            let found: Option<(i64, String, Option<String>, Option<String>)> =
+                query.fetch_optional(&mut *connection).await?;
+            // Somebody can have begun the run anew since the update, or have deleted it. This can have waited for the end of that.
+            if let Some((run, state, Some(params), value)) = found {
                 break (run, state, params, value);
             }
         };
+        let mut other = None;
         let state = match state.as_str() {
             "completed" => RunState::Completed(json(value)?.unwrap_or_default()),
             "abandoned" => RunState::Abandoned,
             _ => {
-                let sql = "insert into batchwright_start (start, run, host) values ($1, $2, $3) on conflict do nothing";
-                let query = sqlx::query(known.sql(sql))
-                    .bind(start)
-                    .bind(run)
-                    .bind(host());
-                query.execute(&mut *connection).await?;
+                let sql = if alone { ALONE } else { START };
+                let query = sqlx::query(known.sql(sql)).bind(start).bind(run);
+                let query = query.bind(host()).bind(lease.as_secs_f64());
+                if let Some(row) = query.fetch_optional(&mut *connection).await? {
+                    other = Some(Other {
+                        host: row.try_get(0)?,
+                        heard: row.try_get(1)?,
+                        left: Duration::try_from_secs_f64(row.try_get(2)?).unwrap_or_default(),
+                    });
+                }
                 RunState::Open
             }
         };
@@ -586,7 +811,81 @@ impl Pg {
             run,
             state,
             params: serde_json::from_str(&params)?,
+            other,
         })
+    }
+
+    /// In a transaction that waits. If this returns `false`, nothing of it is to stay.
+    async fn fail_in(
+        known: &Known,
+        tx: &mut PgConnection,
+        at: &StepId,
+        start: i64,
+        (failure, formerly): (&str, &[String]),
+    ) -> Result<bool> {
+        let (run, step) = (at.run, &*at.step);
+        let query = sqlx::query(known.sql(AT_WORK)).bind(run).bind(start);
+        if query.fetch_optional(&mut *tx).await?.is_none() {
+            return Ok(false);
+        }
+        // Somebody may be saving the last part. Nobody must see the step done before this and failed after it.
+        hold(tx, known, run, step).await?;
+        match state_of_step(tx, known, run, step).await? {
+            (false, ..) => {
+                if Self::takes_names(known, &mut *tx, at, start, formerly).await? {
+                    let query = sqlx::query(known.sql(FAIL)).bind(run).bind(step);
+                    query.bind(start).bind(failure).execute(tx).await?;
+                } else {
+                    return Ok(false);
+                }
+            }
+            (_, true, _) => {}
+            _ => end_step(tx, known, run, step, failure).await?,
+        }
+        Ok(true)
+    }
+
+    /// Whether nobody has begun the step under one of its older names. Nobody can do it after this, if the transaction is
+    /// committed (R8). The run has to be locked before.
+    async fn takes_names(
+        known: &Known,
+        tx: &mut PgConnection,
+        at: &StepId,
+        start: i64,
+        formerly: &[String],
+    ) -> Result<bool> {
+        if formerly.is_empty() {
+            return Ok(true);
+        }
+        let names = sqlx::query_scalar(known.sql(NAMES));
+        let names = names.bind(at.run).bind(&*at.step).bind(start);
+        let names: Vec<bool> = names.bind(formerly).fetch_all(tx).await?;
+        Ok(!names.contains(&false))
+    }
+
+    /// In a transaction that waits.
+    async fn drop_step_in(
+        known: &Known,
+        tx: &mut PgConnection,
+        (job, key): (&str, &str),
+        step: &str,
+    ) -> Result<()> {
+        let (run, state) = Self::lock_run(known, tx, (job, key)).await?;
+        if state != "open" {
+            return Err(is_not_open((job, key)));
+        }
+        // An owner can still save after its lease has run out.
+        hold(tx, known, run, step).await?;
+        let why = match state_of_step(tx, known, run, step).await? {
+            (false, ..) => "is not one of them",
+            (_, true, _) => "is done",
+            (.., true) => "has a part on which somebody works",
+            _ => return end_step(tx, known, run, step, TAKEN_OUT).await,
+        };
+        let what = format!(
+            "of the steps of the run `{key}` of `{job}`, `{step}` cannot be taken out: it {why}"
+        );
+        Err(misuse(what))
     }
 
     /// In a transaction.
@@ -626,6 +925,7 @@ impl Pg {
                 }
                 ("completed", None)
             }
+            (Ending::AlreadyCompleted, _) => ("completed", None),
             (Ending::Stopped(why), _) => ("stopped", why.as_ref()),
             (Ending::Failed(failure), _) => ("failed", Some(failure)),
         };
@@ -650,7 +950,7 @@ impl Pg {
         inputs: &[Value],
         around: Option<&Claim>,
         seen: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, bool)> {
         let query = sqlx::query_as(known.sql(&statements::split()))
             .bind(at.run)
             .bind(&*at.step)
@@ -658,12 +958,39 @@ impl Pg {
             .bind(inputs.iter().map(text).collect::<Vec<_>>())
             .bind(seen)
             .bind(around.map_or(0, |claim| claim.owner));
-        let (lost, split): (Option<Vec<String>>, bool) = query.fetch_one(&mut *connection).await?;
-        if split && inputs.len() > MANY {
-            // It is only slower without. The role may not be allowed to do it.
-            let _ = sqlx::query(known.sql(ANALYZE)).execute(connection).await;
-        }
-        Ok(lost.unwrap_or_default())
+        let (lost, split): (Option<Vec<String>>, bool) = query.fetch_one(connection).await?;
+        Ok((lost.unwrap_or_default(), split))
+    }
+
+    /// The same for a step that has older names. If the run knows it by one of them, nothing of this stays (R8).
+    async fn split_renamed(
+        &self,
+        at: &StepId,
+        start: i64,
+        inputs: &[Value],
+        around: Option<&Claim>,
+        (seen, formerly): (&[String], &[String]),
+    ) -> Result<(Vec<String>, bool)> {
+        let known = self.known().await?;
+        let mut tx = self.begin_own(BEGIN).await?;
+        let mut lost = vec![];
+        let split = async {
+            // The run comes first, as everywhere.
+            let query = sqlx::query(known.sql(WORKS)).bind(at.run).bind(start);
+            if query.fetch_optional(&mut *tx).await?.is_none()
+                || !Self::takes_names(known, &mut tx, at, start, formerly).await?
+            {
+                return Ok(false);
+            }
+            let split = Self::split_on(known, &mut tx, at, start, inputs, around, seen);
+            let (undone, split) = split.await?;
+            lost = undone;
+            Ok(split)
+        };
+        let split = split.await;
+        let is_split = *split.as_ref().unwrap_or(&false);
+        tx.keep_if(split).await?;
+        Ok((lost, is_split))
     }
 
     async fn take_on(
@@ -746,11 +1073,7 @@ impl Pg {
         let refused = |e: sqlx::Error| CommitError::Refused(of_the_engine(e.into()));
         let known = self.known().await.map_err(CommitError::Refused)?;
         let count = |n: u64| i64::try_from(n).map_err(|e| CommitError::Refused(e.into()));
-        let (positions, (kinds, reasons)): (Vec<_>, (Vec<_>, Vec<_>)) = save
-            .rejects
-            .iter()
-            .map(|r| (text(&r.position), (r.kind, &*r.reason)))
-            .unzip();
+        let (positions, (kinds, reasons)) = columns(&save.rejects);
         let query = sqlx::query_as(known.sql(SAVE))
             .bind(claim.at.run)
             .bind(&*claim.at.step)
@@ -818,12 +1141,24 @@ impl Store for Pg {
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>> {
         Box::pin(async move {
-            let (known, mut connection) = self.lend_for_tables().await?;
-            let opened = Self::open_on(known, &mut connection, (job, key), params, start);
-            let opened = opened.await;
-            connection.back();
+            let known = self.known().await?;
+            let start = (start, lease, alone);
+            let opened = if alone {
+                // The lock on the run has to last until the start is written down.
+                let mut tx = self.begin_own(BEGIN).await?;
+                let opened = Self::open_on(known, &mut tx, (job, key), params, start).await;
+                tx.end(opened).await
+            } else {
+                let mut connection = self.lend().await?;
+                let opened = Self::open_on(known, &mut connection, (job, key), params, start);
+                let opened = opened.await;
+                connection.back();
+                opened
+            };
             opened.map_err(of_the_engine)
         })
     }
@@ -889,13 +1224,33 @@ impl Store for Pg {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let (known, mut connection) = self.lend_for_tables().await?;
-            let lost = Self::split_on(known, &mut connection, at, start, inputs, around, seen);
-            let lost = lost.await;
-            connection.back();
-            lost.map_err(of_the_engine)
+            let split = match formerly.is_empty() {
+                true => {
+                    let (known, mut connection) = self.lend_for_tables().await?;
+                    let split =
+                        Self::split_on(known, &mut connection, at, start, inputs, around, seen);
+                    let split = split.await;
+                    connection.back();
+                    split
+                }
+                false => {
+                    let names = (seen, formerly);
+                    self.split_renamed(at, start, inputs, around, names).await
+                }
+            };
+            let (lost, is_split) = split.map_err(of_the_engine)?;
+            if is_split && inputs.len() > MANY {
+                // It is only slower without. The role may not be allowed to do it.
+                let (known, mut connection) = self.lend_for_tables().await?;
+                let _ = sqlx::query(known.sql(ANALYZE))
+                    .execute(&mut *connection)
+                    .await;
+                connection.back();
+            }
+            Ok(lost)
         })
     }
 
@@ -933,14 +1288,50 @@ impl Store for Pg {
         })
     }
 
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>> {
+        Box::pin(async move {
+            let (known, mut connection) = self.lend_for_tables().await?;
+            let rejected = async {
+                let sql = "select coalesce(sum(rejected), 0)::bigint from batchwright_part where run = $1 and step = $2";
+                let query = sqlx::query_scalar(known.sql(sql));
+                let query = query.bind(at.run).bind(&*at.step);
+                let rejected: i64 = query.fetch_one(&mut *connection).await?;
+                Ok(u64::try_from(rejected)?)
+            };
+            let rejected: Result<_> = rejected.await;
+            connection.back();
+            rejected.map_err(of_the_engine)
+        })
+    }
+
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            let known = self.known().await?;
+            let mut tx = self.begin_own(BEGIN_TO_WAIT).await?;
+            let failed = Self::fail_in(known, &mut tx, at, start, (failure, formerly)).await;
+            tx.keep_if(failed).await.map_err(of_the_engine)
+        })
+    }
+
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>> {
         Box::pin(async move {
             let mut own = self.connections.own(&self.connections.beats).await?;
             let known = self.known_on(&mut own).await?;
-            let lost = Self::beat_on(known, &mut own, start, owners).await;
-            let lost = lost.map_err(of_the_engine)?;
+            let beat = Self::beat_on(known, &mut own, (start, lease), owners).await;
+            let beat = beat.map_err(of_the_engine)?;
             own.back();
-            Ok(lost)
+            Ok(beat)
         })
     }
 
@@ -1075,7 +1466,7 @@ impl Store for Pg {
         })
     }
 
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause {
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         errors::cause(error)
     }
 
@@ -1084,7 +1475,7 @@ impl Store for Pg {
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
-        Box::pin(self.change_run("give up the run", (job, key), move |state| {
+        let given_up = self.change_run("give up the run", (job, key), move |state| {
             if state == "completed" {
                 return Err(misuse(format!("the run `{key}` of `{job}` is completed")));
             }
@@ -1094,7 +1485,8 @@ impl Store for Pg {
                 "update batchwright_part set owner = 0 where run = $1 and not done",
                 "update batchwright_lease set owner = 0 where run = $1",
             ])
-        }))
+        });
+        Box::pin(async { given_up.await.map(drop) })
     }
 
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
@@ -1105,7 +1497,7 @@ impl Store for Pg {
                 }
                 Ok(&["insert into batchwright_run (job, key, round) select job, key, round + 1 from batchwright_run where run = $1"])
             });
-            begun.await.map_err(|e| {
+            begun.await.map(drop).map_err(|e| {
                 let cause = e.source().and_then(|e| e.downcast_ref());
                 match cause.and_then(code).as_deref() {
                     // Somebody else has done it at the same moment.
@@ -1117,9 +1509,88 @@ impl Store for Pg {
     }
 
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
-        Box::pin(self.change_run("unblock the run", (job, key), |_| {
+        let unblocked = self.change_run("unblock the run", (job, key), |_| {
             Ok(&["update batchwright_lease set owner = 0, vanished = 0
                 where run = $1 and (owner = 0 or until < clock_timestamp())"])
+        });
+        Box::pin(async { unblocked.await.map(drop) })
+    }
+
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>> {
+        Box::pin(self.change_run("stop the run", (job, key), move |state| {
+            if state != "open" {
+                return Err(is_not_open((job, key)));
+            }
+            Ok(&[concat!(
+                "update batchwright_start set stop = true where run = $1 and ",
+                is_alive!()
+            )])
         }))
+    }
+
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let dropped = async {
+                let known = self.known().await?;
+                let mut tx = self.begin_own(BEGIN_TO_WAIT).await?;
+                let dropped = Self::drop_step_in(known, &mut tx, (job, key), step).await;
+                tx.end(dropped).await
+            };
+            let dropped = limited(dropped).await;
+            dropped.map_err(|e| error("take a step out of the run", e))
+        })
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
+        let (job, open, limit) = query.parts();
+        Box::pin(self.look("read the runs", async move |known, connection| {
+            let query = sqlx::query(known.sql(&statements::runs()));
+            let query = query.bind(job).bind(open).bind(i64::from(limit));
+            let rows = query.fetch_all(connection).await?;
+            rows.iter().map(run_info).collect()
+        }))
+    }
+
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
+        Box::pin(
+            self.look("read the steps of a run", async move |known, connection| {
+                let query = sqlx::query(known.sql(&statements::steps()));
+                let query = query.bind(run).bind(VANISHED_LIMIT);
+                let rows = query.fetch_all(connection).await?;
+                rows.iter().map(step_info).collect()
+            }),
+        )
+    }
+
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
+        let what = "read the items of a run that were set aside";
+        Box::pin(self.look(what, async move |known, connection| {
+            let query = sqlx::query(known.sql(&statements::rejects())).bind(run);
+            let query = query.bind(i64::try_from(skip)?).bind(i64::from(limit));
+            let rows = query.fetch_all(connection).await?;
+            rows.iter().map(reject_info).collect()
+        }))
+    }
+
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
+        Box::pin(async move {
+            let mut deleted = 0;
+            loop {
+                let some = self.look("delete old runs", async |known, connection| {
+                    let ended = ended.min(HUNDRED_YEARS).as_secs_f64();
+                    let query = sqlx::query(known.sql(DELETE)).bind(ended);
+                    Ok(query.execute(connection).await?.rows_affected())
+                });
+                match some.await? {
+                    0 => return Ok(deleted),
+                    some => deleted += some,
+                }
+            }
+        })
     }
 }

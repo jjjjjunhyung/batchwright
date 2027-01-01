@@ -14,6 +14,7 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | other parameters | `params`. A start with other values than the first one is refused (R3). What may change between two starts is an ordinary argument of your function |
 | `ExecutionContext` | the position of a part, the value a step returned, the input of a part |
 | job repository, `BATCH_*` tables | a `Store` with tables of its own. The two do not read each other's history |
+| `ResourcelessJobRepository` | `batchwright::memory::Memory` |
 
 ## Jobs and flows
 
@@ -21,14 +22,18 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 |---|---|
 | `JobBuilder`, `@Bean Job` | an ordinary `async fn` |
 | `next`, `on("..").to(..)`, `JobExecutionDecider` | the next line, `if` and `match`. Decide on values that steps returned, because they stay the same when the run is carried on |
+| `on("FAILED").to(..)` | the step returns an error, and `cx.go_on_without(error)` lets the job go on. From then on every start takes that way, and the run can be completed (R4) |
 | split flow | `tokio::join!`, where every flow comes to its end. `tokio::try_join!` cuts the others off at the first error |
 | `@StepScope`, `#{jobParameters[..]}` | arguments of the function |
 | `ExecutionContextPromotionListener` | a step returns a value, and the next one uses it |
-| listeners | code before and after the step, or in the functions it is given |
+| listeners | code before and after the step, or in the functions it is given. For whoever only wants to watch there are events of `tracing` (R32) |
+| Micrometer metrics, `BatchMetrics` | the events of `tracing`, and `Report::steps` with the counts and the time of each step |
 | `RunIdIncrementer` | not needed. Another key is another run, and `again` repeats one |
 | `allowStartIfComplete` | not there. Code outside of a step runs in every start, but also in a second process that joins while the first one works. If it deletes something there, what the first one has written is gone, and both end well. So it must not change anything (R7). What a load has to clean up before it is a step of its own, `.tx(..)`, which is done once for the run |
 | `startLimit` | not there. A part whose processes vanish five times in a row is given up (R13) |
 | `JobLauncher`, `JobOperator.start`, command line runner | `Job::run(..)` in your own `main`. An error there makes the process exit with 1 |
+| a `TaskExecutor` for the job launcher, so that a request does not wait | `Job::spawn(..)` |
+| `JobExplorer`, `JobRepository.findRunningJobExecutions` | `store.runs(..)`, `store.steps(run)`, `store.rejects(run, ..)` |
 | scheduler | not there, as in Spring Batch: cron, a Kubernetes CronJob, or your own code |
 
 ## Steps
@@ -42,12 +47,17 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | `JdbcPagingItemReader` | `pages("id", fetch, key)` with your own query |
 | `JdbcCursorItemReader` | not there. In Spring Batch it reads the same query from the beginning after a crash and passes over as many rows as it has read before, whatever these are by then. `pages` goes on after the last key |
 | `FlatFileItemReader` | `csv`. Other formats need a `Source` of your own |
+| `linesToSkip`, `comments`, `encoding`, `quoteCharacter` | `.skip_lines(3)`, `.comment(b'#')`, `.decode(..)`, `.quote(b'\'')` |
 | `ItemProcessor`, returning `null` | `.map(..)`, `.filter_map(..)` returning `None` |
+| `ItemCountAware`, `ResourceAware` | `.with_position()`. Every function gets the item with the place where it was read |
 | `AsyncItemProcessor` | `.at_once(20)`. The order stays (R17) |
 | `JdbcBatchItemWriter` and other writers | the function given to `.write(..)`, with your own SQL and the transaction of the chunk |
-| `KafkaItemWriter`, mail, HTTP | `.send(doubt, ..)`, which says what happens to items that may have gone out twice (R22) |
-| `skip`, `skipLimit`, `SkipListener` | `.max_rejects(10)`. Each rejected item is a row in `batchwright_reject` |
-| `retry`, `retryLimit`, back-off | errors that pass are tried again without asking: those of the database, and lost connections to anything. Any other one that is worth another try comes back as `passing(error)` (R19) |
+| `KafkaItemWriter`, mail, HTTP | `.send(doubt, ..)`, which says what happens to items that may have gone out twice (R22), or `.send_each(doubt, ..)`, if there is an answer for each item |
+| `skip`, `skipLimit`, `SkipListener` | `.max_rejects(10)`, for each part or for all parts of a step together. Each rejected item is a row in `batchwright_reject` |
+| `skip(Some.class)`, `noSkip(Other.class)` | the function says it with the error: `bad(error)`, `fatal(error)` (R21) |
+| `retry(Some.class)`, back-off | errors that pass are tried again without asking: those of the database, and lost connections to anything. Any other one that is worth another try comes back as `passing(error)` (R19) |
+| `retryLimit` | `.tries(5)`. After that the item is a bad one. Without it a function is tried again for as long as the `patience` of the step |
+| `taskTimeout`, settings of a step | `cx.step("load").time_limit(..).patience(..)` |
 | `noRollback`, `processorNonTransactional` | not needed: items are kept until their chunk is saved |
 | `readerIsTransactionalQueue`, messages from a queue | not there. A queue has no position to go on from, and a source does not hear when its items were saved, so a crash would lose what was taken from the queue by then. Put the messages into a table first, and read that |
 
@@ -58,9 +68,9 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | partitioned step, `Partitioner`, `gridSize` | `.parts(split).each(4, ..)`. The split returns one input for each partition and is stored once (R10). 4 of them are worked on at the same time in each process |
 | remote partitioning, remote chunking, a broker | start the same job in more processes. They share the parts through the database |
 | multi-threaded step | `.at_once(8)`. As in Spring Batch 6 the items of a chunk are worked on at the same time, and read and written one after the other. It is one task, so this helps with waiting. For work that computes see [below](#more-than-one-core) |
-| `JobExecutionAlreadyRunningException` while another process works | a second start is not refused. It joins, and the two share the parts. If there is only one, it waits until the other is done, and returns the same result (R2) |
+| `JobExecutionAlreadyRunningException` while another process works | with `Job::alone` the second start is refused. Otherwise it joins, and the two share the parts. If there is only one, it waits until the other is done, and returns the same result (R2) |
 | the same after a crash, `recover` | the next start waits until the lease of the dead process is over, at most 30 seconds, and goes on by itself (R11) |
-| `JobOperator.stop` | `.stop_on(signal)` for a start (R29) |
+| `JobOperator.stop` | `store.stop(job, key)` from anywhere, or `.stop_on(signal)` in the process itself (R29) |
 | `JobOperator.abandon` | `store.abandon(job, key)` (R5), see [tables.md](tables.md#what-to-do) |
 
 ## Different on purpose
@@ -91,20 +101,11 @@ Or start the same job in more processes, which share the parts of a step (R11).
 
 ## Not there yet
 
-- Telling errors of an item apart, as `skip` and `retry` do by their type. Every error of an item that is not
-  a passing one counts towards `max_rejects`. Until then the function decides: it returns `passing(error)`, or
-  leaves the item out with `None` and writes down why. An error made with `batchwright::Error::new` ends the step at once.
-- A step that may fail without the run failing, as `on("FAILED").to(..)`. Until then the function of a `.run` returns
-  the error as a value, `Ok(Err(text))`, and the next line looks at it. In a `.tx` that does not work after an
-  error of PostgreSQL, because the transaction is over then. Do the work in a savepoint there (`tx.begin()` of sqlx). A
-  step for items has no such value. Its error can be kept while another step runs, and has to be returned after that: the run
-  stays open.
-- Anything to see while a job runs: log lines, metrics, tracing. Until then: SQL, see
-  [tables.md](tables.md#what-to-ask).
-- Stopping a run from outside of its processes. Until then: a signal to each of them, with `.stop_on(..)`.
 - The rejected item itself, as a `SkipListener` gets it. Its position and the reason are kept, not its content.
 - A place for work on a whole chunk before it is written, such as one query for all its items. Until then: in
   the function of the source or in the writer.
+- A limit for bad items as a share of all, such as 1 %. Until then: compare the `Counts` that a step returns, and return an
+  error.
+- More than one core without `spawn_blocking` or a second process, and one large file in several parts.
 - MySQL, Oracle and SQL Server.
-- Files with columns of a fixed width, files as output, JSON Lines, XML.
-- Help with testing jobs without a database.
+- Files with columns of a fixed width, files as output, compressed files, JSON Lines, XML.

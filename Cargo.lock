@@ -105,7 +105,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "batchwright"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "batchwright-testkit",
@@ -118,11 +118,12 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "batchwright-chaos"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "batchwright",
  "futures-util",
@@ -135,13 +136,14 @@ dependencies = [
 
 [[package]]
 name = "batchwright-testkit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "batchwright",
  "futures-util",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -24,7 +24,9 @@ create table batchwright_start (
     seen_at timestamptz not null default clock_timestamp(),
     ended_at timestamptz,
     ending text check (ending in ('completed', 'stopped', 'failed')),
-    failure text
+    failure text,
+    until timestamptz not null default clock_timestamp(),
+    stop boolean not null default false
 );
 create index on batchwright_start (run);
 
@@ -34,6 +36,8 @@ create table batchwright_step (
     parts int not null,
     start bigint not null,
     created_at timestamptz not null default clock_timestamp(),
+    failure text,
+    renamed_to text,
     primary key (run, step)
 );
 
@@ -80,7 +84,7 @@ create table batchwright_reject (
     step text collate "C" not null,
     part int not null,
     position json not null,
-    kind text not null check (kind in ('read', 'work', 'write', 'doubt')),
+    kind text not null check (kind in ('read', 'work', 'write', 'send', 'doubt')),
     reason text not null,
     created_at timestamptz not null default clock_timestamp(),
     id bigint generated always as identity primary key

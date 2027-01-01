@@ -376,3 +376,115 @@ fn steps_in_tasks_that_are_left_behind() {
 fn steps_in_tasks_that_are_left_behind_by_two_processes() {
     explore_tasks(2);
 }
+
+// ----- beside other work, in real time -----
+
+/// The program has one thread, as a small server does. Its other work goes on while the job keeps a thread busy.
+#[tokio::test]
+async fn a_job_can_run_beside_other_work() {
+    let sim = Sim::new(1);
+    let p = sim.process("a");
+    let numbers = p.numbers(1..=7);
+    let mut job = Job::new("import", "1").spawn(&p, async move |cx: Cx<SimTx>| {
+        let numbers = cx.step("load").read(numbers).chunks(3);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            std::thread::sleep(Duration::from_millis(100));
+            for n in items {
+                tx.insert("orders", *n, "").await?;
+            }
+            Ok(())
+        };
+        Ok(numbers.write(write).await?.written)
+    });
+    let mut others = 0;
+    let report = loop {
+        tokio::select! {
+            report = &mut job => break report.unwrap(),
+            () = sleep(Duration::from_millis(10)) => others += 1,
+        }
+    };
+    assert_eq!((report.value, sim.keys("orders").len()), (7, 7));
+    assert!(others >= 15, "only {others}");
+}
+
+/// The program can ask the job to stop, and so can the signal that the job was given.
+#[tokio::test]
+async fn a_job_beside_other_work_can_be_stopped() {
+    for by_signal in [false, true] {
+        let sim = Sim::new(1);
+        let (signal, asked) = tokio::sync::oneshot::channel::<()>();
+        let job = Job::new("job", "1").stop_on(async {
+            asked.await.expect("it is sent, or kept until the end");
+        });
+        let p = sim.process("a");
+        let numbers = p.numbers(1..=10_000);
+        let job = job.spawn(&p, async move |cx: Cx<SimTx>| {
+            let numbers = cx.step("load").read(numbers).chunks(1);
+            Ok(numbers.write(async |_, _| Ok(())).await?.written)
+        });
+        sleep(Duration::from_millis(50)).await;
+        assert!(!sim.completed());
+        match by_signal {
+            true => signal.send(()).unwrap(),
+            false => job.stop(),
+        }
+        assert_eq!(job.await.unwrap_err().kind(), ErrorKind::Stopped);
+    }
+}
+
+/// Nobody waits for the job any more, so nobody can stop it. It goes on.
+#[tokio::test]
+async fn a_job_goes_on_if_nobody_waits_for_it() {
+    let sim = Sim::new(1);
+    let job = Job::new("job", "1").spawn(&sim.process("a"), async |cx: Cx<SimTx>| {
+        let nap = async |_| {
+            sleep(Duration::from_millis(50)).await;
+            Ok(())
+        };
+        Ok(cx.step("nap").run(nap).await?)
+    });
+    drop(job);
+    while !sim.completed() {
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "something is broken")]
+async fn a_panic_in_a_job_beside_other_work_is_heard_of() {
+    let sim = Sim::new(1);
+    let job = Job::new("job", "1").spawn(&sim.process("a"), async |cx: Cx<SimTx>| {
+        let step = cx
+            .step("step")
+            .run(async |_| -> Result<()> { panic!("something is broken") });
+        Ok(step.await?)
+    });
+    let _ = job.await;
+}
+
+/// The runtime has room for one blocking call at a time. The job makes one outside of its steps and waits for it, so it cannot be one of
+/// these itself.
+#[test]
+fn a_job_beside_other_work_leaves_the_blocking_threads_alone() {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let ended = runtime.block_on(async {
+            let sim = Sim::new(1);
+            let job = Job::new("job", "1").spawn(&sim.process("a"), async |cx: Cx<SimTx>| {
+                let input = tokio::task::spawn_blocking(|| 7).await?;
+                cx.step("step").run(async |_| Ok(())).await?;
+                Ok(input)
+            });
+            job.await.map(|report| report.value).ok()
+        });
+        let _ = send.send(ended);
+    });
+    let ended = receive.recv_timeout(Duration::from_secs(30));
+    assert_eq!(ended, Ok(Some(7)), "what the job has returned");
+}
