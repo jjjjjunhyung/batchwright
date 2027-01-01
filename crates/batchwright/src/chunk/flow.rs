@@ -490,16 +490,18 @@ pub(super) struct Foreseen {
     limit: Limit,
     /// The records of the chunk that are to blame, in the order of reading.
     bad: Vec<usize>,
+    /// The record in front of which it ends. This can be one that was not read yet, because there the share begins to count.
     at: usize,
 }
 
 impl Foreseen {
     /// `bad` are records of the chunk that are known to be to blame.
     pub(super) fn new(limit: Limit, bad: &[usize]) -> Self {
+        let at = limit.first_over(&[], 0).map_or(usize::MAX, |(at, _)| at);
         let mut end = Foreseen {
             limit,
             bad: vec![],
-            at: usize::MAX,
+            at,
         };
         for at in bad {
             end.sets_aside(*at);
@@ -507,13 +509,14 @@ impl Foreseen {
         end
     }
 
-    pub(super) fn is_known(&self) -> bool {
-        self.at < usize::MAX
-    }
-
     /// Whether the step ends in front of this record of the chunk.
     pub(super) fn is_behind(&self, at: usize) -> bool {
         at >= self.at
+    }
+
+    /// Whether nobody needs this record any more, because the one in front of which the step ends was read before it.
+    pub(super) fn is_passed(&self, next: usize) -> bool {
+        next > self.at
     }
 
     pub(super) fn is_at(&mut self, at: usize) {

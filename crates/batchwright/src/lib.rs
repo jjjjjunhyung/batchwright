@@ -99,7 +99,7 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
         .any(|judge| judge(error) == Some(store::Cause::Passing))
 }
 
-pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
+pub use chunk::{Doubt, FilterMap, Keep, Map, MapChunk, Process, Reading, Single};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};

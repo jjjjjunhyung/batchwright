@@ -585,7 +585,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             total: self.settings.patience,
             since: None,
             failing: None,
-            quick: FIRST_PAUSE,
+            quick: 0,
             pauses: self.settings.pauses,
             failed: 0,
         }
@@ -1020,8 +1020,14 @@ impl Pauses {
         )
     }
 
-    /// The one after so many tries, without the random part.
-    fn after(self, tries: u32) -> Duration {
+    /// The one after so many tries if the database says that the error passes.
+    pub fn quick(tries: u32) -> Duration {
+        let factor = 2_u32.saturating_pow(tries.saturating_sub(1));
+        FIRST_PAUSE.saturating_mul(factor).min(LONGEST_PAUSE)
+    }
+
+    /// The one after so many tries otherwise, without the random part.
+    pub fn after(self, tries: u32) -> Duration {
         let factor = 4_u32.saturating_pow(tries.saturating_sub(1));
         self.first.saturating_mul(factor).min(self.longest)
     }
@@ -1087,10 +1093,9 @@ pub(crate) struct Patience<'a> {
     since: Option<Instant>,
     /// Since when the same thing fails. The time can have begun anew meanwhile, because something else got further.
     failing: Option<Instant>,
-    /// The next pause after an error of which the database says that it passes.
-    quick: Duration,
     pauses: Pauses,
-    /// How often something has failed with any other error.
+    /// How often something has failed with an error of which the database says that it passes, and how often with any other one.
+    quick: u32,
     failed: u32,
 }
 
@@ -1154,16 +1159,13 @@ impl<'a> Patience<'a> {
         if left.is_zero() {
             return Err(stopped().because(error));
         }
-        // This is what the database says that it passes, whoever has asked it.
-        let pause = if error.kind() == ErrorKind::Unavailable {
-            let quick = self.quick;
-            self.quick = (quick * 2).min(LONGEST_PAUSE);
-            quick
+        let mut pause = self.coming(&error);
+        if is_quick(&error) {
+            self.quick = self.quick.saturating_add(1);
         } else {
             self.failed = self.failed.saturating_add(1);
-            let pause = self.pauses.after(self.failed);
-            pause + self.dice.part_of(pause / RANDOM_PART)
-        };
+            pause += self.dice.part_of(pause / RANDOM_PART);
+        }
         // The last try is at the very end of the time.
         let time = pause.min(left);
         let (after_ms, pause_ms) = (failing.as_millis() as u64, time.as_millis() as u64);
@@ -1178,11 +1180,18 @@ impl<'a> Patience<'a> {
         Ok(Pause { error, time, stop })
     }
 
+    /// The pause that comes after this error, without the random part.
+    pub fn coming(&self, error: &Error) -> Duration {
+        match is_quick(error) {
+            true => Pauses::quick(self.quick + 1),
+            false => self.pauses.after(self.failed + 1),
+        }
+    }
+
     /// The next pause is the one after so many tries.
     pub fn after(&mut self, tries: u32) -> &mut Self {
-        self.failed = tries.saturating_sub(1);
-        let quick = FIRST_PAUSE.saturating_mul(2_u32.saturating_pow(self.failed));
-        self.quick = quick.min(LONGEST_PAUSE);
+        let before = tries.saturating_sub(1);
+        (self.quick, self.failed) = (before, before);
         self
     }
 
@@ -1200,7 +1209,7 @@ impl<'a> Patience<'a> {
     /// Something worked, so the time begins anew.
     pub fn reset(&mut self) {
         (self.since, self.failing) = (None, None);
-        (self.quick, self.failed) = (FIRST_PAUSE, 0);
+        (self.quick, self.failed) = (0, 0);
     }
 }
 
@@ -1227,6 +1236,11 @@ impl Pause<'_> {
             None => stopped,
         })
     }
+}
+
+/// This is what the database says that it passes, whoever has asked it.
+fn is_quick(error: &Error) -> bool {
+    error.kind() == ErrorKind::Unavailable
 }
 
 /// Sleeps. False if the start is asked to stop meanwhile.

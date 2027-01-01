@@ -2,7 +2,7 @@
 
 use crate::error::{BoxError, Error, bad};
 use crate::held::Held;
-use crate::shared::{Patience, Pause};
+use crate::shared::{Patience, Pause, Pauses};
 use std::fmt;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -40,6 +40,16 @@ pub(super) enum Again {
     Later(u32),
     /// The same, however long it takes, because the number of tries is limited.
     Counted(u32),
+}
+
+impl Again {
+    /// How long the pause before that is, at least.
+    pub(super) fn pause(self, pauses: Pauses) -> Duration {
+        match self {
+            Again::Soon(times) => Pauses::quick(times),
+            Again::Later(times) | Again::Counted(times) => pauses.after(times),
+        }
+    }
 }
 
 /// How often an item has failed with an error that passes. Each of these counts by itself.

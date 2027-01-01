@@ -48,7 +48,17 @@ pub trait Process<I>: sealed::Sealed {
     async fn together(&self, items: Vec<Self::One>) -> Result<Vec<Result<Self::Out>>>;
 }
 
-/// That all functions so far are for single items.
+/// That all functions of a [`Reading`] so far are for single items, so that another one can come. Nobody else can implement it.
+///
+/// ```compile_fail
+/// # use batchwright::{Cx, Result, csv};
+/// # async fn job(cx: Cx<()>) -> Result<()> {
+/// let rows = cx.step("load").read(csv::<(i64, i64)>("rows.csv"));
+/// let sums = rows.map_chunk(async |rows| Ok(rows.iter().map(|(a, b)| Ok(a + b)).collect()));
+/// let sums = sums.map(async |sum| Ok(sum * 2)); // after `map_chunk` no other function for items can come
+/// # sums.write(async |_, _| Ok(())).await?;
+/// # Ok(()) }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "after `map_chunk` no other function for items can come",
     label = "put it before `map_chunk`, or do its work in there",
@@ -337,15 +347,43 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 // those before the settings.
 impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// How many items are read for one transaction, or for one call of the sending function.
-    /// 1000 unless set.
+    /// 1000 unless set, and with [`send_one`](Self::send_one) as many as go out at the same time.
     pub fn chunks(mut self, items: usize) -> Self {
         self.sizes.chunk = Some(items);
         self
     }
 
+    /// A chunk also ends this long after its first record was read, with what is ready then.
+    ///
+    /// Otherwise it only ends once it has all of its [`chunks`](Self::chunks) items. If the source or a function is slow, nothing is saved
+    /// for a long time, and after a crash all of it is done once more. So set both, the number for the fast times and this for the slow ones:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # use std::time::Duration;
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn price(order: Order) -> Result<i64> { Ok(1) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("price").read(csv::<Order>("orders.csv"));
+    /// let orders = orders.chunks(1000).or_after(Duration::from_secs(10)).at_once(20);
+    /// # orders.map(price).write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// When the time is over, no other record is read for the chunk, and no function begins with one of its items. Those under way come to
+    /// their end. The chunk is what is ready then, from its first item on without a gap. That one is waited for, with all its
+    /// tries, so a chunk has one item at least. What is ready behind the gap is kept for the next chunk, and is not worked on again.
+    ///
+    /// A source that waits for its next record holds the chunk up, unless it is read `ahead`. The time is about the chunk before it goes out:
+    /// the answer to something that was sent is always waited for.
+    pub fn or_after(mut self, time: Duration) -> Self {
+        self.sizes.or_after = Some(time);
+        self
+    }
+
     /// How many items of a chunk go through [`map`](Self::map) and
-    /// [`filter_map`](Self::filter_map) at the same time, in this process and part. 1 unless
-    /// set. Whichever is done first makes room for the next one, and they are still written in the order they were read.
+    /// [`filter_map`](Self::filter_map) at the same time, and how many calls of [`send_one`](Self::send_one) are under way, in this process
+    /// and part. 1 unless set. Whichever is done first makes room for the next one, and they are still written in the order they were read.
     ///
     /// This is for functions that wait, such as for a service. All of them are one task, so they compute one after the
     /// other, on one core. A function that computes for long hands that to another thread:
@@ -363,10 +401,33 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// Writing and sending get whole chunks, one after the other. To have several of them on
+    /// The other functions get whole chunks, one after the other. To have several of them on
     /// their way at the same time, split the step into [`parts`](crate::Step::parts).
     pub fn at_once(mut self, items: usize) -> Self {
         self.sizes.at_once = items;
+        self
+    }
+
+    /// How many records the source has to have at least. With fewer of them the step ends with an error before anything is saved.
+    ///
+    /// An empty file is mostly a mistake of whoever has written it. Without this the step is done then, and the run never reads the right one:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("load").read(csv::<Order>("orders.csv")).at_least(1);
+    /// # orders.write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Nothing is bound to the source after this error, so the next start can read another one under the same name, such as the whole file.
+    ///
+    /// Nothing is done with any item before so many records are there. If the first chunk does not have them all, they are read once
+    /// more than the others, just to count them. Records that cannot be read count as well. This is asked for each part, as long as nothing was
+    /// saved for it. A step whose split returns no parts reads nothing, and is not asked.
+    pub fn at_least(mut self, records: u64) -> Self {
+        self.sizes.at_least = records;
         self
     }
 
@@ -381,8 +442,63 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// error says so (R19), of a step inside of the function, and of the wish to stop. Of others the
     /// function has to say so, with [`passing`](crate::passing). For example, give it all errors of an HTTP
     /// client: `.map_err(passing)`. Otherwise good items are set aside while the service is away.
+    ///
+    /// For a limit that grows with the input there is [`max_reject_share`](Self::max_reject_share), and for one that holds for all parts
+    /// of a step together [`Parts::max_rejects`](crate::Parts::max_rejects).
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.sizes.max_rejects = Some(items);
+        self
+    }
+
+    /// Which share of the records of a part may be set aside before the step fails, from 0.0 to 1.0. What is bad says
+    /// [`max_rejects`](Self::max_rejects).
+    ///
+    /// The second number is the record from which on this is asked. Among the first ten records a single bad one would be a tenth, which
+    /// says nothing about the input:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// // One in a hundred may be bad. Nobody asks for this before the record number 1000.
+    /// let orders = cx.step("load").read(csv::<Order>("orders.csv")).max_reject_share(0.01, 1000);
+    /// # orders.write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// It is asked at that record itself, at every bad one behind it, and at the end of the part, however many records that has. All records of the part up
+    /// to there count, over all starts. If too many of them would be set aside, the step ends in front of this record. What was read before it is
+    /// saved, so every later start ends at the same one.
+    ///
+    /// Without `max_rejects` there is no other limit then. If both are set, both hold.
+    pub fn max_reject_share(mut self, share: f64, from: u64) -> Self {
+        self.sizes.share = Some(Share { most: share, from });
+        self
+    }
+
+    /// Stores the text of an item that is set aside, so that somebody can look at it or repair it. Otherwise the table `batchwright_reject` only
+    /// has its position and the reason.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, as_json, csv};
+    /// # #[derive(serde::Serialize, serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("load").read(csv::<Order>("orders.csv"));
+    /// let orders = orders.keep_rejected(as_json).max_rejects(100);
+    /// # orders.write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The function gets the item as the source has given it, before any other function of the step. [`as_json`](crate::as_json) makes JSON of all of
+    /// it. One of your own can leave out what nobody may see there, such as `|order| format!("order {}", order.id)`. It is called for every item, also for
+    /// the good ones, because the next function takes the item away.
+    ///
+    /// Of a record that cannot be read the text of the record is stored, if the source gives that ([`raw`](crate::raw)). An item that stays in
+    /// doubt has its text if the start that records it has read it. A text has at most 4,000 characters.
+    ///
+    /// This comes behind [`with_position`](Self::with_position), which makes another item of it, and is refused in front of that.
+    pub fn keep_rejected(mut self, text: fn(&S::Item) -> String) -> Self {
+        self.keep = Some(text);
         self
     }
 
@@ -403,9 +519,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// # Ok(()) }
     /// ```
     ///
-    /// This is about [`map`](Self::map), [`filter_map`](Self::filter_map) and [`send_each`](Self::send_each), and there has to be
-    /// one of them. Then it is also about a record that cannot be read because of such an error. Reading, turning and sending an
-    /// item are each counted by themselves.
+    /// This is about functions that have a result for each item: those of [`map`](Self::map), [`filter_map`](Self::filter_map),
+    /// [`map_chunk`](Self::map_chunk), [`send_one`](Self::send_one) and [`send_each`](Self::send_each). There has to be one of them. Then it is
+    /// also about a record that cannot be read because of such an error. Reading, turning and sending an item are each counted by themselves.
     ///
     /// The pauses between the tries are 0.2, 0.8, 3.2 and 12.8 seconds, and then 30 seconds, unless
     /// [`pauses`](crate::Job::pauses) says something else. If a service is away for longer than all of them, good items are set
@@ -457,7 +573,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// item is begun before that pause.
     pub fn map<O, F>(self, f: F) -> Reading<Tx, S, Map<P, F>>
     where
-        P: Process<S::Item>,
+        P: Process<S::Item> + Single,
         F: AsyncFn(P::Out) -> Result<O>,
     {
         self.with_process(|process| Map(process, f))
@@ -467,10 +583,45 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// [`map`](Self::map).
     pub fn filter_map<O, F>(self, f: F) -> Reading<Tx, S, FilterMap<P, F>>
     where
-        P: Process<S::Item>,
+        P: Process<S::Item> + Single,
         F: AsyncFn(P::Out) -> Result<Option<O>>,
     {
         self.with_process(|process| FilterMap(process, f))
+    }
+
+    /// Works on all items of a chunk with one call, and turns each of them into another one. This is for a service or a query that takes many
+    /// at once.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv, passing};
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn prices(orders: &[Order]) -> Result<Vec<Option<i64>>> { Ok(vec![]) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("price").read(csv::<Order>("orders.csv")).chunks(100).max_rejects(50);
+    /// let prices = orders.map_chunk(async |orders| {
+    ///     let prices = prices(&orders).await.map_err(passing)?;
+    ///     Ok(prices.into_iter().map(|price| Ok(price.ok_or("it has no price")?)).collect())
+    /// });
+    /// # prices.write(async |_, _| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The function returns one result for each item, in the same order. An error there is about this item, as one of [`map`](Self::map): it is
+    /// set aside, and after a [`passing`](crate::passing) error it is tried again, together with the others of which this is true. If the function itself
+    /// returns an error, no item is to blame. After a passing one it is called again, for as long as the
+    /// [`patience`](crate::Job::patience) says, and any other one ends the step.
+    ///
+    /// Items that were set aside or left out before are not among those that it gets, and the last chunk has fewer of them. It has taken the items,
+    /// so for another try they are read again, and the functions in front of it are called again for them.
+    ///
+    /// It comes behind [`map`](Self::map) and [`filter_map`](Self::filter_map), and no other function for items comes behind it. There is one call
+    /// at a time, so [`at_once`](Self::at_once) is only about the functions in front of it.
+    pub fn map_chunk<O, F>(self, f: F) -> Reading<Tx, S, MapChunk<P, F>>
+    where
+        P: Process<S::Item> + Single,
+        F: AsyncFn(Vec<P::Out>) -> Result<Vec<Result<O>>>,
+    {
+        self.with_process(|process| MapChunk(process, f))
     }
 
     /// Writes the items, chunk by chunk. **Exactly once**: the transaction of a chunk also
@@ -780,10 +931,23 @@ impl Sizes {
             Sizes { chunk: Some(0), .. } | Sizes { at_once: 0, .. } => {
                 "`chunks(0)` and `at_once(0)` would do nothing".into()
             }
+            Sizes {
+                or_after: Some(Duration::ZERO),
+                ..
+            } => "`or_after(0)` would end a chunk before it has anything".into(),
+            Sizes { lost_texts: true, .. } => {
+                "`keep_rejected` is about the items of its source, and `with_position` makes other ones of these. Put it behind that".into()
+            }
+            Sizes {
+                share: Some(Share { most, .. }),
+                ..
+            } if !(0.0..=1.0).contains(&most) => {
+                format!("`max_reject_share` takes a share from 0.0 to 1.0, and not {most}")
+            }
             Sizes { tries: Some(0), .. } => "`tries(0)` would call no function".into(),
             Sizes { tries: Some(_), .. } if !uses.each => {
-                "`tries` is about a function that has a result for each item, such as those of `map`, `send_one` and \
-                 `send_each`, and this step has none"
+                "`tries` is about a function that has a result for each item, such as those of `map`, `map_chunk`, `send_one` \
+                 and `send_each`, and this step has none"
                     .into()
             }
             Sizes {
@@ -812,7 +976,10 @@ impl Sizes {
             Sizes {
                 max_rejects: Some(1..),
                 ..
-            } if work.is_limited() => {
+            }
+            | Sizes { share: Some(_), .. }
+                if work.is_limited() =>
+            {
                 "the step around it has a `max_rejects` for all its parts, and that one does not count what a step inside \
                  of a part sets aside. Read the items with `Part::read`, or leave out one of the two limits"
                     .into()

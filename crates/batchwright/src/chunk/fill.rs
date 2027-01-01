@@ -473,8 +473,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     Err(halt) => return Err(halt),
                 }
             }
+            // Whether the step ends at one of the records that were read, so that nobody needs more of them.
+            let mut is_read = false;
             match self.round(chunk, intake, doubt).await {
-                Ok(()) => {}
+                Ok(read) => is_read = read,
                 // What came before it was worked on. Otherwise a source that fails now and then could never fill a chunk.
                 Err(Halt::Again(error)) => {
                     (intake.reader, intake.trouble) = (None, Some(error));
@@ -502,7 +504,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             intake.line.least = 0;
 
             let is_over = intake.line.is_over();
-            let is_whole = intake.trouble.is_none() && !intake.needs_more(chunk, &sizes);
+            let needs_more = !is_read && intake.needs_more(chunk, &sizes);
+            let is_whole = intake.trouble.is_none() && !needs_more;
             if P::TOGETHER {
                 let is_ready = is_whole && !intake.line.rows().any(Row::is_open);
                 let is_fatal =
@@ -520,7 +523,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 return self.may_end(chunk);
             }
             // What is ready behind the first one that is not waits for the next chunk.
-            if is_over && !chunk.places.is_empty() {
+            if !chunk.places.is_empty() && (is_over || self.is_over_before(intake, &reading)) {
                 return Ok(());
             }
 
@@ -540,6 +543,25 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 return Err(Halt::End(error));
             }
         }
+    }
+
+    /// Whether the time of the chunk ends in the pause before the next round. Nothing gets ready in there, so the chunk goes out without it.
+    fn is_over_before<S, P>(&self, intake: &Intake<'_, S, P>, reading: &Patience<'_>) -> bool
+    where
+        S: Source,
+        P: Process<S::Item>,
+    {
+        let Some(over) = intake.line.over else {
+            return false;
+        };
+        let pauses = self.held.settings.pauses;
+        let works = intake.line.rows().filter_map(|row| match &row.state {
+            State::Failed(_, again) => Some(again.pause(pauses)),
+            _ => None,
+        });
+        let reads = intake.trouble.iter().map(|error| reading.coming(error));
+        let longest = works.chain(reads).max();
+        longest.is_some_and(|pause| Instant::now() + pause >= over)
     }
 
     /// How long to wait before the next round, if something has failed. An error if it is not tried again.
@@ -608,6 +630,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let (mut patience, mut records) = (held.patience(), 0);
         let (mut reader, mut last) = (None::<S::Reader>, None);
         while records < least {
+            // Nothing was begun, so nobody has to wait for the end of it.
+            self.may_go_on()?;
             let reads = held.tally.measure(Phase::Read);
             let next = async {
                 let reader = match &mut reader {
@@ -706,13 +730,13 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     }
 
     /// One round: reads what the chunk still needs, and gives each item that waits to its functions. Comes back when nothing is left that can
-    /// be done now. No function is under way then (R17).
+    /// be done now. No function is under way then (R17). Returns whether the step ends at one of the records, so that no other one is needed.
     async fn round<S, P>(
         &mut self,
         chunk: &ChunkOf<S, P>,
         intake: &mut Intake<'_, S, P>,
         doubt: Doubt,
-    ) -> Result<(), Halt>
+    ) -> Result<bool, Halt>
     where
         S: Source,
         P: Process<S::Item>,
@@ -720,6 +744,15 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let (held, sizes) = (self.held, self.sizes);
         let (source, process, keep) = (intake.source, intake.process, intake.keep);
         let shared = &held.shared;
+        if !P::WORKS {
+            // Nothing is done with an item here, so nobody has to wait for it. This is for those that were read once more.
+            for row in &mut intake.line.all {
+                row.state = match mem::replace(&mut row.state, State::Works) {
+                    State::Waits(item) => turned::<S, P>(process.turn(item).await),
+                    state => state,
+                };
+            }
+        }
         let call =
             |at: usize, item: S::Item| async move { (at, shared.guard(process.turn(item)).await) };
         let mut round = Round {
@@ -778,7 +811,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                             round.begin();
                             watch.works(!round.running.is_empty());
                             // It is no use to wait for a record if the step ends, or if the next thing is to try again.
-                            if round.end.is_known() || S::LETS_GO && round.is_away() {
+                            if round.is_read() || S::LETS_GO && round.is_away() {
                                 break None;
                             }
                         }
@@ -793,7 +826,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                         Ok(mut row) => {
                             if !P::WORKS {
                                 row.state = match row.state {
-                                    // Nothing is done with it here, so nobody has to wait.
                                     State::Waits(item) => turned::<S, P>(process.turn(item).await),
                                     state => state,
                                 };
@@ -815,12 +847,14 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             }
             round.can_read &= halted.is_ok();
         }
+        let is_read = round.is_read();
+        drop(round);
         // Not before the functions are done, because what the source needs for that could be in use there.
         if has_ended {
             self.look_at(source).await?;
             intake.ended = true;
         }
-        halted
+        halted.map(|()| is_read)
     }
 
     /// The functions have come to their end with an item.
@@ -872,6 +906,9 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let mut aside = chunk.bad().len();
         let (mut at, mut items) = (vec![], vec![]);
         for (n, row) in line.all.iter_mut().take(line.rows).enumerate() {
+            if known.is_over(judged + n, aside, false).is_some() {
+                break;
+            }
             match mem::replace(&mut row.state, State::Works) {
                 State::Turned(one) => {
                     at.push(n);
@@ -961,6 +998,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let mut aside = chunk.bad().len();
         chunk.again = line.again.unwrap_or_default();
         while line.rows > 0 {
+            let at = chunk.places.len();
+            // The step can end in front of a good one, and then nobody has to know whether that is one.
+            if let Some(why) = known.is_over(at, aside, false) {
+                let error = self.too_many(why, &Value::Null, None);
+                return Err(self.ends_here(line, error));
+            }
             let is_ready =
                 |row: &RowOf<S, P>| !row.is_open() && !matches!(row.state, State::Turned(_));
             if !line.all.front().is_some_and(is_ready) {
@@ -977,7 +1020,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 break;
             };
             line.rows -= 1;
-            let at = chunk.places.len();
             let item = match state {
                 State::Bad(kind, e) => {
                     let position = self.json(&place)?;
@@ -1030,10 +1072,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 }
                 _ => None,
             };
-            if let Some(why) = known.is_over(at, aside, false) {
-                let error = self.too_many(why, &Value::Null, None);
-                return Err(self.ends_here(line, error));
-            }
             let text = item.and_then(|(item, text)| {
                 chunk.items.push(item);
                 chunk.of.push(at);
@@ -1158,9 +1196,14 @@ where
         self.in_a_row >= self.sizes.at_once
     }
 
+    /// Whether everything was read up to the record in front of which the step ends.
+    fn is_read(&self) -> bool {
+        self.end.is_passed(self.judged + self.line.all.len())
+    }
+
     fn wants_record(&self) -> bool {
         // It is no use to read on if the step ends, or if the next thing is to try again.
-        let goes_on = !self.end.is_known() && !self.is_away() || !self.has_enough();
+        let goes_on = !self.is_read() && !self.is_away() || !self.has_enough();
         let needs_more = self.line.needs_more(self.judged, &self.sizes);
         self.can_read && goes_on && needs_more && !self.line.is_over()
     }

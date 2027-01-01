@@ -1189,15 +1189,30 @@ where
     I: Serialize + DeserializeOwned,
     F: AsyncFn() -> Result<Vec<I>>,
 {
-    /// How many bad items all parts together may set aside, over all starts, before the step fails. Without this only the
-    /// [`limit of each part`](Reading::max_rejects) counts, which has to be set as well.
+    /// How many bad items all parts together may set aside, over all starts, before the step fails. Each part can have a
+    /// [limit of its own](Reading::max_rejects) as well. Without this one only that counts.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # struct Tx;
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn insert(tx: &mut Tx, orders: &[Order]) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<Tx>) -> Result<()> {
+    /// // At most 100 in all files together, and it does not matter in which of them.
+    /// let files = cx.step("load").parts(async || Ok(vec!["a.csv".to_string(), "b.csv".into()]));
+    /// files.max_rejects(100).each(2, async |part, file| {
+    ///     part.read(csv::<Order>(file)).write(async |tx, orders| insert(tx, orders).await).await?;
+    ///     Ok(())
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
     ///
     /// It counts what is read with [`Part::read`]. A [step inside of a part](Part::step) has a count of its own, so with this limit
     /// such a step cannot set anything aside, and is refused if it wants to.
     ///
     /// Parts that are worked on at the same moment only know of each other's items once these are saved. So each of them can pass it
-    /// by the items that it sets aside in one chunk. If you need a share of all items instead, compare the [`Counts`] that the
-    /// step returns.
+    /// by the items that it sets aside in one chunk. For a share of the records of each part there is
+    /// [`max_reject_share`](Reading::max_reject_share). If you need one of all parts, compare the [`Counts`] that the step returns.
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.most_rejects = Some(items);
         self

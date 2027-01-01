@@ -499,11 +499,14 @@ async fn r30_tries_that_do_not_fit_into_the_stall_limit_are_refused() {
     }
 }
 
-/// Numbers from 1 on, and which reader has given which of them.
+/// Numbers from 1 on, and which reader has given which of them. The first readers cannot read some of them, with an error that passes.
 struct Watched {
     last: i64,
     readers: AtomicUsize,
     read: Mutex<Vec<(usize, i64)>>,
+    busy: &'static [i64],
+    /// How many readers that are.
+    times: usize,
 }
 
 impl Watched {
@@ -512,6 +515,8 @@ impl Watched {
             last,
             readers: AtomicUsize::new(0),
             read: Mutex::default(),
+            busy: &[],
+            times: 0,
         }
     }
 
@@ -560,7 +565,9 @@ impl Reader for WatchedReader<'_> {
         }
         self.next += 1;
         self.its.read.lock().unwrap().push((self.number, n));
-        Ok(Some((Ok(n), n)))
+        let is_busy = self.its.busy.contains(&n) && self.number < self.its.times;
+        let item = if is_busy { Err(passing("busy")) } else { Ok(n) };
+        Ok(Some((item, n)))
     }
 }
 
@@ -588,6 +595,49 @@ async fn r19_only_the_records_up_to_the_failed_ones_are_read_once_more() {
     assert_eq!(sim.keys("rows"), (1..=20).collect::<Vec<_>>());
     let expected: [Vec<i64>; 3] = [1..=20, 3..=7, 15..=20].map(Iterator::collect);
     assert_eq!(source.by_reader(), expected);
+}
+
+/// A record cannot be read for a moment. It is read again after a pause like an item whose function has failed, also in a step that has no
+/// function for its items. The others are not read for that, unless they are between two of these.
+#[tokio::test(start_paused = true)]
+async fn r19_a_record_that_cannot_be_read_for_a_moment_is_read_again() {
+    for (way, readers) in [(0, 3), (1, 3), (2, 3), (3, 2)] {
+        let sim = Sim::new(1);
+        let mut source = Watched::new(20);
+        (source.busy, source.times) = (&[3, 5, 20], readers - 1);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(&source).chunks(10).max_rejects(3);
+            match way {
+                0 => items.write(insert).await,
+                1 => items.at_once(3).map(async |n| Ok(n)).write(insert).await,
+                2 => {
+                    items
+                        .map_chunk(async |all| Ok(all.into_iter().map(Ok).collect()))
+                        .write(insert)
+                        .await
+                }
+                // After two tries it is one that cannot be read.
+                _ => items.tries(1).map(async |n| Ok(n)).write(insert).await,
+            }
+        });
+        end.await.completed();
+        let all: Vec<_> = (1..=20).collect();
+        if way == 3 {
+            assert_eq!(rejects(&sim), [(3, "read"), (5, "read"), (20, "read")]);
+            assert_eq!(source.by_reader(), [all]);
+            continue;
+        }
+        assert_eq!(sim.keys("rows"), all, "{way}");
+        // 20 is the last one, so the third reader begins with the first chunk, and the fourth one with the second.
+        let by_reader = source.by_reader();
+        assert_eq!(by_reader[0], all, "{way}");
+        assert_eq!(by_reader[1], [3, 4, 5], "{way}");
+        assert_eq!(by_reader[2], [3, 4, 5], "{way}");
+        assert!(
+            by_reader[3..].iter().all(|read| *read == [20]),
+            "{way}: {by_reader:?}"
+        );
+    }
 }
 
 /// The database is away for the functions of the items, or has to undo something again and again. That says nothing about an item, so

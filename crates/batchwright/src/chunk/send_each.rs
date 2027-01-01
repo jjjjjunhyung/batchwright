@@ -508,42 +508,43 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         let (mut limit, mut aside) = (self.known_limit(), 0);
         while posting.passed < records {
             let (at, here) = (posting.passed, posting.passed - before);
+            // The step can end in front of a good one, whatever becomes of that.
+            if let Some(why) = limit.is_over(here, aside, false) {
+                round.ends(self.too_many(why, &Value::Null, None));
+                break;
+            }
             let is_bad = match &posting.fates[at] {
                 Fate::Open => break,
                 Fate::Settled => false,
                 Fate::Bad(_) => true,
             };
-            if is_bad {
-                if aside == 0 {
-                    // What was sent has to be noted, also after the wish to stop.
-                    limit = self.limit(self.held.shared.stubborn()).await?;
-                }
-                aside += 1;
+            if is_bad && aside == 0 {
+                // What was sent has to be noted, also after the wish to stop.
+                limit = self.limit(self.held.shared.stubborn()).await?;
             }
-            let why = limit.is_over(here, aside, is_bad).or_else(|| {
-                let is_last = posting.done && at + 1 == records;
-                limit
-                    .is_over_at_the_end(here + 1, aside)
-                    .filter(|_| is_last)
+            let with_it = aside + usize::from(is_bad);
+            let is_last = posting.done && at + 1 == records;
+            let why = limit.is_over(here, with_it, is_bad).or_else(|| {
+                let at_the_end = limit.is_over_at_the_end(here + 1, with_it);
+                at_the_end.filter(|_| is_last)
             });
-            if let Some(why) = why {
-                let place = &posting.places[at];
-                let bad = match mem::replace(&mut posting.fates[at], Fate::Settled) {
-                    Fate::Bad(Bad { reject, error, .. }) => {
-                        posting.fates[at] = Fate::Open;
-                        aside -= 1;
-                        let error = error.unwrap_or_else(|| reject.reason.into());
-                        Some((reject.kind, self.is_in_doubt(place), error))
-                    }
-                    _ => None,
-                };
-                round.ends(self.too_many(why, place, bad));
-                break;
-            }
-            if let Fate::Bad(bad) = mem::replace(&mut posting.fates[at], Fate::Settled) {
-                rejects.push(bad.reject);
-            }
-            posting.passed += 1;
+            let bad = match mem::replace(&mut posting.fates[at], Fate::Settled) {
+                Fate::Bad(bad) => Some(bad),
+                _ => None,
+            };
+            let Some(why) = why else {
+                rejects.extend(bad.map(|bad| bad.reject));
+                (posting.passed, aside) = (at + 1, with_it);
+                continue;
+            };
+            let place = &posting.places[at];
+            let bad = bad.map(|Bad { reject, error, .. }| {
+                posting.fates[at] = Fate::Open;
+                let error = error.unwrap_or_else(|| reject.reason.into());
+                (reject.kind, self.is_in_doubt(place), error)
+            });
+            round.ends(self.too_many(why, place, bad));
+            break;
         }
         let mut read = 0;
         for (at, place) in posting.places.iter().enumerate() {
