@@ -16,8 +16,8 @@
 
 - The last item of a page of `pages` waits until the next page was fetched, which begins with it. So a page has one new item
   less than before, and a table costs one query more at its end. Keys that are texts cost fewer queries than before.
-- A query for what is not done yet (`where not done`) works with every size of chunks. What was given out comes again with it until
-  it is saved, so a chunk ends with the page. Before, the step failed if a chunk was larger than a page.
+- A query for what is not done yet (`where not done`) works with every size of chunks and pages. What was given out comes again
+  with it until it is saved, so a chunk ends with the page. Before, the step failed if a chunk was larger than a page.
 
 ### Fixed
 
