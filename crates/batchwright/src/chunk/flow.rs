@@ -22,6 +22,8 @@ pub(super) struct Flow<'a, Tx: Send + 'static> {
     counts: Counts,
     /// What the source said about itself when reading began the first time (R28).
     pub(super) source: Option<Value>,
+    /// How it reads that, if it says so.
+    pub(super) settings: Option<Value>,
     /// The positions of the items that are in doubt, by their text (R22).
     pub(super) maybe: BTreeMap<String, Value>,
     /// The same for items behind the position with which everything was done already.
@@ -40,6 +42,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             position: claim.position.clone(),
             counts: claim.counts,
             source: claim.source.clone(),
+            settings: claim.settings.clone(),
             maybe: BTreeMap::new(),
             settled: BTreeMap::new(),
             writes_too: false,
@@ -256,11 +259,15 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
 
     /// The save after the last one. The first one also says what the source is.
     pub(super) fn next(&self, save: Save) -> Save {
-        let is_known =
-            self.seq > 0 && self.held.claim.source.is_some() || self.seq > self.held.claim.seq;
+        let (claim, has_saved) = (&self.held.claim, self.seq > self.held.claim.seq);
+        let is_known = self.seq > 0 && claim.source.is_some() || has_saved;
+        // A part that an older version has begun can have a source without settings.
+        let has_settings = claim.settings.is_some() || has_saved;
+        let new = |is_known, what: &Option<Value>| if is_known { None } else { what.clone() };
         Save {
             seq: self.seq + 1,
-            source: if is_known { None } else { self.source.clone() },
+            source: new(is_known, &self.source),
+            settings: new(has_settings, &self.settings),
             ..save
         }
     }

@@ -147,6 +147,7 @@ struct Part {
     input: Value,
     seq: i64,
     source: Option<Value>,
+    settings: Option<Value>,
     position: Option<Value>,
     sending: Option<Value>,
     counts: Counts,
@@ -653,6 +654,7 @@ impl Tables {
         claim.seq = row.seq;
         claim.input = row.input.clone();
         claim.source.clone_from(&row.source);
+        claim.settings.clone_from(&row.settings);
         claim.position.clone_from(&row.position);
         claim.sending.clone_from(&row.sending);
         claim.counts = row.counts;
@@ -697,6 +699,7 @@ impl Tables {
         part.seq = save.seq;
         part.position = save.position.clone().or(part.position.take());
         part.source = save.source.clone().or(part.source.take());
+        part.settings = save.settings.clone().or(part.settings.take());
         part.sending.clone_from(&save.sending);
         part.counts += save.counts;
         part.output = save.output.clone().or(part.output.take());

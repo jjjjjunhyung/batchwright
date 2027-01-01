@@ -145,6 +145,8 @@ pub struct Claim {
     pub input: Value,
     /// What the part reads from, once something was saved (R28).
     pub source: Option<Value>,
+    /// How it reads that, if the source has said so. A part that version 0.1.0 has begun has none.
+    pub settings: Option<Value>,
     /// Where reading goes on.
     pub position: Option<Value>,
     /// The note about items on their way out (R22).
@@ -173,6 +175,7 @@ impl Claim {
             seq: 0,
             input: Value::Null,
             source: None,
+            settings: None,
             position: None,
             sending: None,
             counts: Counts::default(),
@@ -264,6 +267,8 @@ pub struct Save {
     pub position: Option<Value>,
     /// What the part reads from. `None` leaves what is there.
     pub source: Option<Value>,
+    /// How it reads that. `None` leaves what is there.
+    pub settings: Option<Value>,
     /// The new note about items on their way out. `None` means there are none.
     pub sending: Option<Value>,
     /// What this save adds to the counts.

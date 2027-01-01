@@ -209,6 +209,7 @@ pub struct Part {
     pub owner: i64,
     pub seq: i64,
     pub source: Option<Value>,
+    pub settings: Option<Value>,
     pub position: Option<Value>,
     pub sending: Option<Value>,
     pub counts: Counts,
@@ -932,6 +933,7 @@ impl Tables {
         part.seq = save.seq;
         part.position = kept(save.position).or(part.position.take());
         part.source = kept(save.source).or(part.source.take());
+        part.settings = kept(save.settings).or(part.settings.take());
         part.sending = kept(save.sending);
         part.counts += save.counts;
         part.output = kept(save.output).or(part.output.take());
@@ -1409,6 +1411,7 @@ impl State {
             owner: 0,
             seq: 0,
             source: None,
+            settings: None,
             position: None,
             sending: None,
             counts: Counts::default(),
@@ -1576,6 +1579,7 @@ impl State {
             claim.seq = part.seq;
             claim.input = part.input.clone();
             claim.source = part.source.clone();
+            claim.settings = part.settings.clone();
             claim.position = part.position.clone();
             claim.sending = part.sending.clone();
             claim.counts = part.counts;

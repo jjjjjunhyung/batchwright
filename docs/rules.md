@@ -384,8 +384,11 @@ size and a fingerprint of the file, or its size and its time if that was asked f
 description is saved with the first chunk. If it is another one when the part is carried on, the step fails
 and shows both, before it reads or writes. It is compared once more at the end of the source and whenever
 reading begins again. For a file its size and time are enough, unless they have changed or are only seconds
-old. Two descriptions have to be equal, unless the source says something else (`is_same`). So a newer version of a source
-can say more about itself, and go on with what an older one has begun.
+old.
+
+A source can also say how it reads that (`settings`): the delimiter of a file, or what a query asks for. This is saved beside the
+description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
+source can say more about itself, and go on with what an older one has begun.
 
 What can be read only once, such as standard input or a pipe, is refused before a row of it is read, because
 whoever goes on has to read once more from the middle. If a file ends somewhere else than it did for its

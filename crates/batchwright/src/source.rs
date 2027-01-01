@@ -28,26 +28,30 @@ pub trait Source: Send + Sync {
     /// Where to go on after an item. It is stored as JSON, and one that JSON cannot bring back as it was ends
     /// the step (R26). It has to keep its form while a run is open, or items that may have been sent could
     /// not be found again (R22).
-    type Position: Serialize + DeserializeOwned + PartialEq + Send;
+    type Position: Serialize + DeserializeOwned + PartialEq + Send + Sync;
     /// What reads it.
     type Reader: Reader<Item = Self::Item, Position = Self::Position>;
     /// Whether JSON is sure to bring back every position as it was. If not, the engine tries that with each of them,
     /// which can take longer than all the rest.
     #[doc(hidden)]
     const EXACT: bool = false;
+    /// Whether the source sees to it by itself that no two records in a row have the same position. All sources of this crate do. For any
+    /// other one the engine reads one record more before it saves a chunk, and looks at that one as well (R26).
+    #[doc(hidden)]
+    const SURE: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
     /// whenever reading begins, and once more at the end. The step fails if they differ (R28).
     fn describe(&self) -> impl Future<Output = Result<Value>> + Send;
 
-    /// Whether a run that has begun with the input `before` can go on with `now`, by what [`describe`](Self::describe) has said of
-    /// them. They have to be equal unless a source says something else.
+    /// How it reads the input, as an object: the delimiter of a file, what is left out, what a query asks for. A run that has begun
+    /// with other settings is not carried on, because its rows would be a mix of both (R28).
     ///
-    /// So a new version of a source can add something to its description. What an older one has saved does not have that yet, and
-    /// counts as the same here. Otherwise every run that is open at that moment would fail.
-    fn is_same(&self, before: &Value, now: &Value) -> bool {
-        before == now
+    /// Only the fields that both sides have are compared. So a new version of a source can say more about itself, and go on with what an
+    /// older one has begun. `null`, if there is nothing to say.
+    fn settings(&self) -> Value {
+        Value::Null
     }
 
     /// Begins after a position, or at the beginning. It is called again when reading has to
@@ -90,13 +94,14 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     type Position = S::Position;
     type Reader = WithPosition<S::Reader>;
     const EXACT: bool = S::EXACT;
+    const SURE: bool = S::SURE;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await
     }
 
-    fn is_same(&self, before: &Value, now: &Value) -> bool {
-        self.0.is_same(before, now)
+    fn settings(&self) -> Value {
+        self.0.settings()
     }
 
     async fn open(&self, after: Option<S::Position>) -> Result<Self::Reader> {

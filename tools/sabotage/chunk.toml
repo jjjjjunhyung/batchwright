@@ -688,8 +688,12 @@ test = 'batchwright-testkit::sources::r26_a_position_that_json_cannot_bring_back
 rule = 'R26'
 what = 'nobody looks at what a source says about itself'
 file = 'crates/batchwright/src/chunk/fill.rs'
-find = '        json::check(&now).map_err(|e| {'
-replace = '        json::check(&()).map_err(|e| {'
+find = """
+        json::check(&now).map_err(|e| {
+            let what = "what the source says about itself"""
+replace = """
+        json::check(&()).map_err(|e| {
+            let what = "what the source says about itself"""
 test = 'batchwright-testkit::sources::r26_a_description_that_json_cannot_bring_back_ends_the_step'
 
 [[change]]
@@ -702,26 +706,10 @@ test = 'batchwright-testkit::sources::r26_a_position_that_is_too_large_ends_the_
 
 [[change]]
 rule = 'R28'
-what = 'another source is read from the old position'
-file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'Some(first) if !source.is_same(first, &now) => {'
-replace = 'Some(first) if !source.is_same(first, &now) && false => {'
-test = 'batchwright-testkit::sources::r28_another_source_is_refused_before_anything_is_read_or_written'
-
-[[change]]
-rule = 'R28'
-what = 'a source cannot say itself which descriptions are the same'
-file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'Some(first) if !source.is_same(first, &now) => {'
-replace = 'Some(first) if *first != now => {'
-test = 'batchwright-testkit::sources::r28_a_source_says_itself_which_descriptions_are_the_same'
-
-[[change]]
-rule = 'R28'
 what = 'the description of the source is not saved'
 file = 'crates/batchwright/src/chunk/flow.rs'
-find = 'source: if is_known { None } else { self.source.clone() },'
-replace = 'source: None.or(if is_known { None } else { None }),'
+find = 'source: new(is_known, &self.source),'
+replace = 'source: new(true, &self.source),'
 test = 'batchwright-testkit::sources::r28_the_description_is_saved_with_the_first_chunk'
 
 [[change]]
@@ -879,3 +867,37 @@ replace = '''
             let _ = (position, kind, reason);
 '''
 test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R28'
+what = 'a source that has changed is read all the same'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Some(first) if *first != now => {'
+replace = 'Some(first) if *first != now && false => {'
+test = 'batchwright-testkit::sources::r28_another_source_is_not_even_opened'
+
+[[change]]
+rule = 'R28'
+what = 'a source that is read in another way goes on'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(Some(first), Some(now)) => first != now,'
+replace = '(Some(_), Some(_)) => false,'
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'a source that says more than before is refused'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = """            (Some(first), Some(now)) => first != now,
+            _ => false,"""
+replace = """            (Some(first), Some(now)) => first != now,
+            _ => true,"""
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source are not kept for a part that an older version has begun'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let has_settings = claim.settings.is_some() || has_saved;'
+replace = 'let has_settings = is_known || claim.settings.is_some() || has_saved;'
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'

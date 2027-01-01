@@ -5,11 +5,12 @@
   lost.
 - `Error::exit_code()` says what a program can end with: 75 if the next start can just go on later, 78 if somebody has to
   look at it first, and 1 for the others.
-- `Source::is_same`: a source says itself which of its descriptions are about the same input. So a new version of it can
-  say more about itself, and go on with a run that an older one has begun.
+- `Source::settings`: a source says how it reads its input, such as the delimiter of a file. A start with other settings
+  than the first one is refused, because the rows would be a mix of both.
 
 ### Changed
 
+- The position of a `Source` has to be `Sync` as well.
 - `time_limit` of `Job` and `Step` is called `stall_limit`, and `ErrorKind::TimeLimit` is `ErrorKind::Stalled`. It is not
   about how long a step may take, but about how long a part may go on without saving anything.
 - `Mongo::connect` returns an `Error` of this crate, as `Pg::connect` does.

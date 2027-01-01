@@ -94,19 +94,51 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             self.error(ErrorKind::Misuse, what).because(e)
         })?;
         match &self.source {
-            Some(first) if !source.is_same(first, &now) => {
+            Some(first) if *first != now => {
                 let what = format!(
                     "it began to read from {first}, and now the source is {now}. Give it back what it began with, or \
                      give the run up with `abandon` and begin it anew with `again`. What it wrote stays there"
                 );
-                Err(Halt::Changed(self.error(ErrorKind::Changed, what)))
+                return Err(Halt::Changed(self.error(ErrorKind::Changed, what)));
             }
-            Some(_) => Ok(()),
-            None => {
-                self.source = Some(now);
-                Ok(())
-            }
+            Some(_) => {}
+            None => self.source = Some(now),
         }
+        self.look_at_settings(source.settings())
+    }
+
+    /// The same for how it reads that. What only one of the two has said is no reason to stop: a newer version of the source can say more.
+    fn look_at_settings(&mut self, now: Value) -> Result<(), Halt> {
+        json::check(&now).map_err(|e| {
+            let what = "the settings of the source cannot be kept as JSON";
+            self.error(ErrorKind::Misuse, what).because(e)
+        })?;
+        let Some(first) = &self.settings else {
+            self.settings = Some(now).filter(|now| !now.is_null());
+            return Ok(());
+        };
+        let is_other = |name: &String| match (first.get(name), now.get(name)) {
+            (Some(first), Some(now)) => first != now,
+            _ => false,
+        };
+        let others = now.as_object().into_iter().flat_map(|now| now.keys());
+        let others: Vec<_> = others.filter(|name| is_other(name)).collect();
+        if others.is_empty() {
+            return Ok(());
+        }
+        let what = others.iter().map(|name| {
+            format!(
+                "`{name}` was {} and is {} now",
+                first[name.as_str()],
+                now[name.as_str()]
+            )
+        });
+        let what = format!(
+            "its source reads with other settings than when it began: {}. Give it back the first ones, or give the run up with \
+             `abandon` and begin it anew with `again`. What it wrote stays there",
+            what.collect::<Vec<_>>().join(", ")
+        );
+        Err(Halt::Changed(self.error(ErrorKind::Changed, what)))
     }
 
     /// Begins to read after a position.
