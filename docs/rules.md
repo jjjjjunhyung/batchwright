@@ -372,6 +372,14 @@ whether a row begins there. If it is a comment behind some rows, the step ends t
 settings is a bad one. The function for `decode` can say that somebody else is to blame, as any other (R19, R21).
 Whoever goes on needs the same settings, and nobody notices others.
 
+Reading can go on in a task of its own while a chunk is worked on or saved (`ahead`), and a function that only computes can
+work on the records on several threads (`compute`). Both belong to reading, so they do not wait until a chunk is saved
+(R17). The records come in the same order and with the same positions, and no more of them are read ahead than set. An error
+or a panic comes at its place, after everything that was read before it. Only the source itself can say that it is at its end:
+if the task is gone without having said how it ended, that is an error. What the function of `compute` returns as an error is
+about the item (R21). The source hears of what is saved between two records, as it does without this. Nothing of it is stored,
+so the next start can read in another way.
+
 **R27. Keys of pages are unique and ascending.** `pages` looks at a whole page before it gives out an item of it. A number
 that does not grow, or a key that is there twice, ends the step with an error of the kind `Misuse`. A key of several fields
 is a tuple, and is compared field by field. What was read before the page is saved, and nothing of the page is. So every
@@ -444,7 +452,8 @@ limit for bad items if that one has a limit for all its parts, which would not k
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
 transactions. A part that comes back without having done anything is an error, and so is one that is used twice, or
 after its function has returned. The job cannot hide this: if it goes on, the start fails all the same. Every setting of
-a step works the same before `.write` and before `.send`.
+a step works the same before `.write` and before `.send`. To read nothing ahead (`ahead(0)`) and to compute on no thread
+(`compute(0, ..)`) are refused as well.
 
 ## Errors
 

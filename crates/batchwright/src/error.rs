@@ -468,7 +468,6 @@ impl StdError for Raw {
 /// An error of a function that works on an item while it is read, such as the one of `compute`. The engine gets it from the source, but
 /// the record could be read.
 #[derive(Debug)]
-#[expect(dead_code, reason = "no source has such a function yet")]
 pub(crate) struct OfWork(pub BoxError);
 
 impl fmt::Display for OfWork {

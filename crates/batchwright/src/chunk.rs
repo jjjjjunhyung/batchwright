@@ -8,7 +8,7 @@ mod send_each;
 mod write;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::source::{Source, WithPosition};
+use crate::source::{Ahead, Compute, Source, WithPosition};
 use crate::step::Target;
 use crate::store::Counts;
 use send::nothing;
@@ -157,6 +157,69 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
         S::Position: Clone,
     {
         self.with_source(WithPosition)
+    }
+
+    /// Reads on while the items before are worked on or saved, in a task of its own. At most this many records are there that nobody
+    /// has asked for yet.
+    ///
+    /// Without it the source waits until a chunk is saved, and the database waits until the next one is read. So this is for a
+    /// source that takes its time, such as the pages of a table or of a service. If reading and writing take equally long, the step
+    /// takes half of the time. For a file there is not much to gain, because it is read much faster than a database writes.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, pages};
+    /// # #[derive(Clone)] struct Shop;
+    /// # impl Shop { async fn orders(&self, after: Option<i64>) -> Result<Vec<(i64, i64)>> { Ok(vec![]) } }
+    /// # async fn job(cx: Cx<()>, shop: Shop) -> Result<()> {
+    /// // The function owns what it uses, because the task can outlive the one that has called this.
+    /// let page = move |after| { let shop = shop.clone(); async move { shop.orders(after).await } };
+    /// let orders = cx.step("copy").read(pages("id", page, |order| order.0));
+    /// orders.ahead(1000).write(async |tx, orders| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Only reading goes ahead, and no function of the step, so nothing else changes: an error of the source comes when it is the turn of
+    /// the record, after everything before it is saved. What was read ahead is thrown away if the start ends. A source that can only
+    /// go on once its records are saved does not go together with this, such as [`pages`](crate::pages) with a query for what is not done
+    /// yet. The step ends with an error then.
+    pub fn ahead(self, records: usize) -> Reading<Tx, Ahead<S>, Keep>
+    where
+        S: Source<Item: 'static, Position: Clone + 'static, Reader: 'static>,
+    {
+        self.with_source(|source| Ahead::new(source, records))
+    }
+
+    /// Turns every item into another one, with a function that only computes, on this many threads at the same time. The items keep their
+    /// order.
+    ///
+    /// This is for work that keeps a core busy: prices, hashes, pictures. All functions of [`map`](Self::map) share one task, so they
+    /// compute one after the other. The function here is not `async`, and may take as long as it wants without holding up the rest of
+    /// the program. It gets the items in small groups, so it pays from some microseconds for each item on.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # fn price(order: &Order) -> Result<i64> { Ok(1) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// let orders = cx.step("price").read(csv::<Order>("orders.csv"));
+    /// let prices = orders.compute(8, |order| Ok((order.id, price(&order)?)));
+    /// prices.write(async |tx, prices| Ok(())).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Its errors are about the item, as those of [`map`](Self::map): a [`passing`](crate::passing) one is tried again, and any
+    /// other one sets the item aside, up to the [limit](Self::max_rejects). It can be called again for the same item, after a crash or
+    /// such an error.
+    ///
+    /// The source reads on meanwhile as with [`ahead`](Self::ahead), some hundred records for each thread, and what is said there about
+    /// sources holds here. Every part of a step has threads of its own.
+    pub fn compute<O, F>(self, threads: usize, f: F) -> Reading<Tx, Compute<S, F>, Keep>
+    where
+        S: Source<Item: 'static, Position: Clone + 'static, Reader: 'static>,
+        O: Send + 'static,
+        F: Fn(S::Item) -> Result<O> + Send + Sync + 'static,
+    {
+        self.with_source(|source| Compute::new(source, threads, f))
     }
 }
 

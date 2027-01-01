@@ -2,7 +2,10 @@
 
 - `pages(..).of("orders of 2026-12-27")`: says in words what the query asks for. A start that says something else than the first
   one is refused, because the rows would be a mix of both.
-
+- `.read(..).ahead(1000)`: reads on while a chunk is worked on or saved. If reading takes as long as writing, the step takes half
+  of the time.
+- `.read(..).compute(8, |order| price(&order))`: turns items into others with a function that only computes, on several threads. The
+  items keep their order, and its errors are about the item, as those of `map`.
 - `list("countries", vec![..])`: reads a list that the program has already. A start that comes with another list is refused.
 
 ### Changed

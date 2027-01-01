@@ -1,5 +1,7 @@
 //! Where the items of a step come from.
 
+mod ahead;
+mod compute;
 mod list;
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
@@ -9,6 +11,8 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 
+pub use ahead::{Ahead, AheadReader};
+pub use compute::{Compute, ComputeReader};
 pub use list::{List, ListReader, list};
 
 /// A record with the position after it. The record can be an error: then it cannot be

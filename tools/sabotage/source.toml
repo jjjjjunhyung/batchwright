@@ -175,3 +175,148 @@ file = 'crates/batchwright/src/source.rs'
 find = '        self.add(&(piece.len() as u64).to_le_bytes());'
 replace = ''
 test = 'batchwright-testkit::lists::r28_every_other_list_has_another_fingerprint'
+
+[[change]]
+rule = 'R26'
+what = 'a task that is gone looks like the end of the source'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '''
+        let next = said(self.from.recv().await.ok_or_else(cut_off)?)?;
+'''
+replace = '''
+        let Some(next) = self.from.recv().await else {
+            return Ok(None);
+        };
+        let next = said(next)?;
+'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_task_that_was_cut_off_is_no_end'
+
+[[change]]
+rule = 'R26'
+what = 'a panic while reading ahead looks like the end of the source'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '                next.map(|next| next.map_err(not_ahead))'
+replace = '                Ok(next.map_or(Ok(None), |next| next.map_err(not_ahead)))'
+test = 'batchwright-testkit::ahead::r26_a_panic_while_reading_ahead_is_not_the_end_of_the_source'
+
+[[change]]
+rule = 'R26'
+what = 'more is read ahead than set'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'mpsc::channel(records);'
+replace = 'mpsc::channel(records + 1);'
+test = 'batchwright::lib::source::ahead::tests::r26_no_more_is_read_ahead_than_set'
+
+[[change]]
+rule = 'R26'
+what = 'a source that is read ahead does not hear what is saved'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '        self.hears.saved(position, self.records.is_over).await'
+replace = '''
+        let _ = position;
+        Ok(())'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_that_is_read_ahead_hears_what_is_saved_between_two_records'
+
+[[change]]
+rule = 'R26'
+what = 'nobody waits until the source has heard of the last save'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '''
+        if !is_over {
+            return Ok(());
+        }
+        sent'''
+replace = '''
+        if !is_over || sent.is_ok() {
+            return Ok(());
+        }
+        sent'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_that_is_read_ahead_hears_what_is_saved_between_two_records'
+
+[[change]]
+rule = 'R26'
+what = 'what a source says to what is saved gets lost at its end'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '            None => failed = Some(said),'
+replace = '            None => {}'
+test = 'batchwright::lib::source::ahead::tests::r26_what_a_source_says_to_what_is_saved_is_not_lost'
+
+[[change]]
+rule = 'R26'
+what = 'the task reads on although nobody waits for it'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '            self.task.abort();'
+replace = ''
+test = 'batchwright::lib::source::ahead::tests::r26_nothing_is_read_any_more_once_the_reader_is_gone'
+
+[[change]]
+rule = 'R26'
+what = 'something comes behind the panic of a function that computes'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '                    _ => Some(End::Failed),'
+replace = '                    _ => None,'
+test = 'batchwright::lib::source::compute::tests::r26_a_panic_of_a_function_that_computes_goes_on_at_its_item'
+
+[[change]]
+rule = 'R26'
+what = 'the threads go on although nobody waits for them'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '        self.is_left.store(true, Relaxed);'
+replace = ''
+test = 'batchwright::lib::source::compute::tests::r26_no_thread_computes_any_more_once_the_reader_is_gone'
+
+[[change]]
+rule = 'R17'
+what = 'one thread more computes than set'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'Semaphore::new(threads)'
+replace = 'Semaphore::new(threads + 1)'
+test = 'batchwright::lib::source::compute::tests::r17_as_many_threads_compute_at_the_same_time_as_set'
+
+[[change]]
+rule = 'R21'
+what = 'an error of a function that computes looks like one of reading'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'OfWork(e).into()'
+replace = 'e'
+test = 'batchwright::lib::source::compute::tests::r21_an_error_of_a_function_that_computes_is_none_of_reading'
+
+[[change]]
+rule = 'R27'
+what = 'nobody says that a query for what is not done yet cannot be read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'if !has::<SaveFirst>(&*error) {'
+replace = 'if true {'
+test = 'batchwright-testkit::ahead::r27_a_query_for_what_is_not_done_yet_cannot_be_read_ahead'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source get lost when it is read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'self.source.settings()'
+replace = 'Value::Null'
+test = 'batchwright-testkit::ahead::r28_a_source_that_is_read_ahead_is_still_the_same_one'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source get lost when several threads compute'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'self.source.settings()'
+replace = 'Value::Null'
+test = 'batchwright-testkit::ahead::r28_a_source_that_is_read_ahead_is_still_the_same_one'
+
+[[change]]
+rule = 'R30'
+what = '`ahead(0)` is not refused'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'if self.records == 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::ahead::r30_to_read_nothing_ahead_or_to_compute_on_no_thread_is_refused'
+
+[[change]]
+rule = 'R30'
+what = '`compute(0, ..)` is not refused'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'if self.threads == 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::ahead::r30_to_read_nothing_ahead_or_to_compute_on_no_thread_is_refused'

@@ -107,7 +107,8 @@ pub use job::{Job, Report, Spawned};
 pub use json::as_json;
 pub use progress::{Progress, Times};
 pub use source::{
-    List, ListReader, Pages, PagesReader, Reader, Record, Source, WithPosition, list, pages,
+    Ahead, AheadReader, Compute, ComputeReader, List, ListReader, Pages, PagesReader, Reader,
+    Record, Source, WithPosition, list, pages,
 };
 pub use step::{Cx, Part, Parts, Step};
 pub use steps::StepReport;
