@@ -91,6 +91,13 @@ completed or abandoned. A failed or stopped run is carried on by the next start.
   earlier round wrote stays where it is. A run that is open is not begun anew. Never more than one round of a run
   is open, whoever begins, starts or deletes it at the same moment.
 
+A panic of a function of the job is an error of that function. So its part fails, the others are finished (R14), and the start ends
+as failed, with the text of the panic. Once that is noted the first panic goes on, out of `Job::run` or to whoever waits for a
+`Spawned`, and the program ends as it would have done without the engine. It does not go on if the job has got over it: the job has
+come to the step once more, and now that is done, or the job goes on without the step. Then a warning says that there was one. Nor
+does it go on after the wish to stop (R29), because the error of the start says what went wrong. In a program that is built with
+`panic = "abort"` the process vanishes at the panic.
+
 **R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
 A start refuses tables that are missing, older or newer than it knows.
 
@@ -161,10 +168,10 @@ the latest at the end of the run. The next start does the step again.
 without being given back. The part whose owners vanished least often is taken first, and each time the
 next lease is twice as long. After 5 in a row without anything saved, the part is left alone. The other
 parts are finished, the start fails and names it, and later starts do the same until somebody calls
-`unblock`. An ordinary error is not counted, and anything that is saved sets the count back, also for a step
-inside of the part.
+`unblock`. An ordinary error is not counted, and neither is a panic (R5). Anything that is saved sets the count back,
+also for a step inside of the part.
 
-**R14. One failed part does not stop the others.** A part that ends with an error is given back at
+**R14. One failed part does not stop the others.** A part that ends with an error, or with a panic, is given back at
 once. This start does not take it again, unless the job comes to the step once more (R7), and goes on with
 the others. When none is left it fails with the errors of the first ten and the number of the others. If
 other processes have finished the whole step meanwhile, there is nothing to report.
@@ -253,22 +260,22 @@ If the database stays away, the calls that only ask or begin something share the
 ends after about this time, however many steps are around the one that noticed it. What was sent or done and
 has to be saved has two minutes of its own.
 
-Any other error ends the step. The engine looks for the reason in the `source()` of an error. An error type
+Any other error ends the step, and so does a panic, also if the function around it says that it passes. The engine looks for the
+reason in the `source()` of an error. An error type
 of the job has to give it there, as `#[from]` and `#[source]` of `thiserror` do. `#[error(transparent)]` can
 hide it. An answer that ends too early counts as a lost connection. If a stored file was cut off, trying
 again does not help, and its function has to return another error: `.map_err(|e| e.to_string())`.
 
 **R20. The writer leaves the transaction open.** If it commits or rolls back the transaction it was
 given, the chunk is refused with an error that says so. The engine asks the database about this after the
-function, and what the function has committed stays. So this start does not call the function again for the
+function, also if that has panicked, and what the function has committed stays. So this start does not call the function again for the
 same part, whatever its error says. If the job comes to the step once more, the part is refused before anything
 is read or sent for it. If a task that the job has left behind waits for the answer at that moment, or its
 function keeps a thread busy (R11), the start waits for that before it does anything for the part. Any other
 start does call the function again, because the chunk is not saved.
 
-Without an answer nobody can tell, and the function is called again. This is so if the function panics, or the code
-of its result, such as what turns that into JSON. It is so if the function is cut off, because the job drops the step,
-the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
+Without an answer nobody can tell, and the function is called again. This is so if the function is cut off, because the job drops
+the step, the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
 silent for longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
@@ -443,7 +450,9 @@ are named. The whole chain of reasons is kept, down to the words of the database
 and the row of the start its first 4,000 characters.
 
 Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
-text before it is stored or logged. The error that the start returns stays as it is.
+text before it is stored or logged. The error that the start returns stays as it is. If the function for that panics, or the code that
+puts an error of the job into words, the text is `it cannot be shown, because the function for it has panicked`. Nothing else ends
+because of it.
 
 The kind also says what to do next, and `exit_code` makes a number of it for whoever has started the program. It is 75 if
 the next start can just go on later (`Stopped`, `Running`, `Unavailable`, `Lost`), and 78 if somebody has to look at it

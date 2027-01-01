@@ -368,11 +368,8 @@ what = 'a chunk is sent once more for a second function that is not called again
 file = 'crates/batchwright/src/held.rs'
 find = '''
                 self.may_be_called()?;
-                work.as_mut().await
-'''
-replace = '''
-                work.as_mut().await
-'''
+                // For code of the job that is'''
+replace = '                // For code of the job that is'
 test = 'batchwright-testkit::sending::r24_nothing_is_sent_again_if_the_second_function_is_not_called_again'
 
 [[change]]
@@ -381,10 +378,10 @@ what = 'a function is called for the next chunk after a late answer that it has 
 file = 'crates/batchwright/src/held.rs'
 find = '''
             self.may_be_called()?;
-            work(tx).await
+            self.shared.guard(work(tx)).await
 '''
 replace = '''
-            work(tx).await
+            self.shared.guard(work(tx)).await
 '''
 test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_after_an_answer_that_was_late'
 
@@ -397,12 +394,12 @@ find = '''
             // The answer about an earlier owner in this start can be late. Asked in here, because `select!` can let others go
             // first before it comes to this.
             self.may_be_called()?;
-            work(tx).await
+            self.shared.guard(work(tx)).await
         };
 '''
 replace = '''
         self.may_be_called()?;
-        let work = async { work(tx).await };
+        let work = async { self.shared.guard(work(tx)).await };
 '''
 test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_from_the_moment_of_the_answer'
 
@@ -459,6 +456,14 @@ file = 'crates/batchwright/src/held.rs'
 find = 'match self.is_left() && !self.may_be_done() {'
 replace = 'match self.is_left() {'
 test = 'batchwright-testkit::parts::r14_a_heartbeat_does_not_cut_off_what_comes_after_the_work_of_a_part'
+
+[[change]]
+rule = 'R14'
+what = 'code for JSON that panics cuts off the step beside it'
+file = 'crates/batchwright/src/held.rs'
+find = 'let worked = self.shared.caught(work.as_mut()).await;'
+replace = 'let worked = Ok::<_, crate::error::Panicked>(work.as_mut().await);'
+test = 'batchwright-testkit::panics::r14_a_step_that_panics_does_not_cut_off_the_one_beside_it'
 
 [[change]]
 rule = 'R11'
@@ -519,26 +524,6 @@ file = 'crates/batchwright/src/held.rs'
 find = 'unconstrained(async {'
 replace = '(async {'
 test = 'batchwright-testkit::parts::r11_what_was_put_aside_does_not_go_on_at_any_moment'
-
-[[change]]
-rule = 'R20'
-what = 'a start does not remember a function if the code of the job panics while the engine says what it has asked'
-file = 'crates/batchwright/src/held.rs'
-find = '_ => self.never_again(|| refused(&question(), error)),'
-replace = '''
-_ => {
-                let question = question();
-                self.never_again(|| refused(&question, error))
-            }'''
-test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
-
-[[change]]
-rule = 'R20'
-what = 'a start does not remember a function if the code of the job panics over its error'
-file = 'crates/batchwright/src/held.rs'
-find = 'note("it has ended its transaction, or may have".into());'
-replace = ''
-test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
 
 [[change]]
 rule = 'R20'
@@ -729,9 +714,25 @@ replace = 'is_other'
 test = 'batchwright-testkit::chunks::r20_a_question_that_was_put_aside_only_counts_for_as_long_as_the_lease'
 
 [[change]]
+rule = 'R20'
+what = 'nobody asks what a function has done to its transaction after it has panicked'
+file = 'crates/batchwright/src/held.rs'
+find = 'self.shared.guard(work(tx)).await'
+replace = 'work(tx).await'
+test = 'batchwright-testkit::panics::r20_a_function_that_has_ended_its_transaction_and_panics_is_not_called_again'
+
+[[change]]
 rule = 'R18'
 what = 'an item is looked for although nobody knows whether its chunk was saved'
 file = 'crates/batchwright/src/held.rs'
 find = 'Err(e) => return Tried::Failed(e.into()),'
 replace = 'Err(e) => return refused.map_or(Tried::Failed(e.into()), Tried::Data),'
 test = 'batchwright-testkit::chunks::r18_no_item_is_looked_for_if_nobody_knows_what_became_of_the_chunk'
+
+[[change]]
+rule = 'R5'
+what = 'a panic goes on although the job does without the step around it'
+file = 'crates/batchwright/src/held.rs'
+find = 'let steps = self.and_around().map(|held| &held.claim.at.step);'
+replace = 'let steps = std::iter::once(&self.claim.at.step);'
+test = 'batchwright-testkit::panics::r5_only_a_panic_goes_on_that_the_job_has_not_got_over'

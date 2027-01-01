@@ -3,6 +3,7 @@
 
 use crate::error::{
     BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
+    or_why_not,
 };
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
@@ -51,8 +52,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub mask: Option<Mask>,
     /// The same for what shows the data itself: the position of an item, and the key of the run.
     pub mask_data: Option<Mask>,
-    /// The first panic of a function of the job. It goes on once the start has noted its end (R20).
-    pub panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// The panics of functions of the job, in the order in which they came.
+    panics: Mutex<Vec<Panic>>,
     pub stop: Arc<Flag>,
     /// The steps that ended because of the wish to stop, and when the first one did.
     obeyed: Mutex<Option<(Instant, BTreeSet<Arc<str>>)>>,
@@ -77,6 +78,15 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub over: Flag,
     /// How many parts are being worked on right now.
     busy: watch::Sender<usize>,
+}
+
+/// A panic of a function of the job, kept until the start has noted its end (R5).
+struct Panic {
+    /// The error about it has the same, see [`Panicked`].
+    number: i64,
+    /// The step in which it was, and those around that. None if it was outside of all steps.
+    steps: Vec<Arc<str>>,
+    with: Box<dyn Any + Send>,
 }
 
 /// What the heartbeat knows about a part.
@@ -410,7 +420,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             settings,
             mask: None,
             mask_data: None,
-            panic: Mutex::default(),
+            panics: Mutex::default(),
             stop: Arc::default(),
             obeyed: Mutex::default(),
             told: AtomicBool::new(false),
@@ -430,7 +440,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     pub fn cause(&self, error: &BoxError) -> Cause {
         // What the program does wrong does not pass, also if such an error has a passing one in it or is marked as one.
         let mut own = causes(&**error).filter_map(|e| e.downcast_ref::<Error>());
-        if own.any(|e| e.kind() == ErrorKind::Misuse) {
+        if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {
             return Cause::Other;
         }
         if let Some(said) = find_own::<Said>(&**error) {
@@ -498,7 +508,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// What is stored for a text about an error.
     pub fn stored(&self, text: &str) -> String {
         match &self.mask {
-            Some(mask) => short(&mask(text)),
+            Some(mask) => short(&or_why_not(|| mask(text))),
             None => short(text),
         }
     }
@@ -509,20 +519,72 @@ impl<Tx: Send + 'static> Shared<Tx> {
         let Some(mask) = &self.mask_data else {
             return position.clone();
         };
-        let shown = mask(&position.to_string());
+        let shown = or_why_not(|| mask(&position.to_string()));
         serde_json::from_str(&shown).unwrap_or(Value::String(shown))
     }
 
     /// Calls a function of the job. If it panics, that is an error of the function, and the panic is kept for the end of the start. Around
     /// each function, and not around the whole part, so that the engine can still ask what became of its transaction (R20).
-    #[expect(dead_code, reason = "no function is called through it yet")]
-    pub async fn guard<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let worked = AssertUnwindSafe(work).catch_unwind().await;
-        worked.unwrap_or_else(|panic| {
-            let error = Panicked::new(&*panic);
-            lock(&self.panic).get_or_insert(panic);
-            Err(error.into())
+    pub fn guard<T>(
+        &self,
+        work: impl Future<Output = Result<T>>,
+    ) -> impl Future<Output = Result<T>> {
+        let worked = self.caught(work);
+        worked.map(|worked| worked.unwrap_or_else(|panicked| Err(panicked.into())))
+    }
+
+    /// The same for work of the engine that has code of the job in it. Steps can be inside of steps, and an `async fn` would have room for
+    /// the work twice.
+    pub fn caught<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Result<T, Panicked>> {
+        let worked = AssertUnwindSafe(work).catch_unwind();
+        worked.map(|worked| {
+            worked.map_err(|with| {
+                let number = random();
+                let panicked = Panicked::new(&*with, number);
+                lock(&self.panics).push(Panic {
+                    number,
+                    steps: vec![],
+                    with,
+                });
+                panicked
+            })
         })
+    }
+
+    /// Notes in which step the panic was that an error is about, if it is about one. The first one to say so is the step itself.
+    pub fn panicked_in(&self, error: &Error, steps: impl Iterator<Item = Arc<str>>) {
+        let Some(Panicked { number, .. }) = find(error) else {
+            return;
+        };
+        let mut panics = lock(&self.panics);
+        let its = |panic: &&mut Panic| panic.number == *number && panic.steps.is_empty();
+        if let Some(panic) = panics.iter_mut().find(its) {
+            panic.steps = steps.collect();
+        }
+    }
+
+    /// The panic that goes on, now that the start has noted its end. None if the start was asked to stop, or if the job has gone on after
+    /// each of them: the step is done all the same, or the job does without it (R5).
+    pub fn goes_on<T>(&self, ended: &Result<T, Error>) -> Option<Box<dyn Any + Send>> {
+        let panics = std::mem::take(&mut *lock(&self.panics));
+        let is_over = |panic: &Panic| {
+            let mut steps = panic.steps.iter();
+            ended.is_ok() || steps.any(|step| self.steps.is_done(step))
+        };
+        let (over, left): (Vec<_>, Vec<_>) = panics.into_iter().partition(is_over);
+        if let Some(Panic { steps, with, .. }) = over.first() {
+            let error = self.stored(&Panicked::new(&**with, 0).to_string());
+            let step = steps.first().map(|step| &**step);
+            warn!(step, error, "a function panicked, and the job has gone on");
+        }
+        let was_stopped = |e: &Error| e.kind() == ErrorKind::Stopped;
+        let first = left.into_iter().next();
+        first
+            .filter(|_| !ended.as_ref().is_err_and(was_stopped))
+            .map(|panic| panic.with)
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen
@@ -871,7 +933,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
         mut work: impl AsyncFnMut() -> Result<T>,
     ) -> Result<T, Error> {
         loop {
-            match work().await {
+            match self.guard(work()).await {
                 Ok(value) => return Ok(value),
                 Err(e) if self.cause(&e) == Cause::Passing => {
                     patience.wait(|| self.stayed(what(), e)).await?;
@@ -927,10 +989,13 @@ fn got_no_answer(error: &(dyn std::error::Error + 'static)) -> bool {
         NetworkUnreachable,
         NetworkDown,
     ];
-    causes(error).any(|e| match e.downcast_ref::<std::io::Error>() {
-        // The standard library has a kind for a name that cannot be looked up, but does not let anybody see it.
-        Some(e) => lost.contains(&e.kind()) || e.to_string().starts_with(NO_SUCH_NAME),
-        None => e.is::<Elapsed>() || NO_ANSWER.contains(&e.to_string().as_str()) && !is_text(e),
+    causes(error).any(|e| {
+        let words = || or_why_not(|| e.to_string());
+        match e.downcast_ref::<std::io::Error>() {
+            // The standard library has a kind for a name that cannot be looked up, but does not let anybody see it.
+            Some(e) => lost.contains(&e.kind()) || words().starts_with(NO_SUCH_NAME),
+            None => e.is::<Elapsed>() || NO_ANSWER.contains(&&*words()) && !is_text(e),
+        }
     })
 }
 

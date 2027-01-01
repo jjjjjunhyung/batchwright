@@ -15,6 +15,42 @@ replace = '''
 test = 'batchwright-testkit::runs::r5_a_start_is_seen_as_long_as_its_process_lives'
 
 [[change]]
+rule = 'R5'
+what = 'a panic goes on although the job has got over it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'ended.is_ok() || steps.any(|step| self.steps.is_done(step))'
+replace = 'ended.is_ok() || steps.any(|_| false)'
+test = 'batchwright-testkit::panics::r5_only_a_panic_goes_on_that_the_job_has_not_got_over'
+
+[[change]]
+rule = 'R5'
+what = 'a panic goes on after the wish to stop'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            .filter(|_| !ended.as_ref().is_err_and(was_stopped))
+'''
+replace = '''
+            .filter(|_| ended.as_ref().is_err_and(was_stopped) || true)
+'''
+test = 'batchwright-testkit::panics::r5_a_panic_does_not_go_on_after_the_wish_to_stop'
+
+[[change]]
+rule = 'R5'
+what = 'nobody hears of a panic after which the job has gone on'
+file = 'crates/batchwright/src/shared.rs'
+find = '= over.first() {'
+replace = '= over.first().filter(|_| false) {'
+test = 'batchwright-testkit::panics::r5_a_panic_does_not_go_on_if_the_job_has_gone_on'
+
+[[change]]
+rule = 'R5'
+what = 'a panic of the function that splits a step is one of the whole job'
+file = 'crates/batchwright/src/shared.rs'
+find = 'match self.guard(work()).await {'
+replace = 'match work().await {'
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
 rule = 'R6'
 what = 'the refusal of the tables looks like any other error of the database'
 file = 'crates/batchwright/src/shared.rs'
@@ -343,7 +379,7 @@ test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_
 rule = 'R19'
 what = 'a name that is not found counts against the item'
 file = 'crates/batchwright/src/shared.rs'
-find = ' || e.to_string().starts_with(NO_SUCH_NAME)'
+find = ' || words().starts_with(NO_SUCH_NAME)'
 replace = ''
 test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
 
@@ -359,7 +395,7 @@ test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_
 rule = 'R19'
 what = 'what an HTTP client says counts against the item'
 file = 'crates/batchwright/src/shared.rs'
-find = 'NO_ANSWER.contains(&e.to_string().as_str())'
+find = 'NO_ANSWER.contains(&&*words())'
 replace = 'false'
 test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
 
@@ -398,10 +434,18 @@ replace = ''
 test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
 
 [[change]]
+rule = 'R19'
+what = 'a panic is tried again if a function around it says that it passes'
+file = 'crates/batchwright/src/shared.rs'
+find = ' || has::<Panicked>(&**error)'
+replace = ''
+test = 'batchwright-testkit::panics::r19_a_panic_is_never_tried_again'
+
+[[change]]
 rule = 'R20'
 what = 'the function around a step is called again after one in it has ended its transaction'
 file = 'crates/batchwright/src/shared.rs'
-find = 'if own.any(|e| e.kind() == ErrorKind::Misuse) {'
+find = 'if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {'
 replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Said>(&**error) {'
 test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
 
@@ -574,9 +618,17 @@ test = 'batchwright::lib::shared::tests::what_a_store_says_about_a_transaction_t
 rule = 'R31'
 what = 'an error is stored with the data that the job wants to keep out'
 file = 'crates/batchwright/src/shared.rs'
-find = 'Some(mask) => short(&mask(text)),'
+find = 'Some(mask) => short(&or_why_not(|| mask(text))),'
 replace = 'Some(_) => short(text),'
 test = 'batchwright-testkit::runs::r31_the_job_can_keep_data_out_of_the_tables'
+
+[[change]]
+rule = 'R31'
+what = 'a mask that panics ends the start without a word'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => short(&or_why_not(|| mask(text))),'
+replace = 'Some(mask) => short(&mask(text)),'
+test = 'batchwright-testkit::panics::r31_a_mask_that_panics_hides_the_text_and_nothing_else'
 
 [[change]]
 rule = 'R32'

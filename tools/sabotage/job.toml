@@ -28,8 +28,8 @@ test = 'batchwright-testkit::runs::r2_a_start_of_a_completed_run_does_nothing_an
 rule = 'R2'
 what = 'a value that JSON cannot bring back is stored as nothing'
 file = 'crates/batchwright/src/job.rs'
-find = 'Ok((stored(&value).map_err(unusable)?, value))'
-replace = 'Ok((stored(&value).map_err(unusable).unwrap_or_default(), value))'
+find = 'Ok((stored.map_err(unusable)?, value))'
+replace = 'Ok((stored.map_err(unusable).unwrap_or_default(), value))'
 test = 'batchwright-testkit::runs::r2_a_value_that_is_not_json_is_refused'
 
 [[change]]
@@ -141,6 +141,28 @@ file = 'crates/batchwright/src/job.rs'
 find = 'Err(e) if e.kind() == ErrorKind::Stopped => {'
 replace = 'Err(e) if e.kind() == ErrorKind::Lost => {'
 test = 'batchwright-testkit::runs::r5_a_start_that_never_heard_of_its_run_has_an_ending'
+
+[[change]]
+rule = 'R5'
+what = 'a panic ends the process before anybody hears how the start has ended'
+file = 'crates/batchwright/src/job.rs'
+find = 'shared.guard(work).await'
+replace = 'work.await'
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R5'
+what = 'a panic does not go on after the end of the start'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+            resume_unwind(panic);
+        }
+'''
+replace = '''
+            drop(panic);
+        }
+'''
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
 
 [[change]]
 rule = 'R14'

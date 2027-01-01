@@ -657,6 +657,11 @@ impl<Tx: Send + 'static> Begun<Tx> {
 
     /// The end of a step with an error.
     async fn ends_with(&self, error: Error) -> Error {
+        // The function that splits it has no part.
+        let around = self.around.iter().flat_map(|around| around.and_around());
+        let around = around.map(|held| &held.claim.at.step);
+        let steps = std::iter::once(&self.at.step).chain(around);
+        self.shared.panicked_in(&error, steps.map(Arc::clone));
         self.shared
             .obey(&self.at, error)
             .await
@@ -1225,7 +1230,10 @@ where
                     let what = || format!("cannot split step `{}`", begun.at.step);
                     let patience = begun.shared.patience().lasting(begun.settings.patience);
                     let inputs = begun.shared.persist(patience, what, split).await?;
-                    let inputs = inputs.iter().map(stored).collect::<Result<_, _>>();
+                    let inputs = async { inputs.iter().map(stored).collect::<Result<_, _>>() };
+                    let inputs = begun.shared.caught(inputs).await;
+                    let inputs =
+                        inputs.map_err(|panicked| Error::from_work(what, panicked.into()))?;
                     inputs.map_err(|e| {
                         let what = ": the input of a part cannot be kept as JSON";
                         begun.error(ErrorKind::Misuse, what).because(e)
@@ -1435,7 +1443,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
             held: Arc::clone(held),
             within: within.clone(),
         };
-        let worked = work(part, input).await;
+        let worked = self.shared.guard(async { work(part, input).await }).await;
         held.close();
         if let Err(e) = worked {
             if !held.is_done() {

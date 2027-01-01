@@ -208,6 +208,14 @@ impl Job {
     /// off, and is not done.
     ///
     /// In a program that does other things as well, see [`spawn`](Self::spawn).
+    ///
+    /// # Panics
+    ///
+    /// If a function of the job has panicked. To the run that is an error like any other: the other parts of the step are finished, the
+    /// start is noted as failed with the text of the panic, and the next one goes on at once (R5). Only after that the panic goes on. It
+    /// does not if the job has got over it, because it has come to the step once more, or [goes on](crate::Cx::go_on_without) without it.
+    ///
+    /// With `panic = "abort"` in its profile the program ends at the panic, as if it had been killed.
     pub async fn run<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
     where
         S: Store + Clone,
@@ -246,8 +254,8 @@ impl Job {
     ///
     /// # Panics
     ///
-    /// Outside of a tokio runtime, and if the system has no thread left. If a function of the job panics, waiting for the job
-    /// does as well.
+    /// Outside of a tokio runtime, and if the system has no thread left. If [`run`](Self::run) would panic, because a function of the job
+    /// has, waiting for the job does.
     pub fn spawn<S, T, W>(self, store: &S, work: W) -> Spawned<T>
     where
         S: Store + Clone,
@@ -451,11 +459,21 @@ impl Job {
         let _beat = Task(tokio::spawn(beats).abort_handle());
         let ended = {
             let _at_work = JobAtWork(&shared);
-            work(Cx(Arc::clone(&shared))).await
+            let cx = Cx(Arc::clone(&shared));
+            let work = async {
+                let value = work(cx).await?;
+                // In here, because that is code of the job as well.
+                Ok((stored(&value), value))
+            };
+            shared.guard(work).await
         };
         let ended = ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e));
         let ended = shared.end(ended).await;
-        let mut report = ended.map_err(|e| shared.says_it_failed(began, e))?;
+        let ended = ended.map_err(|e| shared.says_it_failed(began, e));
+        if let Some(panic) = shared.goes_on(&ended) {
+            resume_unwind(panic);
+        }
+        let mut report = ended?;
         report.elapsed = began.elapsed();
         info!(elapsed = ?report.elapsed, "the run is completed");
         Ok(report)
@@ -507,12 +525,12 @@ impl Drop for Task {
 
 impl<Tx: Send + 'static> Shared<Tx> {
     /// Notes how the start ended, and says so.
-    async fn end<T: Serialize + DeserializeOwned>(
+    async fn end<T>(
         &self,
-        ended: Result<T, Error>,
+        ended: Result<(Result<Value, serde_json::Error>, T), Error>,
     ) -> Result<Report<T>, Error> {
         let since = Instant::now();
-        let mut ended = ended.and_then(|value| {
+        let mut ended = ended.and_then(|(stored, value)| {
             if let Some(misused) = self.misused() {
                 return Err(misused);
             }
@@ -520,7 +538,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 let what = "what the job returned cannot be kept as JSON";
                 Error::new(ErrorKind::Misuse, what).because(e)
             };
-            Ok((stored(&value).map_err(unusable)?, value))
+            Ok((stored.map_err(unusable)?, value))
         });
         // Something was left undone, whatever the job made of it (R29).
         if self.obeyed() {

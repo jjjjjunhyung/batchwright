@@ -10,7 +10,7 @@ use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
 use futures_util::FutureExt;
 use std::future::poll_fn;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
@@ -224,14 +224,30 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     /// Does the work, unless the part gets lost or nothing is saved for too long.
-    pub async fn watch<T>(&self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        // Steps can be inside of steps, so the future must not have room for the work more than once.
-        let mut work = pin!(work);
+    pub fn watch<T>(
+        &self,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> impl Future<Output = Result<T, Error>> {
+        // Steps can be inside of steps, and jobs inside of those. What is in there is not a part of this future, because the compiler only
+        // follows so many types inside of each other, and the stack ends somewhere, too.
+        self.watch_boxed(Box::pin(work))
+    }
+
+    async fn watch_boxed<T>(
+        &self,
+        mut work: Pin<Box<impl Future<Output = Result<T, Error>>>>,
+    ) -> Result<T, Error> {
         let mut worked = pin!(async {
             let work = async {
                 self.alone().await;
                 self.may_be_called()?;
-                work.as_mut().await
+                // For code of the job that is none of its functions, such as what makes JSON of a result. The functions are called through
+                // `guard`.
+                let worked = self.shared.caught(work.as_mut()).await;
+                worked.unwrap_or_else(|panicked| {
+                    let what = || format!("{} failed", self.name());
+                    Err(Error::from_work(what, panicked.into()))
+                })
             };
             tokio::select! {
                 biased;
@@ -259,6 +275,8 @@ impl<Tx: Send + 'static> Held<Tx> {
         match worked {
             Err(e) if [ErrorKind::Lost, ErrorKind::Stopped].contains(&e.kind()) => Err(e),
             Err(e) => {
+                let steps = self.and_around().map(|held| &held.claim.at.step);
+                self.shared.panicked_in(&e, steps.map(Arc::clone));
                 // Those that stop wait for this one, or its error could get lost (R29).
                 let _busy = self.shared.busy();
                 // If another process has the part, that is why this one failed. What it wrote was
@@ -410,7 +428,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             // The answer about an earlier owner in this start can be late. Asked in here, because `select!` can let others go
             // first before it comes to this.
             self.may_be_called()?;
-            work(tx).await
+            self.shared.guard(work(tx)).await
         };
         tokio::select! {
             biased;
@@ -440,11 +458,9 @@ impl<Tx: Send + 'static> Held<Tx> {
     /// For a function that has ended its transaction, or may have. What it has committed itself is still there, and it would
     /// do that once more. So this start does not call it again, whatever the job makes of the error (R20).
     fn never_again(&self, why: impl FnOnce() -> Error) -> Tried {
-        let note = |why| lock(&self.shared.never_again).insert(self.which(), why);
-        // The error can have one of the job in it, whose code can panic when it is put into words. So this comes first.
-        note("it has ended its transaction, or may have".into());
         let error = why();
-        note(self.shared.text(&error));
+        let why = self.shared.text(&error);
+        lock(&self.shared.never_again).insert(self.which(), why);
         Tried::Failed(error.into())
     }
 
