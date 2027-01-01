@@ -26,11 +26,13 @@
 //! # Ok(()) }
 //! ```
 //!
-//! # Pages of a collection
+//! # Reading a collection
 //!
-//! The `_id`s of one collection can have several types. MongoDB sorts all of them, but `{ "_id": { "$gt": last } }`
-//! only finds those of the same type as `last`. So [`pages`](crate::pages) with this query end too early, and nobody
-//! notices. This one finds all of them:
+//! [`documents`] reads a collection in the order of its `_id`, or of another key.
+//!
+//! With a query of your own for [`pages`](crate::pages) mind that the `_id`s of one collection can have several types. MongoDB sorts
+//! all of them, but `{ "_id": { "$gt": last } }` only finds those of the same type as `last`. So the pages end too early, and nobody
+//! notices. This one finds all of them, as `documents` does:
 //!
 //! ```no_run
 //! use batchwright::pages;
@@ -56,6 +58,7 @@
 //! each page. An `Int64` that fits into an `Int32` comes back from JSON as one, and such a key is refused. So make it
 //! one before that. MongoDB takes both for the same number.
 
+mod documents;
 mod errors;
 
 use crate::store::{
@@ -64,6 +67,7 @@ use crate::store::{
     StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, left_in_doubt, limited,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
+pub use documents::{DocumentKey, Documents, DocumentsReader, documents};
 pub(crate) use errors::cause;
 use errors::{error, there_already};
 use futures_util::TryStreamExt;

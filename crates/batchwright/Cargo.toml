@@ -53,7 +53,15 @@ name = "spawn"
 required-features = ["postgres"]
 
 [[test]]
+name = "rows"
+required-features = ["postgres"]
+
+[[test]]
 name = "mongodb"
+required-features = ["mongodb"]
+
+[[test]]
+name = "documents"
 required-features = ["mongodb"]
 
 [[example]]

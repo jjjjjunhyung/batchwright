@@ -22,6 +22,7 @@
 
 mod connections;
 mod errors;
+mod rows;
 mod statements;
 
 use crate::shared::NoAnswer;
@@ -34,6 +35,7 @@ use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{CONNECT, Connections, Lent, Process};
 pub(crate) use errors::cause;
 use errors::{code, error, of_the_engine, severity};
+pub use rows::{RowKey, Rows, RowsReader, rows};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSeverity};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};

@@ -44,7 +44,7 @@ What you know from Spring Batch 6, and what does the same here. Rules such as R1
 | `Tasklet` that does something else | `.run(..)`, at least once (R9) |
 | `chunk(1000)` | `.read(..).chunks(1000).write(..)` |
 | `ItemReader`, `ItemStream` | `Source`. Every item comes with the position after it, and `open` gets the last one that was saved. There is no `update` and no `close` to get wrong |
-| `JdbcPagingItemReader` | `pages("id", fetch, key)` with your own query |
+| `JdbcPagingItemReader` | `postgres::rows(&store, "select ..").key("id")`, or `pages("id", fetch, key)` with a query that has its own order |
 | `JdbcCursorItemReader` | not there. In Spring Batch it reads the same query from the beginning after a crash and passes over as many rows as it has read before, whatever these are by then. `pages` goes on after the last key |
 | `FlatFileItemReader` | `csv`. Other formats need a `Source` of your own |
 | `linesToSkip`, `comments`, `encoding`, `quoteCharacter` | `.skip_lines(3)`, `.comment(b'#')`, `.decode(..)`, `.quote(b'\'')` |
@@ -97,6 +97,9 @@ after the other, on one core. If a function computes for long, hand it to anothe
 .at_once(8).map(async |order| Ok(tokio::task::spawn_blocking(move || price(order)).await?))
 ```
 
+A function that only computes, and is not `async`, can go in front: `.compute(8, |order| price(order))` has it work on 8
+threads, and the order stays (R26).
+
 Or start the same job in more processes, which share the parts of a step (R11).
 
 ## Not there yet
@@ -106,6 +109,6 @@ Or start the same job in more processes, which share the parts of a step (R11).
   the function of the source or in the writer.
 - A limit for bad items as a share of all, such as 1 %. Until then: compare the `Counts` that a step returns, and return an
   error.
-- More than one core without `spawn_blocking` or a second process, and one large file in several parts.
+- One large file in several parts.
 - MySQL, Oracle and SQL Server.
 - Files with columns of a fixed width, files as output, compressed files, JSON Lines, XML.

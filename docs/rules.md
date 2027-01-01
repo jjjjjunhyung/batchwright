@@ -420,6 +420,24 @@ cannot become a `.tx` or `.run`. One that has items on their way out cannot writ
 with steps inside of it cannot do the work itself: what those have done would be done once more, and nobody
 would do the rest.
 
+**R35. `rows` and `documents` write the order themselves.** `postgres::rows` gets a query and `mongodb::documents` a
+filter, and the engine adds the order, where each page begins, and how many rows it has. So the order cannot be missing, and
+the rows are compared by the same rules as they are sorted: by those of the collation of a text, and across all types that
+the values of a key have in MongoDB.
+
+Each row needs a key that no other one has, of one or several columns. The database says which keys are the same. Two rows
+with the same key, in a page or on both sides of a border between two, and a row without a value in its key end the step with
+an error of the kind `Misuse`, before a row of the page is given out. Every later start ends like this. For rows without a
+value the engine looks before it gives out the first row, and once more at the end, because no page would show them. In MongoDB
+a list as a key counts as none, because the documents are not sorted by all of it.
+
+A position is the value of each key as a text, so that no digit gets lost, and a time looks the same whatever the settings of
+a session are. In MongoDB it also has the type. The source describes itself with the query or the filter, the names of the keys,
+and a fingerprint of the values that are bound or in the filter, but not with these values, because they can be personal data.
+Spaces and comments in a query do not count, and neither does the size of a page. A row that does not fit the type of the
+program is a record that cannot be read (R26). A query without a `key`, one with several statements, and pages without a row
+(`page(0)`) are refused.
+
 ## Stopping
 
 **R29. A start that is asked to stop finishes its chunk, gives its parts back and ends as stopped.** Its own process

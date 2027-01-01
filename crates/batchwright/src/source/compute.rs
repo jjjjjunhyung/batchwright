@@ -63,6 +63,7 @@ where
     type Reader = ComputeReader<O, S::Position>;
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
+    const WORKS: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         if self.threads == 0 {
@@ -241,8 +242,8 @@ impl<F> Crew<F> {
         piece
     }
 
-    /// From how long some records took, how many a thread gets next. If each takes long, one at a time, so that all threads have something to
-    /// do. Not many more than these, because a few cheap ones say little about the next ones.
+    /// From how long some records took, how many a thread gets next. If each takes long, one at a time, so that all threads have
+    /// something to do. Not many more than these, because a few cheap ones say little about the next ones.
     fn learn(&self, took: Duration, count: usize) {
         let each = took.as_nanos() / count as u128;
         let fits = WORTH_IT.as_nanos() / each.max(1);

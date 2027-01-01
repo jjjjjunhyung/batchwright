@@ -3,6 +3,10 @@
 mod ahead;
 mod compute;
 mod list;
+#[cfg(any(feature = "postgres", feature = "mongodb"))]
+pub(crate) mod ordered;
+#[cfg(feature = "postgres")]
+pub(crate) mod sql;
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -52,6 +56,10 @@ pub trait Source: Send + Sync {
     /// other one the engine reads one record more before it saves a chunk, and looks at that one as well (R26).
     #[doc(hidden)]
     const SURE: bool = false;
+    /// Whether a function of the job works on the items while they are read, as that of `compute`. Its errors are not about reading, and
+    /// [`tries`](crate::Reading::tries) is about them, too.
+    #[doc(hidden)]
+    const WORKS: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
@@ -108,6 +116,7 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     type Reader = WithPosition<S::Reader>;
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
+    const WORKS: bool = S::WORKS;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await
@@ -576,6 +585,7 @@ fn object_id(value: &Value) -> Option<&str> {
 
 /// Tells inputs apart that differ by accident, for what a source says about itself. It has to be the same in every version, because
 /// it is stored.
+#[derive(Clone)]
 pub(crate) struct Fingerprint(u64);
 
 impl Default for Fingerprint {

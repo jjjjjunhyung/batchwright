@@ -33,6 +33,7 @@ where
     type Reader = AheadReader<S::Item, S::Position>;
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
+    const WORKS: bool = S::WORKS;
 
     async fn describe(&self) -> Result<Value> {
         if self.records == 0 {
@@ -247,7 +248,7 @@ fn not_ahead(error: BoxError) -> BoxError {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Compute, pages};
+    use super::super::{Compute, WithPosition, pages};
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -635,6 +636,42 @@ pub(super) mod tests {
             sleep(Duration::from_secs(100)).await;
             assert_eq!(tape.read(), read);
         }
+    }
+
+    /// The same one, but it says nothing about its positions.
+    struct Unsure(Tape);
+
+    impl Source for Unsure {
+        type Item = i64;
+        type Position = i64;
+        type Reader = TapeReader;
+
+        async fn describe(&self) -> Result<Value> {
+            self.0.describe().await
+        }
+
+        async fn open(&self, after: Option<i64>) -> Result<TapeReader> {
+            self.0.open(after).await
+        }
+    }
+
+    /// The engine looks at the positions of a source that is not sure of them, also if there is another one around it.
+    #[test]
+    fn r26_a_source_around_another_one_is_only_as_sure_as_that_one() {
+        fn says<S: Source>(_: &S) -> [bool; 3] {
+            [S::EXACT, S::SURE, S::WORKS]
+        }
+        let sure = || tape(1, |_| Does::Goes);
+        assert_eq!(says(&Ahead::new(sure(), 1)), [true, true, false]);
+        assert_eq!(says(&WithPosition(sure())), [true, true, false]);
+        assert_eq!(says(&Compute::new(sure(), 1, Ok)), [true, true, true]);
+        let unsure = || Unsure(sure());
+        assert_eq!(says(&Ahead::new(unsure(), 1)), [false; 3]);
+        assert_eq!(says(&WithPosition(unsure())), [false; 3]);
+        assert_eq!(says(&Compute::new(unsure(), 1, Ok)), [false, false, true]);
+        let computes = || Compute::new(unsure(), 1, Ok);
+        assert_eq!(says(&Ahead::new(computes(), 1)), [false, false, true]);
+        assert_eq!(says(&WithPosition(computes())), [false, false, true]);
     }
 
     /// What it has given out comes again until it is saved. Read ahead it is never saved in time.

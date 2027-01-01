@@ -2,6 +2,10 @@
 
 - `pages(..).of("orders of 2026-12-27")`: says in words what the query asks for. A start that says something else than the first
   one is refused, because the rows would be a mix of both.
+- `postgres::rows::<Order>(&store, "select id, amount from orders").key("id")` and
+  `mongodb::documents(collection, filter)`: read the rows of a query and the documents of a collection, page after page. The engine
+  writes the order and where each page begins, so neither can be forgotten or wrong. A run is not carried on with another
+  query, or with other values that are bound to it.
 - `.read(..).ahead(1000)`: reads on while a chunk is worked on or saved. If reading takes as long as writing, the step takes half
   of the time.
 - `.read(..).compute(8, |order| price(&order))`: turns items into others with a function that only computes, on several threads. The
