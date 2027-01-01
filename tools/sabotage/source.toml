@@ -569,3 +569,19 @@ replace = '''
         self.is_over = page.items.len() < 2;
 '''
 test = 'batchwright::lib::source::tests::r27_no_item_gets_lost_if_nobody_waits_for_its_page'
+
+[[change]]
+rule = 'R35'
+what = 'every page of a query reads the rows before it once more'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'format!("where ({columns}) > ({})", list(last))'
+replace = 'format!("where not (({columns}) <= ({}))", list(last))'
+test = 'batchwright::rows::r35_every_page_begins_with_a_look_into_the_index'
+
+[[change]]
+rule = 'R35'
+what = 'every page of a collection reads the documents before it once more'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = 'doc! { "$expr": { "$or": ways.collect::<Vec<_>>() } }'
+replace = 'doc! { "$expr": { "$not": [{ "$not": [{ "$or": ways.collect::<Vec<_>>() }] }] } }'
+test = 'batchwright::documents::r35_every_page_begins_with_a_look_into_the_index'

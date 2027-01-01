@@ -707,14 +707,14 @@ fn r35_rows_that_come_and_go_are_no_mistake() {
     });
 }
 
-/// How much the server has read of a table so far: whole tables, and rows by an index.
-async fn scans(db: &Db, index_scans: i64) -> (i64, i64) {
+/// How much the server has read of the table: how often all of it, and how many rows by an index. It writes this down a moment later,
+/// and not all at once, so this waits until there are so many rows.
+async fn scans(db: &Db, rows: i64) -> (i64, i64) {
     for _ in 0..200 {
-        let sql = "select seq_scan, idx_scan, idx_tup_fetch from pg_stat_user_tables where relname = 'large'";
-        let found: (i64, i64, i64) = sqlx::query_as(sql).fetch_one(&db.pool).await.unwrap();
-        // The server writes it down a moment later, when a connection has nothing to do.
-        if found.1 >= index_scans {
-            return (found.0, found.2);
+        let sql = "select seq_scan, idx_tup_fetch from pg_stat_user_tables where relname = 'large'";
+        let found: (i64, i64) = sqlx::query_as(sql).fetch_one(&db.pool).await.unwrap();
+        if found.1 >= rows {
+            return found;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -733,7 +733,6 @@ fn r35_every_page_begins_with_a_look_into_the_index() {
             ))
             .await;
             db.run("vacuum analyze large").await;
-            let (before, _) = scans(db, 0).await;
             let source = rows::<Id>(&db.store, "select * from large where note <> $1").bind("");
             let source = keys.iter().fold(source, |rows, key| rows.key(*key));
             let mut reader = source.open(None).await.unwrap();
@@ -743,11 +742,11 @@ fn r35_every_page_begins_with_a_look_into_the_index() {
                 count += 1;
             }
             assert_eq!(count, 30_000);
-            let (whole, fetched) = scans(db, 30).await;
-            // To look for rows without a key, at the beginning and at the end. Newer versions know that there are none.
-            assert!(whole - before <= 2, "{whole} times all of it");
-            // For the last pages it can be cheaper to read all that is left. Without the index it would be half a million.
-            assert!((30_000..35_000).contains(&fetched), "{fetched} rows");
+            let (whole, fetched) = scans(db, 30_000).await;
+            // To make the index, and to look for rows without a key, at the beginning and at the end.
+            assert!(whole <= 3, "{whole} times all of it");
+            // For the last pages it can be cheaper to read all that is left. From the first row on it would be half a million.
+            assert!(fetched < 35_000, "{fetched} rows");
         }
     });
 }
