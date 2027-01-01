@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, timeout};
-use tracing::{Instrument, debug, error_span, warn};
+use tracing::{Instrument, Level, debug, enabled, error_span, warn};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
@@ -84,7 +84,12 @@ impl<Tx: Send + 'static> Held<Tx> {
     ) -> Self {
         let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
         let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
-        let ownership = Ownership::new(&claim, settings.stall_limit, outer);
+        let (step, part) = (&claim.at.step, claim.part);
+        let name = match whole {
+            true => format!("step `{step}`"),
+            false => format!("step `{step}`, part {part}"),
+        };
+        let ownership = Ownership::new(&claim, name, settings.stall_limit, outer);
         let ownership = Arc::new(ownership);
         if settings.stall_limit / QUIET < EVERY {
             shared.is_short.notify_one();
@@ -121,10 +126,7 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// For the errors about this part.
     pub fn name(&self) -> String {
-        match self.whole {
-            true => format!("step `{}`", self.claim.at.step),
-            false => format!("step `{}`, part {}", self.claim.at.step, self.claim.part),
-        }
+        self.ownership.name.clone()
     }
 
     fn which(&self) -> Which {
@@ -689,17 +691,18 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     fn saved(&self, save: &Save) -> Tried {
         self.shared.steps.saved(&self.claim.at.step, save.counts);
-        let (counts, position) = (
-            save.counts,
-            save.position.as_ref().map(tracing::field::display),
-        );
-        debug!(
-            read = counts.read,
-            written = counts.written,
-            position,
-            done = save.done,
-            "saved"
-        );
+        let counts = save.counts;
+        if enabled!(Level::DEBUG) {
+            let position = save.position.as_ref();
+            let position = position.map(|position| self.shared.shown(position));
+            debug!(
+                read = counts.read,
+                written = counts.written,
+                position = position.map(tracing::field::display),
+                done = save.done,
+                "saved"
+            );
+        }
         let mut numbers = Numbers::default();
         numbers.times.chunks = u64::from(save.position.is_some());
         // The steps inside of the part have counted theirs already.

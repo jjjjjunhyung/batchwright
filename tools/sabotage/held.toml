@@ -819,3 +819,11 @@ replace = '''
         let since = Instant::now();
 '''
 test = 'batchwright-testkit::history::r38_the_times_say_where_the_time_goes'
+
+[[change]]
+rule = 'R31'
+what = 'the log of a save shows the position that nobody should see'
+file = 'crates/batchwright/src/held.rs'
+find = 'position.map(|position| self.shared.shown(position))'
+replace = 'position.cloned()'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'

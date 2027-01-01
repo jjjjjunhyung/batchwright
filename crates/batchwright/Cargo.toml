@@ -17,9 +17,11 @@ categories = ["asynchronous", "database"]
 all-features = true
 
 [features]
-default = ["csv"]
+default = ["csv", "signal"]
 # Reads delimited files with the `csv` crate.
 csv = ["dep:csv"]
+# Stops a job when the system asks the program to end.
+signal = ["tokio/signal"]
 # Keeps the runs in PostgreSQL, through sqlx.
 postgres = ["dep:sqlx"]
 # Keeps the runs in MongoDB. If the program turns on `openssl-tls` of the driver, that is used instead of rustls.

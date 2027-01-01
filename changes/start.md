@@ -5,6 +5,8 @@
   start looked as if its process had been killed: the next ones waited for the lease, longer each time, and after five of them the part
   was given up.
 - An error or a `mask` whose own code panics does not end anything any more. The text says that it cannot be shown.
+- A start with other parameters than the first one ends as `refused` in the table, and not as `failed`. It has done nothing, so an alarm
+  for starts that have failed does not have to look at it.
 - The log says more, and it is meant for alarms now. Rule R32 in `docs/rules.md` has all events with their levels and fields, and says which
   of them stay the same in all versions 1.x.
   - The span of a job has the field `job`, which was `name`. In a log as JSON the name of the span took its place.
@@ -28,3 +30,10 @@
 - The tables keep what each start has done for each step: how many parts it had, what it has read and written, where the time went, and how
   it ended. This is written down with the heartbeat and at the end of the start. If that fails, for example because the role has no right
   to the new table, a warning says so and the job goes on.
+- `Job::stop_on_signals` stops the job at SIGTERM and Ctrl-C, without a line of the program about signals. The next signal ends the program
+  at once, if a function hangs. It needs the feature `signal`, which is on by default.
+- `Job::stop_within` says how long a start may take to end after it was asked to stop, for Kubernetes or `docker stop`, which kill the
+  program after some time. What still works when this is nearly over is cut off and given back, so the next start goes on at once. Without it
+  nothing has changed: a function that is under way is waited for.
+- `Job::mask_data` changes the key of a run and the positions of items before others see them, in the log, in errors and in the table of
+  the items that were set aside. So the address of a customer can be the key of a run.

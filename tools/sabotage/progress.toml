@@ -125,3 +125,11 @@ file = 'crates/batchwright/src/progress.rs'
 find = 'let _one = self.noting.lock().await;'
 replace = 'let _one = self.noting.try_lock();'
 test = 'batchwright-testkit::history::r38_the_last_row_is_the_newest_one'
+
+[[change]]
+rule = 'R31'
+what = 'the function that watches the job gets the key that others see'
+file = 'crates/batchwright/src/progress.rs'
+find = 'key: self.key.clone(),'
+replace = 'key: crate::shared::shown(&self.mask_data, &self.key),'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'

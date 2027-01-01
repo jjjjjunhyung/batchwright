@@ -1,21 +1,15 @@
 //! What a start tells of its work: the rules R36 and R38 of docs/rules.md.
 
-use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
-};
-use batchwright::{
-    BoxError, Cx, Error, ErrorKind, Job, Part, Progress, Report, Result, Times, passing,
-};
+use batchwright::store::{Cause, Counts, Work};
+use batchwright::{Cx, Error, ErrorKind, Job, Part, Progress, Report, Result, Times, passing};
+use batchwright_testkit::around::{Around, Hook, Notes};
 use batchwright_testkit::events::Events;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
 use futures_util::FutureExt;
-use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::error::Error as StdError;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,110 +17,6 @@ use tokio::task::{LocalSet, spawn_local};
 use tokio::time::{sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
-
-/// A store that remembers what it was told to write down, and hands everything on to the one inside of it.
-#[derive(Clone)]
-struct Notes<S> {
-    store: S,
-    all: Arc<Mutex<Vec<Vec<Work>>>>,
-}
-
-impl<S> Notes<S> {
-    fn around(store: S) -> Self {
-        let all = Arc::default();
-        Notes { store, all }
-    }
-
-    /// The rows as they are after the last call, by the names of their steps.
-    fn rows(&self) -> BTreeMap<String, Work> {
-        let all = self.all.lock().unwrap();
-        let rows = all.iter().flatten().cloned();
-        rows.map(|work| (work.step.to_string(), work)).collect()
-    }
-}
-
-/// Hands these calls on.
-macro_rules! hands_on {
-    ($($name:ident($($arg:ident: $type:ty),*) -> $returns:ty;)*) => {
-        $(#[allow(clippy::needless_lifetimes)]
-        fn $name<'a>(&'a self, $($arg: $type),*) -> $returns {
-            self.store.$name($($arg),*)
-        })*
-    };
-}
-
-impl<S: Store> Store for Notes<S> {
-    type Tx = S::Tx;
-
-    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
-        Box::pin(async move {
-            self.store.note(run, start, work).await?;
-            self.all.lock().unwrap().push(work.to_vec());
-            Ok(())
-        })
-    }
-
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
-        self.store.cause(error)
-    }
-
-    fn words(&self, error: &(dyn StdError + 'static)) -> Option<String> {
-        self.store.words(error)
-    }
-
-    fn gone<'a>(&'a self, tx: &Self::Tx) -> Fut<'a, BoxError> {
-        self.store.gone(tx)
-    }
-
-    hands_on! {
-        open(
-            job: &'a str, key: &'a str, params: &'a Value, start: i64, lease: Duration, alone: bool
-        ) -> Fut<'a, Result<Opened>>;
-        finish(
-            run: i64, start: i64, ending: &'a Ending, begun: &'a [String]
-        ) -> Fut<'a, Result<Vec<String>>>;
-        unfinished(
-            run: i64, within: &'a str, begun: &'a [String]
-        ) -> Fut<'a, Result<Vec<Unfinished>>>;
-        begun(run: i64, within: &'a str) -> Fut<'a, Result<Vec<String>>>;
-        split(
-            at: &'a StepId, start: i64, inputs: &'a [Value], around: Option<&'a Claim>, seen: &'a [String],
-            formerly: &'a [String]
-        ) -> Fut<'a, Result<Vec<String>>>;
-        take(
-            at: &'a StepId, start: i64, owner: i64, lease: Duration, except: &'a [i32], seen: &'a [String]
-        ) -> Fut<'a, Result<Take>>;
-        done(at: &'a StepId) -> Fut<'a, Result<Option<Done>>>;
-        rejected(at: &'a StepId) -> Fut<'a, Result<u64>>;
-        fail(
-            at: &'a StepId, start: i64, failure: &'a str, formerly: &'a [String]
-        ) -> Fut<'a, Result<()>>;
-        beat(start: i64, lease: Duration, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Beat>>;
-        release(owner: i64) -> Fut<'a, Result<()>>;
-        room(is_urgent: bool) -> Fut<'a, Room>;
-        begin(claim: &'a Claim) -> Fut<'a, Result<Self::Tx>>;
-        has_savepoints() -> bool;
-        savepoint(tx: &'a mut Self::Tx) -> Fut<'a, Result<(), CommitError>>;
-        back_to_savepoint(
-            tx: &'a mut Self::Tx, claim: &'a Claim
-        ) -> Fut<'a, Result<(), CommitError>>;
-        check(tx: &'a mut Self::Tx, claim: &'a Claim) -> Fut<'a, Result<(), CommitError>>;
-        commit(tx: Self::Tx, claim: &'a Claim, save: &'a Save) -> Fut<'a, Result<(), CommitError>>;
-        rollback(tx: Self::Tx) -> Fut<'a, ()>;
-        settle(claim: &'a Claim, seq: i64) -> Fut<'a, Result<Settled>>;
-        abandon(job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
-        again(job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
-        unblock(job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
-        stop(job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>>;
-        drop_step(job: &'a str, key: &'a str, step: &'a str) -> Fut<'a, Result<(), Error>>;
-        runs(query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>>;
-        find(job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>>;
-        starts(run: i64, limit: u32) -> Fut<'a, Result<Vec<StartInfo>, Error>>;
-        steps(run: i64) -> Fut<'a, Result<Vec<StepInfo>, Error>>;
-        rejects(run: i64, skip: u64, limit: u32) -> Fut<'a, Result<Vec<RejectInfo>, Error>>;
-        delete(ended: Duration) -> Fut<'a, Result<u64, Error>>;
-    }
-}
 
 /// What a job was told while it worked.
 #[derive(Clone, Default)]
@@ -559,7 +449,7 @@ async fn r38_the_history_has_a_row_for_each_step() {
     let (told, a, b) = (Told::default(), sim.process("a"), sim.process("b"));
     let fails = Cell::new(true);
     let program = async |p: Process| {
-        let store = Notes::around(p.clone());
+        let store = Around::new(p.clone(), Notes::default());
         let job = Job::new("job", "1").stop_on(p.stopped());
         let job = job.mask(|text| text.replace("secret", "***"));
         let work = async |cx: Cx<SimTx>| {
@@ -593,9 +483,8 @@ async fn r38_the_history_has_a_row_for_each_step() {
         (work.parts, counts, work.times.chunks, work.ending)
     };
     // The first heartbeat comes after 10 seconds, in the middle of the third chunk.
-    let first = Notes::around(());
-    let notes = store.all.lock().unwrap().clone();
-    first.all.lock().unwrap().push(notes[0].clone());
+    let (first, notes) = (Notes::default(), store.hook.all());
+    first.notes(&notes[0]);
     let rows = first.rows();
     assert_eq!(rows.keys().collect::<Vec<_>>(), ["load", "token"]);
     assert_eq!(row(&rows, "token"), (0, (0, 0), 0, Some("completed")));
@@ -604,7 +493,7 @@ async fn r38_the_history_has_a_row_for_each_step() {
     let began = rows["load"].began;
     assert!(began > 8 * SECOND && began < 10 * SECOND, "{began:?}");
 
-    let rows = store.rows();
+    let rows = store.hook.rows();
     assert_eq!(
         rows.keys().collect::<Vec<_>>(),
         ["files", "load", "token"],
@@ -629,7 +518,7 @@ async fn r38_the_history_has_a_row_for_each_step() {
     // The next start has done one file and the last step. The others were done before.
     let (store, error) = b.start(program).await.ok();
     assert!(error.is_none(), "{error:?}");
-    let rows = store.rows();
+    let rows = store.hook.rows();
     assert_eq!(rows.keys().collect::<Vec<_>>(), ["files", "last", "token"]);
     assert_eq!(row(&rows, "files"), (1, (0, 0), 0, Some("completed")));
 }
@@ -639,7 +528,7 @@ async fn r38_the_history_has_a_row_for_each_step() {
 async fn r38_a_step_that_was_left_has_an_end_in_the_history() {
     for stops in [false, true] {
         let sim = Sim::new(1);
-        let store = Notes::around(sim.process("a"));
+        let store = Around::new(sim.process("a"), Notes::default());
         let slow = async |_| {
             sleep(100 * SECOND).await;
             Ok(())
@@ -662,7 +551,7 @@ async fn r38_a_step_that_was_left_has_an_end_in_the_history() {
         };
         let error = LocalSet::new().run_until(job.run(&store, work)).await;
         assert!(error.is_err());
-        let rows = store.rows();
+        let rows = store.hook.rows();
         let ends = ["dropped", "left"].map(|name| (rows[name].ended.is_some(), rows[name].ending));
         let left = if stops { "stopped" } else { "failed" };
         assert_eq!(ends, [(true, Some("failed")), (true, Some(left))]);
@@ -709,7 +598,7 @@ async fn r38_a_row_that_could_not_be_written_comes_again() {
     let lost = Fault::FailBefore(Cause::Passing);
     let p = sim.process("a").on("note", 2, lost);
     let program = async |p: Process| {
-        let store = Notes::around(p.clone());
+        let store = Around::new(p.clone(), Notes::default());
         let work = async |cx: Cx<SimTx>| {
             for (name, secs) in [("short", 15), ("long", 20)] {
                 let works = async |_| takes(Duration::from_secs(secs)).await;
@@ -722,7 +611,7 @@ async fn r38_a_row_that_could_not_be_written_comes_again() {
         Ok::<_, Error>(store)
     };
     let store = p.start(program).await.ok();
-    let ends = store.rows().into_values().map(|work| work.ending);
+    let ends = store.hook.rows().into_values().map(|work| work.ending);
     assert_eq!(Vec::from_iter(ends), [Some("completed"); 2]);
 }
 
@@ -732,7 +621,7 @@ async fn r38_the_last_row_is_the_newest_one() {
     let sim = Sim::new(1);
     let p = sim.process("a").on("note", 2, Fault::Late(2));
     let program = async |p: Process| {
-        let store = Notes::around(p.clone());
+        let store = Around::new(p.clone(), Notes::default());
         let work = async |cx: Cx<SimTx>| {
             let slow = async |_| takes(21 * SECOND).await;
             Ok(cx.step("slow").run(slow).await?)
@@ -743,7 +632,7 @@ async fn r38_the_last_row_is_the_newest_one() {
     };
     let store = p.start(program).await.ok();
     sleep(5 * SECOND).await;
-    assert_eq!(store.rows()["slow"].ending, Some("completed"));
+    assert_eq!(store.hook.rows()["slow"].ending, Some("completed"));
 }
 
 /// The call before the end of the start gets lost. Once the end is noted the rows are written as well.
@@ -754,7 +643,7 @@ async fn r38_the_last_rows_are_written_once_the_database_is_back() {
         let lost = Fault::FailBefore(Cause::Passing);
         let p = sim.process("a").on("note", 1, lost);
         let program = async |p: Process| {
-            let store = Notes::around(p.clone());
+            let store = Around::new(p.clone(), Notes::default());
             let work = async |cx: Cx<SimTx>| {
                 cx.step("one").run(async |_| Ok(())).await?;
                 match fails {
@@ -767,7 +656,7 @@ async fn r38_the_last_rows_are_written_once_the_database_is_back() {
         };
         let (store, has_failed) = p.start(program).await.ok();
         assert_eq!(has_failed, fails);
-        assert_eq!(store.rows()["one"].ending, Some("completed"));
+        assert_eq!(store.hook.rows()["one"].ending, Some("completed"));
         let names = Vec::from_iter(p.points().iter().map(|point| point.name));
         let last = &names[names.len() - 3..];
         assert_eq!(last, ["note", "finish", "note"], "{names:?}");

@@ -152,8 +152,8 @@ test = 'batchwright-testkit::runs::r5_a_start_that_never_heard_of_its_run_has_an
 rule = 'R5'
 what = 'a panic ends the process before anybody hears how the start has ended'
 file = 'crates/batchwright/src/job.rs'
-find = 'shared.guard(work).await'
-replace = 'work.await'
+find = 'let work = pin!(shared.guard(work));'
+replace = 'let work = pin!(work);'
 test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
 
 [[change]]
@@ -169,6 +169,14 @@ replace = '''
         }
 '''
 test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R5'
+what = 'a start with other parameters has failed'
+file = 'crates/batchwright/src/job.rs'
+find = 'let ending = Ending::Refused(shared.reason(&refused));'
+replace = 'let ending = Ending::Failed(shared.reason(&refused));'
+test = 'batchwright-testkit::starts::r5_a_start_that_is_refused_has_not_failed'
 
 [[change]]
 rule = 'R14'
@@ -214,8 +222,8 @@ test = 'batchwright-testkit::runs::r29_a_stop_does_not_hide_that_a_step_beside_i
 rule = 'R29'
 what = 'the end of a start is waited for as long as a call may take'
 file = 'crates/batchwright/src/job.rs'
-find = 'sleep_until(asked.max(since) + left).await;'
-replace = 'sleep_until(asked.max(since) + left + self.settings.lease).await;'
+find = 'sleep_until(until - before).await;'
+replace = 'sleep_until(until - before + self.settings.lease).await;'
 test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
 
 [[change]]
@@ -225,6 +233,72 @@ file = 'crates/batchwright/src/job.rs'
 find = 'let noted = self.limited_to(what, last, finish()).await;'
 replace = 'let noted = self.limited_to(what, last, async { Err(crate::shared::NoAnswer(last).into()) }).await;'
 test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
+
+[[change]]
+rule = 'R29'
+what = 'a start that hangs at its beginning is not cut off'
+file = 'crates/batchwright/src/job.rs'
+find = 'let opened = shared.asks_in_time(pin!(opened)).await;'
+replace = 'let opened = opened.await;'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'a start of a completed run that hangs is not cut off'
+file = 'crates/batchwright/src/job.rs'
+find = 'let steps = shared.asks_in_time(pin!(shared.steps_of_the_run())).await;'
+replace = 'let steps = shared.steps_of_the_run().await;'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'the first heartbeat is waited for, however little time there is'
+file = 'crates/batchwright/src/job.rs'
+find = 'if let Err(e) = shared.asks_in_time(pin!(beat_once)).await {'
+replace = 'if let Err(e) = beat_once.await {'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'the calls at the end of a start take as long as without a limit for it'
+file = 'crates/batchwright/src/job.rs'
+find = 'self.within.map_or(usual, |within| usual.min(within / 40))'
+replace = 'usual'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_nobody_answers'
+
+[[change]]
+rule = 'R29'
+what = 'the end of a start is noted once after what was cut off, and then never again'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(within) => asked + within,'
+replace = 'Some(within) => asked + within / 2,'
+test = 'batchwright-testkit::starts::r29_the_end_of_a_start_is_noted_as_long_as_there_is_time'
+
+[[change]]
+rule = 'R29'
+what = 'a start does not listen to the signals that it was told to listen to'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                let signal = asked.await;
+'''
+replace = '''
+                let signal = asked.await;
+                std::future::pending::<()>().await;
+'''
+test = 'batchwright-testkit::signals::r29_a_signal_stops_the_start'
+
+[[change]]
+rule = 'R29'
+what = 'the program itself cannot ask a start that listens to signals'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                info!("the program has asked this start to stop");
+                stop.set();
+'''
+replace = '''
+                info!("the program has asked this start to stop");
+'''
+test = 'batchwright-testkit::signals::r29_the_program_and_its_signals_can_both_ask'
 
 [[change]]
 rule = 'R30'
@@ -243,11 +317,19 @@ replace = 'Duration::from_millis(1)..=HUNDRED_YEARS;'
 test = 'batchwright-testkit::runs::r30_a_lease_is_followed_and_one_of_less_than_a_second_is_refused'
 
 [[change]]
+rule = 'R30'
+what = 'a job that would be cut off at once is begun'
+file = 'crates/batchwright/src/job.rs'
+find = 'if within.is_some_and(|within| within.is_zero()) {'
+replace = 'if false {'
+test = 'batchwright-testkit::starts::r30_no_time_after_the_wish_to_stop_is_refused'
+
+[[change]]
 rule = 'R32'
 what = 'a log as JSON loses the name of the job'
 file = 'crates/batchwright/src/job.rs'
-find = 'error_span!("job", job = self.name, key = self.key)'
-replace = 'error_span!("job", name = self.name, key = self.key)'
+find = 'error_span!("job", job = self.name, key)'
+replace = 'error_span!("job", name = self.name, key)'
 test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
 
 [[change]]
@@ -301,3 +383,27 @@ replace = '''
                 if false && !is_written {
 '''
 test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'
+
+[[change]]
+rule = 'R31'
+what = 'the log shows the key that nobody should see'
+file = 'crates/batchwright/src/job.rs'
+find = 'let key = shown(&self.mask_data, &self.key);'
+replace = 'let key = self.key.clone();'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'an error shows the key that nobody should see'
+file = 'crates/batchwright/src/job.rs'
+find = '"the run `{shown_key}` of `{name}` was begun with'
+replace = '"the run `{key}` of `{name}` was begun with'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'a key that is refused is shown'
+file = 'crates/batchwright/src/job.rs'
+find = '("key", &key, &shown_key)'
+replace = '("key", &key, &key)'
+test = 'batchwright-testkit::starts::r31_a_key_that_is_refused_is_not_shown'

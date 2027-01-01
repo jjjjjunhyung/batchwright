@@ -1,5 +1,6 @@
 //! What the tests of batchwright need. Not published.
 
+pub mod around;
 pub mod budget;
 pub mod conformance;
 pub mod events;

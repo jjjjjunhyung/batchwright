@@ -57,6 +57,7 @@
 //! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
 //! - `csv`, on by default: reads files with delimiters.
+//! - `signal`, on by default: [`Job::stop_on_signals`].
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
 //! repository, each with a number.
@@ -80,6 +81,7 @@ pub mod mongodb;
 pub mod postgres;
 mod progress;
 mod shared;
+mod signals;
 mod source;
 mod step;
 mod steps;

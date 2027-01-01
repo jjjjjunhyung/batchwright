@@ -650,7 +650,9 @@ impl<Tx: Send + 'static> Begun<Tx> {
     fn say_what_it_takes(&self, claim: &Claim) {
         self.say_that_it_begins();
         let (step, part) = (&*self.at.step, claim.part);
-        let position = claim.position.as_ref().map(tracing::field::display);
+        let position = claim.position.as_ref();
+        let position = position.map(|position| self.shared.shown(position));
+        let position = position.as_ref().map(tracing::field::display);
         if claim.lease > self.shared.settings.lease {
             let lease_ms = millis(claim.lease);
             warn!(
@@ -1592,7 +1594,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
         let (shared, lease) = (&self.shared, self.shared.settings.lease);
         // The steps that run beside this one have as long to come to the end of their chunks. The last part can have
         // taken longer than that, because nobody interrupts a function.
-        let until = shared.stop.since()? + lease / 2;
+        let until = shared.work_until(shared.stop.since()?);
         let until = until.max(Instant::now() + lease / 10);
         let done = shared.call("find out whether a step is done", || {
             shared.store.done(&self.at)

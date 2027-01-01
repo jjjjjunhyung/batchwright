@@ -653,7 +653,7 @@ test = 'batchwright-testkit::runs::r29_a_split_step_whose_last_part_is_done_anyw
 rule = 'R29'
 what = 'a slow answer about the end of a split step is not waited for'
 file = 'crates/batchwright/src/step.rs'
-find = 'let until = shared.stop.since()? + lease / 2;'
+find = 'let until = shared.work_until(shared.stop.since()?);'
 replace = 'let until = shared.stop.since()?;'
 test = 'batchwright-testkit::runs::r29_a_slow_answer_does_not_hide_that_a_split_step_is_done'
 
@@ -944,3 +944,11 @@ file = 'crates/batchwright/src/step.rs'
 find = 'let waits = !is_ours && !self.is_waiting.swap(true, Relaxed);'
 replace = 'let waits = !is_ours || !self.is_waiting.swap(true, Relaxed);'
 test = 'batchwright-testkit::history::r38_workers_that_wait_together_wait_once'
+
+[[change]]
+rule = 'R31'
+what = 'the log of a part shows the position that nobody should see'
+file = 'crates/batchwright/src/step.rs'
+find = 'position.map(|position| self.shared.shown(position))'
+replace = 'position.cloned()'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'

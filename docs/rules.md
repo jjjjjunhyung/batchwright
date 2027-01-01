@@ -82,8 +82,9 @@ one that has failed, with all that is inside of it, and the reason is that it wa
 stays, and the run can be completed without it. A program that comes to it all the same gets an error with this
 reason, and does not begin it anew. A step that is done stays as it is, and so does one on which somebody works.
 
-**R5. A start ends as completed, stopped or failed, or it vanished.** A run is open until it is
-completed or abandoned. A failed or stopped run is carried on by the next start.
+**R5. A start ends as completed, stopped, failed or refused, or it vanished.** A run is open until it is
+completed or abandoned. A failed or stopped run is carried on by the next start. A start is refused if the run was begun with other
+parameters (R3) or was given up. It has done nothing then, so whoever looks for work that went wrong does not find it.
 - *Abandon* gives an open run up. Its owners cannot save anything from then on, and every later start is
   refused. If one of them is just saving, abandon waits for that, at most for as long as its lease (R15). If the
   call itself fails half way, it can be made again. No start works in a later round before all of it is done.
@@ -416,12 +417,13 @@ would do the rest.
 ## Stopping
 
 **R29. A start that is asked to stop finishes its chunk, gives its parts back and ends as stopped.** Its own process
-can ask it (`stop_on`), or somebody else asks all starts that are at work on the run (`stop` of the store). They hear
-of it with their next heartbeat, after a third of a lease at most, and one that begins later was not asked. After the
-wish to stop no new step begins, and no part. A function that is under way is not interrupted, and can ask
-`cx.stopping()`. Once it was told to stop, no item is blamed for an error any more. The chunks of all steps that run
-beside each other are finished: the first step that stops waits for the others, also for what a function does after
-the work of its part, because its error may make the job drop them. All steps together wait for half a lease at most.
+can ask it (`stop_on`) or a signal of the system (`stop_on_signals`), or somebody else asks all starts that are at work
+on the run (`stop` of the store). They hear of that with their next heartbeat, after a third of a lease at most, and one
+that begins later was not asked. After the wish to stop no new step begins, and no part. A function that is under way is
+not interrupted, and can ask `cx.stopping()`. Once it was told to stop, no item is blamed for an error any more. The
+chunks of all steps that run beside each other are finished: the first step that stops waits for the others, also for
+what a function does after the work of its part, because its error may make the job drop them. All steps together wait
+for half a lease at most.
 
 A passing error (R19) is not tried again after the wish to stop. There are three exceptions. What was sent or
 done is saved, however long it takes within the two minutes. The parts are given back, and the end of the
@@ -435,11 +437,22 @@ nothing is left of a split step, but at least a tenth of a lease, because the la
 longer than the half. If the answer takes longer, the start ends as stopped, and the next one completes the
 run.
 
+With `Job::stop_within` the start has ended so long after the wish to stop, also if the database does not answer. Nine tenths of this
+time are for the work, in place of the half lease. What still works after that is cut off, also the function of the job. Its transaction
+is undone, and items on their way out are in doubt, as after a crash (R22). But its part is given back, so that the next start goes on at
+once, and the error and the row of the start say what was cut off. The rest of the time is for that, in place of the other half lease. The
+time begins when this process hears of the wish. Only a function that does not let go of its thread can make it longer.
+
+With `Job::stop_on_signals` the wish is SIGTERM or SIGINT, and on Windows Ctrl-C. The first of them stops all starts of this program with
+this setting, also those that begin later. The next one ends the program at once, with the code 143 after SIGTERM and 130 after the others,
+also if a function does not let go of its thread. So does one that comes while no such start is at work, as if nobody had listened.
+Another one within a second counts as the same, because some programs send each of them twice, such as `timeout`.
+
 ## No silent settings
 
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
-the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a
-step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
+the items, `tries(0)`, a lease of less than a second or more than a hundred years, `stop_within(0)`, and a `stall_limit` of zero, also
+of a step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
 limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
@@ -457,9 +470,13 @@ are named. The whole chain of reasons is kept, down to the words of the database
 and the row of the start its first 4,000 characters.
 
 Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
-text before it is stored or logged. The error that the start returns stays as it is. If the function for that panics, or the code that
-puts an error of the job into words, the text is `it cannot be shown, because the function for it has panicked`. Nothing else ends
-because of it.
+text before it is stored or logged. The error that the start returns stays as it is. `Job::mask_data` changes the data itself before
+somebody sees it: the key of the run and the position of an item, in the log, in the table of the items that were set aside and in every
+error of the engine, also in the one that the start returns. What it makes of a position is kept as JSON if it is JSON, and otherwise as a
+text. What the next start needs stays as it is, which is the key in `batchwright_run` and the positions in `batchwright_part`.
+
+If one of these two functions panics, or the code that puts an error of the job into words, the text is `it cannot be shown, because the
+function for it has panicked`. Nothing else ends because of it.
 
 The kind also says what to do next, and `exit_code` makes a number of it for whoever has started the program. It is 75 if
 the next start can just go on later (`Stopped`, `Running`, `Unavailable`, `Lost`), and 78 if somebody has to look at it
@@ -499,6 +516,8 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `INFO` | `goes on with a part that was begun before`. If its processes have vanished before they saved anything this is a `WARN` | `step`, `part`, `position` |
 | `WARN` | `another process has the part now` | `step`, `part` |
 | `INFO` | that it waits for another process or for another step, once for each part | `step` |
+| `INFO` | that `a signal`, `the program` or `somebody` `has asked this start to stop` (R29) | `signal` |
+| `WARN` | `a signal came again, and ends the program at once`, outside of the span | `signal`, `starts` |
 | `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
 | `WARN` | `a function panicked, and the job has gone on` | `step`, `error` |
 

@@ -31,6 +31,15 @@ impl Events {
         Events { lines, _guard }
     }
 
+    /// Prints all of it from now on, on every thread. For a program that a test has started.
+    pub fn print() {
+        let listener = Listener {
+            prints: true,
+            ..Listener::new(&Arc::default())
+        };
+        tracing::subscriber::set_global_default(listener).expect("nobody else listens");
+    }
+
     /// The lines with this text in them, in the order in which they came.
     pub fn with(&self, text: &str) -> Vec<String> {
         self.all(text).into_iter().map(|(_, line)| line).collect()
@@ -51,6 +60,7 @@ impl Events {
 
 struct Listener {
     lines: Arc<Mutex<Vec<(Duration, String)>>>,
+    prints: bool,
     spans: AtomicU64,
     began: Instant,
 }
@@ -59,12 +69,16 @@ impl Listener {
     fn new(lines: &Arc<Mutex<Vec<(Duration, String)>>>) -> Self {
         Listener {
             lines: Arc::clone(lines),
+            prints: false,
             spans: AtomicU64::new(0),
             began: Instant::now(),
         }
     }
 
     fn say(&self, line: String) {
+        if self.prints {
+            println!("{line}");
+        }
         let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         lines.push((self.began.elapsed(), line));
     }

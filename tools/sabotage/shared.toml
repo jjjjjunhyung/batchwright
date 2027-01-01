@@ -519,16 +519,16 @@ test = 'batchwright-testkit::chunks::r21_a_reason_has_at_most_4000_characters'
 rule = 'R29'
 what = 'a step that stops does not wait for the ones beside it'
 file = 'crates/batchwright/src/shared.rs'
-find = 'let _ = timeout(left, busy.wait_for(|n| *n == 0)).await;'
-replace = 'let _ = (left, busy.borrow_and_update());'
+find = 'let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;'
+replace = 'let _ = (until, busy.borrow_and_update());'
 test = 'batchwright-testkit::runs::r29_the_steps_beside_it_are_waited_for_for_half_a_lease_and_no_longer'
 
 [[change]]
 rule = 'R29'
 what = 'a step that stops waits for the ones beside it for as long as they want'
 file = 'crates/batchwright/src/shared.rs'
-find = 'let _ = timeout(left, busy.wait_for(|n| *n == 0)).await;'
-replace = 'let _ = timeout(left + Duration::from_secs(86_400), busy.wait_for(|n| *n == 0)).await;'
+find = 'let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;'
+replace = 'let _ = timeout_at(until + Duration::from_secs(86_400), busy.wait_for(|n| *n == 0)).await;'
 test = 'batchwright-testkit::runs::r29_all_steps_together_wait_for_half_a_lease'
 
 [[change]]
@@ -561,6 +561,44 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'if beat.stop && !self.stop.is_set() {'
 replace = 'if false {'
 test = 'batchwright-testkit::runs::r29_a_run_can_be_stopped_from_outside_of_its_processes'
+
+[[change]]
+rule = 'R29'
+what = 'nothing is cut off, whatever the job says'
+file = 'crates/batchwright/src/shared.rs'
+find = '() = is_over => None,'
+replace = '() = is_over, if false => None,'
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'what still works is cut off when there is no time left to say so'
+file = 'crates/batchwright/src/shared.rs'
+find = 'asked + within * 9 / 10'
+replace = 'asked + within'
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'nobody hears what was cut off'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            false => list(all),
+        };
+        let time'''
+replace = '''
+            false => String::from("something"),
+        };
+        let time'''
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'the chunks beside each other have half a lease, whatever the job says'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(asked) if self.within.is_some() => self.work_until(asked),'
+replace = 'Some(_) if false => since,'
+test = 'batchwright-testkit::starts::r29_the_chunks_have_the_time_that_was_set'
 
 [[change]]
 rule = 'R30'
@@ -641,6 +679,30 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'Some(mask) => short(&or_why_not(|| mask(text))),'
 replace = 'Some(mask) => short(&mask(text)),'
 test = 'batchwright-testkit::panics::r31_a_mask_that_panics_hides_the_text_and_nothing_else'
+
+[[change]]
+rule = 'R31'
+what = 'a position is a text because somebody has changed it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'serde_json::from_str(&shown).unwrap_or(Value::String(shown))'
+replace = 'Value::String(shown)'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'a position is lost if what is shown of it is no JSON'
+file = 'crates/batchwright/src/shared.rs'
+find = 'serde_json::from_str(&shown).unwrap_or(Value::String(shown))'
+replace = 'serde_json::from_str(&shown).unwrap_or(Value::Null)'
+test = 'batchwright-testkit::starts::r31_whatever_the_function_for_the_data_does_the_run_goes_on'
+
+[[change]]
+rule = 'R31'
+what = 'a panic of the function for the data ends the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => or_why_not(|| mask(data)),'
+replace = 'Some(mask) => mask(data),'
+test = 'batchwright-testkit::starts::r31_whatever_the_function_for_the_data_does_the_run_goes_on'
 
 [[change]]
 rule = 'R32'

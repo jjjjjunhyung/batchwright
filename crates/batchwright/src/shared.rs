@@ -16,7 +16,7 @@ use std::error::Error as _;
 use std::fmt;
 use std::future::poll_fn;
 use std::panic::AssertUnwindSafe;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::error::Elapsed;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tracing::{Instrument, debug, info, warn};
 
 /// A part, by the name of its step and its number.
@@ -56,6 +56,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub mask: Option<Mask>,
     /// The same for what shows the data itself: the position of an item, and the key of the run.
     pub mask_data: Option<Mask>,
+    /// How long the start may take to end after the wish to stop, if the job says so (R29).
+    pub within: Option<Duration>,
     /// The function that wants to hear how far this start has come, until it panics (R38).
     pub watch: Option<Watch>,
     pub is_unwatched: AtomicBool,
@@ -109,6 +111,8 @@ pub(crate) struct Ownership {
     pub owner: i64,
     pub step: Arc<str>,
     pub part: i32,
+    /// For errors.
+    pub name: String,
     /// The parts around it.
     pub around: Vec<Arc<Ownership>>,
     pub lost: Flag,
@@ -135,8 +139,9 @@ enum Place {
 }
 
 impl Ownership {
-    pub fn new(claim: &Claim, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
+    pub fn new(claim: &Claim, name: String, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
         Ownership {
+            name,
             lease: claim.lease,
             owner: claim.owner,
             step: Arc::clone(&claim.at.step),
@@ -428,6 +433,14 @@ impl std::error::Error for Gone {
     }
 }
 
+/// What others may see of the data itself, in a log or in a table (R31).
+pub(crate) fn shown(mask: &Option<Mask>, data: &str) -> String {
+    match mask {
+        Some(mask) => or_why_not(|| mask(data)),
+        None => data.into(),
+    }
+}
+
 /// The beginning of a text that is about to be stored. No database stores the character 0.
 pub(crate) fn short(text: &str) -> String {
     let start = text.chars().take(4_000);
@@ -448,6 +461,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             settings,
             mask: None,
             mask_data: None,
+            within: None,
             watch: None,
             is_unwatched: AtomicBool::new(false),
             noting: tokio::sync::Mutex::default(),
@@ -551,12 +565,11 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     /// The position of an item as others may see it, in a log and in the table of what was set aside.
-    #[expect(dead_code, reason = "no job can set it yet")]
     pub fn shown(&self, position: &Value) -> Value {
-        let Some(mask) = &self.mask_data else {
+        if self.mask_data.is_none() {
             return position.clone();
-        };
-        let shown = or_why_not(|| mask(&position.to_string()));
+        }
+        let shown = shown(&self.mask_data, &position.to_string());
         serde_json::from_str(&shown).unwrap_or(Value::String(shown))
     }
 
@@ -678,9 +691,58 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// For the end of the start. Whoever asked it to stop may not wait for longer than that.
     pub fn parting(&self) -> Patience<'_> {
         Patience {
-            grace: Some(self.settings.lease / 2),
+            grace: Some(self.within.unwrap_or(self.settings.lease / 2)),
             ..self.patience()
         }
+    }
+
+    /// Until when the chunks that are being worked on have to come to their end, once the start was asked to stop (R29). The rest of the
+    /// time is for giving the parts back and for noting the end.
+    pub fn work_until(&self, asked: Instant) -> Instant {
+        match self.within {
+            Some(within) => asked + within * 9 / 10,
+            None => asked + self.settings.lease / 2,
+        }
+    }
+
+    /// Does this until the time for the work after the wish to stop is over, if the job has set one (R29). Nothing if it was not done by then.
+    pub async fn in_time<T>(&self, mut work: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+        let is_over = async {
+            self.stop.wait().await;
+            match self.stop.since() {
+                Some(asked) if self.within.is_some() => sleep_until(self.work_until(asked)).await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            worked = work.as_mut() => Some(worked),
+            () = is_over => None,
+        }
+    }
+
+    /// Says what is cut off now.
+    pub fn cut_off(&self) -> Error {
+        let owned: Vec<_> = lock(&self.owned).values().map(Arc::clone).collect();
+        let is_around = |part: &Arc<Ownership>| {
+            let mut around = owned.iter().flat_map(|inner| &inner.around);
+            around.any(|around| Arc::ptr_eq(around, part))
+        };
+        let parts = owned.iter().filter(|part| !is_around(part));
+        let mut all: Vec<_> = parts.map(|part| part.name.clone()).collect();
+        let called = self.steps.at_work().into_iter();
+        let called = called.filter(|step| step.is_called);
+        all.extend(called.map(|step| format!("the function for `{}`", step.step)));
+        all.sort();
+        let what = match all.is_empty() {
+            true => "the function of the job".into(),
+            false => list(all),
+        };
+        let time = self.within.unwrap_or_default();
+        let why = format!(
+            "{what} did not come to an end in time, and was cut off (`stop_within`, {time:?})"
+        );
+        stopped().because(why)
     }
 
     /// One call to the database, with a time limit (R15). `what` is the call in words that go behind "cannot".
@@ -857,9 +919,13 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 steps.insert(Arc::clone(&at.step));
                 *since
             };
-            let left = (self.settings.lease / 2).saturating_sub(since.elapsed());
+            let until = match self.stop.since() {
+                // The function of the job ends with these steps then.
+                Some(asked) if self.within.is_some() => self.work_until(asked),
+                _ => since + self.settings.lease / 2,
+            };
             let mut busy = self.busy.subscribe();
-            let _ = timeout(left, busy.wait_for(|n| *n == 0)).await;
+            let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;
         }
         error.or_at(format_args!("step `{}`", at.step))
     }
