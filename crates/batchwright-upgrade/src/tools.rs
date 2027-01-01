@@ -99,6 +99,7 @@ impl<S: Server> Tools<S> {
         let home = Home {
             old: old::program::Operator::connect(&place).await?,
             new: new::program::Operator::connect(&place).await?,
+            eyes: new::Eyes::connect(&place).await?,
             place,
         };
         home.call(made_by, Call::Prepare).await?;
@@ -115,7 +116,8 @@ impl<S: Server> Tools<S> {
         insist(async || self.server.state(&home.place).await).await
     }
 
-    /// Somebody else can have the database, or it goes away. An operator with the version `by` deletes the run.
+    /// Somebody else can have the database, or it goes away. An operator with the version `by` deletes the run. The published one does not
+    /// know the history of the starts, and then the new one finds it.
     pub async fn leave(&self, home: Home, made_by: By, by: By) -> Result<()> {
         insist(async || self.server.end_all(&home.place).await).await?;
         if made_by == By::Old {
@@ -126,6 +128,11 @@ impl<S: Server> Tools<S> {
         let left = self.state(&home).await?;
         if left != State::default() {
             return Err(format!("{by:?} has deleted the run, and this is left: {left:?}").into());
+        }
+        home.call(By::New, Call::Delete).await?;
+        let works = insist(async || self.server.works(&home.place).await).await?;
+        if works != 0 {
+            return Err(format!("{works} rows of the history are left of a deleted run").into());
         }
         self.free.lock().unwrap().push(home);
         Ok(())
@@ -150,6 +157,7 @@ pub struct Home {
     pub place: Place,
     old: old::program::Operator,
     new: new::program::Operator,
+    eyes: new::Eyes,
 }
 
 impl Home {
@@ -171,6 +179,11 @@ impl Home {
         });
         let seen = seen.await;
         seen.map_err(|e| format!("{by:?} cannot look at the run: {e:?}").into())
+    }
+
+    /// What is wrong with the numbers of the run that only the new version shows.
+    pub async fn look_closer(&self) -> Result<Vec<String>> {
+        insist(async || self.eyes.look().await).await
     }
 }
 

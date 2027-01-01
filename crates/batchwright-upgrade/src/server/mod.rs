@@ -28,6 +28,9 @@ pub trait Server: Sized + Send + Sync + 'static {
 
     /// What the tables say about the last round of the run.
     async fn state(&self, place: &Place) -> Result<State>;
+
+    /// How many rows there are about what each start has done.
+    async fn works(&self, place: &Place) -> Result<u64>;
 }
 
 /// What is in a database, by what 0.1.0 knows of the tables. Everything that is stored as JSON is the text here.
