@@ -704,9 +704,17 @@ test = 'batchwright-testkit::sources::r26_a_position_that_is_too_large_ends_the_
 rule = 'R28'
 what = 'another source is read from the old position'
 file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'Some(first) if *first != now => {'
-replace = 'Some(first) if *first != now && false => {'
+find = 'Some(first) if !source.is_same(first, &now) => {'
+replace = 'Some(first) if !source.is_same(first, &now) && false => {'
 test = 'batchwright-testkit::sources::r28_another_source_is_refused_before_anything_is_read_or_written'
+
+[[change]]
+rule = 'R28'
+what = 'a source cannot say itself which descriptions are the same'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Some(first) if !source.is_same(first, &now) => {'
+replace = 'Some(first) if *first != now => {'
+test = 'batchwright-testkit::sources::r28_a_source_says_itself_which_descriptions_are_the_same'
 
 [[change]]
 rule = 'R28'

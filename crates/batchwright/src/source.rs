@@ -41,6 +41,15 @@ pub trait Source: Send + Sync {
     /// whenever reading begins, and once more at the end. The step fails if they differ (R28).
     fn describe(&self) -> impl Future<Output = Result<Value>> + Send;
 
+    /// Whether a run that has begun with the input `before` can go on with `now`, by what [`describe`](Self::describe) has said of
+    /// them. They have to be equal unless a source says something else.
+    ///
+    /// So a new version of a source can add something to its description. What an older one has saved does not have that yet, and
+    /// counts as the same here. Otherwise every run that is open at that moment would fail.
+    fn is_same(&self, before: &Value, now: &Value) -> bool {
+        before == now
+    }
+
     /// Begins after a position, or at the beginning. It is called again when reading has to
     /// start over.
     fn open(
@@ -61,6 +70,15 @@ pub trait Reader: Send {
     fn next(
         &mut self,
     ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
+
+    /// Everything up to this position is saved, and is not read again. A source that has to hear of it can let go of the records
+    /// now, such as one that confirms messages. Unless it says something else, nothing happens.
+    ///
+    /// After a crash it can be missing, although everything was saved. An error is handled as one of [`next`](Self::next).
+    fn saved(&mut self, position: &Self::Position) -> impl Future<Output = Result<()>> + Send {
+        let _ = position;
+        std::future::ready(Ok(()))
+    }
 }
 
 /// Gives each item together with its position. Made by [`Reading::with_position`](crate::Reading::with_position).
@@ -77,6 +95,10 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
         self.0.describe().await
     }
 
+    fn is_same(&self, before: &Value, now: &Value) -> bool {
+        self.0.is_same(before, now)
+    }
+
     async fn open(&self, after: Option<S::Position>) -> Result<Self::Reader> {
         Ok(WithPosition(self.0.open(after).await?))
     }
@@ -89,6 +111,10 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
     async fn next(&mut self) -> Result<Option<Record<Self::Item, R::Position>>> {
         let next = self.0.next().await?;
         Ok(next.map(|(item, position)| (item.map(|item| (item, position.clone())), position)))
+    }
+
+    fn saved(&mut self, position: &R::Position) -> impl Future<Output = Result<()>> + Send {
+        self.0.saved(position)
     }
 }
 
@@ -302,6 +328,36 @@ fn object_id(value: &Value) -> Option<&str> {
     fields.get("$oid")?.as_str()
 }
 
+/// Tells inputs apart that differ by accident, for what a source says about itself. It has to be the same in every version, because
+/// it is stored.
+#[cfg_attr(not(feature = "csv"), expect(dead_code))]
+pub(crate) struct Fingerprint(u64);
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Fingerprint(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+#[cfg_attr(not(feature = "csv"), expect(dead_code))]
+impl Fingerprint {
+    /// Every call but the last one gets a multiple of 8 bytes.
+    pub fn add(&mut self, bytes: &[u8]) {
+        for word in bytes.chunks(8) {
+            let mut whole = [0; 8];
+            whole[..word.len()].copy_from_slice(word);
+            self.0 = (self.0 ^ u64::from_le_bytes(whole)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            // A product only carries upwards. This brings the upper bits down again.
+            self.0 ^= self.0 >> 32;
+        }
+    }
+
+    /// The way it is stored.
+    pub fn text(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +393,36 @@ mod tests {
             assert!(!can_follow(last, next), "{last} then {next}");
         }
     }
+
+    /// Keeps what it was told.
+    struct Confirms(Vec<i64>);
+
+    impl Reader for Confirms {
+        type Item = i64;
+        type Position = i64;
+
+        async fn next(&mut self) -> Result<Option<Record<i64, i64>>> {
+            Ok(None)
+        }
+
+        async fn saved(&mut self, position: &i64) -> Result<()> {
+            self.0.push(*position);
+            match position {
+                13 => Err("it was not taken".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_with_positions_hands_on_what_is_saved() {
+        let mut reader = WithPosition(Confirms(vec![]));
+        reader.saved(&7).await.unwrap();
+        let error = reader.saved(&13).await.unwrap_err();
+        assert_eq!(error.to_string(), "it was not taken");
+        assert_eq!(reader.0.0, [7, 13]);
+    }
+
     #[tokio::test]
     async fn pages_in_the_wrong_order_are_noticed() {
         let names: Vec<_> = (0..10).map(|n| format!("name {n}")).collect();
@@ -354,6 +440,28 @@ mod tests {
             let mut reader = backwards.open(after).await.unwrap();
             let error = reader.next().await.err().unwrap().to_string();
             assert!(error.contains("the smallest first"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_stays_the_same() {
+        let of = |pieces: &[&[u8]]| {
+            let mut fingerprint = Fingerprint::default();
+            pieces.iter().for_each(|piece| fingerprint.add(piece));
+            fingerprint.0
+        };
+        assert_eq!(of(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(of(&[b"batchwright"]), 0x365d_e113_0daa_26bb);
+        assert_eq!(of(&[b"batchwri", b"ght"]), of(&[b"batchwright"]));
+        // Changes in the upper bits of two words must not cancel each other.
+        let text = *b"AAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut seen = std::collections::BTreeSet::from([of(&[&text])]);
+        for first in 0..24 {
+            for second in first + 1..24 {
+                let mut other = text;
+                (other[first], other[second]) = (b'a', b'a');
+                assert!(seen.insert(of(&[&other])), "{first} and {second}");
+            }
         }
     }
 }

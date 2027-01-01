@@ -144,6 +144,13 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
     where
         S::Position: Clone,
     {
+        self.with_source(WithPosition)
+    }
+}
+
+impl<Tx: Send + 'static, S, P> Reading<Tx, S, P> {
+    /// The same with something around its source.
+    fn with_source<N>(self, around: impl FnOnce(S) -> N) -> Reading<Tx, N, P> {
         let Reading {
             target,
             source,
@@ -152,8 +159,24 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
         } = self;
         Reading {
             target,
-            source: WithPosition(source),
+            source: around(source),
             process,
+            sizes,
+        }
+    }
+
+    /// The same with one more function for the items.
+    fn with_process<N>(self, around: impl FnOnce(P) -> N) -> Reading<Tx, S, N> {
+        let Reading {
+            target,
+            source,
+            process,
+            sizes,
+        } = self;
+        Reading {
+            target,
+            source,
+            process: around(process),
             sizes,
         }
     }
@@ -238,18 +261,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         P: Process<S::Item>,
         F: AsyncFn(P::Out) -> Result<O>,
     {
-        let Reading {
-            target,
-            source,
-            process,
-            sizes,
-        } = self;
-        Reading {
-            target,
-            source,
-            process: Map(process, f),
-            sizes,
-        }
+        self.with_process(|process| Map(process, f))
     }
 
     /// Turns every item into another one, or leaves it out. For the rest it is like
@@ -259,18 +271,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
         P: Process<S::Item>,
         F: AsyncFn(P::Out) -> Result<Option<O>>,
     {
-        let Reading {
-            target,
-            source,
-            process,
-            sizes,
-        } = self;
-        Reading {
-            target,
-            source,
-            process: FilterMap(process, f),
-            sizes,
-        }
+        self.with_process(|process| FilterMap(process, f))
     }
 
     /// Writes the items, chunk by chunk. **Exactly once**: the transaction of a chunk also

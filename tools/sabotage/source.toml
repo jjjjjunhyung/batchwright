@@ -73,3 +73,19 @@ file = 'crates/batchwright/src/source.rs'
 find = 'if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {'
 replace = 'if !keys.windows(2).all(is_known) {'
 test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
+
+[[change]]
+rule = 'R28'
+what = 'a source that gives the positions as well does not ask the other one which descriptions are the same'
+file = 'crates/batchwright/src/source.rs'
+find = 'self.0.is_same(before, now)'
+replace = 'before == now'
+test = 'batchwright-testkit::sources::r28_a_source_says_itself_which_descriptions_are_the_same'
+
+[[change]]
+rule = 'R28'
+what = 'the content of a file does not count'
+file = 'crates/batchwright/src/source.rs'
+find = 'format!("{:016x}", self.0)'
+replace = '(self.0 == 0).to_string()'
+test = 'batchwright-testkit::sources::r28_a_file_with_other_content_is_refused'

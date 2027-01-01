@@ -9,6 +9,7 @@ pub(crate) mod csv;
 
 use crate::error::{BoxError, Error, ErrorKind, Result, Said, bad, has};
 use crate::shared::lock;
+use crate::source::Fingerprint;
 use serde_json::{Value, json};
 use std::fmt;
 use std::fs::File;
@@ -165,7 +166,7 @@ impl SourceFile {
             // A large file takes a while, and the leases have to be renewed.
             tokio::task::yield_now().await;
         }
-        let fingerprint = format!("{:016x}", fingerprint.0);
+        let fingerprint = fingerprint.text();
         let what = json!({ format: { "bytes": size, "fingerprint": fingerprint } });
         let mut known = lock(&self.known);
         (known.read, known.stamp) = (Some((size, what.clone())), stamp);
@@ -373,29 +374,6 @@ fn before(bytes: &[u8], byte: u8) -> std::io::Result<usize> {
     Ok(size - usize::from(bytes[..size].ends_with(&[byte])))
 }
 
-/// Tells files apart that differ by accident. It has to be the same in every version, because it is
-/// stored.
-struct Fingerprint(u64);
-
-impl Default for Fingerprint {
-    fn default() -> Self {
-        Fingerprint(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fingerprint {
-    /// Every call but the last one gets a multiple of 8 bytes.
-    fn add(&mut self, bytes: &[u8]) {
-        for word in bytes.chunks(8) {
-            let mut whole = [0; 8];
-            whole[..word.len()].copy_from_slice(word);
-            self.0 = (self.0 ^ u64::from_le_bytes(whole)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            // A product only carries upwards. This brings the upper bits down again.
-            self.0 ^= self.0 >> 32;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,27 +486,5 @@ mod tests {
             "line 7: the dictionary is missing".into(),
         );
         assert_eq!(cause(b"three", None), expected);
-    }
-
-    #[test]
-    fn the_fingerprint_stays_the_same() {
-        let of = |pieces: &[&[u8]]| {
-            let mut fingerprint = Fingerprint::default();
-            pieces.iter().for_each(|piece| fingerprint.add(piece));
-            fingerprint.0
-        };
-        assert_eq!(of(&[]), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(of(&[b"batchwright"]), 0x365d_e113_0daa_26bb);
-        assert_eq!(of(&[b"batchwri", b"ght"]), of(&[b"batchwright"]));
-        // Changes in the upper bits of two words must not cancel each other.
-        let text = *b"AAAAAAAAAAAAAAAAAAAAAAAA";
-        let mut seen = std::collections::BTreeSet::from([of(&[&text])]);
-        for first in 0..24 {
-            for second in first + 1..24 {
-                let mut other = text;
-                (other[first], other[second]) = (b'a', b'a');
-                assert!(seen.insert(of(&[&other])), "{first} and {second}");
-            }
-        }
     }
 }

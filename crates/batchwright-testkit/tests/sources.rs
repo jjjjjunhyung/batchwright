@@ -1759,6 +1759,79 @@ async fn r28_another_source_is_not_even_opened() {
     is_refused(&b, &end.await.error(), "load", ["\"id\"", "another one"]);
 }
 
+/// Records in a format. Older versions of this source did not say by which column they are sorted, so a description without that
+/// counts as the same.
+struct Sorted(i64, Option<&'static str>);
+
+impl Source for Sorted {
+    type Item = i64;
+    type Position = i64;
+    type Reader = RecordsReader;
+
+    async fn describe(&self) -> Result<Value> {
+        Ok(match self.1 {
+            Some(column) => json!({ "format": self.0, "sorted by": column }),
+            None => json!({ "format": self.0 }),
+        })
+    }
+
+    fn is_same(&self, before: &Value, now: &Value) -> bool {
+        let column = before.get("sorted by");
+        before["format"] == now["format"] && (column.is_none() || column == now.get("sorted by"))
+    }
+
+    async fn open(&self, after: Option<i64>) -> Result<RecordsReader> {
+        records(1..=7).open(after).await
+    }
+}
+
+/// An older version of the source has begun the run. A newer one goes on with it, also in the start after the next, and everybody
+/// keeps the description that was saved first. Another format is refused all the same.
+#[tokio::test(start_paused = true)]
+async fn r28_a_source_says_itself_which_descriptions_are_the_same() {
+    for with_position in [false, true] {
+        let load = async |p: Process, source: Sorted| {
+            p.job(Job::new("job", "1"), async |cx| {
+                let items = cx.step("load").read(source).chunks(2);
+                if with_position {
+                    let items = items.with_position();
+                    items.map(async |(n, _)| Ok(n)).write(insert).await?;
+                } else {
+                    items.write(insert).await?;
+                }
+                Ok(())
+            })
+            .await
+        };
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("commit", 1, Fault::DieAfter);
+        let old = a.start(async |p| load(p, Sorted(1, None)).await);
+        assert!(old.await.died());
+
+        let b = sim.process("b");
+        let other = b.start(async |p| load(p, Sorted(2, Some("id"))).await);
+        let error = other.await.error();
+        is_refused(
+            &b,
+            &error,
+            "load",
+            [r#"{"format":1}"#, r#""sorted by":"id""#],
+        );
+
+        let c = sim.process("c").on("commit", 1, Fault::DieAfter);
+        let new = c.start(async |p| load(p, Sorted(1, Some("id"))).await);
+        assert!(new.await.died());
+        let part = &sim.parts()[0];
+        assert_eq!(part.source, Some(json!({ "format": 1 })));
+        assert_eq!(part.position, Some(4.into()));
+
+        let d = sim.process("d");
+        let new = d.start(async |p| load(p, Sorted(1, Some("id"))).await);
+        new.await.completed();
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn r28_the_source_can_be_another_one_as_long_as_no_chunk_is_saved() {
     let old = async |p| load_by(p, "id").await;

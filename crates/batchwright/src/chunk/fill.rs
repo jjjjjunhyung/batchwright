@@ -94,7 +94,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             self.error(ErrorKind::Misuse, what).because(e)
         })?;
         match &self.source {
-            Some(first) if *first != now => {
+            Some(first) if !source.is_same(first, &now) => {
                 let what = format!(
                     "it began to read from {first}, and now the source is {now}. Give it back what it began with, or \
                      give the run up with `abandon` and begin it anew with `again`. What it wrote stays there"
