@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::time::sleep;
 
 /// The processes have a lease of a second, so nobody waits for longer than some of these.
@@ -41,7 +41,7 @@ pub fn many<D: Database + Sync>(
         };
         runtime.block_on(prepare(&database));
         let some = first..seeds.end.min(first + CASES);
-        let ended = run_some(some, at_once, &database);
+        let ended = run_some(some, at_once, (&database, runtime.handle()));
         runtime.block_on(database.remove());
         vanished += ended.unwrap_or_else(|wrong| panic!("many, {wrong}"));
     }
@@ -52,7 +52,7 @@ pub fn many<D: Database + Sync>(
 fn run_some<D: Database + Sync>(
     seeds: Range<u64>,
     at_once: u64,
-    database: &D,
+    database: (&D, &Handle),
 ) -> Result<usize, Wrong> {
     let at_once = at_once.min(seeds.end - seeds.start);
     // A process with a lease of a second can lose its part at any moment, also between the note about some items and the call for them.
@@ -162,7 +162,7 @@ fn runtime() -> Runtime {
 
 /// Returns how many processes have vanished.
 fn one<M: Model, D: Database + Sync>(
-    database: &D,
+    (database, its): (&D, &Handle),
     setting: &Setting,
     seed: u64,
 ) -> Result<usize, Wrong> {
@@ -190,8 +190,8 @@ fn one<M: Model, D: Database + Sync>(
     if let Some(wrong) = case.wrong() {
         return Err(wrong);
     }
-    let runtime = runtime();
-    let seen = runtime.block_on(async {
+    // Where the connections of the database are at home. They are of no use once their runtime has ended.
+    let seen = its.block_on(async {
         let store = database.process().await;
         Seen::look(database, &store, case.common()).await
     });
