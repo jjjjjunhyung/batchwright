@@ -2,7 +2,9 @@
 
 use super::exact::{AnyValue, Around, visit_number};
 use super::pieces::{Cut, Cutting, Piece, in_pieces};
-use super::{Gap, LONGEST, OpenFile, Opened, Placed, SourceFile, can_hide_rows, every_format};
+use super::{
+    Gap, LONGEST, MARK, OpenFile, Opened, Placed, SourceFile, can_hide_rows, every_format,
+};
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use crate::shared::names;
 use crate::source::{Reader, Record, Source};
@@ -869,6 +871,43 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Field<V> {
             return self.0.visit_str(text);
         }
         visit_number(text, self.0)
+    }
+}
+
+/// The bytes of one record for a file that [`csv()`] reads, with its line end.
+///
+/// ```
+/// # use batchwright::csv_line;
+/// #[derive(serde::Serialize)]
+/// struct Order { id: i64, name: String, amount: Option<i64> }
+///
+/// let order = Order { id: 7, name: "the \"big\" one".into(), amount: None };
+/// assert_eq!(csv_line(&order)?, b"7,\"the \"\"big\"\" one\",\n");
+/// # Ok::<_, batchwright::BoxError>(())
+/// ```
+///
+/// - The fields are separated by commas, and those that need it are in quotes. What it writes, `csv` reads back as the same
+///   values, unless `csv` is told to read in another way.
+/// - It is a row without the names of the columns. Write them above the first one: `id,name,amount\n`.
+/// - An empty text and no value are the same in such a file. So a text in an `Option` comes back as `None` if it is empty.
+/// - A map is an error, and so are a struct with `#[serde(flatten)]` and a variant of an enum with several fields. Of one with a single
+///   value only that is written, and not which variant it was. So give such an enum a text of its own.
+/// - The fields of a struct or a list inside of the record are written like its own, and can only be read by their order.
+pub fn csv_line<T: Serialize>(record: &T) -> Result<Vec<u8>> {
+    let write = |style| -> Result<Vec<u8>, ::csv::Error> {
+        let mut line = ::csv::WriterBuilder::new()
+            .has_headers(false)
+            .quote_style(style)
+            .buffer_capacity(256)
+            .from_writer(vec![]);
+        line.serialize(record)?;
+        line.into_inner().map_err(|e| e.into_error().into())
+    };
+    let line = write(::csv::QuoteStyle::Necessary)?;
+    match line.starts_with(MARK) {
+        // At the beginning of a file nobody would take it for a part of the value.
+        true => Ok(write(::csv::QuoteStyle::Always)?),
+        false => Ok(line),
     }
 }
 

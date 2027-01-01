@@ -5,8 +5,9 @@ use super::lines::{LinePosition, Settings, TextLines, skips_lines};
 use super::pieces::{Piece, in_pieces};
 use super::{SourceFile, every_format};
 use crate::error::Result;
+use crate::json::check;
 use crate::source::{Reader, Record, Source};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::fmt;
 use std::marker::PhantomData;
@@ -201,4 +202,25 @@ fn read<T: DeserializeOwned>(line: &[u8], place: impl Fn() -> String) -> Result<
         };
         format!("{}{column}: {}", place(), what_is_wrong(&e)).into()
     })
+}
+
+/// The bytes of one record for a file that [`json_lines`] reads, with its line end.
+///
+/// ```
+/// # use batchwright::json_line;
+/// #[derive(serde::Serialize)]
+/// struct Order { id: i64, name: String }
+///
+/// let order = Order { id: 7, name: "the \"big\" one".into() };
+/// assert_eq!(json_line(&order)?, b"{\"id\":7,\"name\":\"the \\\"big\\\" one\"}\n");
+/// # Ok::<_, batchwright::BoxError>(())
+/// ```
+///
+/// What it writes, `json_lines` reads back as the same value. So it is an error if JSON has no way to write the value: a
+/// number that is infinite or none, or more than 100 levels of lists and objects.
+pub fn json_line<T: Serialize>(record: &T) -> Result<Vec<u8>> {
+    check(record)?;
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(line)
 }

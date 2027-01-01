@@ -102,11 +102,11 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
 pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
-pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
+pub use files::csv::{Csv, CsvPosition, CsvReader, csv, csv_line};
 #[cfg(feature = "csv")]
 pub use files::fixed_width::{Column, FixedWidth, FixedWidthReader, fixed_width};
 pub use files::json_array::{JsonArray, JsonArrayPosition, JsonArrayReader, json_array};
-pub use files::json_lines::{JsonLines, JsonLinesReader, json_lines};
+pub use files::json_lines::{JsonLines, JsonLinesReader, json_line, json_lines};
 pub use files::lines::{LinePosition, Lines, LinesReader, lines};
 pub use files::many::{Files, FilesPosition, FilesReader, files};
 pub use files::packed::PackedFile;
