@@ -67,9 +67,9 @@
 struct ReadmeExamples;
 
 mod chunk;
-#[cfg(feature = "csv")]
-mod csv;
 mod error;
+#[cfg(feature = "csv")]
+mod files;
 mod held;
 mod job;
 mod json;
@@ -99,9 +99,9 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
-#[cfg(feature = "csv")]
-pub use csv::{Csv, CsvPosition, CsvReader, csv};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing};
+#[cfg(feature = "csv")]
+pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
 pub use job::{Job, Report, Spawned};
 pub use source::{Pages, PagesReader, Reader, Record, Source, WithPosition, pages};
 pub use step::{Cx, Part, Parts, Step};
