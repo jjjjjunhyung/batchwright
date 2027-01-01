@@ -273,6 +273,9 @@ async fn run_one<M: Model, D: Database>(
                 return Err(format!("no start should end like this: {error:?}"));
             }
         }
+        if let Ended::Failed(error) = &ended {
+            unblock(database, case.common(), error).await?;
+        }
         case.look_at_start(&plan, &before, &now, &ended)?;
         if let Ended::Completed(counts) = ended {
             case.look_at_end(&now, counts)?;
@@ -281,6 +284,16 @@ async fn run_one<M: Model, D: Database>(
         before = now;
     }
     Err("it is never completed".into())
+}
+
+/// If too many processes have died on a part one after another, nobody works on it any more until an operator says so (R13).
+async fn unblock<D: Database>(database: &D, case: &Common, error: &Error) -> Result<(), Wrong> {
+    if error.kind() != ErrorKind::GivenUp {
+        return Ok(());
+    }
+    let (store, name) = (database.process().await, case.name());
+    asked(async || store.unblock(&name, "1").await).await?;
+    Ok(())
 }
 
 /// Numbers that are always the same for the same seed.
@@ -798,7 +811,7 @@ async fn asked<T>(ask: impl AsyncFn() -> Result<T, Error>) -> Result<T, Wrong> {
             Err(e) if e.kind() == ErrorKind::Unavailable && left > 0 => {
                 sleep(Duration::from_millis(200)).await;
             }
-            asked => return asked.map_err(|e| format!("the run cannot be read: {e:?}")),
+            asked => return asked.map_err(|e| format!("the store cannot be asked: {e:?}")),
         }
     }
 }

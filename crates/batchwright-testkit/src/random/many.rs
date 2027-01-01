@@ -3,9 +3,8 @@
 
 use super::send::Sends;
 use super::write::Writes;
-use super::{Model, Plan, Random, Seen, Setting, Times, Wrong, polled, prepare};
+use super::{Model, Plan, Random, Seen, Setting, Times, Wrong, polled, prepare, unblock};
 use crate::conformance::{Database, Tx};
-use batchwright::store::Store;
 use batchwright::{Counts, Cx, ErrorKind};
 use futures_util::future::join_all;
 use std::ops::Range;
@@ -53,10 +52,12 @@ fn run_many<D: Database + Sync>(seeds: Range<u64>, at_once: u64, database: &D) -
     thread::scope(|scope| {
         for _ in 0..at_once {
             scope.spawn(|| {
-                while let Some(seed) = super::lock(&next).next() {
-                    if super::lock(&wrong).is_some() {
+                loop {
+                    // Not in the head of the loop, which would keep the lock for all of a case.
+                    let seed = super::lock(&next).next();
+                    let Some(seed) = seed.filter(|_| super::lock(&wrong).is_none()) else {
                         return;
-                    }
+                    };
                     let ended = match seed % 2 {
                         0 => one::<Writes, D>(database, &setting, seed),
                         _ => one::<Sends, D>(database, &setting, seed),
@@ -118,8 +119,10 @@ async fn together<M: Model, D: Database>(
                 let work = async |cx: Cx<Tx<D>>| case.work::<D>(database, &cx, &plan).await;
                 let run = case.common().job(setting).run(&store, work);
                 let run = polled(database.live(&store, run), plan.polls);
-                if let Some(Some(Ok(report))) = run.await {
-                    return Ok(report.value);
+                match run.await {
+                    Some(Some(Ok(report))) => return Ok(report.value),
+                    Some(Some(Err(error))) => unblock(database, case.common(), &error).await?,
+                    _ => {}
                 }
                 sleep(Duration::from_millis(random.below(10_000))).await;
             }
@@ -224,9 +227,7 @@ fn process<M: Model, D: Database>(
             Some(Err(error)) => match error.kind() {
                 ErrorKind::Function | ErrorKind::Stopped => 5,
                 ErrorKind::GivenUp => {
-                    let name = case.common().name();
-                    let unblocked = runtime.block_on(store.unblock(&name, "1"));
-                    unblocked.map_err(|e| format!("the parts stay given up: {e:?}"))?;
+                    runtime.block_on(unblock(database, case.common(), &error))?;
                     5
                 }
                 _ => return Err(format!("no start should end like this: {error:?}")),
