@@ -484,10 +484,21 @@ async fn r19_the_part_that_lost_in_a_deadlock_is_written_after_the_other() {
     assert_eq!(rows[0].value, rows[1].value, "the later one wrote both");
 }
 
-/// Checks whether a start survives an outage of so many seconds.
+/// Checks whether a start survives an outage of so many seconds, in the middle of a step and before it has any part.
 async fn survives(patience: Option<u64>, outage: u64, expected: bool) {
+    survives_at(("begin", 2), &[1, 2, 3], patience, outage, expected).await;
+    survives_at(("split", 1), &[], patience, outage, expected).await;
+}
+
+async fn survives_at(
+    (name, nth): (&'static str, usize),
+    written: &[i64],
+    patience: Option<u64>,
+    outage: u64,
+    expected: bool,
+) {
     let sim = Sim::new(1);
-    let a = sim.process("a").on("begin", 2, Fault::Outage(outage));
+    let a = sim.process("a").on(name, nth, Fault::Outage(outage));
     let end = a.start(async |p: Process| {
         let mut job = Job::new("job", "1");
         if let Some(secs) = patience {
@@ -506,7 +517,7 @@ async fn survives(patience: Option<u64>, outage: u64, expected: bool) {
     } else {
         let error = end.error();
         assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
-        assert_eq!(sim.keys("rows"), [1, 2, 3]);
+        assert_eq!(sim.keys("rows"), written);
         sleep(Duration::from_secs(outage)).await;
         sim.process("b").start(import).await.completed();
     }
