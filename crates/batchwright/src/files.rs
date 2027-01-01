@@ -7,7 +7,9 @@
 
 #[cfg(feature = "csv")]
 pub(crate) mod csv;
+#[cfg(feature = "csv")]
 mod exact;
+pub(crate) mod lines;
 pub(crate) mod packed;
 pub(crate) mod pieces;
 
@@ -20,6 +22,7 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
@@ -376,6 +379,17 @@ impl SourceFile {
         Ok(Some(text))
     }
 
+    /// The same for a whole record, which has to be UTF-8 without that function.
+    fn text(&self, bytes: &[u8], place: impl Fn() -> String) -> Result<String> {
+        if let Some(text) = self.decoded(bytes, &place)? {
+            return Ok(text);
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(text.into()),
+            Err(e) => Err(Placed::new(place(), e).into()),
+        }
+    }
+
     /// How many bytes of a record are enough to show it.
     fn shown(&self) -> usize {
         match self.decode {
@@ -635,6 +649,59 @@ impl Read for Beside<'_> {
         };
         self.place += size as u64;
         Ok(size)
+    }
+}
+
+/// What was read from a file and is not used yet, for a format that looks for the ends of its records itself.
+struct Buffer {
+    file: OpenFile,
+    bytes: Vec<u8>,
+    /// Which of these were read, and are not used yet.
+    rest: Range<usize>,
+    /// Where the first one of them is in the file.
+    place: u64,
+    /// Whether nothing comes after them.
+    is_over: bool,
+}
+
+impl Buffer {
+    /// Begins at this place.
+    async fn new(source: &SourceFile, mut file: OpenFile, place: u64) -> Result<Self> {
+        source.reach(&mut file, place).await?;
+        let there = file.seek(SeekFrom::Start(place));
+        there.map_err(|e| source.error("go on in", e))?;
+        Ok(Buffer {
+            file,
+            bytes: vec![0; SOME],
+            rest: 0..0,
+            place,
+            is_over: false,
+        })
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.rest.clone()]
+    }
+
+    /// Reads on.
+    fn fill(&mut self) -> std::io::Result<()> {
+        self.bytes.copy_within(self.rest.clone(), 0);
+        self.rest = 0..self.rest.len();
+        if self.rest.end == self.bytes.len() {
+            let mut larger = vec![0; 2 * self.bytes.len()];
+            larger[..self.rest.end].copy_from_slice(&self.bytes);
+            self.bytes = larger;
+        }
+        let size = self.file.read(&mut self.bytes[self.rest.end..])?;
+        self.rest.end += size;
+        self.is_over = size == 0;
+        Ok(())
+    }
+
+    /// So many more bytes are used.
+    fn pass(&mut self, bytes: usize) {
+        self.rest.start += bytes;
+        self.place += bytes as u64;
     }
 }
 

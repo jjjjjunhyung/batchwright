@@ -335,7 +335,6 @@ fn object_id(value: &Value) -> Option<&str> {
 
 /// Tells inputs apart that differ by accident, for what a source says about itself. It has to be the same in every version, because
 /// it is stored.
-#[cfg_attr(not(feature = "csv"), expect(dead_code))]
 pub(crate) struct Fingerprint(u64);
 
 impl Default for Fingerprint {
@@ -344,7 +343,6 @@ impl Default for Fingerprint {
     }
 }
 
-#[cfg_attr(not(feature = "csv"), expect(dead_code))]
 impl Fingerprint {
     /// Every call but the last one gets a multiple of 8 bytes.
     pub fn add(&mut self, bytes: &[u8]) {

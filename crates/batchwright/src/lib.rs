@@ -56,7 +56,7 @@
 //!
 //! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
-//! - `csv`, on by default: reads files with delimiters.
+//! - `csv`, on by default: reads files with delimiters. The other formats need no feature.
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
 //! repository, each with a number.
@@ -68,7 +68,6 @@ struct ReadmeExamples;
 
 mod chunk;
 mod error;
-#[cfg(feature = "csv")]
 mod files;
 mod held;
 mod job;
@@ -103,9 +102,8 @@ pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
-#[cfg(feature = "csv")]
+pub use files::lines::{LinePosition, Lines, LinesReader, lines};
 pub use files::packed::PackedFile;
-#[cfg(feature = "csv")]
 pub use files::pieces::Piece;
 pub use job::{Job, Report, Spawned};
 pub use json::as_json;
