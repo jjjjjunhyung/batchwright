@@ -328,7 +328,7 @@ impl<'a, S: Server> Scene<'a, S> {
 
     /// A start with another parameter is refused (R3). If nobody has begun the run yet, it would be the first one.
     async fn stranger(&self, by: By, who: usize) {
-        if !matches!(self.home.look(By::Old).await, Ok(Some(_))) {
+        if !matches!(self.home.look(By::Old).await, Ok(Some(look)) if look.has_begun) {
             return;
         }
         match self.live(self.plan.visitor(by, who), "another day").await {
