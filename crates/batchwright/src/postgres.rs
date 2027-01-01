@@ -361,7 +361,8 @@ impl Pg {
     /// program, or several programs can each have their own.
     ///
     /// It is only about the tables of the engine. A function of the job finds its own tables through the `search_path`, as before.
-    /// [`prepare`](Self::prepare) makes the schema as well, if it is not there.
+    /// [`prepare`](Self::prepare) makes the schema as well, if it is not there. If migrations make the tables, run [`SCHEMA`] with this
+    /// schema as the `search_path`.
     ///
     /// Call it before the first use.
     ///

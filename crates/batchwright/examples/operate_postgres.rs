@@ -82,11 +82,10 @@ fn in_words(run: &RunInfo) -> String {
                 last.host,
                 ago(last.seen_at)
             ),
-            (Some(how), None) => format!("is open, and its last start {how} {}", ago(last.seen_at)),
-            (Some(how), Some(why)) => format!(
-                "is open, and its last start {how} {}: {why}",
-                ago(last.seen_at)
-            ),
+            (Some(how), None) => format!("is open, last start {how} {}", ago(last.seen_at)),
+            (Some(how), Some(why)) => {
+                format!("is open, last start {how} {}: {why}", ago(last.seen_at))
+            }
         },
         (state, _) => format!("was {state} {}", run.ended_at.map_or(String::new(), ago)),
     };
