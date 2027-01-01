@@ -284,3 +284,28 @@ impl Drop for Entered {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::Numbers;
+
+    /// A step that is tried again goes on with its numbers, and what is done inside of its parts is among them.
+    #[test]
+    fn a_step_keeps_its_numbers() {
+        let steps = Arc::<Steps>::default();
+        let (outer, inner) = (Arc::from("files"), Arc::from("files[0] > load"));
+        let one = Numbers {
+            parts: 1,
+            ..Numbers::default()
+        };
+        for tries in 1..=2 {
+            let outer = steps.enter("", &outer, None).unwrap();
+            let part = Tally::inside(Some(&outer.tally));
+            let inner = steps.enter("files[0] > ", &inner, Some(&part)).unwrap();
+            inner.tally.add(one);
+            assert_eq!(inner.tally.all().parts, tries);
+            assert_eq!(outer.tally.all().parts, tries);
+        }
+    }
+}
