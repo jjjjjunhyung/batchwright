@@ -5,7 +5,7 @@
 
 use ::batchwright;
 use batchwright::store::{Counts, Save, StepId, Store, Take};
-use batchwright::{Cx, Doubt, Job, Reader, Result, Source, csv, pages};
+use batchwright::{Cx, Doubt, ErrorKind, Job, Reader, Result, Source, csv, pages};
 use batchwright_testkit::sim::{Sim, SimTx};
 use job::{Around, RUN, files, job, params};
 use serde::de::DeserializeOwned;
@@ -494,6 +494,45 @@ async fn r22_a_note_of_0_1_0_is_read() {
     let text = |id| json!(oid(id)).to_string();
     assert_eq!(sent, [7, 8].map(|id| (text(id), false)));
     assert_eq!(in_doubt(&sim), [4, 5, 6].map(text));
+}
+
+/// A newer version has noted more about the items of the first part. Nobody here knows what that means, so no start sends any of them,
+/// whether it is alone or not, and also if the job goes on without a step that has failed. The second part is done by the first start.
+#[tokio::test(start_paused = true)]
+async fn r6_a_note_of_a_newer_version_is_left_alone() {
+    let sim = Sim::new(1);
+    let mut newer = sending(4);
+    newer[0].sending.as_mut().unwrap()["later"] = json!(1);
+    left(&sim, &["0", "1"], newer).await;
+    let sent = Mutex::new(vec![]);
+    let work = async |cx: Cx<SimTx>| {
+        let parts = cx.step("step").parts(async || Ok(vec![]));
+        let each = parts.each(2, async |part, number: i64| {
+            let items = part.read(keys("day, id", &[1, 2, 3, 4, 5, 6, 7, 8].map(day)));
+            let send = async |items: &[(String, u64)], _| {
+                sent.lock().unwrap().push((number, items.len()));
+                Ok(())
+            };
+            items.send(Doubt::Resend, send).await?;
+            Ok(())
+        });
+        if let Err(error) = each.await {
+            cx.go_on_without(error).await?;
+        }
+        Ok(())
+    };
+    let start = async |name: &str| {
+        let ended = sim.process(name).job(Job::new("job", "1"), work).await;
+        let error = ended.expect_err("the first part cannot be done");
+        assert_eq!(error.kind(), ErrorKind::Tables, "{error:?}");
+        assert!(format!("{error:?}").contains("`later`"), "{error:?}");
+    };
+    start("b").await;
+    tokio::join!(start("c"), start("d"));
+    assert_eq!(*sent.lock().unwrap(), [(1, 8)]);
+    let parts = sim.parts();
+    assert_eq!((parts[0].done, parts[1].done), (false, true));
+    assert_eq!((parts[0].seq, sim.rejects().len()), (1, 0));
 }
 
 /// The input of a part, in the words of the program.

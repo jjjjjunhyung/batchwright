@@ -131,8 +131,9 @@ which items were set aside, what it waits for and why it tries something again. 
 with the crate `tracing-subscriber`: `tracing_subscriber::fmt().init();`. The report of a job has the counts and the time of
 each step.
 
-The database has the same for later. `store.runs(..)`, `store.steps(run)` and `store.rejects(run, ..)` read it, and `stop`,
-`abandon`, `again`, `unblock`, `drop_step` and `delete` are for whoever has to step in. An
+The database has the same for later. `store.find(job, key)` and `store.runs(..)` say how runs are, `store.starts(run, ..)` what each
+start has done and where its time went, `store.steps(run)` how far the steps are, and `store.rejects(run, ..)` what was set
+aside. `stop`, `abandon`, `again`, `unblock`, `drop_step` and `delete` are for whoever has to step in. An
 [example][operate] makes a small command line program of them.
 
 ## What it does not do
@@ -146,8 +147,8 @@ The database has the same for later. `store.runs(..)`, `store.steps(run)` and `s
 
 | Feature | Database |
 |---|---|
-| `postgres` | PostgreSQL 13 to 18, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
-| `mongodb` | MongoDB 6 to 8 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
+| `postgres` | PostgreSQL 13 to 19, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
+| `mongodb` | MongoDB 6 to 9 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
 | none | the memory of the program, with `batchwright::memory`. For tests, and for jobs that nobody has to carry on after a crash |
 
 The engine opens connections of its own beside those of your pool, so that a job that uses up the pool cannot stop its
@@ -171,8 +172,9 @@ written from the rules, not from the code:
 
 ## Versions
 
-- **The tables** of 0.1 can be brought up to date by every later version, with `prepare` or with the statements in
-  `UPGRADES`, and a run that is open then can be carried on. An older version refuses newer tables instead of guessing.
+- **The tables** only get additions, with `prepare` or with the statements in `ADDITIONS`. Programs with 0.1.0 and with every
+  later version can work with the same tables at the same time, also on the same run. So you can replace them one after the other
+  while jobs are at work.
 - **The functions** only change in a way that breaks a program with a new second number, such as 0.2.
 - **The drivers** are part of the functions, because yours get a transaction of sqlx 0.9 or a session of the MongoDB driver 3. A new
   major version of one of them, or a newer Rust than now, comes with a new second number as well.

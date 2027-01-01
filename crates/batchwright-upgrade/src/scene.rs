@@ -251,9 +251,6 @@ impl<'a, S: Server> Scene<'a, S> {
 
     /// A start may only fail for a reason.
     async fn failed(&self, life: &Life, kind: &str, error: &str) {
-        let was_frozen = life
-            .harm
-            .is_some_and(|harm| matches!(harm.what, What::Freeze(_)));
         let is_expected = {
             let story = self.story.lock().unwrap();
             let is_renamed = story.processes.iter().any(|one| one.life.is_renamed);
@@ -263,9 +260,7 @@ impl<'a, S: Server> Scene<'a, S> {
                 // The run has begun the step under the new name, which this one does not know (R8).
                 "Changed" => !life.is_renamed && is_renamed && error.contains("another version"),
                 "GivenUp" => true,
-                // The server has ended the transaction of a process that stood still in the middle of `prepare`, which can be
-                // called again (R15).
-                _ => was_frozen && error.contains("cannot prepare"),
+                _ => false,
             }
         };
         if !is_expected && !self.is_overload(error) {
@@ -318,7 +313,11 @@ impl<'a, S: Server> Scene<'a, S> {
         for by in BTreeSet::from([By::Old, newest]) {
             match (self.home.look(by).await, reference) {
                 (Ok(seen), Some(reference)) => {
-                    let wrong = reference.compare(by, &seen.unwrap_or_default());
+                    let mut wrong = reference.compare(by, &seen.unwrap_or_default());
+                    if by == By::New {
+                        let closer = self.home.look_closer().await;
+                        wrong.extend(closer.unwrap_or_else(|e| vec![e.to_string()]));
+                    }
                     wrong.into_iter().for_each(|wrong| self.wrong(wrong));
                 }
                 (Ok(_), None) => {}
@@ -329,7 +328,7 @@ impl<'a, S: Server> Scene<'a, S> {
 
     /// A start with another parameter is refused (R3). If nobody has begun the run yet, it would be the first one.
     async fn stranger(&self, by: By, who: usize) {
-        if !matches!(self.home.look(By::Old).await, Ok(Some(_))) {
+        if !matches!(self.home.look(By::Old).await, Ok(Some(look)) if look.has_begun) {
             return;
         }
         match self.live(self.plan.visitor(by, who), "another day").await {

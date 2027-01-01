@@ -1,7 +1,8 @@
 //! The checks of `batchwright_testkit::conformance` on the database in memory. What it does in
 //! other ways than the real ones would not be found by the tests that use it.
 
-use batchwright::Result;
+use batchwright::store::Counts;
+use batchwright::{Error, Result};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
 use batchwright_testkit::process::Process;
@@ -50,7 +51,20 @@ impl Database for Memory {
     async fn table(&self, name: &str) -> Vec<Value> {
         let sim = &self.0;
         match name {
-            "run" => sim.runs().iter().map(|r| json!({ "run": r.run, "key": r.key })).collect(),
+            "version" => vec![json!({ "additions": sim.additions() })],
+            "run" => sim
+                .runs()
+                .iter()
+                .map(|r| {
+                    let counts = |one: fn(&Counts) -> u64| r.totals.map(|(counts, _)| one(&counts));
+                    json!({
+                        "run": r.run, "key": r.key, "state": r.state, "unblocked_at": r.unblocked_at.map(|at| at.as_secs_f64()),
+                        "read": counts(|its| its.read), "written": counts(|its| its.written),
+                        "rejected": counts(|its| its.rejected), "in_doubt": counts(|its| its.in_doubt),
+                        "left_out": r.totals.map(|(_, left_out)| left_out),
+                    })
+                })
+                .collect(),
             "start" => sim
                 .starts()
                 .iter()
@@ -73,15 +87,37 @@ impl Database for Memory {
                 .map(|r| {
                     json!({
                         "run": r.run, "step": r.step, "part": r.part, "position": r.position, "kind": r.kind, "reason": r.reason,
+                        "item": r.item,
                     })
                 })
                 .collect(),
+            "work" => sim.works().iter().map(|w| json!({ "run": w.run, "start": w.start, "step": w.step })).collect(),
             _ => panic!("no check asks for the table {name}"),
         }
     }
 
     async fn set_version(&self, version: Option<i32>) {
         self.0.set_version(version);
+    }
+
+    async fn set_additions(&self, additions: i32) {
+        self.0.set_additions(additions);
+    }
+
+    async fn make_older(&self) {
+        self.0.make_older();
+    }
+
+    async fn prepare(store: &Process) -> Result<(), Error> {
+        store.sim().prepare()
+    }
+
+    async fn set_state(&self, run: i64, state: &'static str) {
+        self.0.set_state(run, state);
+    }
+
+    async fn forget_totals(&self, run: i64) {
+        self.0.forget_totals(run);
     }
 
     fn has_a_clock_of_its_own(&self) -> bool {

@@ -58,10 +58,12 @@
 
 mod errors;
 
+use crate::progress::Times;
 use crate::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
     Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
-    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, left_in_doubt, limited,
+    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, check_note, host,
+    left_in_doubt, limited, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 pub(crate) use errors::cause;
@@ -85,6 +87,9 @@ use std::time::{Duration, SystemTime};
 
 /// The version of the collections this crate works with.
 const VERSION: i32 = 2;
+
+/// How much was added to them since 0.1.0, which this crate needs all of.
+const ADDITIONS: i32 = 1;
 
 /// How many leases are looked at together to find a part to take.
 const SOME: usize = 100;
@@ -329,6 +334,13 @@ impl MongoTx {
     }
 }
 
+/// What was done in a run, and what was left out in it.
+#[derive(Default)]
+struct Totals {
+    counts: Counts,
+    left_out: u64,
+}
+
 /// What has become of an open round.
 enum Round {
     /// It is the last one.
@@ -462,10 +474,23 @@ impl Mongo {
         &self.client
     }
 
-    /// Creates the collections and their indexes, or brings them up to date. Does nothing if they are. Fails if the server
-    /// has no transactions, because it is not in a replica set.
+    /// Creates the collections and their indexes, or adds what is missing. Does nothing if nothing is. So every program can call it before
+    /// its first start, also many at the same moment. Fails if the server has no transactions, because it is not in a replica set.
     ///
-    /// Once they are newer, the next start of a program with an older version is refused, so change the program first.
+    /// Jobs can be at work meanwhile, and programs with version 0.1.0 as well. They go on with the collections after that. What a newer
+    /// version of the crate has added to stays as it is. Those of version 1, from 0.0.1, are brought up to date as well, and from then on
+    /// programs with 0.0.1 are refused.
+    ///
+    /// The user needs the role `readWrite` of the database. All programs that work on the same runs should have the same user, because the
+    /// server lets no other one end a transaction that a dead process has left open.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Result, mongodb::Mongo};
+    /// # async fn example() -> Result<()> {
+    /// let store = Mongo::connect("mongodb://localhost/?replicaSet=rs", "shop").await?;
+    /// store.prepare().await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn prepare(&self) -> Result<(), Error> {
         limited(self.prepare_all())
             .await
@@ -504,11 +529,12 @@ impl Mongo {
                 doc! { "run": 1, "step": 1, "part": 1 },
                 None,
             ),
+            ("work", false, doc! { "run": 1, "start": 1 }, None),
         ];
         self.has_transactions().await?;
-        // Those that are newer stay as they are. In older ones only the number is another one: what is missing in a row
-        // counts as empty.
-        if self.found().await?.is_some_and(|version| version > VERSION) {
+        // Those that are newer stay as they are, because something of this can be gone there. In older ones only the numbers are other
+        // ones: what is missing in a row counts as empty.
+        if self.found().await? > Some((VERSION, ADDITIONS)) {
             return self.version().await;
         }
         // An index makes its collection, so that no transaction has to.
@@ -520,12 +546,43 @@ impl Mongo {
             let index = IndexModel::builder().keys(keys).options(options).build();
             self.of(name).create_index(index).await?;
         }
-        let up_to_date = doc! { "$max": { "version": VERSION } };
+        let up_to_date = doc! { "$max": { "version": VERSION, "additions": ADDITIONS } };
         self.of("version")
             .update_one(doc! { "_id": "tables" }, up_to_date)
             .upsert(true)
             .await?;
+        // Every program calls this before each start, and this takes a second for 100,000 runs. So one of them does it each day.
+        let day = Duration::from_secs(24 * 60 * 60);
+        let is_due = doc! { "_id": "tables", "$expr": { "$lt": ["$swept_at", ago(day)?] } };
+        let swept = vec![doc! { "$set": { "swept_at": "$$NOW" } }];
+        let swept = self.of("version").update_one(is_due, swept).await?;
+        if swept.matched_count == 1 {
+            self.forget_works().await?;
+        }
         self.version().await
+    }
+
+    /// Removes what was noted about starts whose run is not there any more. 0.1.0 does not know these rows when it deletes a run.
+    async fn forget_works(&self) -> Result<()> {
+        let works = self.of("work");
+        loop {
+            let gone = [
+                doc! { "$group": { "_id": "$run" } },
+                doc! { "$lookup": {
+                    "from": "batchwright_run", "localField": "_id", "foreignField": "_id", "as": "its",
+                    "pipeline": [{ "$project": { "_id": 1 } }],
+                } },
+                doc! { "$match": { "its": [] } },
+                doc! { "$limit": ROWS as i64 },
+            ];
+            let gone = works.aggregate(gone).read_concern(ReadConcern::local());
+            let gone: Vec<_> = gone.await?.try_collect().await?;
+            let gone: Vec<_> = gone.iter().filter_map(|run| run.get("_id")).collect();
+            if gone.is_empty() {
+                return Ok(());
+            }
+            works.delete_many(doc! { "run": { "$in": gone } }).await?;
+        }
     }
 
     /// Refuses a server that stands alone (R30). All that it says about a transaction is that `retryWrites=false` is
@@ -542,18 +599,27 @@ impl Mongo {
         Err(misuse(what.into()))
     }
 
-    /// The version of the collections, if there are any.
-    async fn found(&self) -> Result<Option<i32>> {
-        let found = self.of("version").find_one(doc! {}).await?;
-        Ok(found.map(|found| found.get_i32("version")).transpose()?)
+    /// The version of the collections and how much was added to them, if there are any.
+    async fn found(&self) -> Result<Option<(i32, i32)>> {
+        let Some(found) = self.of("version").find_one(doc! {}).await? else {
+            return Ok(None);
+        };
+        let additions = found.get_i32("additions").unwrap_or(0);
+        Ok(Some((found.get_i32("version")?, additions)))
     }
 
-    /// Refuses collections that this version does not know (R6).
+    /// Refuses collections that this version does not know, and those in which something is missing. More than this program knows is no
+    /// reason (R6).
     async fn version(&self) -> Result<()> {
         let what = match self.found().await? {
-            Some(VERSION) => return Ok(()),
+            Some((VERSION, additions)) if additions >= ADDITIONS => return Ok(()),
+            Some((VERSION, additions)) => format!(
+                "the collections of batchwright do not have everything that this program needs. Call `Mongo::prepare`, which \
+                 adds it. Programs with an older version can go on meanwhile and after that. They have {additions} additions, \
+                 and it needs {ADDITIONS}"
+            ),
             None => "there are no collections of batchwright. `Mongo::prepare` creates them".into(),
-            Some(found) => {
+            Some((found, _)) => {
                 let what = match found < VERSION {
                     true => "`Mongo::prepare` brings them up to date",
                     false => "It is too old for them",
@@ -669,7 +735,9 @@ impl Mongo {
     async fn known_run(&self, job: &str, key: &str, read: ReadConcern) -> Result<Document> {
         self.version().await?;
         let found = self.find_run(job, key, read).await?;
-        found.ok_or_else(|| is_unknown(job, key))
+        let found = found.ok_or_else(|| is_unknown(job, key))?;
+        check_state(&found)?;
+        Ok(found)
     }
 
     /// Makes sure that nobody goes on with the rounds of a run that were given up, and notes that. Whoever gave one up may have died
@@ -871,7 +939,7 @@ impl Mongo {
         for part in noted {
             let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
             let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
-            let in_doubt = left_in_doubt(&serde_json::from_str(note)?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
             let rows = reject_rows(run, step, number, &in_doubt).enumerate();
             let rows = rows.map(|(place, mut row)| {
                 row.insert("_id", format!("{id}/{place:06}"));
@@ -894,6 +962,16 @@ impl Mongo {
 
     /// Begins to end a step without a result, unless that has begun already.
     async fn mark(&self, at: &StepId, failure: &str) -> Result<bool> {
+        // Whoever cannot read what is noted about its items does not begin with it.
+        let mut noted = its(at.run, &at.step);
+        noted.extend(doc! { "done": false, "sending": { "$type": "string" } });
+        let parts = self.of("part");
+        let noted = parts.find(noted).projection(doc! { "sending": 1 });
+        let noted = noted.read_concern(ReadConcern::local()).await?;
+        let noted: Vec<_> = noted.try_collect().await?;
+        for part in noted {
+            check_note(&serde_json::from_str(part.get_str("sending")?)?)?;
+        }
         let absent = doc! { "$exists": false };
         let free = doc! {
             "_id": step_id(at), "closing": &absent, "failure": &absent, "renamed_to": &absent,
@@ -1604,6 +1682,126 @@ impl Mongo {
         Ok(())
     }
 
+    /// What was done in these runs, and what was left out in them. An item that a step inside of a part has read counts for the step at
+    /// the top as well, so only those at the top are added up. But what was set aside in there is not among their counts if the job
+    /// goes on without the step around it. So these are counted one by one.
+    async fn totals(
+        &self,
+        session: &mut ClientSession,
+        read: ReadConcern,
+        runs: &[i64],
+    ) -> Result<HashMap<i64, Totals>> {
+        let sums = [
+            (
+                "part",
+                doc! { "step": { "$not": { "$regex": " > " } } },
+                doc! { "read": { "$sum": "$read" }, "written": { "$sum": "$written" } },
+            ),
+            (
+                "reject",
+                doc! {},
+                doc! {
+                    "rejected": { "$sum": { "$cond": [{ "$ne": ["$kind", "doubt"] }, 1_i64, 0_i64] } },
+                    "in_doubt": { "$sum": { "$cond": [{ "$eq": ["$kind", "doubt"] }, 1_i64, 0_i64] } },
+                },
+            ),
+            (
+                "step",
+                doc! { "failure": { "$exists": true } },
+                doc! { "left_out": { "$sum": 1_i64 } },
+            ),
+        ];
+        let mut all: HashMap<_, Totals> = runs.iter().map(|run| (*run, <_>::default())).collect();
+        for (name, mut these, mut sums) in sums {
+            these.insert("run", doc! { "$in": runs });
+            sums.insert("_id", "$run");
+            let rows = self.of(name);
+            let sums = rows.aggregate([doc! { "$match": these }, doc! { "$group": sums }]);
+            let sums = sums.read_concern(read.clone()).session(&mut *session);
+            let sums: Vec<_> = sums.await?.stream(session).try_collect().await?;
+            for sums in sums {
+                let Some(Totals { counts, left_out }) = all.get_mut(&sums.get_i64("_id")?) else {
+                    continue;
+                };
+                for (name, number) in [
+                    ("read", &mut counts.read),
+                    ("written", &mut counts.written),
+                    ("rejected", &mut counts.rejected),
+                    ("in_doubt", &mut counts.in_doubt),
+                    ("left_out", left_out),
+                ] {
+                    if let Ok(sum) = sums.get_i64(name) {
+                        *number = sum.try_into()?;
+                    }
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// The runs that come out of these stages, with their starts and what was done in them.
+    async fn with_details(&self, stages: Vec<Document>) -> Result<Vec<RunInfo>> {
+        let runs = self.of("run").aggregate(stages).await?;
+        let runs: Vec<_> = runs.try_collect().await?;
+        let numbers = runs.iter().map(|run| run.get_i64("_id"));
+        let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
+        let starts = self.of("start");
+        // Of documents the one is greater in which the first field is that is another one. So the last start is one that is at work, if
+        // there is one, and of these the one that was heard of last.
+        let last = doc! { "$max": {
+            "is_alive": "$is_alive", "seen_at": { "$cond": ["$is_alive", "$seen_at", null] }, "began_at": "$began_at", "start": "$_id",
+        } };
+        let sums = [
+            doc! { "$match": { "run": { "$in": &numbers } } },
+            doc! { "$set": { "is_alive": is_alive() } },
+            doc! { "$group": {
+                "_id": "$run", "last": last, "starts": { "$sum": 1_i64 }, "at_work": { "$sum": { "$cond": ["$is_alive", 1_i64, 0_i64] } },
+            } },
+        ];
+        let sums: Vec<_> = starts.aggregate(sums).await?.try_collect().await?;
+        let last = sums
+            .iter()
+            .map(|sums| sums.get_document("last")?.get_i64("start"));
+        let last = last.collect::<Result<Vec<_>, _>>()?;
+        let last = [
+            doc! { "$match": { "_id": { "$in": last } } },
+            doc! { "$set": { "is_alive": is_alive() } },
+        ];
+        let last: Vec<_> = starts.aggregate(last).await?.try_collect().await?;
+        // One that an older version has completed has no numbers of its own, and neither has one that is not completed.
+        let unknown = runs.iter().filter(|run| !run.contains_key("rejected"));
+        let unknown = unknown.map(|run| run.get_i64("_id"));
+        let unknown = unknown.collect::<Result<Vec<_>, _>>()?;
+        let mut totals = match unknown.is_empty() {
+            true => HashMap::new(),
+            false => {
+                let mut session = self.client.start_session().await?;
+                self.totals(&mut session, ReadConcern::majority(), &unknown)
+                    .await?
+            }
+        };
+        let infos = runs.iter().map(|run| {
+            let mut info = run_info(run)?;
+            let Totals { counts, left_out } = match totals.remove(&info.run) {
+                Some(totals) => totals,
+                None => Totals {
+                    counts: counts(run)?,
+                    left_out: run.get_i64("left_out")?.try_into()?,
+                },
+            };
+            (info.counts, info.left_out) = (counts, left_out);
+            let is_its = |row: &&Document, name| row.get_i64(name).is_ok_and(|run| run == info.run);
+            if let Some(sums) = sums.iter().find(|sums| is_its(sums, "_id")) {
+                info.starts = sums.get_i64("starts")?.try_into()?;
+                info.at_work = sums.get_i64("at_work")?.try_into()?;
+            }
+            let last = last.iter().find(|start| is_its(start, "run"));
+            info.last_start = last.map(start_info).transpose()?;
+            Ok(info)
+        });
+        infos.collect()
+    }
+
     /// Marks the run as completed, unless there is something left to do in it.
     async fn complete(
         &self,
@@ -1622,21 +1820,26 @@ impl Mongo {
             match found.get_str("state") {
                 Ok("completed") => break,
                 Ok("open") => {}
-                _ => {
+                Ok("abandoned") | Err(_) => {
                     return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
                 }
+                Ok(other) => return Err(unknown_state(other).into()),
             }
             let sure = ReadConcern::majority();
-            let undone = self.undone(session, sure, run, "", begun).await?;
+            let undone = self.undone(session, sure.clone(), run, "", begun).await?;
             if !undone.is_empty() {
                 return Ok(undone);
             }
+            let totals = self.totals(session, sure, &[run]).await?;
+            let Totals { counts, left_out } = totals.into_values().next().unwrap_or_default();
             // Does not match if there was a split since then.
             let as_found =
                 doc! { "_id": run, "state": "open", "steps": found.get_i64("steps").unwrap_or(0) };
-            let done = vec![
-                doc! { "$set": { "state": "completed", "value": value.to_string(), "ended_at": "$$NOW" } },
-            ];
+            let done = vec![doc! { "$set": {
+                "state": "completed", "value": value.to_string(), "ended_at": "$$NOW", "read": number(counts.read)?,
+                "written": number(counts.written)?, "rejected": number(counts.rejected)?, "in_doubt": number(counts.in_doubt)?,
+                "left_out": number(left_out)?,
+            } }];
             if runs.update_one(as_found, done).await?.matched_count == 1 {
                 break;
             }
@@ -1807,6 +2010,7 @@ impl Mongo {
             claim.seq = part.get_i64("seq")?;
             claim.input = json(&part, "input")?.unwrap_or_default();
             claim.source = json(&part, "source")?;
+            claim.settings = json(&part, "settings")?;
             claim.position = json(&part, "position")?;
             claim.sending = json(&part, "sending")?;
             claim.counts = counts(&part)?;
@@ -1880,10 +2084,14 @@ fn reject_rows<'a>(
 ) -> impl Iterator<Item = Document> + 'a {
     let now = DateTime::now();
     rejects.iter().map(move |reject| {
-        doc! {
+        let mut row = doc! {
             "run": run, "step": step, "part": part, "position": reject.position.to_string(), "kind": reject.kind,
             "reason": &reject.reason, "created_at": now,
+        };
+        if let Some(item) = &reject.item {
+            row.insert("item", item);
         }
+        row
     })
 }
 
@@ -1894,20 +2102,25 @@ fn changes(save: &Save) -> Result<Document> {
     for (name, value) in [
         ("position", &save.position),
         ("source", &save.source),
+        ("settings", &save.settings),
         ("output", &save.output),
     ] {
         if let Some(value) = value {
             set.insert(name, value.to_string());
         }
     }
-    let count = |n: u64| i64::try_from(n);
     Ok(doc! {
         "$set": set, "$currentDate": { "saved_at": true },
         "$inc": {
-            "read": count(save.counts.read)?, "written": count(save.counts.written)?,
-            "rejected": count(save.counts.rejected)?, "in_doubt": count(save.counts.in_doubt)?,
+            "read": number(save.counts.read)?, "written": number(save.counts.written)?,
+            "rejected": number(save.counts.rejected)?, "in_doubt": number(save.counts.in_doubt)?,
         },
     })
+}
+
+/// A number as BSON has it.
+fn number(number: u64) -> Result<i64> {
+    Ok(i64::try_from(number)?)
 }
 
 /// What it means that the server refuses something in a transaction. If that was committed before, it was the function, also
@@ -1962,6 +2175,14 @@ fn beginning_with(within: &str) -> Document {
 /// Before another look at something that is about to change.
 async fn pause() {
     tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// Refuses a run in a state that this version does not know (R6).
+fn check_state(run: &Document) -> Result<()> {
+    match run.get_str("state")? {
+        "open" | "completed" | "abandoned" => Ok(()),
+        other => Err(unknown_state(other).into()),
+    }
 }
 
 fn is_completed(run: Document) -> bool {
@@ -2054,6 +2275,18 @@ fn alive_until(row: &str) -> Document {
     doc! { "$ifNull": [until, usual] }
 }
 
+/// Whether a start is at work, as far as anybody knows.
+fn is_alive() -> Document {
+    doc! { "$and": [
+        { "$eq": [{ "$type": "$ended_at" }, "missing"] }, { "$gte": [alive_until(""), "$$NOW"] },
+    ] }
+}
+
+/// The time so long ago.
+fn ago(time: Duration) -> Result<Document> {
+    Ok(doc! { "$subtract": ["$$NOW", millis(time.min(HUNDRED_YEARS))?] })
+}
+
 /// A number that nobody has had before.
 fn random() -> i64 {
     let bytes = mongodb::bson::Uuid::new().bytes();
@@ -2106,7 +2339,7 @@ impl Store for Mongo {
             let state = match run.get_str("state")? {
                 "completed" => RunState::Completed(json(&run, "value")?.unwrap_or_default()),
                 "abandoned" => RunState::Abandoned,
-                _ => {
+                "open" => {
                     // Nobody works in a round as long as an earlier one that was given up has an owner.
                     if run.get_i32("round")? > 1 {
                         self.leaves(job, key).await?;
@@ -2115,6 +2348,7 @@ impl Store for Mongo {
                     other = self.begin_start(number, start, lease, alone).await?;
                     RunState::Open
                 }
+                other => return Err(unknown_state(other).into()),
             };
             Ok(Opened {
                 run: number,
@@ -2434,6 +2668,45 @@ impl Store for Mongo {
         })
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            let at_work = doc! { "_id": start, "run": run, "ended_at": null };
+            let at_work = self.with(&self.own, "start").find_one(at_work).await?;
+            if at_work.is_none() || work.is_empty() {
+                return Ok(());
+            }
+            let rows = work.iter().map(|work| {
+                let Work { counts, times, .. } = work;
+                let text = |text: Option<&str>| text.map(|text| doc! { "$literal": text });
+                let row = doc! { "$set": {
+                    "run": run, "start": start, "step": { "$literal": &*work.step },
+                    // The start has come to the step when it did so the first time.
+                    "began_at": { "$ifNull": ["$began_at", ago(work.began)?] },
+                    "seen_at": "$$NOW", "ended_at": work.ended.map(ago).transpose()?,
+                    "ending": text(work.ending), "failure": text(work.failure.as_deref()), "parts": number(work.parts)?,
+                    "read": number(counts.read)?, "written": number(counts.written)?, "rejected": number(counts.rejected)?,
+                    "in_doubt": number(counts.in_doubt)?, "chunks": number(times.chunks)?, "tries": number(times.tries)?,
+                    "read_ms": millis(times.read)?, "work_ms": millis(times.work)?, "write_ms": millis(times.write)?,
+                    "save_ms": millis(times.save)?, "wait_ms": millis(times.wait)?,
+                } };
+                let its = doc! { "_id": format!("{start}/{}", work.step) };
+                Ok(doc! { "q": its, "u": [row], "upsert": true })
+            });
+            // One call for all of them. The driver has none for that which older servers understand.
+            let all = doc! {
+                "update": "batchwright_work", "updates": rows.collect::<Result<Vec<_>>>()?, "ordered": false,
+                "writeConcern": { "w": "majority" },
+            };
+            let database = self.own.database(&self.database);
+            let noted = database.run_command(all).selection_criteria(primary());
+            let noted = noted.await?;
+            match noted.get_array("writeErrors") {
+                Ok(errors) => Err(format!("the server refuses some rows: {errors:?}").into()),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(async move {
             // The next owner ends what is still open, so the lease only forgets a session in which nothing is.
@@ -2644,6 +2917,7 @@ impl Store for Mongo {
             loop {
                 let old = self.sure_run(job, key).await?;
                 let old = old.ok_or_else(|| is_unknown(job, key))?;
+                check_state(&old)?;
                 // Also if it is open. Whoever has begun it may have died before this.
                 self.leaves(job, key).await?;
                 if is_text(&old, "state", "open") {
@@ -2698,6 +2972,8 @@ impl Store for Mongo {
                 let free = doc! { "run": run, "$or": [{ "owner": 0_i64 }, { "$expr": { "$lt": ["$until", "$$NOW"] } }] };
                 let anew = doc! { "$set": { "owner": 0_i64, "vanished": 0 } };
                 self.of("lease").update_many(free, anew).await?;
+                let now = vec![doc! { "$set": { "unblocked_at": "$$NOW" } }];
+                self.of("run").update_one(doc! { "_id": run }, now).await?;
                 Ok(())
             };
             limited(unblocked)
@@ -2781,54 +3057,105 @@ impl Store for Mongo {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         let found = async move {
             self.version().await?;
-            query.refuse_new()?;
-            let mut these = Document::new();
-            these.extend(
-                query
-                    .of_job()
-                    .map(|job| ("job".to_owned(), Bson::from(job))),
-            );
-            these.extend(
-                query
-                    .is_open()
-                    .then(|| ("state".to_owned(), Bson::from("open"))),
-            );
             if query.most() == 0 {
                 return Ok(vec![]);
             }
-            let runs = self.of("run");
-            let runs = runs.find(these).sort(doc! { "created_at": -1, "_id": -1 });
-            let runs: Vec<_> = runs.limit(query.most().into()).await?.try_collect().await?;
-            let numbers = runs.iter().map(|run| run.get_i64("_id"));
-            let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
-            let is_alive = doc! { "$and": [
-                { "$eq": [{ "$type": "$ended_at" }, "missing"] }, { "$gte": [alive_until(""), "$$NOW"] },
-            ] };
-            let last = [
-                doc! { "$match": { "run": { "$in": numbers } } },
-                doc! { "$sort": { "began_at": -1, "_id": -1 } },
-                doc! { "$group": { "_id": "$run", "last": { "$first": "$$ROOT" } } },
-                doc! { "$replaceWith": "$last" },
-                doc! { "$set": { "is_alive": is_alive } },
+            let mut these = vec![doc! {}];
+            these.extend(query.of_job().map(|job| doc! { "job": job }));
+            these.extend(query.of_key().map(|key| doc! { "key": key }));
+            if query.is_open() {
+                these.push(doc! { "state": "open" });
+            }
+            if query.is_unclean() {
+                these.push(doc! { "state": "completed" });
+            }
+            if let Some(ended) = query.ended_for() {
+                let before = doc! { "$lt": ["$ended_at", ago(ended)?] };
+                these.push(doc! { "ended_at": { "$ne": null }, "$expr": before });
+            }
+            if let Some(idle) = query.idle_for() {
+                these.push(doc! { "$expr": { "$lte": ["$created_at", ago(idle)?] } });
+            }
+            let mut stages = vec![
+                doc! { "$match": { "$and": these } },
+                doc! { "$sort": { "created_at": -1, "_id": -1 } },
             ];
-            let last: Vec<_> = self
+            let first = |from: &str, like: Document, name: &str| {
+                doc! { "$lookup": {
+                    "from": from, "localField": "_id", "foreignField": "run", "as": name,
+                    "pipeline": [{ "$match": like }, { "$limit": 1 }, { "$project": { "_id": 1 } }],
+                } }
+            };
+            if let Some(idle) = query.idle_for() {
+                // A run is as old as its last sign of life, and one that nobody has started is as old as itself.
+                let seen = doc! { "$gt": [{ "$max": ["$seen_at", "$ended_at"] }, ago(idle)?] };
+                let is_busy = doc! { "$expr": { "$or": [is_alive(), seen] } };
+                stages.push(first("batchwright_start", is_busy, "busy"));
+                stages.push(doc! { "$match": { "busy": [] } });
+            }
+            if query.is_unclean() {
+                // An older version has completed it without its numbers.
+                let failed = doc! { "failure": { "$exists": true } };
+                stages.push(first("batchwright_reject", doc! {}, "aside"));
+                stages.push(first("batchwright_step", failed, "failed"));
+                stages.push(doc! { "$match": { "$nor": [{ "aside": [], "failed": [] }] } });
+            }
+            stages.push(doc! { "$limit": i64::from(query.most()) });
+            self.with_details(stages).await
+        };
+        Box::pin(async { limited(found).await.map_err(|e| error("read the runs", e)) })
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        let found = async move {
+            self.version().await?;
+            let last = vec![
+                doc! { "$match": { "job": job, "key": key } },
+                doc! { "$sort": { "round": -1 } },
+                doc! { "$limit": 1 },
+            ];
+            Ok(self.with_details(last).await?.pop())
+        };
+        Box::pin(async { limited(found).await.map_err(|e| error("read the run", e)) })
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        let found = async move {
+            self.version().await?;
+            if limit == 0 {
+                return Ok(vec![]);
+            }
+            let last = [
+                doc! { "$match": { "run": run } },
+                doc! { "$sort": { "began_at": -1, "_id": -1 } },
+                doc! { "$limit": i64::from(limit) },
+                doc! { "$set": { "is_alive": is_alive() } },
+            ];
+            let starts: Vec<_> = self
                 .of("start")
                 .aggregate(last)
                 .await?
                 .try_collect()
                 .await?;
-            let last = last
-                .iter()
-                .map(|start| Ok((start.get_i64("run")?, start_info(start)?)));
-            let mut last = last.collect::<Result<HashMap<_, _>>>()?;
-            let runs = runs.iter().map(|run| {
-                let info = run_info(run)?;
-                let last_start = last.remove(&info.run);
-                Ok(RunInfo { last_start, ..info })
-            });
-            runs.collect()
+            let mut starts = starts.iter().map(start_info).collect::<Result<Vec<_>>>()?;
+            let all: Vec<_> = starts.iter().map(|start| start.start).collect();
+            let works = self.of("work");
+            let works = works
+                .find(doc! { "run": run, "start": { "$in": all } })
+                .sort(doc! { "began_at": 1, "step": 1 });
+            let works: Vec<_> = works.await?.try_collect().await?;
+            for work in &works {
+                let start = work.get_i64("start")?;
+                if let Some(start) = starts.iter_mut().find(|its| its.start == start) {
+                    start.steps.push(work_info(work)?);
+                }
+            }
+            Ok(starts)
         };
-        Box::pin(async { limited(found).await.map_err(|e| error("read the runs", e)) })
+        Box::pin(async {
+            let found = limited(found).await;
+            found.map_err(|e| error("read the starts of a run", e))
+        })
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
@@ -2923,7 +3250,7 @@ impl Store for Mongo {
                     kind: row.get_str("kind")?.into(),
                     reason: row.get_str("reason")?.into(),
                     created_at: time(row, "created_at")?,
-                    ..RejectInfo::default()
+                    item: row.get_str("item").ok().map(Into::into),
                 })
             });
             rows.collect()
@@ -2954,7 +3281,7 @@ impl Store for Mongo {
                     let other = doc! { "$elemMatch": { "$nin": &old } };
                     starts.insert("stop", doc! { "$not": other });
                     self.of("start").delete_many(starts).await?;
-                    for rows in ["step", "lease", "part", "reject"] {
+                    for rows in ["step", "lease", "part", "reject", "work"] {
                         self.of(rows).delete_many(theirs.clone()).await?;
                     }
                     // The run comes last, so that this can be done again if it was cut off.
@@ -2965,10 +3292,13 @@ impl Store for Mongo {
                     .await
                     .map_err(|e| error("delete old runs", e))?
                 {
-                    0 => return Ok(deleted),
+                    0 => break,
                     some => deleted += some,
                 }
             }
+            let forgotten = limited(self.forget_works()).await;
+            forgotten.map_err(|e| error("delete old runs", e))?;
+            Ok(deleted)
         })
     }
 }
@@ -2991,6 +3321,7 @@ fn run_info(run: &Document) -> Result<RunInfo> {
 fn start_info(start: &Document) -> Result<StartInfo> {
     let text = |name| start.get_str(name).ok().map(Into::into);
     Ok(StartInfo {
+        start: start.get_i64("_id")?,
         host: start.get_str("host")?.into(),
         began_at: time(start, "began_at")?,
         seen_at: time(start, "seen_at")?,
@@ -2998,7 +3329,32 @@ fn start_info(start: &Document) -> Result<StartInfo> {
         is_alive: start.get_bool("is_alive")?,
         ending: text("ending"),
         failure: text("failure"),
-        ..StartInfo::default()
+        steps: vec![],
+    })
+}
+
+fn work_info(work: &Document) -> Result<WorkInfo> {
+    let text = |name| work.get_str(name).ok().map(Into::into);
+    let number = |name| Ok::<u64, BoxError>(work.get_i64(name)?.try_into()?);
+    let millis = |name| Ok::<_, BoxError>(Duration::from_millis(number(name)?));
+    Ok(WorkInfo {
+        step: work.get_str("step")?.into(),
+        began_at: time(work, "began_at")?,
+        seen_at: time(work, "seen_at")?,
+        ended_at: time(work, "ended_at").ok(),
+        ending: text("ending"),
+        failure: text("failure"),
+        parts: number("parts")?,
+        counts: counts(work)?,
+        times: Times {
+            read: millis("read_ms")?,
+            work: millis("work_ms")?,
+            write: millis("write_ms")?,
+            save: millis("save_ms")?,
+            wait: millis("wait_ms")?,
+            chunks: number("chunks")?,
+            tries: number("tries")?,
+        },
     })
 }
 

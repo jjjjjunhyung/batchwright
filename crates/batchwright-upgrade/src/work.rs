@@ -192,6 +192,8 @@ pub enum Call {
 pub struct Look {
     /// `open`, `completed` or `abandoned`.
     pub state: String,
+    /// Whether somebody has started it since it was made or begun anew. The first one brings the parameters.
+    pub has_begun: bool,
     /// What the job returned.
     pub value: Option<Value>,
     /// The steps with the number of their parts, how many of these are done, and what became of the items: how many were read,

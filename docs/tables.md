@@ -1,20 +1,39 @@
 # Tables
 
-Version 2. The names of the tables are the same in every database. In MongoDB they are collections, and
+Version 2, with 1 addition. The names of the tables are the same in every database. In MongoDB they are collections, and
 the few things that are different there are [below](#in-mongodb).
 
-`prepare` creates the tables, and brings those of an older version up to date (R6). For a database that is changed by
-migrations only, the statements are in the constants `SCHEMA` and `UPGRADES` of the module `postgres`.
+`prepare` creates the tables, and adds what is missing in those of an older version (R6). Every program can call it before its first
+start, also while others are at work. For a database that is changed by migrations only, the statements are in the module `postgres`:
+`SCHEMA` makes everything, `ADDITIONS` has what came after 0.1.0, one text for each number, and `UPGRADES` is for the tables of 0.0.1.
 
-From version 2 on, which came with 0.1.0, every later version of the crate can bring the tables up to date, and a run that is
-open then can be carried on. An older version of the crate refuses newer tables. So when an upgrade is rolled out, no process of the
-old version can begin a start any more, and one that is at work should be asked to stop before (`store.stop(..)`).
+In PostgreSQL the tables are in the first schema of the `search_path`, or in another one:
+`Pg::connect(address).await?.schema("batch")`. `prepare` makes that one as well.
+
+## Older and newer versions of the crate
+
+Within 1.x nothing is taken away from the tables and nothing gets another meaning. There are only additions: a table, a column, a
+value. So programs with different versions work with the same tables at the same time, also on the same run, from 0.1.0 on:
+
+1. Call `prepare` with the new version, or run the `ADDITIONS` that are missing. Programs with the old one go on meanwhile.
+2. Replace the programs, one after the other. Each of them goes on where another one has left a run.
+
+A program that needs an addition that is not there says to call `prepare`, and does nothing else. Additions that it does not know are
+no reason to stop, so a program can also go back to an older version. That one does not know what is new: 0.1.0 writes nothing into
+`batchwright_work` and no numbers into a run that it completes, and `runs(..)` adds them up then. If it deletes a run in MongoDB, the
+rows in `batchwright_work` stay until somebody calls `delete(..)` or `prepare` with a newer version.
+
+Only a change that makes older programs do harm gives the tables another version. Programs refuse tables of a version that they do not
+know. That was so for 0.0.1, whose tables have version 1.
+
+## The tables
 
 `batchwright_version`: one row.
 
 | Column | Type | Meaning |
 |---|---|---|
 | version | int | version of these tables (R6) |
+| additions | int | how much was added to them since 0.1.0. A table without this column has nothing of it |
 
 `batchwright_run`: one row per run and round. Unique: job, key, round.
 
@@ -23,10 +42,14 @@ old version can begin a start any more, and one that is at work should be asked 
 | run | bigint, key | number of the run |
 | job, key | text | what the run is called (R1) |
 | round | int | 1, and one more with each `again` (R5). The highest round is the one that counts |
-| state | text | `open`, `completed` or `abandoned` (R5) |
+| state | text | `open`, `completed` or `abandoned` (R5). A program leaves a run alone if it does not know its state (R6) |
 | params | json, empty | parameters of the first start (R3). Empty from `again` until the next start |
 | value | json, empty | what the job function returned (R2) |
 | created_at, ended_at | time | |
+| read, written | bigint, empty | what the steps at the top have read and written in all starts. These and the next two are there once the run is completed, unless 0.1.0 has done that (R33) |
+| rejected, in_doubt | bigint, empty | how many items were set aside, and how many are in doubt. Those of steps inside of parts are among them |
+| left_out | int, empty | how many steps have no result, because the job has gone on without them or somebody has taken them out of the run (R4) |
+| unblocked_at | time, empty | when somebody has called `unblock` last (R13) |
 
 `batchwright_start`: one row per start of a run that was open at that moment.
 
@@ -36,7 +59,7 @@ old version can begin a start any more, and one that is at work should be asked 
 | run | bigint | |
 | host | text | where it ran, with the number of the process |
 | began_at, seen_at, ended_at | time | `seen_at` moves three times per lease while the process lives |
-| ending | text, empty | `completed`, `stopped` or `failed`. Empty and not seen for a while: it vanished (R5) |
+| ending | text, empty | `completed`, `stopped`, `failed` or `refused`. Empty and not seen for a while: it vanished (R5). One that was refused has done nothing in the run, for example because of other parameters (R3) |
 | failure | text, empty | the error and what caused it, at most 4,000 characters, also of a start that was stopped if something else went wrong in it (R29). It can contain data of an item, unless the job takes that out with `Job::mask` (R31) |
 | until | time | until when the start counts as alive (R2). It moves together with `seen_at` |
 | stop | bool | somebody has asked it to stop (R29) |
@@ -68,6 +91,7 @@ old version can begin a start any more, and one that is at work should be asked 
 | output | json, empty | result of a step that is not split (R7) |
 | done | bool | |
 | saved_at | time, empty | when something was saved last |
+| settings | json, empty | how the part reads its source, such as the separator of a CSV file (R28) |
 
 `batchwright_lease`: one row per part that is not done. It goes away when the part is done. It is a row of
 its own so that renewing a lease never waits for the transaction of a chunk, and never disturbs one. If a function
@@ -94,6 +118,24 @@ moment, the row can stay for a while. The lease of a part that is done means not
 | reason | text | the error, at most 4,000 characters. It can contain data of the item, unless the job takes that out with `Job::mask` (R31) |
 | created_at | time | |
 | id | bigint, key | |
+| item | text, empty | the item itself, if the step keeps it (R21), at most 4,000 characters |
+
+`batchwright_work`: one row for each start and each step at the top that it came to (R38). Key: start, step. All numbers are those
+of this start alone, with what is inside of the step. The row changes with each heartbeat and at the end of the start, so after a
+crash the last of it can be missing.
+
+| Column | Type | Meaning |
+|---|---|---|
+| start, step | | |
+| run | bigint | |
+| began_at, ended_at | time | when the start came to the step, and when it was done with it |
+| seen_at | time | when this row was written last |
+| ending | text, empty | `completed`, `stopped` or `failed`. Without it the start is still in the step, or it has vanished there |
+| failure | text, empty | why the step was not completed, as in `batchwright_start` |
+| parts | int | how many parts the start has worked on |
+| read, written, rejected, in_doubt | bigint | what it has saved |
+| chunks, tries | bigint | how many chunks it has saved, and how often it has tried something again, because it can work the next time (R19) |
+| read_ms, work_ms, write_ms, save_ms, wait_ms | bigint | where its time went, in milliseconds: in the source, in the functions that work on items, in those that write or send them, in the calls that save how far it is, and until something else was over. Parts that it works on at the same time are added up, so this can be longer than the step |
 
 ## In MongoDB
 
@@ -103,20 +145,31 @@ keys, and the fields that are only there:
 
 | Collection | `_id` | More fields |
 |---|---|---|
-| `batchwright_version` | `tables` | |
+| `batchwright_version` | `tables` | `swept_at`: when `prepare` has looked last for rows in `batchwright_work` whose run is gone, which it does once a day |
 | `batchwright_run` | number of the run. There is no field `run`. Of the runs that are open, each has another job and key, which an index makes sure of | `steps`: goes up whenever a step is split, or is about to become another name. Whoever completes the run sees by it that nothing has changed since it has looked. `alone`: the last start that wanted to be alone, which is in the way of the next one until it is among the starts itself (R2). Its `call` is another number each time that this is written. `left`: nobody goes on with this round, which was given up (R5) |
 | `batchwright_start` | number of the start. There is no field `start` | `call`: the number of the call that has written the row last. What an earlier one has sent can arrive after it, and changes nothing then (R2). `stop` has the numbers of the runs in which somebody has asked it to stop, so that this is about no other round (R29) |
 | `batchwright_step` | `run/step` | `ready`: whether the parts are made. Until then the split is in `inputs`. `closing`: somebody has begun to end the step without a result, and this is what its `failure` will be. Whoever comes to the step next brings this to its end (R4). `formerly`: the older names, as long as not all of them are other names for this one. Nobody makes its parts before that, and from then on it stays a step. Of two steps that have this field and a name in common, the first one by the alphabet stays, and the other one becomes another name for it (R8) |
 | `batchwright_part` | `run/step/part` | `settled`: how often somebody looked up what became of a commit (R18) |
 | `batchwright_lease` | `run/step/part` | `session`: what the owner's last transaction ran in, so that others can end it. `by`: the owner number that began it. `turn`: another number whenever somebody takes the part, or another process looks up what became of its commit (R18). Both end what runs in `session`. So does whoever gives the run up, once none of its parts has an owner any more. If the number stays the same until the owner gives the part back, nobody has done that. Then the lease forgets the session, and the driver of its process can use it for something else. `marks`: one number for each process that is about to take the part. A failover that takes a step away takes them away as well, and then the part is not taken (R12) |
 | `batchwright_reject` | made by the driver. For an item that was in doubt when its step ended without a result (R22) it is `run/step/part/` and the place in the note, so that two who do this at the same time record it once | |
+| `batchwright_work` | `start/step` | |
 
 ## What to ask
 
-A program asks with the calls of `Store`: `runs(..)` for the runs and how the last start of each has ended, `steps(run)` for how far
-the steps are, and `rejects(run, ..)` for the items that were set aside. They are the same for every database.
+A program asks with the calls of `Store`, which are the same for every database:
 
-The rest is for somebody with a client of the database, here for PostgreSQL. Runs that are open although nobody works on them, and how their last start ended.
+| Call | What it says |
+|---|---|
+| `find(job, key)` | the run with this key, its highest round: its state, how many starts are at work on it, how the last one has ended, what was read and written, and what was left out |
+| `runs(&RunQuery::new())` | the same for a hundred runs, the last ones first. `job`, `key`, `open`, `idle`, `unclean`, `ended_before` and `limit` say which ones |
+| `starts(run, limit)` | each start of a run, the last one first, and what it has done for each step at the top |
+| `steps(run)` | how far each step is, over all starts |
+| `rejects(run, skip, limit)` | the items that were set aside, and why |
+
+The rest is for somebody with a client of the database, here for PostgreSQL. The tables may get more columns with every version, so
+name those that you want instead of asking for `*`.
+
+Runs that are open although nobody works on them, and how their last start ended.
 Without an `ending` its process vanished, and without a `host` nobody has started the run since `again`. A
 start that was refused, for example because of other parameters, is here as well, although nothing is wrong
 with the run:
@@ -160,17 +213,38 @@ where l.owner <> 0 and l.until > now() and not p.done
     and coalesce(p.saved_at, t.created_at) < now() - interval '10 minutes';
 ```
 
+Runs of the last week that were completed without something, and how much that is. Without `rejected` 0.1.0 has completed the run:
+
+```sql
+select job, key, ended_at, rejected, in_doubt, left_out
+from batchwright_run
+where state = 'completed' and ended_at > now() - interval '7 days' and (rejected > 0 or in_doubt > 0 or left_out > 0)
+order by ended_at desc;
+```
+
+How long a step took in each run, and where the time went. A run with several starts has a row for each:
+
+```sql
+select r.key, w.began_at, w.ended_at - w.began_at as took, w.ending, w.written,
+    round(w.written / greatest(extract(epoch from w.seen_at - w.began_at), 1)) as per_second,
+    w.read_ms, w.work_ms, w.write_ms, w.save_ms, w.wait_ms
+from batchwright_work w
+join batchwright_run r using (run)
+where r.job = 'import-orders' and w.step = 'load'
+order by w.began_at desc limit 30;
+```
+
 What was set aside, and why:
 
 ```sql
-select r.round, x.step, x.part, x.position, x.kind, x.reason
+select r.round, x.step, x.part, x.position, x.kind, x.reason, x.item
 from batchwright_reject x
 join batchwright_run r using (run)
 where r.job = 'import-orders' and r.key = '2026-12-27'
 order by r.round, x.created_at;
 ```
 
-The first of them in MongoDB:
+The first of these in MongoDB:
 
 ```js
 db.batchwright_run.aggregate([
@@ -202,6 +276,46 @@ Do not change the tables by hand while a run is open. There are calls for it, on
 
 [operate_postgres.rs](../crates/batchwright/examples/operate_postgres.rs) is a small program for them.
 
+## What a role needs
+
+The role that calls `prepare` has to own the tables and may create more in their schema, as long as something is missing. After that
+it needs no more than to read `batchwright_version`. So programs can work with another role, which owns nothing and does not have to.
+This is enough for them, with the calls for an operator:
+
+```sql
+create role shop_batch login;
+grant usage on schema public to shop_batch;
+grant select on batchwright_version to shop_batch;
+grant select, insert, update on batchwright_run, batchwright_start, batchwright_step, batchwright_part, batchwright_work to shop_batch;
+grant select, insert, update, delete on batchwright_lease to shop_batch;
+grant select, insert on batchwright_reject to shop_batch;
+-- Only for `delete(..)`, which takes everything else of a run with it.
+grant delete on batchwright_run to shop_batch;
+```
+
+What the functions of a job do with other tables comes on top of it. Do not forget the grants after an addition that makes a new
+table: with `alter default privileges` the role gets them by itself. This is what each call needs: to select (S), insert (I), update
+(U) and delete (D) rows of `batchwright_version` and the others:
+
+| Call | version | run | start | step | part | lease | reject | work |
+|---|---|---|---|---|---|---|---|---|
+| a start | S | S I U | S I U | S I U | S I U | S I U D | S I | S I U |
+| `find(..)`, `runs(..)` | S | S | S | S | S | | S | |
+| `starts(..)` | S | | S | | | | | S |
+| `steps(..)` | S | | | S | S | S | | |
+| `rejects(..)` | S | | | | | | S | |
+| `stop(..)` | S | S U | S U | | | | | |
+| `unblock(..)` | S | S U | | | | S U | | |
+| `drop_step(..)` | S | S U | | S U | S U | S D | I | |
+| `abandon(..)` | S | S U | | | S U | S U | | |
+| `again(..)` | S | S I U | | | | | | |
+| `delete(..)` | S | S D | | S | | | | |
+
+In MongoDB a user needs the role `readWrite` of the database for a start, for `prepare` and for every call that changes something. To
+look, `read` is enough. Let all programs that work on the same runs have the same user. A transaction that a dead process has left open
+is ended by whoever takes its part, but the server only lets the same user do that. Another one has to wait until the server ends it,
+which takes a minute, if both write the same documents.
+
 ## Delete old runs
 
 A run that is deleted is forgotten: a start with the same key does its work again. `store.delete(..)` takes the time that has to have
@@ -223,7 +337,7 @@ In MongoDB the run comes last, so that a deletion that was cut off can be repeat
 const before = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
 const old = db.batchwright_run.find({ state: { $ne: "open" }, ended_at: { $lt: before } })
     .map(run => run._id).toArray();
-for (const name of ["start", "step", "part", "lease", "reject"]) {
+for (const name of ["start", "step", "part", "lease", "reject", "work"]) {
     db["batchwright_" + name].deleteMany({ run: { $in: old } });
 }
 db.batchwright_run.deleteMany({ _id: { $in: old } });

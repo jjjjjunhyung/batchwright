@@ -6,7 +6,7 @@ use crate::error::{BoxError, Error, ErrorKind, NotSent, Result, Said, find_own};
 use crate::held::Held;
 use crate::json;
 use crate::shared::{Patience, stopped};
-use crate::store::{Cause, Counts, Done, Reject, Save};
+use crate::store::{Cause, Counts, Done, Reject, Save, check_note};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -219,14 +219,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let Some(note) = &self.held.claim.sending else {
             return Ok(<_>::default());
         };
-        let maybe = note.get("maybe").and_then(Value::as_array);
-        let maybe = maybe.ok_or_else(|| {
-            let what = format!("unknown note about sent items: {note}");
-            self.error(ErrorKind::Tables, what)
-        })?;
-        let settled = note.get("settled").and_then(Value::as_array);
-        let settled = settled.map_or(&[][..], Vec::as_slice);
-        Ok((self.places::<K>(maybe)?, self.places::<K>(settled)?))
+        check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;
+        let places = |name| {
+            let noted = note.get(name).and_then(Value::as_array);
+            self.places::<K>(noted.map_or(&[][..], Vec::as_slice))
+        };
+        Ok((places("maybe")?, places("settled")?))
     }
 
     fn places<K: Serialize + DeserializeOwned>(

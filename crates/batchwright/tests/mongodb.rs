@@ -10,9 +10,9 @@ mod half;
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, RunQuery, RunState, Save,
-    Settled, StepId, Store, TAKEN_OUT, Take, causes,
+    Settled, StepId, Store, TAKEN_OUT, Take, Work, causes,
 };
-use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, pages};
+use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, Times, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, End, Line, Remote, assert_causes, new_name, run, server,
@@ -363,6 +363,47 @@ impl Database for MongoDb {
         assert_eq!(set.expect("no version").matched_count, 1);
     }
 
+    async fn set_additions(&self, additions: i32) {
+        let set = doc! { "$set": { "additions": additions } };
+        let version = self.of("batchwright_version");
+        let set = version.update_one(doc! {}, set).await;
+        assert_eq!(set.expect("no version").matched_count, 1);
+    }
+
+    /// An index for the new collection is all that `prepare` makes beside the number.
+    async fn make_older(&self) {
+        let process = self.process().await;
+        self.set_version(None).await;
+        process
+            .prepare()
+            .await
+            .expect("the collections cannot be made");
+        let version = self.of("batchwright_version");
+        let older = doc! { "$unset": { "additions": "" } };
+        let older = version.update_one(doc! {}, older).await;
+        assert_eq!(older.expect("no version").modified_count, 1);
+        let dropped = self.of("batchwright_work").drop().await;
+        dropped.expect("the collection cannot be removed");
+    }
+
+    async fn prepare(store: &Mongo) -> Result<(), batchwright::Error> {
+        store.prepare().await
+    }
+
+    async fn set_state(&self, run: i64, state: &'static str) {
+        let set = doc! { "$set": { "state": state } };
+        let runs = self.of("batchwright_run");
+        let set = runs.update_one(doc! { "_id": run }, set).await;
+        assert_eq!(set.expect("no run").matched_count, 1);
+    }
+
+    async fn forget_totals(&self, run: i64) {
+        let forget = doc! { "$unset": { "read": "", "written": "", "rejected": "", "in_doubt": "", "left_out": "" } };
+        let runs = self.of("batchwright_run");
+        let forget = runs.update_one(doc! { "_id": run }, forget).await;
+        assert_eq!(forget.expect("no run").matched_count, 1);
+    }
+
     async fn remove(self) {
         // What a line that was cut has left open would block this for a minute.
         let admin = self.client.database("admin");
@@ -568,7 +609,13 @@ fn r21_a_document_that_cannot_be_stored_is_to_blame() {
             doc! { "_id": 2 },
             vec![doc! { "$set": { "number": { "$toInt": "$number" } } }],
         );
+        let half = vec![doc! { "$set": { "first": { "$substrBytes": ["über", 1, "$_id"] } } }];
+        let half = rows.update_one(doc! { "_id": 2 }, half);
         let errors = vec![
+            (
+                "a text that is cut in the middle of a letter",
+                half.await.unwrap_err(),
+            ),
             (
                 "a list that is full",
                 more(doc! { "$push": { "list": "y".repeat(500) } })
@@ -902,14 +949,90 @@ fn r6_collections_are_made_once() {
             "`prepare` has removed a run"
         );
 
-        // The next version does without one of the indexes.
-        db.set_version(Some(3)).await;
+        // A newer program does without one of the indexes. It has added something, or the collections have another version.
         let leases = db.of("batchwright_lease");
         leases.drop_index("owner_1").await.expect("no index");
+        db.set_additions(99).await;
+        one.prepare().await.expect("nothing is missing");
+        db.set_version(Some(3)).await;
         let newer = one.prepare().await.expect_err("collections that are newer");
         assert_eq!(newer.kind(), ErrorKind::Tables, "{newer}");
         let left = leases.list_index_names().await.expect("no indexes");
         assert!(!left.contains(&"owner_1".into()), "{left:?}");
+    });
+}
+
+/// A newer version adds something while `prepare` of this one stands still. What it has written down about that stays.
+#[test]
+fn r6_prepare_takes_nothing_back_from_a_newer_version() {
+    run(database(), async |db: &MongoDb| {
+        db.make_older().await;
+        let (client, line) = db.line("update").await;
+        let store = db.store_of(&client);
+        line.hold();
+        let newer = async {
+            line.holds().await;
+            db.set_additions(99).await;
+            line.go();
+        };
+        let (prepared, ()) = join(store.prepare(), newer).await;
+        prepared.expect("there is more than it needs");
+        assert_eq!(db.table("version").await[0]["additions"], 99);
+    });
+}
+
+/// 0.1.0 deletes a run with all that it knows of it, and that is not the history of its starts. `delete` finds these rows, and so does
+/// `prepare`. But every process calls that one before its first start, so it only looks once a day.
+#[test]
+fn r33_what_0_1_0_leaves_of_a_deleted_run_goes_away() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let begin = async |key: &str| {
+            let start = number();
+            let opened = store.open("job", key, &Value::Null, start, LONG, false);
+            let run = opened.await.expect("no run").run;
+            let work = Work {
+                step: "step".into(),
+                began: SHORT,
+                ended: None,
+                ending: None,
+                failure: None,
+                parts: 1,
+                counts: Counts::default(),
+                times: Times::default(),
+            };
+            let noted = store.note(run, start, &[work]).await;
+            noted.expect("the start is at work");
+            run
+        };
+        let leave_behind = async |run: i64| {
+            let rows = [("start", doc! { "run": run }), ("run", doc! { "_id": run })];
+            for (name, its) in rows {
+                let rows = db.of(&format!("batchwright_{name}"));
+                let gone = rows.delete_many(its).await.expect("no answer");
+                assert_eq!(gone.deleted_count, 1);
+            }
+        };
+        let works = async || {
+            let works = db.table("work").await;
+            let runs = works.iter().map(|work| work["run"].as_i64());
+            runs.map(|run| run.expect("no number")).collect::<Vec<_>>()
+        };
+        let stays = begin("stays").await;
+        leave_behind(begin("first").await).await;
+        store.prepare().await.expect("nothing is missing");
+        assert_eq!(works().await.len(), 2, "somebody has looked today");
+        let yesterday = DateTime::from_millis(DateTime::now().timestamp_millis() - 25 * 3_600_000);
+        let version = db.of("batchwright_version");
+        let yesterday = doc! { "$set": { "swept_at": yesterday } };
+        let set = version.update_one(doc! {}, yesterday).await;
+        assert_eq!(set.expect("no version").modified_count, 1);
+        store.prepare().await.expect("nothing is missing");
+        assert_eq!(works().await, [stays]);
+
+        leave_behind(begin("second").await).await;
+        let deleted = store.delete(LONG).await.expect("no answer");
+        assert_eq!((deleted, works().await), (0, vec![stays]));
     });
 }
 

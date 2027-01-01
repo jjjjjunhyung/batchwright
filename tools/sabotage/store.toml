@@ -33,9 +33,29 @@ replace = 'true => refused(what, error),'
 test = 'batchwright-testkit::runs::r19_the_steps_of_a_completed_run_are_asked_for_again'
 
 [[change]]
-rule = 'R30'
-what = 'a store does not say that it cannot follow a query'
+rule = 'R6'
+what = 'somebody ends a step although a newer version has noted more about its items'
 file = 'crates/batchwright/src/store.rs'
-find = 'match key.is_some() || idle.is_some() || *unclean || ended_before.is_some() {'
-replace = 'match key.is_some() && idle.is_some() && *unclean && ended_before.is_some() {'
-test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed_or_refused'
+find = '''
+pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {
+    check_note(note)?;'''
+replace = 'pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {'
+test = 'batchwright-testkit::memory::r6_a_note_with_something_new_in_it_is_left_alone'
+
+[[change]]
+rule = 'R6'
+what = 'a note with something new in it is taken for an old one'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some(field) => Err(too_old(&format!("a note about sent items with `{field}`"))),'
+replace = '''
+Some(field) if field.is_empty() => Err(too_old("a note")),
+        Some(_) => Ok(()),'''
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
+
+[[change]]
+rule = 'R6'
+what = 'whoever goes on with a part passes over what a newer version has noted'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;'
+replace = 'let _ = check_note(note);'
+test = 'batchwright-testkit::forms::r6_a_note_of_a_newer_version_is_left_alone'

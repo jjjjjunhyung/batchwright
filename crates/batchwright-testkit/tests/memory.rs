@@ -3,7 +3,7 @@
 
 use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{RunQuery, Store};
-use batchwright::{Cx, Doubt, ErrorKind, Job, Part, Result, bad, not_sent};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, bad, not_sent};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
 use batchwright_testkit::records::records;
@@ -63,6 +63,26 @@ impl Database for InMemory {
 
     async fn set_version(&self, _: Option<i32>) {
         unreachable!("there is only one")
+    }
+
+    async fn set_additions(&self, _: i32) {
+        unreachable!("there is only one version")
+    }
+
+    async fn make_older(&self) {
+        unreachable!("there is only one version")
+    }
+
+    async fn prepare(_: &Memory) -> Result<(), Error> {
+        unreachable!("there is nothing to make")
+    }
+
+    async fn set_state(&self, _: i64, _: &'static str) {
+        unreachable!("nobody else can change a run")
+    }
+
+    async fn forget_totals(&self, _: i64) {
+        // They are always added up.
     }
 
     async fn remove(self) {}

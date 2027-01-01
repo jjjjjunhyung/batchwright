@@ -55,10 +55,9 @@ async fn show_all(store: &Pg, query: RunQuery) -> Result<()> {
 }
 
 async fn show(store: &Pg, job: &str, key: &str) -> Result<()> {
-    let runs = store.runs(&RunQuery::new().job(job).limit(10_000)).await?;
-    let run = runs.iter().find(|run| run.key == key);
+    let run = store.find(job, key).await?;
     let run = run.ok_or_else(|| format!("there is no run `{key}` of `{job}`"))?;
-    println!("{}", in_words(run));
+    println!("{}", in_words(&run));
     for step in store.steps(run.run).await? {
         println!("{}", step_in_words(&step));
     }
@@ -83,11 +82,10 @@ fn in_words(run: &RunInfo) -> String {
                 last.host,
                 ago(last.seen_at)
             ),
-            (Some(how), None) => format!("is open, and its last start {how} {}", ago(last.seen_at)),
-            (Some(how), Some(why)) => format!(
-                "is open, and its last start {how} {}: {why}",
-                ago(last.seen_at)
-            ),
+            (Some(how), None) => format!("is open, last start {how} {}", ago(last.seen_at)),
+            (Some(how), Some(why)) => {
+                format!("is open, last start {how} {}: {why}", ago(last.seen_at))
+            }
         },
         (state, _) => format!("was {state} {}", run.ended_at.map_or(String::new(), ago)),
     };

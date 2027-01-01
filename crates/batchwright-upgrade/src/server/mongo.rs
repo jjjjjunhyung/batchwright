@@ -128,4 +128,9 @@ impl Server for Mongodb {
         }
         Ok(state)
     }
+
+    async fn works(&self, place: &Place) -> Result<u64> {
+        let works = self.all(place, "batchwright_work", doc! {}).await?;
+        Ok(works.len() as u64)
+    }
 }

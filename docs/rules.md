@@ -94,8 +94,18 @@ completed or abandoned. A failed or stopped run is carried on by the next start.
 **R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
 A start refuses tables that are missing, older or newer than it knows.
 
+The version only gets a new number if older programs would do harm in the tables. Everything else is added to them, and how
+much was added is a number of its own (`additions`), which older programs do not look at. So within 1.x tables, columns and
+fields only come to those that are there. A program that misses one of them says to call `prepare` before it does anything,
+also if an operator has called it. More than it knows is no reason to refuse the tables, and `prepare` leaves it as it is.
+
+`prepare` can be called while jobs are at work, with this version or with 0.1.0, and by many processes at the same moment.
+Until all of it is there the tables have the number from before. If `prepare` meets somebody else, it gives way and tries
+again, and not the job that is at work.
+
 What is stored keeps its form. So a run that an older version has begun, from 0.1.0 on, goes on with every later one, and
-processes with both can work on it at the same time.
+processes with both can work on it at the same time. Whoever finds something that only a newer version can have written
+leaves it alone, with an error of the kind `Tables`: a state of a run, or a note about items on their way out (R22).
 
 ## Steps
 
@@ -131,8 +141,9 @@ is stored first counts. A step that was split cannot become one that is not, and
 it is done, only its result is looked at (R7).
 
 **R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and gets
-a new random owner number. It renews its leases while it lives, over a connection that the job cannot use up.
-In PostgreSQL the engine takes none of its connections from the pool of the job. Only the clock of the
+a new random owner number. To find one it looks at a few rows, however many parts the step has, and whatever the database
+knows about its tables. It renews its leases while it lives, over a connection that the job cannot use up. In PostgreSQL
+the engine takes none of its connections from the pool of the job. Only the clock of the
 database counts. A lease is 30 seconds unless set. A start gives its parts back when it ends, and gets none
 after that. It also gives them back if the job drops a step half way.
 
@@ -161,7 +172,7 @@ the latest at the end of the run. The next start does the step again.
 without being given back. The part whose owners vanished least often is taken first, and each time the
 next lease is twice as long. After 5 in a row without anything saved, the part is left alone. The other
 parts are finished, the start fails and names it, and later starts do the same until somebody calls
-`unblock`. An ordinary error is not counted, and anything that is saved sets the count back, also for a step
+`unblock`. The run keeps when that was last. An ordinary error is not counted, and anything that is saved sets the count back, also for a step
 inside of the part.
 
 **R14. One failed part does not stop the others.** A part that ends with an error is given back at
@@ -423,7 +434,8 @@ run.
 
 ## No silent settings
 
-**R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
+**R30. A setting is followed or refused.** The same goes for what somebody asks for who looks at the runs: all of it holds for each
+run in the answer. Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
 the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a
 step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
 limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
@@ -458,9 +470,23 @@ second and the wait for a connection (R15) are only said on the level `DEBUG`, s
 span is there on every level, and one with the step and the part is inside of it. The report of a start has the counts
 of each step and how long this start was in it.
 
-**R33. Whoever looks at a run changes nothing.** `runs`, `steps` and `rejects` read what is saved, and hold nobody
-up. Whether a process is alive is judged by its last heartbeat and its lease. `delete` only takes runs that have ended,
-with everything about them. A start with the same key does its work again after that, in a run with another number.
+**R33. Whoever looks at a run changes nothing.** `find`, `runs`, `starts`, `steps` and `rejects` read what is saved, and hold
+nobody up. Whether a process is alive is judged by its last heartbeat and its lease.
+
+A run that somebody works on says so, whatever became of the start that began last: it has the number of starts at work, and
+of these it shows the one that was heard of last. Only if there is none it shows the one that began last. What the starts of a
+run have read and written, what was set aside or is in doubt, and how many steps have no result (R4) is added up when
+somebody asks. A run that is completed has these numbers from the moment of its end, so nobody has to add them up any more.
+
+`delete` only takes runs that have ended, with everything about them. A start with the same key does its work again after
+that, in a run with another number.
+
+**R38. What each start has done is kept.** There is a row for each start and each step at the top: when the start came to it and
+when it was done with it, how that ended and why, on how many parts it has worked, what it has saved, and where its time
+went. It counts what is inside of the step as well. This is written beside the heartbeat and before the end of the start, and
+never in the transaction of a chunk. Nothing depends on it. So it holds up neither the heartbeat nor the job, and if the
+process dies, what comes after the last heartbeat is missing. A start that has ended is not written about any more, however
+late a call arrives.
 
 ## What the engine cannot see
 

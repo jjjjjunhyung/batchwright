@@ -1,8 +1,8 @@
 //! What a database keeps of runs, and what an operator can do with them.
 //!
 //! An operator calls the functions of [`Store`], on the same `Pg`, `Mongo` or [`Memory`](crate::memory::Memory) that the jobs run
-//! with. Some of them only look: [`runs`](Store::runs), [`find`](Store::find), [`starts`](Store::starts), [`steps`](Store::steps) and
-//! [`rejects`](Store::rejects). The others change a run: [`stop`](Store::stop), [`abandon`](Store::abandon), [`again`](Store::again),
+//! with. Some of them only look: [`find`](Store::find) for one run and [`runs`](Store::runs) for many, and for what is in a run
+//! [`starts`](Store::starts), [`steps`](Store::steps) and [`rejects`](Store::rejects). The others change a run: [`stop`](Store::stop), [`abandon`](Store::abandon), [`again`](Store::again),
 //! [`unblock`](Store::unblock) and [`drop_step`](Store::drop_step), or delete old ones: [`delete`](Store::delete).
 //!
 //! ```no_run
@@ -340,19 +340,51 @@ pub struct Work {
     pub times: Times,
 }
 
+/// What the [note](Claim::sending) of a part can have in it.
+const NOTED: [&str; 2] = ["maybe", "settled"];
+
+/// Refuses a [note](Claim::sending) with something in it that this version does not know. A newer one has written that, and whoever
+/// passes over it does something twice, or not at all (R6).
+#[doc(hidden)]
+pub fn check_note(note: &Value) -> Result<(), Error> {
+    let mut fields = note
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys());
+    // Without what is in it, because positions can be data.
+    match fields.find(|field| !NOTED.contains(&&***field)) {
+        Some(field) => Err(too_old(&format!("a note about sent items with `{field}`"))),
+        None if note["maybe"].is_array() => Ok(()),
+        None => Err(too_old("a note about sent items without `maybe`")),
+    }
+}
+
 /// The items that may have been sent, by the [note](Claim::sending) of a part that is not done. A store asks for them when
 /// it ends the step without a result, see [`Store::fail`]. No later start comes to them, so they are recorded then, each
 /// once, and count as in doubt (R22). The note goes away together with that.
 #[doc(hidden)]
-pub fn left_in_doubt(note: &Value) -> Vec<Reject> {
-    let maybe = note.get("maybe").and_then(Value::as_array);
-    let rejects = maybe.into_iter().flatten().map(|position| Reject {
+pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {
+    check_note(note)?;
+    let maybe = note["maybe"].as_array().into_iter().flatten();
+    let rejects = maybe.map(|position| Reject {
         position: position.clone(),
         kind: "doubt",
         reason: LEFT_IN_DOUBT.into(),
         item: None,
     });
-    rejects.collect()
+    Ok(rejects.collect())
+}
+
+/// For a run in a state that this version does not know (R6).
+#[doc(hidden)]
+pub fn unknown_state(state: &str) -> Error {
+    too_old(&format!("a run that is `{state}`"))
+}
+
+/// The answer to something that only a newer version can have written.
+fn too_old(what: &str) -> Error {
+    let what = format!("this program does not know {what}. It is too old for it");
+    Error::new(ErrorKind::Tables, what)
 }
 
 /// Why [`Store::commit`] did not return `Ok`.
@@ -414,6 +446,20 @@ pub enum Cause {
 
 /// Which runs [`Store::runs`] returns. Unless something is set, the 100 that began last. What is set holds together: a run has to be
 /// like all of it.
+///
+/// ```
+/// use batchwright::store::RunQuery;
+/// use std::time::Duration;
+///
+/// const HOUR: Duration = Duration::from_secs(60 * 60);
+/// // What somebody has to look at: nobody goes on with these runs.
+/// let left = RunQuery::new().idle(HOUR);
+/// // These were completed, but not with everything.
+/// let unclean = RunQuery::new().job("import-orders").unclean();
+/// // What would `delete` take?
+/// let old = RunQuery::new().ended_before(90 * 24 * HOUR).limit(10);
+/// # assert_eq!((left.most(), unclean.of_job(), old.most()), (100, Some("import-orders"), 10));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunQuery {
     job: Option<String>,
@@ -452,7 +498,7 @@ impl RunQuery {
     }
 
     /// Only those with this key, as [`Job::new`](crate::Job::new) got it. Together with [`job`](Self::job) these are the rounds of one
-    /// run. For the last one of them see [`Store::find`].
+    /// run, with the last one first. For that one alone see [`Store::find`].
     pub fn key(mut self, key: impl fmt::Display) -> Self {
         self.key = Some(key.to_string());
         self
@@ -465,12 +511,15 @@ impl RunQuery {
     }
 
     /// Only open ones on which nobody has worked for so long. With [`Duration::ZERO`] these are all on which nobody works now.
+    ///
+    /// The time counts from the last heartbeat of any of its starts, or from its beginning if it had none. So a run that stands between two
+    /// tries of a scheduler is among these as well, if the time is shorter than its pause.
     pub fn idle(mut self, time: Duration) -> Self {
         self.idle = Some(time);
         self
     }
 
-    /// Only those that are not [clean](RunInfo::is_clean).
+    /// Only completed ones that are not [clean](RunInfo::is_clean): some items were set aside or are in doubt, or a step has no result.
     pub fn unclean(mut self) -> Self {
         self.unclean = true;
         self
@@ -512,7 +561,7 @@ impl RunQuery {
         self.idle
     }
 
-    /// Whether something has to be left out in it.
+    /// Whether it has to be completed, and something was left out in it.
     pub fn is_unclean(&self) -> bool {
         self.unclean
     }
@@ -525,23 +574,6 @@ impl RunQuery {
     /// How many runs there are at most.
     pub fn most(&self) -> u32 {
         self.limit
-    }
-
-    /// Refuses what came after version 0.1.0, for a store that does not know it yet.
-    pub fn refuse_new(&self) -> Result<(), Error> {
-        let RunQuery {
-            key,
-            idle,
-            unclean,
-            ended_before,
-            ..
-        } = self;
-        match key.is_some() || idle.is_some() || *unclean || ended_before.is_some() {
-            true => Err(cannot(
-                "look for runs by `key`, `idle`, `unclean` or `ended_before`",
-            )),
-            false => Ok(()),
-        }
     }
 }
 
@@ -576,7 +608,7 @@ pub struct RunInfo {
     pub created_at: SystemTime,
     /// When it was completed or given up.
     pub ended_at: Option<SystemTime>,
-    /// The start that began last.
+    /// The start that is at work on it. Of several the one that was heard of last, and if there is none the one that began last.
     pub last_start: Option<StartInfo>,
     /// How many starts are at work on it, as far as their heartbeats tell. It can be others than the last one.
     pub at_work: u64,
@@ -590,7 +622,19 @@ pub struct RunInfo {
 
 impl RunInfo {
     /// Whether nothing was left out: no item was set aside or is in doubt, and every step has a result. A run is completed without that
-    /// as well.
+    /// as well, because the job allows it.
+    ///
+    /// ```
+    /// # use batchwright::{Result, store::{RunQuery, Store}};
+    /// # async fn example(store: impl Store) -> Result<()> {
+    /// for run in store.runs(&RunQuery::new().job("import-orders")).await? {
+    ///     if run.state == "completed" && !run.is_clean() {
+    ///         let (rejected, in_doubt) = (run.counts.rejected, run.counts.in_doubt);
+    ///         println!("{}: {rejected} set aside, {in_doubt} in doubt, {} steps without a result", run.key, run.left_out);
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub fn is_clean(&self) -> bool {
         let Counts {
             rejected, in_doubt, ..
@@ -603,6 +647,8 @@ impl RunInfo {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct StartInfo {
+    /// The number of the start, which the log has as well.
+    pub start: i64,
     /// Where it runs, with the number of the process.
     pub host: String,
     /// When it began.
@@ -672,6 +718,7 @@ impl Default for StartInfo {
     /// For a store, which fills it in.
     fn default() -> Self {
         StartInfo {
+            start: 0,
             host: String::new(),
             began_at: SystemTime::UNIX_EPOCH,
             seen_at: SystemTime::UNIX_EPOCH,
@@ -1191,17 +1238,72 @@ pub trait Store: Send + Sync + 'static {
         step: &'a str,
     ) -> Fut<'a, Result<(), Error>>;
 
-    /// The runs, the one that began last first.
+    /// The runs that are like this, the one that began last first.
+    ///
+    /// For a run that is open the numbers are added up while this call is made, over all its parts. So it takes longer if there are
+    /// many: some tenths of a second for a million. A run that is completed has them already, unless 0.1.0 has completed it.
+    ///
+    /// ```
+    /// # use batchwright::memory::Memory;
+    /// use batchwright::store::{RunQuery, Store};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> batchwright::Result<()> {
+    /// # let store = Memory::new();
+    /// for run in store.runs(&RunQuery::new().idle(Duration::from_secs(60 * 60))).await? {
+    ///     let why = run.last_start.and_then(|start| start.failure).unwrap_or_default();
+    ///     println!("nobody goes on with {} {}: {why}", run.job, run.key);
+    /// }
+    /// # Ok(()) }
+    /// ```
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>>;
 
-    /// The last round of a run, or nothing if there is no such run.
+    /// The run of a job with this key, or nothing if there is none. If it was begun [`again`](Store::again), this is its last round.
+    ///
+    /// ```
+    /// # use batchwright::{Cx, Job, memory::{Memory, MemoryTx}};
+    /// use batchwright::store::Store;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> batchwright::Result<()> {
+    /// # let store = Memory::new();
+    /// # Job::new("import-orders", "2026-12-27").run(&store, async |_: Cx<MemoryTx>| Ok(())).await?;
+    /// let run = store.find("import-orders", "2026-12-27").await?.ok_or("there is no such run")?;
+    /// assert_eq!(run.state, "completed");
+    /// println!("{} starts, {} of them at work, {} items written", run.starts, run.at_work, run.counts.written);
+    /// # Ok(()) }
+    /// ```
     fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
         let _ = (job, key);
         Box::pin(ready(Err(cannot("find a run by its key"))))
     }
 
     /// The starts of a run, the one that began last first, and `limit` at most. Each has what it has done for the
-    /// [steps](StartInfo::steps). Starts of a run that was completed before are not among them, because they are not written down.
+    /// [steps](StartInfo::steps) at the top, and where its time went. So this says how long a step has taken, and which start has failed at
+    /// what.
+    ///
+    /// A start that has found the run completed is not among them, because that is not written down. One that was refused, for example
+    /// because of other parameters, is. Starts of 0.1.0 have no steps.
+    ///
+    /// ```
+    /// # use batchwright::memory::Memory;
+    /// use batchwright::store::Store;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> batchwright::Result<()> {
+    /// # let store = Memory::new();
+    /// if let Some(run) = store.find("import-orders", "2026-12-27").await? {
+    ///     for start in store.starts(run.run, 10).await? {
+    ///         println!("{} on {}: {}", start.start, start.host, start.ending.as_deref().unwrap_or("at work, or vanished"));
+    ///         for step in start.steps {
+    ///             let took = step.seen_at.duration_since(step.began_at)?;
+    ///             println!("  {}: {} written in {took:?}, {:?} of it in the source", step.step, step.counts.written, step.times.read);
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
     fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
         let _ = (run, limit);
         Box::pin(ready(Err(cannot("list the starts of a run"))))
@@ -1225,6 +1327,7 @@ pub trait Store: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_run_is_clean_if_nothing_was_left_out() {
@@ -1251,24 +1354,44 @@ mod tests {
         assert_eq!((query.of_job(), query.of_key()), (None, None));
         assert_eq!((query.idle_for(), query.ended_for()), (None, None));
         assert!(!query.is_open() && !query.is_unclean());
-        assert_eq!((query.most(), query.refuse_new().is_ok()), (100, true));
+        assert_eq!(query.most(), 100);
 
         let query = all().job("import").open().limit(7);
         assert_eq!((query.of_job(), query.most()), (Some("import"), 7));
-        assert!(query.is_open() && query.refuse_new().is_ok());
+        assert!(query.is_open());
         assert_eq!(all().key(2027).of_key(), Some("2027"));
         let idle = all().idle(second);
         assert_eq!((idle.idle_for(), idle.is_open()), (Some(second), true));
         assert!(all().unclean().is_unclean());
         assert_eq!(all().ended_before(second).ended_for(), Some(second));
-        for query in [
-            all().key(1),
-            idle,
-            all().unclean(),
-            all().ended_before(second),
+    }
+
+    /// A newer version can write more into a note, and into the state of a run.
+    #[test]
+    fn r6_what_only_a_newer_version_can_have_written_is_refused() {
+        for known in [
+            json!({ "maybe": [] }),
+            json!({ "maybe": [1], "settled": [2] }),
         ] {
-            let refused = query.refuse_new().unwrap_err();
-            assert_eq!(refused.kind(), ErrorKind::Misuse, "{query:?}");
+            assert!(check_note(&known).is_ok(), "{known}");
         }
+        for (unknown, what) in [
+            (json!({ "maybe": ["kim"], "later": 1 }), "with `later`"),
+            (json!({ "settled": ["kim"] }), "without `maybe`"),
+            (json!({ "maybe": "kim" }), "without `maybe`"),
+            (json!(["kim"]), "without `maybe`"),
+            (Value::Null, "without `maybe`"),
+        ] {
+            let refused = left_in_doubt(&unknown).expect_err("nobody knows it");
+            assert_eq!(refused.kind(), ErrorKind::Tables, "{unknown}");
+            let refused = refused.to_string();
+            assert!(
+                refused.contains(what) && !refused.contains("kim"),
+                "{refused}"
+            );
+        }
+        let paused = unknown_state("paused");
+        assert_eq!(paused.kind(), ErrorKind::Tables);
+        assert!(paused.to_string().contains("`paused`"), "{paused}");
     }
 }

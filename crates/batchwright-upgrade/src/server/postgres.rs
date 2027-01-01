@@ -123,4 +123,10 @@ impl Server for Postgres {
             written: written.fetch_all(&mut *db).await?,
         })
     }
+
+    async fn works(&self, place: &Place) -> Result<u64> {
+        let works = sqlx::query_scalar("select count(*) from batchwright_work");
+        let works: i64 = works.fetch_one(&mut self.open(place).await?).await?;
+        Ok(works as u64)
+    }
 }
