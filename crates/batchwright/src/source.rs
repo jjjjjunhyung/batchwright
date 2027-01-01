@@ -63,6 +63,35 @@ pub trait Reader: Send {
     ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
 }
 
+/// Gives each item together with its position. Made by [`Reading::with_position`](crate::Reading::with_position).
+#[derive(Debug, Clone)]
+pub struct WithPosition<S>(pub(crate) S);
+
+impl<S: Source<Position: Clone>> Source for WithPosition<S> {
+    type Item = (S::Item, S::Position);
+    type Position = S::Position;
+    type Reader = WithPosition<S::Reader>;
+    const EXACT: bool = S::EXACT;
+
+    async fn describe(&self) -> Result<Value> {
+        self.0.describe().await
+    }
+
+    async fn open(&self, after: Option<S::Position>) -> Result<Self::Reader> {
+        Ok(WithPosition(self.0.open(after).await?))
+    }
+}
+
+impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
+    type Item = (R::Item, R::Position);
+    type Position = R::Position;
+
+    async fn next(&mut self) -> Result<Option<Record<Self::Item, R::Position>>> {
+        let next = self.0.next().await?;
+        Ok(next.map(|(item, position)| (item.map(|item| (item, position.clone())), position)))
+    }
+}
+
 /// Reads anything that has a unique key, page after page.
 ///
 /// `fetch` gets the key of the last item, or `None` at the beginning, and returns the

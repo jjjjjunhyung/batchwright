@@ -2,7 +2,8 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    Csv, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, csv, pages,
+    Csv, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, bad, csv,
+    fatal, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
@@ -11,9 +12,11 @@ use batchwright_testkit::sim::{Sim, SimTx};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs::{self, File};
+use std::io;
 #[cfg(unix)]
 use std::io::Write as _;
 use std::ops::Bound;
@@ -64,6 +67,62 @@ fn file(name: &str, content: impl AsRef<[u8]>) -> PathBuf {
 }
 
 type Row = (i64, String);
+
+/// Settings of a file.
+type Set = fn(Csv<Row>) -> Csv<Row>;
+
+/// The functions get the position that the tables have. A run that was begun without it goes on with it.
+#[tokio::test(start_paused = true)]
+async fn r27_the_functions_can_get_the_position_of_an_item() {
+    let sim = Sim::new(1);
+    let load = async |p: Process, with_position: bool| {
+        let work = async |cx: Cx<SimTx>| {
+            let items = records([5, 3, 8, 1, 9, 2]).broken([8]);
+            let items = cx.step("load").read(items).chunks(2).max_rejects(2);
+            if !with_position {
+                return items.write(insert).await.map(drop).map_err(Into::into);
+            }
+            let items = items.with_position().map(async |(n, position)| {
+                if n == 9 {
+                    return Err(format!("the one at {position} is bad").into());
+                }
+                Ok((n, position))
+            });
+            let write = async |tx: &mut SimTx, items: &[(i64, i64)]| {
+                for (n, position) in items {
+                    tx.insert("rows", *n, format!("at {position}")).await?;
+                }
+                Ok(())
+            };
+            items.write(write).await?;
+            Ok(())
+        };
+        p.job(Job::new("job", "1"), work).await
+    };
+    let a = sim.process("a").on("commit", 2, Fault::DieBefore);
+    assert!(a.start(async |p| load(p, false).await).await.died());
+    sim.process("b")
+        .start(async |p| load(p, true).await)
+        .await
+        .completed();
+    let rows: Vec<_> = sim
+        .rows("rows")
+        .into_iter()
+        .map(|row| (row.key, row.value))
+        .collect();
+    let expected = [(5, ""), (3, ""), (1, "at 1"), (2, "at 2")];
+    assert_eq!(rows, expected.map(|(n, text)| (n, text.to_owned())));
+    let rejects: Vec<_> = sim
+        .rejects()
+        .into_iter()
+        .map(|r| (r.position, r.reason))
+        .collect();
+    let reasons = ["the record 8 is broken", "the one at 9 is bad"];
+    assert_eq!(
+        rejects,
+        [(json!(8), reasons[0].into()), (json!(9), reasons[1].into())]
+    );
+}
 
 // ----- R26 -----
 
@@ -229,6 +288,17 @@ async fn r26_the_line_of_a_row_is_the_one_it_begins_on() {
         let rows = rest(&csv::<Row>(&path), None).await;
         let (item, position) = &rows[1];
         assert_eq!((item, &position["line"]), (&None, &line.into()));
+    }
+}
+
+/// For a job that looks into what was set aside, or reads a file by itself.
+#[tokio::test]
+async fn r26_a_position_says_on_which_line_its_row_is() {
+    let path = file("r26_line.csv", "id,name\n1,\"a\n\"\n\n2,b\n");
+    let mut reader = csv::<Row>(&path).open(None).await.unwrap();
+    for line in [2, 5] {
+        let (_, at) = reader.next().await.unwrap().unwrap();
+        assert_eq!(at.line(), line);
     }
 }
 
@@ -648,6 +718,630 @@ async fn r26_a_file_without_quotes_is_read_as_it_is() {
     let rows = csv::<Row>(&path).delimiter(b'\t').quotes(false);
     let names = [(1, "\"a"), (2, "b\""), (3, "\"")];
     let expected = names.map(|(id, name)| Some((id, name.to_string())));
+    assert_eq!(goes_on_after_each(&rows).await, expected);
+}
+
+/// Every byte is the letter with this number, as in Latin-1. A `?` stands for a field that is broken.
+fn latin(bytes: &[u8]) -> Result<String> {
+    match bytes.contains(&b'?') {
+        true => Err("this is not Latin-1".into()),
+        false => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
+    }
+}
+
+/// The rows of a file with the lines they begin on, also for whoever goes on after any of them. The end of the last
+/// line can be missing.
+#[tokio::test]
+async fn r26_every_setting_of_a_file_holds_after_every_row() {
+    type Rows = Csv<Vec<String>>;
+    type Case = (
+        fn(Rows) -> Rows,
+        &'static [u8],
+        &'static [(u64, &'static [&'static str])],
+    );
+    let cases: [Case; 8] = [
+        // Above the header can be anything, such as a mark, a quote or nothing at all.
+        (
+            |rows| rows.skip_lines(3),
+            b"\xef\xbb\xbfOrders, \"all\n\n#\nid,name\n1,a\n\n2,b",
+            &[(5, &["1", "a"]), (7, &["2", "b"])],
+        ),
+        (
+            |rows| rows.skip_lines(1).header(false),
+            b"Orders\r\n1,a\r\n2,b",
+            &[(2, &["1", "a"]), (3, &["2", "b"])],
+        ),
+        (
+            |rows| rows.comment(b'#'),
+            b"# all\nid,name\n#1,x\n1,a\n#\"\n\n2,\"b\n#c\"\n\"#3\",#d\n#end",
+            &[(4, &["1", "a"]), (7, &["2", "b\n#c"]), (9, &["#3", "#d"])],
+        ),
+        // A line end is no space.
+        (
+            |rows| rows.trim(),
+            b"id , name\n 1,\t a b \n2,\" b\n \"\n3,\"\n\"\n  4\t,d",
+            &[
+                (2, &["1", "a b"]),
+                (3, &["2", "b\n"]),
+                (5, &["3", "\n"]),
+                (7, &["4", "d"]),
+            ],
+        ),
+        (
+            |rows| rows.quote(b'\'').escape(b'\\'),
+            b"id,name\n1,'a\\'b\\\n\\\\'\n2,'it''s, c'\n3,\"d\n4,e\\n",
+            &[
+                (2, &["1", "a'b\n\\"]),
+                (4, &["2", "it's, c"]),
+                (5, &["3", "\"d"]),
+                (6, &["4", "e\\n"]),
+            ],
+        ),
+        (
+            |rows| rows.flexible(),
+            b"id,name\n1\n\n2,b,\"c\nc\"\n3,d",
+            &[(2, &["1"]), (4, &["2", "b", "c\nc"]), (6, &["3", "d"])],
+        ),
+        (
+            |rows| rows.decode(latin),
+            b"id,name\n1,caf\xe9\n2,\"\xfc\n\"\n3,\xdf",
+            &[
+                (2, &["1", "caf\u{e9}"]),
+                (3, &["2", "\u{fc}\n"]),
+                (5, &["3", "\u{df}"]),
+            ],
+        ),
+        (
+            |rows| {
+                let rows = rows.skip_lines(2).comment(b'#').trim().quote(b'\'');
+                rows.escape(b'\\').flexible().decode(latin).delimiter(b';')
+            },
+            b"'\n#\n# all\n id;name \n1;'\\'\xe9\n'\n#\n 2\n'3;' ; '' ;\xfc ",
+            &[
+                (5, &["1", "'\u{e9}\n"]),
+                (8, &["2"]),
+                (9, &["3;", "''", "\u{fc}"]),
+            ],
+        ),
+    ];
+    for (n, (set, content, expected)) in cases.into_iter().enumerate() {
+        for end in ["", "\n", "\r\n"] {
+            let path = file("r26_set.csv", [content, end.as_bytes()].concat());
+            let source = set(csv(&path));
+            let rows = goes_on_after_each(&source).await;
+            let rows: Vec<Vec<String>> = rows.into_iter().map(Option::unwrap).collect();
+            let lines = rest(&source, None).await;
+            let lines = lines.iter().map(|(_, at)| at["line"].as_u64().unwrap());
+            let all: Vec<_> = lines.zip(rows).collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(line, row)| (*line, row.iter().map(|text| text.to_string()).collect()))
+                .collect();
+            assert_eq!(all, expected, "case {n} with {end:?}");
+        }
+    }
+}
+
+/// The names in the header are read the same way as the fields.
+#[tokio::test]
+async fn r26_the_settings_of_a_file_hold_for_its_header() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Order {
+        id: i64,
+        #[serde(rename = "caf\u{e9}")]
+        cafe: Option<String>,
+        note: Option<String>,
+    }
+    let order = |id, cafe: Option<&str>| {
+        Some(Order {
+            id,
+            cafe: cafe.map(String::from),
+            note: None,
+        })
+    };
+    let content = b"all\n#\ncaf\xe9\t; id ;note;x\n\xe9;1\n ;2;;;5\n";
+    let rows = csv::<Order>(file("r26_header.csv", content)).delimiter(b';');
+    let rows = rows
+        .skip_lines(1)
+        .comment(b'#')
+        .trim()
+        .decode(latin)
+        .flexible();
+    let expected = [order(1, Some("\u{e9}")), order(2, None)];
+    assert_eq!(goes_on_after_each(&rows).await, expected);
+
+    let rows = csv::<Row>(file("r26_header.csv", "id,na?me\n1,a\n")).decode(latin);
+    let error = rows.open(None).await.expect_err("the header is broken");
+    assert!(
+        format!("{error:?}").contains("field 1: this is not Latin-1"),
+        "{error:?}"
+    );
+}
+
+/// A field that is trimmed or decoded is in a row of its own.
+#[tokio::test]
+async fn r26_the_error_of_a_row_has_its_line_whatever_the_settings_are() {
+    let path = file("r26_error.csv", "id,name\n1,a\n\n x,b\n");
+    let mut reader = csv::<Row>(&path).trim().open(None).await.unwrap();
+    reader.next().await.unwrap();
+    let (row, _) = reader.next().await.unwrap().unwrap();
+    let error = row.expect_err("`x` is no number").to_string();
+    assert!(error.contains("line: 4"), "{error}");
+}
+
+/// A field that is missing in a row is an error if its type needs one, and it is one of the row only.
+#[tokio::test(start_paused = true)]
+async fn r26_a_row_that_a_setting_cannot_read_is_set_aside() {
+    let content = "id,name\n1,a\n2\n3,?\n4,d,x\n";
+    let path = file("r26_aside.csv", content);
+    let sim = Sim::new(1);
+    let load = async |p| load_file(p, csv(&path).flexible().decode(latin)).await;
+    sim.process("a").start(load).await.completed();
+    assert_eq!(sim.keys("rows"), [1, 4]);
+    let rejects = sim.rejects();
+    let lines: Vec<&Value> = rejects.iter().map(|r| &r.position["line"]).collect();
+    assert_eq!(lines, [3, 4]);
+    assert!(
+        rejects[1].reason.contains("field 1: this is not Latin-1"),
+        "{rejects:?}"
+    );
+}
+
+thread_local! {
+    /// How often [`judged`] is still busy.
+    static BUSY: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Takes a field as it is. If it begins with a `?`, the word behind that says what becomes of it.
+fn judged(field: &[u8]) -> Result<String> {
+    let text = String::from_utf8(field.to_vec())?;
+    let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
+    match text.as_str() {
+        "?plain" => Err("no such letter".into()),
+        "?refused" => Err(refused().into()),
+        "?bad" => Err(bad(refused())),
+        "?fatal" => Err(fatal(refused())),
+        "?busy" if BUSY.replace(BUSY.get().saturating_sub(1)) > 0 => Err(passing("busy")),
+        _ => Ok(text),
+    }
+}
+
+/// Only the bytes of the field go into `decode`. So the row is to blame for every error that says nothing else, also if it
+/// looks as if a call got no answer.
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_of_decode_says_who_is_to_blame() {
+    let content = "id,name\n1,a\n2,?plain\n\n3,?refused\n4,?bad\n5,e\n6,?fatal\n7,g\n";
+    let path = file("r21_decode.csv", content);
+    let sim = Sim::new(1);
+    let load = async |p| load_file(p, csv(&path).decode(judged)).await;
+    let error = sim.process("a").start(load).await.error();
+    let text = format!("{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Function, "{text}");
+    assert!(
+        text.ends_with("line 8, field 1: connection refused"),
+        "{text}"
+    );
+    assert_eq!(sim.keys("rows"), [1, 5]);
+    let rejects = sim.rejects().into_iter().map(|r| (r.kind, r.reason));
+    let reasons = [
+        "line 3, field 1: no such letter",
+        "line 5, field 1: connection refused",
+        "line 6, field 1: connection refused",
+    ];
+    assert!(rejects.eq(reasons.map(|reason| ("read", reason.to_string()))));
+
+    // Without a header there is nobody to blame.
+    for word in ["?plain", "?refused", "?bad", "?fatal"] {
+        let path = file("r21_decode_header.csv", format!("\nid,{word}\n1,a\n"));
+        let sim = Sim::new(1);
+        let load = async |p| load_file(p, csv(&path).decode(judged)).await;
+        let text = format!("{:?}", sim.process("a").start(load).await.error());
+        assert!(
+            text.contains("r21_decode_header.csv: line 2, field 1: "),
+            "{text}"
+        );
+        assert!(sim.elapsed() < Duration::from_secs(1), "{word}: {text}");
+    }
+}
+
+/// It can ask somebody else, such as a service with the keys for some fields.
+#[tokio::test(start_paused = true)]
+async fn r19_a_passing_error_of_decode_is_tried_again() {
+    for (content, line) in [
+        ("id,name\n1,a\n2,b\n3,?busy\n4,d\n", 4),
+        ("id,?busy\n1,a\n2,b\n3,c\n4,d\n", 1),
+    ] {
+        let path = file("r19_decode.csv", content);
+        for times in [3, u32::MAX] {
+            BUSY.set(times);
+            let sim = Sim::new(1);
+            let load = async |p| load_file(p, csv(&path).decode(judged)).await;
+            let end = sim.process("a").start(load).await;
+            assert!(sim.rejects().is_empty(), "{:?}", sim.rejects());
+            if times == 3 {
+                end.completed();
+                assert_eq!(sim.keys("rows"), [1, 2, 3, 4]);
+                assert_eq!(BUSY.get(), 0);
+                continue;
+            }
+            let text = format!("{:?}", end.error());
+            assert!(
+                text.contains(&format!("line {line}, field 1: busy")),
+                "{text}"
+            );
+            assert!(sim.elapsed() >= Duration::from_secs(120), "{text}");
+        }
+    }
+}
+
+/// The field cannot be read the first time, and the function that works on the item fails the first time. Each of the two has two tries.
+#[tokio::test(start_paused = true)]
+async fn r21_reading_an_item_and_working_on_it_have_tries_of_their_own() {
+    let path = file("r21_tries.csv", "id,name\n1,?busy\n");
+    for (busy, calls_that_fail, is_bad) in [(1, 1, false), (2, 0, true), (0, 2, true)] {
+        BUSY.set(busy);
+        let (sim, calls) = (Sim::new(1), Cell::new(0));
+        let program = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let rows = cx.step("step").read(csv::<Row>(&path).decode(judged));
+                let rows = rows.tries(2).max_rejects(1).map(async |row| {
+                    calls.set(calls.get() + 1);
+                    match calls.get() > calls_that_fail {
+                        true => Ok(row),
+                        false => Err(passing("the service is busy")),
+                    }
+                });
+                rows.write(async |_, _| Ok(())).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        sim.process("a").start(program).await.completed();
+        let set_aside = sim.rejects().len();
+        assert_eq!(set_aside == 1, is_bad, "{busy} and {calls_that_fail}");
+    }
+}
+
+/// A file without a row has no header, and what comes after its end is not in it.
+#[tokio::test]
+async fn r26_decode_gets_only_what_is_in_the_file() {
+    for content in ["", "\u{feff}", "\n\r\n", "#all\n", "#all"] {
+        let rows = csv::<Row>(file("r26_nothing.csv", content)).comment(b'#');
+        let rows = rows.decode(|field| Err(format!("who has written {field:?}?").into()));
+        assert_eq!(rest(&rows, None).await, [], "{content:?}");
+    }
+}
+
+/// Whoever reads a file without a job finds the error of `decode` as well.
+#[tokio::test]
+async fn r31_the_error_of_a_row_was_caused_by_the_one_of_decode() {
+    let is_there = |error: &(dyn std::error::Error + 'static)| {
+        let mut causes = std::iter::successors(Some(error), |error| error.source());
+        causes.any(|cause| {
+            let cause = cause.downcast_ref::<io::Error>();
+            cause.is_some_and(|cause| cause.kind() == io::ErrorKind::ConnectionRefused)
+        })
+    };
+    for word in ["?refused", "?bad", "?fatal"] {
+        let rows = |content| csv::<Row>(file("r31_decode.csv", content)).decode(judged);
+        let mut reader = rows(format!("id,name\n1,{word}\n"))
+            .open(None)
+            .await
+            .unwrap();
+        let (row, _) = reader.next().await.unwrap().unwrap();
+        assert!(is_there(&*row.unwrap_err()), "{word}");
+        let error = rows(format!("id,{word}\n1,a\n"))
+            .open(None)
+            .await
+            .unwrap_err();
+        assert!(is_there(&*error), "{word} in the header");
+    }
+}
+
+/// The letters that can come after a file are used up by the settings, but for one.
+#[tokio::test]
+async fn r26_the_end_of_a_file_is_found_whatever_its_settings_are() {
+    let letters = *b"endof";
+    for n in 0..letters.len() {
+        let [between, quote, escape, comment] = [0, 1, 2, 3].map(|i| letters[(n + i) % 5]);
+        let [b, q, e, c] = [between, quote, escape, comment].map(char::from);
+        let set = |content: String| {
+            let rows = csv::<(i64, String)>(file("r26_end.csv", content)).header(false);
+            rows.delimiter(between)
+                .quote(quote)
+                .escape(escape)
+                .comment(comment)
+        };
+        let row = |id: i64, name: &str| Some((id, name.to_string()));
+        for last in ["", "\n", &format!("\n{c}"), &format!("\n{c}\n")] {
+            let rows = set(format!("{c}\n1{b}x\n{c}{q}\n2{b}{q}y{e}{q}{b}{q}{last}"));
+            let expected = [row(1, "x"), row(2, &format!("y{q}{b}"))];
+            assert_eq!(
+                goes_on_after_each(&rows).await,
+                expected,
+                "{b}{q}{e}{c} {last:?}"
+            );
+        }
+        assert_eq!(goes_on_after_each(&set(format!("{c}\n"))).await, []);
+        // Also if the last byte is the escape, and what comes after it is taken as it is.
+        for open in [format!("{q}"), format!("{q}x{e}"), format!("{q}{e}")] {
+            let rows = set(format!("1{b}x\n2{b}{open}"));
+            let mut reader = rows.open(None).await.unwrap();
+            assert_eq!(reader.next().await.unwrap().unwrap().0.ok(), row(1, "x"));
+            let error = reader.next().await.expect_err("the quote is open");
+            assert!(format!("{error:?}").contains("never closed"), "{error:?}");
+            let error = set(open).open(None).await.expect_err("the quote is open");
+            assert!(format!("{error:?}").contains("never closed"), "{error:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn r26_a_file_with_fewer_lines_than_are_skipped_is_refused() {
+    let path = file("r26_skip.csv", "a\nb\nc");
+    let rows = |lines| csv::<Row>(&path).skip_lines(lines);
+    assert_eq!(goes_on_after_each(&rows(3)).await, []);
+    let error = rows(4).open(None).await.expect_err("there are three");
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("it has 3 lines, and 4 are to be skipped"),
+        "{text}"
+    );
+}
+
+/// All of such a file is one line, and the job would complete without a row.
+#[tokio::test]
+async fn r26_a_file_without_a_newline_is_refused_if_lines_are_left_out() {
+    let path = file("r26_mac.csv", "#all\rid,name\r1,a\r2,b\r");
+    let cases: [Set; 2] = [|rows| rows.skip_lines(1), |rows| rows.comment(b'#')];
+    for set in cases {
+        let error = set(csv(&path)).open(None).await.expect_err("one line");
+        let text = format!("{error:?}");
+        assert!(text.contains("its lines end with `\\r` alone"), "{text}");
+    }
+    let rows = csv::<Row>(file("r26_mac.csv", "id,name\r1,a\r2,b\r"));
+    assert_eq!(goes_on_after_each(&rows).await.len(), 2);
+    let rows = csv::<Row>(file("r26_mac.csv", "#all\nid,name\r1,a\r2,b\r"));
+    assert_eq!(goes_on_after_each(&rows.skip_lines(1)).await.len(), 2);
+}
+
+/// The first line can be longer than all that is read at once. If it is left out, it goes on to the first `\n` or to the end
+/// of the file, and the job would complete without a row.
+#[tokio::test(start_paused = true)]
+async fn r26_a_file_that_ends_its_lines_in_another_way_is_refused_wherever_the_first_one_ends() {
+    let skip: Set = |rows| rows.skip_lines(1);
+    let comment: Set = |rows| rows.comment(b'#');
+    let near = |size: usize| size - 2..size + 2;
+    for length in near(8 << 10).chain(near(1 << 20)).chain([3 << 20]) {
+        let long = "x".repeat(length);
+        let cases = [
+            (skip, format!("{long}\rid,name\r1,a\r2,b\r")),
+            (skip, format!("{long}\rid,name\n1,a\n")),
+            // Nothing comes after the `\r`, but no `\n` either.
+            (skip, format!("{long}\r")),
+            (comment, format!("#{long}\rid,name\r1,a\r2,b\r")),
+            (comment, format!("#{long}\rid,name\n1,a\n")),
+            (comment, format!("\u{feff}#{long}\rid,name\r1,a\r2,b\r")),
+            // The one in front of the comment is written only if nobody looks at the end of the first line.
+            (comment, format!("id,{long}\r1,a\r#\r2,b\r")),
+        ];
+        for (n, (set, content)) in cases.into_iter().enumerate() {
+            let path = file("r26_late.csv", content);
+            let sim = Sim::new(1);
+            let load = async |p| load_file(p, set(csv(&path))).await;
+            let text = format!("{:?}", sim.process("a").start(load).await.error());
+            for part in ["r26_late.csv", "end with `\\r` alone", "line 1 "] {
+                assert!(text.contains(part), "case {n} with {length}: {text}");
+            }
+            assert!(sim.keys("rows").is_empty());
+        }
+    }
+}
+
+/// A comment goes on to its `\n`. If there is a `\r` before that, nobody can tell whether a row ends or a word, and nobody
+/// would hear of the row.
+#[tokio::test(start_paused = true)]
+async fn r26_a_comment_that_can_have_rows_in_it_ends_the_step() {
+    let cases = [
+        ("id,name\n1,a\n2,b\n#\r3,c\n4,d\n", 4, vec![1, 2]),
+        ("id,name\r\n1,a\r\n\r\n#x\r\n# y\r\r3,c\r\n", 5, vec![1]),
+        // The only `\n` is in a field.
+        ("id,name\r1,\"a\n\"\r2,b\r#x\r3,c\r", 2, vec![1, 2]),
+        ("id,name\n1,a\n#x\r2,b", 3, vec![1]),
+        ("# 10%\r# 20%\nid,name\n1,a\n", 1, vec![]),
+    ];
+    for (content, line, rows) in cases {
+        let path = file("r26_hidden.csv", content);
+        let sim = Sim::new(1);
+        let load = async |p| load_file(p, csv(&path).comment(b'#')).await;
+        // The next start says the same.
+        for name in ["a", "b"] {
+            let text = format!("{:?}", sim.process(name).start(load).await.error());
+            for part in [
+                "r26_hidden.csv",
+                "end with `\\r` alone",
+                &format!("line {line} "),
+            ] {
+                assert!(text.contains(part), "{content:?}: {text}");
+            }
+            assert_eq!(sim.keys("rows"), rows, "{content:?}");
+        }
+        assert!(sim.rejects().is_empty());
+    }
+}
+
+/// The two bytes of a line end can be in two pieces of the file. A program that writes `\r\n` as a text on Windows makes
+/// `\r\r\n` of it, and that is refused only if somebody counts the lines, because it can be two.
+#[tokio::test]
+async fn r26_a_line_that_is_left_out_can_end_anywhere() {
+    let sizes = [8 << 10, 16 << 10, 1 << 20].map(|size: usize| size - 6..size + 3);
+    for length in sizes.into_iter().flatten() {
+        for end in ["\n", "\r\n", "\r\r\n"] {
+            let long = "x".repeat(length);
+            let above = file(
+                "r26_above_all.csv",
+                format!("{long}{end}id,name{end}1,a{end}"),
+            );
+            let rows = csv::<Row>(&above).skip_lines(1);
+            match end {
+                "\r\r\n" => assert!(rows.open(None).await.is_err(), "{length}"),
+                _ => assert_eq!(rest(&rows, None).await.len(), 1, "{length} {end:?}"),
+            }
+            for (content, expected) in [
+                (
+                    format!("#{long}{end}id,name{end}1,a{end}#{end}2,b{end}#{end}"),
+                    2,
+                ),
+                (
+                    format!("id,name{end}1,{long}{end}#c{end}#{end}{end}2,b{end}#c"),
+                    2,
+                ),
+                // Nothing comes after the last `\r`.
+                (format!("id,name{end}1,a{end}#{long}\r"), 1),
+                (format!("id,{long}\r"), 0),
+            ] {
+                let rows = csv::<Row>(file("r26_borders.csv", content)).comment(b'#');
+                let rows = rest(&rows, None).await;
+                assert_eq!(rows.len(), expected, "{length} {end:?}");
+            }
+        }
+    }
+}
+
+/// Outside of quotes a `\r` ends a row as a `\n` does. So a random mix has the same rows as with `\n` in all these places,
+/// or it is refused.
+#[tokio::test]
+async fn r26_no_row_is_left_out_without_a_word() {
+    const PIECES: [&str; 10] = ["a", "1", ",", ",", "\"", "#", "\n", "\r", "\r", "\r\n"];
+    const HIDDEN: &str = "end with `\\r` alone";
+    /// Every `\r` without a `\n` as a `\n`.
+    fn plain(text: &str) -> String {
+        text.replace("\r\n", "\0")
+            .replace('\r', "\n")
+            .replace('\0', "\r\n")
+    }
+    let all = async |content: &str, lines: u64| {
+        let path = file("r26_mix.csv", content);
+        let rows = csv::<Vec<String>>(path).header(false).flexible();
+        let rows = rows.comment(b'#').skip_lines(lines);
+        let (mut all, mut reader) = (vec![], rows.open(None).await?);
+        while let Some((row, _)) = reader.next().await? {
+            all.push(row?.iter().map(|text| plain(text)).collect::<Vec<_>>());
+        }
+        Ok::<_, batchwright::BoxError>(all)
+    };
+    let mut state = 1_u64;
+    let mut random = |limit: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % limit
+    };
+    let (mut same, mut refused) = (0, 0);
+    for _ in 0..4_000 {
+        let lines = random(3) as u64;
+        let mut content = "\n".repeat(lines as usize / 2);
+        (0..random(16)).for_each(|_| content += PIECES[random(PIECES.len())]);
+        let expected = all(&plain(&content), lines).await.map_err(|_| "broken");
+        match all(&content, lines).await {
+            Err(error) if format!("{error:?}").contains(HIDDEN) => {
+                assert_ne!(plain(&content), content);
+                refused += 1;
+            }
+            read => {
+                same += usize::from(content.contains('#') && plain(&content) != content);
+                let read = read.map_err(|_| "broken");
+                assert_eq!(read, expected, "{content:?} without {lines} lines");
+            }
+        }
+    }
+    assert!(same > 500 && refused > 500, "{same} {refused}");
+}
+
+/// Without a header a struct is read like a list, which has no word for a field that is not there.
+#[tokio::test]
+async fn r26_a_field_that_is_missing_without_a_header_needs_a_default() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Order {
+        id: i64,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let path = file("r26_short.csv", "1,a\n2\n");
+    let rows = csv::<Order>(&path).header(false).flexible();
+    let order = |id, name: Option<&str>| {
+        let name = name.map(String::from);
+        Some(Order { id, name })
+    };
+    let expected = [order(1, Some("a")), order(2, None)];
+    assert_eq!(goes_on_after_each(&rows).await, expected);
+}
+
+/// The others are left out. If two have the same name, only what goes by the order gets both of them.
+#[tokio::test]
+async fn r26_a_type_gets_the_columns_that_it_wants() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Id {
+        id: i64,
+    }
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Named {
+        name: String,
+    }
+    let path = file("r26_columns.csv", "id,name,name\n1,a,b\n");
+    let text = String::from;
+    assert_eq!(
+        goes_on_after_each(&csv(&path)).await,
+        [Some((1, text("a")))]
+    );
+    let both = Some((1, text("a"), text("b")));
+    assert_eq!(goes_on_after_each(&csv(&path)).await, [both]);
+    assert_eq!(goes_on_after_each(&csv(&path)).await, [Some(Id { id: 1 })]);
+    assert_eq!(goes_on_after_each(&csv::<Named>(&path)).await, [None]);
+    let last = BTreeMap::from([(text("id"), text("1")), (text("name"), text("b"))]);
+    assert_eq!(goes_on_after_each(&csv(&path)).await, [Some(last)]);
+}
+
+/// The limit for a row is not one for what is above the header.
+#[tokio::test]
+async fn r26_the_lines_that_are_skipped_can_be_long() {
+    let path = file("r26_above.csv", "x".repeat(65 << 20) + "\nid,name\n1,a\n");
+    let rows = rest(&csv::<Row>(&path).skip_lines(1), None).await;
+    fs::remove_file(&path).unwrap();
+    assert_eq!(rows[0].0, Some((1, "a".to_string())));
+}
+
+/// One that would do nothing, or a byte that would mean two things.
+#[tokio::test(start_paused = true)]
+async fn r30_a_setting_of_a_file_that_cannot_be_followed_is_refused() {
+    let path = file("r30_file.csv", "id,name\n1,a\n");
+    let cases: [(Set, &str); 12] = [
+        (|rows| rows.delimiter(b'"'), "`delimiter(b'\\\"')`"),
+        (|rows| rows.delimiter(b'\n'), "`delimiter(b'\\n')`"),
+        (|rows| rows.delimiter(b'\r'), "`delimiter(b'\\r')`"),
+        (|rows| rows.quotes(false).quote(b'\''), "`quotes(false)`"),
+        (|rows| rows.escape(b'\\').quotes(false), "`quotes(false)`"),
+        (|rows| rows.quote(b','), "`quote(b',')`"),
+        (|rows| rows.delimiter(b'\'').quote(b'\''), "`quote(b'\\'')`"),
+        (|rows| rows.escape(b'"'), "`escape(b'\\\"')`"),
+        (|rows| rows.quote(b'\'').escape(b'\''), "`escape(b'\\'')`"),
+        (|rows| rows.comment(b'"'), "`comment(b'\\\"')`"),
+        (|rows| rows.escape(b'#').comment(b'#'), "`comment(b'#')`"),
+        (|rows| rows.comment(b'\n'), "`comment(b'\\n')`"),
+    ];
+    for (set, what) in cases {
+        let sim = Sim::new(1);
+        let load = async |p| load_file(p, set(csv(&path))).await;
+        let error = sim.process("a").start(load).await.error();
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+        assert!(format!("{error:?}").contains(what), "{error:?}");
+        assert!(sim.keys("rows").is_empty());
+    }
+    let rows = csv::<Row>(&path).quotes(false).comment(b'"');
+    assert_eq!(goes_on_after_each(&rows).await.len(), 1);
+    let path = file("r30_quote_between.csv", "id\"name\n1\"a\n");
+    let rows = csv::<Row>(&path).quotes(false).delimiter(b'"');
+    let expected = [Some((1, "a".to_string()))];
     assert_eq!(goes_on_after_each(&rows).await, expected);
 }
 
@@ -1624,5 +2318,76 @@ async fn r28_a_file_that_ended_somewhere_else_is_another_one() {
         assert!(reader.next().await.unwrap().is_none());
         write(content);
         assert_ne!(source.describe().await.unwrap(), first);
+    }
+}
+
+/// The time does not tell that it lost its end, and nobody has read all of it before.
+#[tokio::test]
+async fn r28_a_file_that_is_known_by_its_time_ends_where_it_did() {
+    let content = "id,name\n1,one\n2,two";
+    let path = file("r28_by_time_end.csv", content);
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let source = csv::<Row>(&path).by_time();
+    let first = source.describe().await.unwrap();
+    let all = rest(&source, None).await;
+    let after = serde_json::from_str(&all[0].1.to_string()).unwrap();
+    let mut reader = source.open(Some(after)).await.unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_len(content.len() as u64 - 2).unwrap();
+    file.set_modified(time).unwrap();
+    assert!(reader.next().await.unwrap().is_none());
+    assert_ne!(source.describe().await.unwrap(), first);
+}
+
+/// A file with some hundred GB. Its content is not looked at, so another one with the same size and time is the same.
+#[tokio::test(start_paused = true)]
+async fn r28_a_file_that_is_known_by_its_time_is_not_read_for_it() {
+    let hour = Duration::from_secs(3600);
+    let old = SystemTime::now() - hour;
+    let write = |name: &str, content: &str, time: SystemTime| {
+        let path = file(name, content);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        path
+    };
+    let describe = async |path: &Path| csv::<Row>(path).by_time().describe().await.unwrap();
+    let path = write("r28_by_time.csv", "id,name\n1,a\n2,b\n3,c\n", old);
+    let first = describe(&path).await;
+    assert_ne!(first, csv::<Row>(&path).describe().await.unwrap());
+    let copy = write(
+        "r28_by_time_copy.csv",
+        "id,name\n1,a\n2,b\n3,c\n",
+        old - hour,
+    );
+    assert_ne!(describe(&copy).await, first);
+    let early = SystemTime::UNIX_EPOCH - hour;
+    let early = write("r28_by_time_early.csv", "id,name\n1,a\n", early);
+    assert_eq!(describe(&early).await["csv"]["time"], "-3600.000000000");
+    write("r28_by_time.csv", "id,name\n1,a\n2,b\n3,d\n", old);
+    assert_eq!(describe(&path).await, first);
+
+    // The next start goes on in it, but not in one with another time, nor if it knows the file by its content.
+    for (time, by_time, is_same) in [
+        (old, true, true),
+        (old - hour, true, false),
+        (old, false, false),
+    ] {
+        let sim = Sim::new(1);
+        write("r28_by_time.csv", "id,name\n1,a\n2,b\n3,c\n", old);
+        let a = sim.process("a").on("commit", 1, Fault::DieAfter);
+        let load = async |p| load_file(p, csv(&path).by_time()).await;
+        assert!(a.start(load).await.died());
+        write("r28_by_time.csv", "id,name\n1,a\n2,b\n3,c\n", time);
+        let rows = || match by_time {
+            true => csv(&path).by_time(),
+            false => csv(&path),
+        };
+        let b = sim.process("b");
+        let end = b.start(async |p| load_file(p, rows()).await).await;
+        match is_same {
+            true => end.completed(),
+            false => assert_eq!(end.error().kind(), ErrorKind::Changed),
+        }
+        assert_eq!(sim.keys("rows").len(), if is_same { 3 } else { 2 });
     }
 }

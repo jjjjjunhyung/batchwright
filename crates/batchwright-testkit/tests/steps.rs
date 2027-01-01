@@ -1,7 +1,9 @@
 //! Steps: the rules R7 to R9.
 
-use batchwright::store::Cause;
-use batchwright::{Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result};
+use batchwright::store::{Cause, Store};
+use batchwright::{
+    Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, not_sent, passing,
+};
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
@@ -1336,4 +1338,751 @@ fn r9_a_run_happens_at_least_once_and_only_the_first_owner_is_not_told_so() {
         .processes(2)
         .pairs(500)
         .run();
+}
+
+// ----- a step under a new name -----
+
+/// The first start leaves the step half done or done, under its old name. The program has another name for it now and says so. The
+/// run goes on with it as if nothing had happened, and a new run has the new name.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_goes_on_under_the_name_that_the_run_knows() {
+    for fault in [Fault::DieBefore, Fault::DieAfter] {
+        let sim = Sim::new(1);
+        let old = async |p: &Process, cx: &Cx<SimTx>| {
+            load(p, cx, "load").await?;
+            p.point("between").await
+        };
+        let (point, nth) = match fault {
+            Fault::DieBefore => ("commit", 2),
+            _ => ("between", 1),
+        };
+        let a = sim.process("a").on(point, nth, fault);
+        assert!(start(&a, old).await.died());
+
+        let new = async |p: &Process, cx: &Cx<SimTx>, job: &str| {
+            let step = cx.step("load orders").formerly("import").formerly("load");
+            let numbers = step.read(p.numbers(1..=7)).chunks(3);
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                for n in items {
+                    tx.insert(if job == "job" { "load" } else { "others" }, *n, "")
+                        .await?;
+                }
+                Ok(())
+            };
+            numbers.write(write).await?;
+            row(p, cx, "after", job).await
+        };
+        for (name, id, step) in [("b", "job", "load"), ("c", "other", "load orders")] {
+            let program = async |p: Process| {
+                let work = async |cx| new(&p, &cx, id).await;
+                p.job(Job::new(id, "1"), work).await
+            };
+            let report = sim.process(name).start(program).await.ok();
+            assert_eq!(report.steps[0].name, step);
+            assert_eq!(report.steps[0].counts.written, 7);
+        }
+        assert_eq!(sim.keys("load"), [1, 2, 3, 4, 5, 6, 7]);
+        let steps: Vec<_> = sim.steps().into_iter().map(|step| step.step).collect();
+        let all = ["load", "after", "import", "load", "load orders", "after"];
+        assert_eq!(steps, all, "nobody else can begin it under its old names");
+    }
+}
+
+/// The step has parts with steps inside of them, and the first start fails in the last one. All of it goes on under the old names.
+#[tokio::test(start_paused = true)]
+async fn r8_the_parts_of_a_step_go_on_under_its_old_name() {
+    let sim = Sim::new(1);
+    let files = async |p: &Process, cx: &Cx<SimTx>, is_old: bool| {
+        let (outer, inner) = if is_old {
+            ("files", "load")
+        } else {
+            ("all files", "load one")
+        };
+        let step = cx.step(outer);
+        let step = if is_old { step } else { step.formerly("files") };
+        let each = async |part: Part<SimTx>, n: i64| {
+            let step = part.step(inner);
+            let step = if is_old { step } else { step.formerly("load") };
+            let work = async |tx: &mut SimTx| {
+                p.point("called").await?;
+                tx.insert("rows", n, "").await
+            };
+            step.tx(work).await?;
+            Ok(())
+        };
+        step.parts(async || Ok(vec![1, 2, 3])).each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a").on("called", 3, Fault::DieBefore);
+    assert!(
+        start(&a, async |p, cx| files(p, cx, true).await)
+            .await
+            .died()
+    );
+    let b = sim.process("b");
+    start(&b, async |p, cx| files(p, cx, false).await)
+        .await
+        .completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 3]);
+    let steps: Vec<_> = sim.steps().into_iter().map(|step| step.step).collect();
+    assert_eq!(
+        steps,
+        [
+            "files",
+            "files[0] > load",
+            "files[1] > load",
+            "files[2] > load"
+        ]
+    );
+}
+
+/// The run knows the step under its old name, and its function is not lucky the first time. The job tries it once more in the same start,
+/// and that works as it does for any other step.
+#[tokio::test(start_paused = true)]
+async fn r7_a_step_with_a_new_name_can_be_tried_again() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("called", 1, Fault::DieBefore);
+    let old = async |p: &Process, cx: &Cx<SimTx>| row(p, cx, "load", "rows").await;
+    assert!(start(&a, old).await.died());
+
+    let new = async |_: &Process, cx: &Cx<SimTx>| {
+        let is_first = Cell::new(true);
+        let once = async || {
+            let step = cx.step("load orders").formerly("load");
+            let work = async |tx: &mut SimTx| match is_first.replace(false) {
+                true => Err("bad luck")?,
+                false => tx.upsert("rows", 1, "").await,
+            };
+            step.tx(work).await
+        };
+        if once().await.is_err() {
+            once().await?;
+        }
+        Ok(())
+    };
+    let report = start(&sim.process("b"), new).await.ok();
+    let steps: Vec<_> = report.steps.iter().map(|step| &*step.name).collect();
+    assert_eq!(steps, ["load"]);
+    assert_eq!(sim.rows("rows").len(), 1);
+}
+
+/// A process with the older program works on the step. The one with the newer program waits for that, and sees then that the step is done
+/// under its old name, although nothing is open any more.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_that_was_done_meanwhile_under_its_old_name_is_not_done_again() {
+    let sim = Sim::new(1);
+    let program = async |p: &Process, cx: &Cx<SimTx>, is_old: bool| {
+        cx.step("download")
+            .run(async |_| takes(Duration::from_secs(5)).await)
+            .await?;
+        let step = match is_old {
+            true => cx.step("load"),
+            false => {
+                // It comes to it a little later.
+                sleep(Duration::from_secs(1)).await;
+                cx.step("load orders").formerly("load")
+            }
+        };
+        let work = async |tx: &mut SimTx| {
+            p.point("called").await?;
+            sleep(Duration::from_secs(20)).await;
+            tx.upsert("rows", 1, "").await
+        };
+        step.tx(work).await?;
+        // The run stays open for a while.
+        sleep(Duration::from_secs(20)).await;
+        Ok(())
+    };
+    let (a, b) = (sim.process("a"), sim.process("b"));
+    let (a, b) = tokio::join!(
+        start(&a, async |p, cx| program(p, cx, true).await),
+        start(&b, async |p, cx| program(p, cx, false).await)
+    );
+    a.completed();
+    b.completed();
+    let steps: Vec<_> = sim.steps().into_iter().map(|step| step.step).collect();
+    assert_eq!(steps, ["download", "load"]);
+}
+
+/// The step fails twice more under its new name, and the job tries it again each time. It goes on under the old name.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_with_an_old_name_can_be_tried_again_in_the_same_start() {
+    let sim = Sim::new(1);
+    let old = async |_: &Process, cx: &Cx<SimTx>| {
+        cx.step("load")
+            .run(async |_| Err::<(), _>("broken".into()))
+            .await?;
+        Ok(())
+    };
+    start(&sim.process("a"), old).await.error();
+    let calls = Cell::new(0);
+    let new = async |_: &Process, cx: &Cx<SimTx>| {
+        loop {
+            let step = cx.step("load orders").formerly("load");
+            let work = async |_| {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    3 => Ok(()),
+                    _ => Err("broken")?,
+                }
+            };
+            match step.run(work).await {
+                Err(e) if e.kind() == ErrorKind::Function => {}
+                ended => return Ok(ended?),
+            }
+        }
+    };
+    start(&sim.process("b"), new).await.completed();
+    assert_eq!(calls.get(), 3);
+}
+
+/// `b` goes on with a part and is frozen in it. `c` takes the part and dies, so `b` gets it again when it wakes up. The step inside
+/// of it still has its old name.
+#[tokio::test(start_paused = true)]
+async fn r8_a_part_that_comes_back_has_a_step_with_an_old_name() {
+    let sim = Sim::new(1);
+    let files = async |p: &Process, cx: &Cx<SimTx>, is_old: bool| {
+        let each = async |part: Part<SimTx>, _: i64| {
+            let step = match is_old {
+                true => part.step("load"),
+                false => part.step("load rows").formerly("load"),
+            };
+            step.run(async |_| p.point("load").await).await?;
+            p.point("between").await?;
+            let sum = part.step("sum");
+            sum.tx(async |tx| tx.insert("sums", 1, "").await).await?;
+            Ok(())
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        files.each(1, each).await?;
+        Ok(())
+    };
+    let a = sim.process("a").on("load", 1, Fault::DieBefore);
+    let first = start(&a, async |p, cx| files(p, cx, true).await).await;
+    assert!(first.died());
+    let b = sim.process("b").on("between", 1, Fault::FreezeBefore(100));
+    let c = sim.process("c").on("between", 1, Fault::DieBefore);
+    let new = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, false).await;
+    let later = async {
+        sleep(Duration::from_secs(60)).await;
+        start(&c, new).await
+    };
+    let (b, c) = tokio::join!(start(&b, new), later);
+    assert!(c.died());
+    b.completed();
+    assert_eq!(sim.keys("sums"), [1]);
+}
+
+/// The program does not have a step any more that was left open, and there is a new one. The error says what can be done about it: an
+/// operator takes the old one out of the run, and then the run goes on. Nobody has to begin another run.
+#[tokio::test(start_paused = true)]
+async fn r8_the_error_about_a_step_that_nobody_needs_says_how_to_go_on() {
+    let sim = Sim::new(1);
+    let old = async |_: &Process, cx: &Cx<SimTx>| {
+        let step = cx.step("old");
+        step.run(async |_| Err::<(), _>("broken".into())).await?;
+        Ok(())
+    };
+    start(&sim.process("a"), old).await.error();
+    let new = async |p: &Process, cx: &Cx<SimTx>| row(p, cx, "new", "rows").await;
+    let error = start(&sim.process("b"), new).await.error();
+    assert_eq!(error.kind(), ErrorKind::Changed, "{error}");
+
+    sim.drop_step("job", "1", "old").await.unwrap();
+    start(&sim.process("c"), new).await.completed();
+    assert_eq!(sim.runs().len(), 1);
+    let error = error.to_string();
+    assert!(error.contains("`drop_step`"), "{error}");
+    assert!(
+        !error.contains("only a new run can do without it"),
+        "{error}"
+    );
+}
+
+/// The newer program looks for the parts of the step for a minute. Meanwhile the older one comes to the step, and does it under its old
+/// name. The newer one sees that before it stores its own split.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_is_not_split_under_its_new_name_after_an_older_process_has_done_it() {
+    let sim = Sim::new(1);
+    let program = async |p: &Process, cx: &Cx<SimTx>, is_old: bool| {
+        let (step, late, long) = match is_old {
+            true => (cx.step("files"), 10, 0),
+            false => (cx.step("all files").formerly("files"), 0, 60),
+        };
+        sleep(Duration::from_secs(late)).await;
+        let split = async || {
+            sleep(Duration::from_secs(long)).await;
+            Ok(vec![1, 2])
+        };
+        let each = async |part: Part<SimTx>, n: i64| {
+            p.point("called").await?;
+            Ok(part.tx(async |tx| tx.upsert("rows", n, "").await).await?)
+        };
+        step.parts(split).each(1, each).await?;
+        // The run stays open for a while.
+        sleep(Duration::from_secs(120)).await;
+        Ok(())
+    };
+    let (new, old) = (sim.process("new"), sim.process("old"));
+    let (first, second) = tokio::join!(
+        start(&new, async |p, cx| program(p, cx, false).await),
+        start(&old, async |p, cx| program(p, cx, true).await)
+    );
+    first.completed();
+    second.completed();
+    let steps: Vec<_> = sim.steps().into_iter().map(|step| step.step).collect();
+    assert_eq!(steps, ["files"]);
+    assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+}
+
+/// A process with the newer program looks for the old name, and is frozen before it splits the step. The older one begins the step
+/// meanwhile, and perhaps ends it. Then the newer one goes on under the old name.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_is_not_begun_twice_although_the_older_program_was_faster() {
+    for frozen in [1, 100] {
+        let sim = Sim::new(1);
+        let program = async |p: &Process, step: Step<SimTx>| {
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                takes(AT_ONCE).await?;
+                for n in items {
+                    tx.insert("rows", *n, "").await?;
+                }
+                Ok(())
+            };
+            step.read(p.numbers(1..=7)).chunks(3).write(write).await?;
+            // The run stays open for a while.
+            takes(LEASE * 10).await
+        };
+        let new = sim.process("new");
+        let new = new.on("split", 1, Fault::FreezeBefore(frozen));
+        let old = sim.process("old");
+        let (first, second) = tokio::join!(
+            start(&new, async |p, cx| {
+                program(p, cx.step("import").formerly("load")).await
+            }),
+            start(&old, async |p, cx| {
+                takes(Duration::from_millis(500)).await?;
+                program(p, cx.step("load")).await
+            })
+        );
+        first.completed();
+        second.completed();
+        assert_eq!(sim.keys("rows").len(), 7);
+        assert_eq!(sim.steps()[0].step, "load", "frozen for {frozen} s");
+    }
+}
+
+/// The newer program has begun the step under its new name, and perhaps done it. The older one does not do its work again, and its
+/// job cannot go on without it. The newer one goes on.
+#[tokio::test(start_paused = true)]
+async fn r8_an_older_program_does_not_begin_a_step_that_has_another_name_now() {
+    for nth in [2, 4] {
+        let sim = Sim::new(1);
+        let new = async |p: &Process, cx: &Cx<SimTx>| {
+            let numbers = cx.step("import").formerly("load").read(p.numbers(1..=7));
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                for n in items {
+                    tx.insert("rows", *n, "").await?;
+                }
+                Ok(())
+            };
+            numbers.chunks(3).write(write).await?;
+            row(p, cx, "after", "after").await
+        };
+        let a = sim.process("a").on("commit", nth, Fault::DieBefore);
+        assert!(start(&a, new).await.died());
+        let old = async |p: &Process, cx: &Cx<SimTx>| {
+            if let Err(error) = cx.step("load").tx(async |_| Ok(())).await {
+                cx.go_on_without(error).await?;
+            }
+            row(p, cx, "after", "after").await
+        };
+        let error = start(&sim.process("b"), old).await.error();
+        assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+        let text = format!("{error:?}");
+        assert!(text.contains("step `load` is called `import`"), "{text}");
+        start(&sim.process("c"), new).await.completed();
+        assert_eq!(sim.keys("rows").len(), 7);
+        assert_eq!(sim.keys("after").len(), 1);
+    }
+}
+
+/// Two versions of a program share a run, and every second process has the older one. If that is refused, the newer one takes its place.
+/// Whichever begins the step, every row is written once.
+#[test]
+fn r8_two_versions_of_a_program_share_a_run_whatever_happens() {
+    let made = Rc::new(Cell::new(0));
+    let processes = Rc::clone(&made);
+    let program = async move |p: Process| {
+        processes.set(processes.get() + 1);
+        let is_old = processes.get() % 2 == 1;
+        let version = async |is_old: bool| {
+            let work = async |p: &Process, cx: &Cx<SimTx>| {
+                let step = match is_old {
+                    true => cx.step("load"),
+                    false => cx.step("import").formerly("load"),
+                };
+                let write = async |tx: &mut SimTx, items: &[i64]| {
+                    for n in items {
+                        tx.upsert("rows", *n, "").await?;
+                    }
+                    Ok(())
+                };
+                step.read(p.numbers(1..=7)).chunks(3).write(write).await?;
+                row(p, cx, "after", "after").await
+            };
+            job(p.clone(), work).await
+        };
+        match version(is_old).await {
+            Err(error) if is_old && error.kind() == ErrorKind::Changed => version(false).await,
+            ended => ended,
+        }
+    };
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        assert_eq!(sim.keys("rows").len(), 7);
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+        let begun = sim.steps().into_iter().filter(|step| step.parts > 0);
+        assert_eq!(begun.count(), 2);
+    });
+    let explorer = explorer.setup(move |_| made.set(0));
+    explorer.processes(2).pairs(300).run();
+}
+
+/// The newer program could not even split the step, and its job goes on without it. The older one does not begin it after that. If the older
+/// one was faster, the job of the newer one cannot go on without it.
+#[tokio::test(start_paused = true)]
+async fn r8_an_older_program_does_not_begin_a_step_that_the_newer_one_has_given_up() {
+    for is_old_first in [false, true] {
+        let sim = Sim::new(1);
+        let old = async |p: &Process, cx: &Cx<SimTx>| {
+            load(p, cx, "load").await?;
+            row(p, cx, "after", "after").await
+        };
+        let new = async |p: &Process, cx: &Cx<SimTx>| {
+            let split = async || {
+                // The other one comes while this looks for the files.
+                takes(AT_ONCE).await?;
+                Result::<Vec<i64>>::Err("there is no directory".into())
+            };
+            let files = cx.step("files").formerly("load").parts(split);
+            if let Err(error) = files.each(1, async |_, _| Ok(())).await {
+                cx.go_on_without(error).await?;
+            }
+            row(p, cx, "after", "after").await
+        };
+        let (a, b) = (sim.process("a"), sim.process("b"));
+        if is_old_first {
+            let a = a.on("second chunk", 1, Fault::FreezeBefore(20));
+            let late = async {
+                sleep(Duration::from_millis(200)).await;
+                start(&a, old).await
+            };
+            let (older, newer) = tokio::join!(late, start(&b, new));
+            older.completed();
+            let error = newer.error();
+            assert_eq!(error.kind(), ErrorKind::Lost, "{error:?}");
+            assert_eq!(sim.keys("load"), [1, 2, 3, 4, 5, 6, 7]);
+        } else {
+            let a = a.on("called", 1, Fault::DieBefore);
+            assert!(start(&a, new).await.died());
+            let error = start(&b, old).await.error();
+            assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+            assert!(sim.keys("load").is_empty());
+            start(&sim.process("c"), new).await.completed();
+        }
+        assert_eq!(sim.keys("after"), [1]);
+    }
+}
+
+/// Another step of the program has the old name, so nobody could tell the two apart.
+#[tokio::test(start_paused = true)]
+async fn r8_two_steps_cannot_have_been_the_same_one() {
+    let sim = Sim::new(1);
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        load(p, cx, "load").await?;
+        cx.step("other")
+            .formerly("load")
+            .run(async |_| Ok(()))
+            .await?;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+}
+
+/// The older program cannot split the step. The newer one has begun it meanwhile, and dies right after that. So the step has not failed,
+/// and the job of the older one cannot go on without it. It cannot complete the run either, whatever it makes of the error.
+#[tokio::test(start_paused = true)]
+async fn r8_an_older_program_cannot_go_on_without_a_step_that_a_newer_one_has_begun() {
+    for swallows in [false, true] {
+        let sim = Sim::new(1);
+        let new = async |_: &Process, cx: &Cx<SimTx>| {
+            let step = cx.step("import").formerly("load");
+            Ok(step.run(async |_| Ok(())).await?)
+        };
+        let old = async |_: &Process, cx: &Cx<SimTx>| {
+            let split = async || {
+                takes(AT_ONCE).await?;
+                Result::<Vec<i64>>::Err("there is no directory".into())
+            };
+            let load = cx.step("load").parts(split);
+            if let Err(error) = load.each(1, async |_, _| Ok(())).await {
+                let gone_on = cx.go_on_without(error).await;
+                if !swallows {
+                    gone_on?;
+                }
+            }
+            Ok(())
+        };
+        let a = sim.process("a").on("split", 1, Fault::DieAfter);
+        let late = async {
+            sleep(Duration::from_millis(500)).await;
+            start(&a, new).await.died()
+        };
+        let b = sim.process("b");
+        let (older, died) = tokio::join!(start(&b, old), late);
+        assert!(died);
+        let error = older.error();
+        let expected = match swallows {
+            true => ErrorKind::Unfinished,
+            false => ErrorKind::Changed,
+        };
+        assert_eq!(error.kind(), expected, "{error:?}");
+        assert!(!sim.completed());
+        start(&sim.process("c"), new).await.completed();
+    }
+}
+
+/// A step has its first name again, after another one in between. The run was begun by one of the three versions, and the last one goes
+/// on with it.
+#[tokio::test(start_paused = true)]
+async fn r8_a_step_can_get_an_old_name_back() {
+    for version in [1, 2, 3] {
+        let sim = Sim::new(1);
+        let program = async |p: &Process, cx: &Cx<SimTx>, version: u32| {
+            let step = match version {
+                1 => cx.step("load"),
+                2 => cx.step("import").formerly("load"),
+                _ => cx.step("load").formerly("load").formerly("import"),
+            };
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                for n in items {
+                    tx.insert("rows", *n, "").await?;
+                }
+                Ok(())
+            };
+            step.read(p.numbers(1..=7)).chunks(3).write(write).await?;
+            row(p, cx, "after", "after").await
+        };
+        let a = sim.process("a").on("commit", 2, Fault::DieBefore);
+        let first = start(&a, async |p, cx| program(p, cx, version).await).await;
+        assert!(first.died());
+        let last = sim.process("b");
+        let last = start(&last, async |p, cx| program(p, cx, 3).await).await;
+        last.completed();
+        assert_eq!(sim.keys("rows").len(), 7, "begun by version {version}");
+    }
+}
+
+/// An old name that no step can have is a mistake, and not one that was never used.
+#[tokio::test(start_paused = true)]
+async fn r30_an_old_name_has_to_be_one_that_a_step_can_have() {
+    for name in ["", "a > b", "a\0", &"a".repeat(201)] {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let step = cx.step("load").formerly(name);
+            Ok(step.run(async |_| Ok(())).await?)
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{name:?}: {error:?}");
+    }
+}
+
+// ----- times of a step -----
+
+/// The step that takes long has a limit of its own, longer or shorter than that of the job. The other one has that of the job.
+#[tokio::test(start_paused = true)]
+async fn r15_a_step_can_have_a_time_limit_of_its_own() {
+    for (own, is_long) in [(5 * 3600, true), (60, false)] {
+        let sim = Sim::new(1);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let step = cx.step("slow").time_limit(Duration::from_secs(own));
+            let nap = async |_| {
+                sleep(Duration::from_secs(2 * 3600)).await;
+                Ok(())
+            };
+            step.run(nap).await?;
+            cx.step("other").run(nap).await?;
+            Ok(())
+        };
+        let error = start(&sim.process("a"), work).await.error();
+        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+        let (step, after) = match is_long {
+            true => ("`other`", 3 * 3600),
+            false => ("`slow`", 60),
+        };
+        assert!(error.to_string().contains(step), "{error}");
+        let took = sim.elapsed().as_secs();
+        assert!((after..after + 5).contains(&took), "{took}");
+    }
+}
+
+/// A step inside of a part takes two hours. It has the time limit of the step around it. One that wants more than that is refused before
+/// it does anything, because the step around it would end first.
+#[tokio::test(start_paused = true)]
+async fn r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it() {
+    let hours = |n: u64| Duration::from_secs(n * 3600);
+    for (around, own, expected) in [
+        (Some(5), None, None),
+        (Some(5), Some(3), None),
+        (None, None, Some(ErrorKind::TimeLimit)),
+        (None, Some(5), Some(ErrorKind::Misuse)),
+        (Some(5), Some(1), Some(ErrorKind::TimeLimit)),
+    ] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let work = async |_: &Process, cx: &Cx<SimTx>| {
+            let each = async |part: Part<SimTx>, _: i64| {
+                let mut step = part.step("slow");
+                if let Some(own) = own {
+                    step = step.time_limit(hours(own));
+                }
+                let nap = async |_| {
+                    calls.set(calls.get() + 1);
+                    takes(hours(2)).await
+                };
+                Ok(step.run(nap).await?)
+            };
+            let mut files = cx.step("files");
+            if let Some(around) = around {
+                files = files.time_limit(hours(around));
+            }
+            files.parts(async || Ok(vec![1])).each(1, each).await?;
+            Ok(())
+        };
+        let end = start(&sim.process("a"), work).await;
+        let case = format!("{around:?} around, and {own:?}");
+        let Some(kind) = expected else {
+            end.completed();
+            continue;
+        };
+        let error = end.error();
+        assert_eq!(error.kind(), kind, "{case}: {error:?}");
+        let is_begun = kind != ErrorKind::Misuse;
+        assert_eq!(calls.get() > 0, is_begun, "{case}");
+    }
+}
+
+/// The same for how long a passing error is tried again, with every kind of work.
+#[tokio::test(start_paused = true)]
+async fn r19_a_step_can_be_tried_for_a_time_of_its_own() {
+    for way in ["run", "tx", "split", "map", "write", "send", "send each"] {
+        for patience in [10, 600] {
+            let sim = Sim::new(1);
+            let work = async |p: &Process, cx: &Cx<SimTx>| {
+                let step = cx.step("step").patience(Duration::from_secs(patience));
+                let busy = || Err(passing(not_sent("busy")));
+                match way {
+                    "run" => step.run(async |_| busy()).await?,
+                    "tx" => step.tx(async |_| busy()).await?,
+                    "split" => {
+                        let split = async || busy().map(|()| vec![1]);
+                        let each = async |_: Part<SimTx>, _: i64| Ok(());
+                        step.parts(split).each(1, each).await.map(drop)?
+                    }
+                    "map" => {
+                        let items = step
+                            .read(p.numbers(1..=7))
+                            .map(async |n| busy().map(|()| n));
+                        items.write(async |_, _| Ok(())).await.map(drop)?
+                    }
+                    "write" => {
+                        let items = step.read(p.numbers(1..=7));
+                        items.write(async |_, _| busy()).await.map(drop)?
+                    }
+                    "send" => {
+                        let items = step.read(p.numbers(1..=7));
+                        items
+                            .send(Doubt::Record, async |_, _| busy())
+                            .await
+                            .map(drop)?
+                    }
+                    _ => {
+                        let items = step.read(p.numbers(1..=7));
+                        let send =
+                            async |items: &[i64], _| Ok(items.iter().map(|_| busy()).collect());
+                        items.send_each(Doubt::Record, send).await.map(drop)?
+                    }
+                }
+                Ok(())
+            };
+            let error = start(&sim.process("a"), work).await.error();
+            assert_eq!(error.kind(), ErrorKind::Function, "{way}: {error:?}");
+            let took = sim.elapsed().as_secs();
+            assert!(
+                (patience - 5..=patience + 5).contains(&took),
+                "{way}: {took}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r30_a_step_without_any_time_is_refused() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        let _ = cx
+            .step("step")
+            .time_limit(Duration::ZERO)
+            .run(async |_| Ok(()))
+            .await;
+        Ok(())
+    };
+    let error = start(&sim.process("a"), work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+}
+
+/// Both steps take a while, and the report says how long.
+#[tokio::test(start_paused = true)]
+async fn a_report_says_how_long_everything_took() {
+    let sim = Sim::new(1);
+    let work = async |_: &Process, cx: &Cx<SimTx>| {
+        for secs in [40, 5] {
+            let nap = async |_| {
+                sleep(Duration::from_secs(secs)).await;
+                Ok(())
+            };
+            cx.step(format!("nap {secs}")).run(nap).await?;
+        }
+        Ok(())
+    };
+    let report = start(&sim.process("a"), work).await.ok();
+    let took: Vec<_> = report
+        .steps
+        .iter()
+        .map(|step| step.elapsed.as_secs())
+        .collect();
+    assert_eq!(took, [40, 5]);
+    assert_eq!(report.elapsed.as_secs(), 45);
+}
+
+/// The first start has done the first step. The second one only asks for its result, and was in the other one.
+#[tokio::test(start_paused = true)]
+async fn a_report_has_no_time_for_a_step_that_another_start_has_done() {
+    for seed in 0..5 {
+        let sim = Sim::new(seed);
+        let work = async |p: &Process, cx: &Cx<SimTx>| {
+            let nap = async |_| takes(Duration::from_secs(5)).await;
+            cx.step("first").run(nap).await?;
+            p.point("between").await?;
+            cx.step("second").run(nap).await?;
+            Ok(())
+        };
+        let a = sim.process("a").on("between", 1, Fault::DieBefore);
+        assert!(start(&a, work).await.died());
+        let report = start(&sim.process("b"), work).await.ok();
+        let took = report.steps.iter().map(|step| step.elapsed.as_secs());
+        assert_eq!(took.collect::<Vec<_>>(), [0, 5]);
+        assert_eq!(report.steps[0].elapsed, Duration::ZERO, "seed {seed}");
+    }
 }

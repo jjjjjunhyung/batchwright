@@ -2,20 +2,24 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
-use crate::shared::{JobAtWork, Settings, Shared, beat, names, refused, stopped};
-use crate::step::Cx;
+use crate::shared::{JobAtWork, Mask, Settings, Shared, beat, names, pause, refused, stopped};
+use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
-use crate::store::{Cause, Ending, Fut, RunState, Store};
+use crate::store::{Cause, Ending, Fut, HUNDRED_YEARS, Opened, RunState, Store};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::error::Error as _;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
+use tracing::{Instrument, error_span, info};
 
 /// A job and the key of the run, with everything that can be set for a start.
 #[must_use = "a job does nothing until `run` is called and awaited"]
@@ -24,6 +28,8 @@ pub struct Job {
     key: String,
     params: Result<Value, serde_json::Error>,
     settings: Settings,
+    alone: bool,
+    mask: Option<Mask>,
     stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
@@ -56,8 +62,10 @@ pub struct Report<T> {
     pub value: T,
     /// Whether the run was completed before this start, which then did nothing.
     pub already_completed: bool,
-    /// The steps the program came to.
+    /// The steps the program came to. If the run was completed before, the steps of the run without those inside of parts.
     pub steps: Vec<StepReport>,
+    /// How long this start took.
+    pub elapsed: Duration,
 }
 
 impl Job {
@@ -77,8 +85,38 @@ impl Job {
             key: key.to_string(),
             params: Ok(Value::Null),
             settings,
+            alone: false,
+            mask: None,
             stop: None,
         }
+    }
+
+    /// Refuses to work on the run beside another process. Without this a start joins one that is at work, and they share the
+    /// parts (R2).
+    ///
+    /// If another process is at work, the start ends with an error of the kind [`Running`](ErrorKind::Running). This can take
+    /// a third of the [`lease`](Self::lease), because the other one can also be dead: only once it is heard of again,
+    /// that is certain. If it is not, this start goes on when the lease is over, as always.
+    ///
+    /// It counts for this start only. One that is started later without this joins it. A process that stood still for longer than
+    /// its lease counts as dead, and when it goes on it works beside this one.
+    pub fn alone(mut self) -> Self {
+        self.alone = true;
+        self
+    }
+
+    /// Changes every text about an error before it is stored in the tables or logged. The text can have data of an item in it, such
+    /// as the value that a database refuses.
+    ///
+    /// The error that [`run`](Self::run) returns stays as it is.
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// let job = Job::new("import", "2026-12-27").mask(|_| "see the log of the service".into());
+    /// ```
+    pub fn mask(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        self.mask = Some(Arc::new(mask));
+        self
     }
 
     /// Everything else that changes what the run does. A start with other parameters than the
@@ -167,43 +205,112 @@ impl Job {
     /// When the function returns, the work on the run ends here: a step that it has left to a task of its own is cut
     /// off, and is not done.
     ///
-    /// # In a program that does other things
-    ///
-    /// A server gives a job a thread of its own. `tokio::spawn` would refuse most jobs, because
-    /// the compiler does not see that their closures may be moved
-    /// (<https://github.com/rust-lang/rust/issues/110338>). For the same reason the job is made
-    /// inside of the closure here. Before the program ends, it has to wait for the job.
-    /// Otherwise the next start waits for its lease.
-    ///
-    /// ```no_run
-    /// # use batchwright::{Cx, Job, Result, store::Store};
-    /// # async fn import<Tx: Send>(cx: Cx<Tx>, file: &str) -> Result<()> { Ok(()) }
-    /// # async fn serve() {}
-    /// # async fn program(store: impl Store + Clone) -> Result<()> {
-    /// let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    /// let runtime = tokio::runtime::Handle::current();
-    /// let running = tokio::task::spawn_blocking(move || {
-    ///     let job = Job::new("import", "2026-12-27").stop_on(async {
-    ///         let _ = stopped.await;
-    ///     });
-    ///     runtime.block_on(job.run(&store, async |cx| import(cx, "orders.csv").await))
-    /// });
-    /// serve().await; // until the program is asked to end
-    /// drop(stop);
-    /// println!("{:?}", running.await??);
-    /// # Ok(()) }
-    /// ```
+    /// In a program that does other things as well, see [`spawn`](Self::spawn).
     pub async fn run<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
     where
         S: Store + Clone,
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
+        // On this level, because a program that only logs warnings has to hear which job they are about.
+        let span = error_span!("job", name = self.name, key = self.key);
+        self.run_here(store, work).instrument(span).await
+    }
+
+    /// The same beside other things, such as the work of a server. The job gets a thread of its own, and works in the runtime
+    /// that this is called in.
+    ///
+    /// `tokio::spawn` would refuse most jobs, because the compiler does not see that their closures may be moved
+    /// (<https://github.com/rust-lang/rust/issues/110338>).
+    ///
+    /// Before the program ends, it has to [`stop`](Spawned::stop) the job and wait for it. Otherwise the job is cut off, and the
+    /// next start waits for the [`lease`](Self::lease) of this one, as after a crash.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Job, Result, store::Store};
+    /// # async fn import<Tx: Send>(cx: Cx<Tx>, file: &str) -> Result<()> { Ok(()) }
+    /// # async fn serve() {}
+    /// # async fn program(store: impl Store + Clone) -> Result<()> {
+    /// let job = Job::new("import", "2026-12-27");
+    /// let job = job.spawn(&store, async |cx| import(cx, "orders.csv").await);
+    /// serve().await; // until the program is asked to end
+    /// job.stop();
+    /// println!("{:?}", job.await?);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Outside of a tokio runtime, and if the system has no thread left. If a function of the job panics, waiting for the job
+    /// does as well.
+    pub fn spawn<S, T, W>(self, store: &S, work: W) -> Spawned<T>
+    where
+        S: Store + Clone,
+        T: Serialize + DeserializeOwned + Send + 'static,
+        W: AsyncFnOnce(Cx<S::Tx>) -> Result<T> + Send + 'static,
+    {
         let Job {
             name,
             key,
             params,
             settings,
+            alone,
+            mask,
+            stop: signal,
+        } = self;
+        let (stop, asked) = tokio::sync::watch::channel(false);
+        let signal = async move {
+            let mut asked = asked;
+            let asked = async {
+                // The sender goes away with whoever could ask.
+                if asked.wait_for(|asked| *asked).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            match signal {
+                Some(signal) => tokio::select! {
+                    () = signal => {}
+                    () = asked => {}
+                },
+                None => asked.await,
+            }
+        };
+        let store = store.clone();
+        let (runtime, span) = (tokio::runtime::Handle::current(), tracing::Span::current());
+        let (send, running) = oneshot::channel();
+        // Not one of those that tokio has for this. A job can take hours, and its functions may need them.
+        let thread = std::thread::Builder::new().name("batchwright".into());
+        let thread = thread.stack_size(STACK).spawn(move || {
+            let job = Job {
+                name,
+                key,
+                params,
+                settings,
+                alone,
+                mask,
+                stop: Some(Box::pin(signal)),
+            };
+            let run = || runtime.block_on(job.run(&store, work).instrument(span));
+            let _ = send.send(catch_unwind(AssertUnwindSafe(run)));
+        });
+        thread.expect("the system has no thread left");
+        Spawned { running, stop }
+    }
+
+    async fn run_here<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
+    where
+        S: Store + Clone,
+        T: Serialize + DeserializeOwned,
+        W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
+    {
+        let began = Instant::now();
+        let Job {
+            name,
+            key,
+            params,
+            settings,
+            alone,
+            mask,
             stop,
         } = self;
         for (what, text) in [("name", &name), ("key", &key)] {
@@ -214,7 +321,7 @@ impl Job {
                 return Err(Error::new(ErrorKind::Misuse, what));
             }
         }
-        let leases = Duration::from_secs(1)..=LONGEST_LEASE;
+        let leases = Duration::from_secs(1)..=HUNDRED_YEARS;
         if !leases.contains(&settings.lease) || settings.time_limit.is_zero() {
             let what =
                 "a lease lasts from a second to a hundred years, and the time limit is not zero";
@@ -225,6 +332,7 @@ impl Job {
         let params = params.map_err(unusable)?;
 
         let mut shared = Shared::new(Arc::new(store.clone()), settings);
+        shared.mask = mask;
         let _stop = stop.map(|signal| {
             let stop = Arc::clone(&shared.stop);
             let wait = async move {
@@ -237,17 +345,44 @@ impl Job {
         let tries = AtomicU32::new(0);
         let open = || {
             tries.fetch_add(1, Relaxed);
-            shared.store.open(&name, &key, &params, start)
+            let store = &shared.store;
+            store.open(&name, &key, &params, start, settings.lease, alone)
         };
-        let opened = match shared.call("open the run", open).await {
-            // The run may know this start already, and then it must not look like one that vanished
-            // (R5).
-            Err(e) if e.kind() == ErrorKind::Stopped => {
-                let once_more = timeout(settings.lease / 2, open()).await;
-                once_more.ok().and_then(Result::ok).ok_or(e)?
+        // When a start that is in the way was heard of last.
+        let mut other: Option<i64> = None;
+        let opened = async {
+            loop {
+                let opened: Opened = match shared.call("open the run", open).await {
+                    // The run may know this start already, and then it must not look like one that vanished
+                    // (R5).
+                    Err(e) if e.kind() == ErrorKind::Stopped => {
+                        let once_more = timeout(settings.lease / 2, open()).await;
+                        let opened = once_more.ok().and_then(Result::ok);
+                        opened.filter(|opened| opened.other.is_none()).ok_or(e)?
+                    }
+                    opened => opened?,
+                };
+                let Some(its) = &opened.other else {
+                    return Ok(opened);
+                };
+                match other {
+                    None => {
+                        info!(host = its.host, left = ?its.left, "waits to see whether another process is alive")
+                    }
+                    Some(heard) if its.heard > heard => return Err(Error::is_running(&its.host)),
+                    Some(_) => {}
+                }
+                // If the lease of this one is over, the next one was heard of before it.
+                other = other.max(Some(its.heard));
+                let next = its
+                    .left
+                    .clamp(Duration::from_millis(10), settings.lease / 10);
+                if !pause(next, Some(&shared.stop)).await {
+                    return Err(stopped());
+                }
             }
-            opened => opened?,
         };
+        let opened = opened.await.map_err(|e| shared.says_it_failed(began, e))?;
         shared.run = opened.run;
         let shared = Arc::new(shared);
         // Only an open run notes its starts. But if the answer to the first try was lost, the run can
@@ -267,46 +402,95 @@ impl Job {
             None
         };
         if let Some(refused) = refused {
-            return match is_noted {
+            let refused = match is_noted {
                 true => shared.end(Err(refused)).await,
                 false => Err(refused),
             };
+            return refused.map_err(|e| shared.says_it_failed(began, e));
         }
         if let RunState::Completed(stored) = opened.state {
             if is_noted {
-                let ending = Ending::Completed(stored.clone());
-                let _ = shared.finish(&ending, Instant::now()).await;
+                // It has done nothing, so it cannot complete the run. If a failover takes the end of it back, somebody has to do
+                // the work again.
+                let _ = shared
+                    .finish(&Ending::AlreadyCompleted, Instant::now())
+                    .await;
             }
             let what = "the value the run ended with cannot be read back. If its type was changed, only a new run can \
                         use the new one";
             let value = serde_json::from_value(stored)
-                .map_err(|e| Error::new(ErrorKind::Changed, what).because(e))?;
+                .map_err(|e| Error::new(ErrorKind::Changed, what).because(e))
+                .map_err(|e| shared.says_it_failed(began, e))?;
+            info!(run = shared.run, "the run was completed before");
+            // For whoever looks at the counts. An empty list would look as if nothing had been set aside.
+            let steps = shared.steps_of_the_run().await;
+            let steps = steps.map_err(|e| shared.says_it_failed(began, e))?;
+            let steps = steps.into_iter();
+            let steps = steps.filter(|step| !step.step.contains(INSIDE));
             return Ok(Report {
                 run: shared.run,
                 value,
                 already_completed: true,
-                steps: vec![],
+                steps: steps.map(StepReport::of_the_past).collect(),
+                elapsed: began.elapsed(),
             });
         }
+        info!(run = shared.run, start, "the start begins");
         // Nobody would see that it does not work until a second process takes a part (R11).
         let beat_once = || -> Fut<'_, _> { Box::pin(shared.renew(None)) };
         if let Err(e) = shared.call("renew leases", beat_once).await {
-            return shared.end(Err(e)).await;
+            let ended = shared.end(Err(e)).await;
+            return ended.map_err(|e| shared.says_it_failed(began, e));
         }
-        let _beat =
-            Task(tokio::spawn(beat(Arc::downgrade(&shared), settings.lease)).abort_handle());
+        let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
+        let _beat = Task(tokio::spawn(beats).abort_handle());
         let ended = {
             let _at_work = JobAtWork(&shared);
             work(Cx(Arc::clone(&shared))).await
         };
         let ended = ended.map_err(|e| Error::from_work(|| format!("`{name}` failed"), e));
-        shared.end(ended).await
+        let ended = shared.end(ended).await;
+        let mut report = ended.map_err(|e| shared.says_it_failed(began, e))?;
+        report.elapsed = began.elapsed();
+        info!(elapsed = ?report.elapsed, "the run is completed");
+        Ok(report)
     }
 }
 
-/// The end of a lease has to be a time that a database knows.
-const LONGEST_LEASE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+/// A job on a thread of its own. Made by [`Job::spawn`]. Await it for its report.
+#[derive(Debug)]
+#[must_use = "the program has to stop the job and wait for it before it ends"]
+pub struct Spawned<T> {
+    running: oneshot::Receiver<std::thread::Result<Result<Report<T>, Error>>>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
 
+impl<T> Spawned<T> {
+    /// Asks the job to stop, as with [`Job::stop_on`].
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+}
+
+impl<T> Future for Spawned<T> {
+    type Output = Result<Report<T>, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.running)
+            .poll(cx)
+            .map(|ended| match ended {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(panic)) => resume_unwind(panic),
+                Err(_) => Err(Error::new(
+                    ErrorKind::Lost,
+                    "the runtime ended before the job",
+                )),
+            })
+    }
+}
+
+/// As much as the main thread of a program usually has. The other threads only have a quarter of it.
+const STACK: usize = 8 << 20;
 /// Ends when it is dropped.
 struct Task(AbortHandle);
 
@@ -353,8 +537,8 @@ impl<Tx: Send + 'static> Shared<Tx> {
                     let what = || {
                         format!(
                             "the job returned without an error, but it is not done: step {} was begun, in this start or \
-                             an earlier one, and is not done. A step that may fail returns its error as a value. One \
-                             that is not needed any more stays in the run, so only a new run can do without it",
+                             an earlier one, and is not done. If a step may fail, see `Cx::go_on_without`. One that the \
+                             program does not have any more can be taken out of the run with `drop_step` of the store",
                             names(&undone)
                         )
                     };
@@ -374,6 +558,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
                     value,
                     already_completed: false,
                     steps: self.steps.reports(),
+                    elapsed: Duration::ZERO,
                 });
             }
             Err(error) => error,

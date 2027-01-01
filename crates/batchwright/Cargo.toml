@@ -1,6 +1,6 @@
 [package]
 name = "batchwright"
-description = "Batch jobs that carry on where they were killed: chunks, restart, parallel parts and exactly-once writes for plain async Rust"
+description = "Batch processing for async Rust, as Spring Batch does it for Java: chunk-oriented batch jobs that carry on where they were killed, with skip limits, parallel partitions and exactly-once writes to PostgreSQL or MongoDB"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ readme = "README.md"
 exclude = ["tests"]
 # With `postgres` or `mongodb` it is what the driver needs: 1.94 and 1.94.1.
 rust-version = "1.85"
-keywords = ["batch", "etl", "job", "postgres", "mongodb"]
+keywords = ["batch", "batch-processing", "spring-batch", "etl", "job"]
 categories = ["asynchronous", "database"]
 
 [package.metadata.docs.rs]
@@ -34,10 +34,12 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 anyhow = "1"
 batchwright-testkit.workspace = true
+futures-util.workspace = true
 rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "test-util", "time"] }

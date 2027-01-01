@@ -105,8 +105,8 @@
 
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Done, Ending, Fut, Opened, Room, Save, Settled, StepId, Store, Take,
-    Unfinished,
+    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
+    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
 use serde::Serialize;
@@ -589,9 +589,13 @@ impl Process {
     }
 
     /// The same for what an operator does, which has an error type of its own.
-    async fn operate<F>(&self, name: &'static str, call: impl FnOnce(Sim) -> F) -> Result<(), Error>
+    async fn operate<T, F>(
+        &self,
+        name: &'static str,
+        call: impl FnOnce(Sim) -> F,
+    ) -> Result<T, Error>
     where
-        F: Future<Output = Result<(), Error>>,
+        F: Future<Output = Result<T, Error>>,
     {
         let call = |sim| async move { Ok(call(sim).await?) };
         let result = self.call(name, call).await;
@@ -611,8 +615,11 @@ impl Store for Process {
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>> {
-        let open = move |sim: Sim| async move { sim.open(job, key, params, start).await };
+        let open =
+            move |sim: Sim| async move { sim.open(job, key, params, start, lease, alone).await };
         Box::pin(self.call("open", open))
     }
 
@@ -649,8 +656,12 @@ impl Store for Process {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
-        let split = move |sim: Sim| async move { sim.split(at, start, inputs, around, seen).await };
+        let split = move |sim: Sim| async move {
+            let split = sim.split(at, start, inputs, around, seen, formerly);
+            split.await
+        };
         Box::pin(self.call("split", split))
     }
 
@@ -678,8 +689,29 @@ impl Store for Process {
         Box::pin(self.call("done", done))
     }
 
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
-        let beat = move |sim: Sim| async move { sim.beat(start, owners).await };
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>> {
+        let count = move |sim: Sim| async move { sim.rejected(at).await };
+        Box::pin(self.call("rejected", count))
+    }
+
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>> {
+        let fail = move |sim: Sim| async move { sim.fail(at, start, failure, formerly).await };
+        Box::pin(self.call("fail", fail))
+    }
+
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>> {
+        let beat = move |sim: Sim| async move { sim.beat(start, lease, owners).await };
         Box::pin(self.call("beat", beat))
     }
 
@@ -772,7 +804,7 @@ impl Store for Process {
         Box::pin(self.call("settle", settle))
     }
 
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause {
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         self.sim.cause(error)
     }
 
@@ -789,5 +821,38 @@ impl Store for Process {
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         let unblock = move |sim: Sim| async move { sim.unblock(job, key).await };
         Box::pin(self.operate("unblock", unblock))
+    }
+
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>> {
+        let stop = move |sim: Sim| async move { Store::stop(&sim, job, key).await };
+        Box::pin(self.operate("stop", stop))
+    }
+
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>> {
+        let drop = move |sim: Sim| async move { sim.drop_step(job, key, step).await };
+        Box::pin(self.operate("drop_step", drop))
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
+        Store::runs(&self.sim, query)
+    }
+
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
+        // A start that finds the run completed asks for them as well.
+        let steps = move |sim: Sim| async move { Store::steps(&sim, run).await };
+        Box::pin(self.operate("steps", steps))
+    }
+
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
+        Store::rejects(&self.sim, run, skip, limit)
+    }
+
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
+        self.sim.delete(ended)
     }
 }

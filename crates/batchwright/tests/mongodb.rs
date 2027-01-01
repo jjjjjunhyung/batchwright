@@ -6,12 +6,13 @@
 
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Ending, Fut, Save, Settled, StepId, Store, Take, causes,
+    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, RunQuery, RunState, Save,
+    Settled, StepId, Store, TAKEN_OUT, Take, causes,
 };
 use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
-    Database, Line, Remote, assert_causes, new_name, run, server,
+    Database, End, Line, Remote, assert_causes, new_name, run, server,
 };
 use batchwright_testkit::records::records;
 use futures_util::TryStreamExt;
@@ -29,8 +30,10 @@ use serde_json::{Value, json};
 use std::any::Any;
 use std::fmt::Debug;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::pin::pin;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -44,6 +47,25 @@ const SOON: Duration = Duration::from_secs(10);
 fn is_lost(error: &(dyn std::error::Error + 'static)) -> bool {
     let error = error.downcast_ref::<batchwright::Error>();
     error.is_some_and(|error| error.kind() == ErrorKind::Lost)
+}
+
+/// The words of a call that writes to one of our collections.
+macro_rules! on {
+    ($call:literal, run) => {
+        concat!($call, "\0\u{10}\0\0\0batchwright_run")
+    };
+    ($call:literal, part) => {
+        concat!($call, "\0\u{11}\0\0\0batchwright_part")
+    };
+    ($call:literal, lease) => {
+        concat!($call, "\0\u{12}\0\0\0batchwright_lease")
+    };
+    ($call:literal, start) => {
+        concat!($call, "\0\u{12}\0\0\0batchwright_start")
+    };
+    ($call:literal, step) => {
+        concat!($call, "\0\u{11}\0\0\0batchwright_step")
+    };
 }
 
 /// A database of its own on the server.
@@ -106,6 +128,51 @@ impl MongoDb {
         (Client::with_options(options).expect("no client"), lines)
     }
 
+    /// The same database, over a line to a primary that can keep something back.
+    async fn over_primary(&self) -> (MongoDb, Primary) {
+        let options = ClientOptions::parse(&self.address).await;
+        let server = options.expect("no address").hosts[0].to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("no free port");
+        let port = listener.local_addr().expect("no address").port();
+        let keeps = Arc::new(Mutex::new(Keeps::Nothing));
+        let primary = Primary {
+            keeps: Arc::clone(&keeps),
+            older: older(&self.name),
+        };
+        let (name, older) = (self.name.clone(), primary.older.clone());
+        let hides = move |request: &mut [u8]| {
+            let at = |what: &[u8]| request.windows(what.len()).position(|some| some == what);
+            let hides = match *keeps.lock().unwrap() {
+                Keeps::Nothing => false,
+                Keeps::Unknown => at(b"afterClusterTime").is_none(),
+                Keeps::Unsure => true,
+            };
+            let is_kept = hides && at(b"level\0\x09\0\0\0majority").is_some();
+            if let Some(at) = at(name.as_bytes()).filter(|_| is_kept) {
+                request[at..at + name.len()].copy_from_slice(older.as_bytes());
+            }
+        };
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let server = TcpStream::connect(&server).expect("no server");
+                let both = |one: &TcpStream| one.try_clone().expect("no second end");
+                let (requests, answers) = (both(&client), both(&server));
+                let hides = hides.clone();
+                thread::spawn(move || pass_on(requests, server, hides));
+                thread::spawn(move || pass_on(answers, client, |_| {}));
+            }
+        });
+        let address = format!("mongodb://127.0.0.1:{port}/?directConnection=true");
+        let client = Client::with_uri_str(&address).await.expect("no server");
+        let name = self.name.clone();
+        let over = MongoDb {
+            address,
+            name,
+            client,
+        };
+        (over, primary)
+    }
+
     async fn begin(&self) -> ClientSession {
         let mut session = self.client.start_session().await.expect("no session");
         let begun = session.start_transaction().await;
@@ -156,6 +223,65 @@ impl MongoDb {
             anyhow::Error::new(e).context("while saving").into()
         });
     }
+}
+
+/// What a primary keeps back from whoever asks for what is sure. They get the state from before.
+#[derive(Debug, Clone, Copy)]
+enum Keeps {
+    Nothing,
+    /// It has just taken over. All that was acknowledged is there, but it does not know yet that this is sure. Whoever says how new
+    /// the answer has to be would wait, and gets it here at once.
+    Unknown,
+    /// Most members do not have it yet, and a failover can take it back.
+    Unsure,
+}
+
+/// The primary at the other end of such a line.
+struct Primary {
+    keeps: Arc<Mutex<Keeps>>,
+    /// The database with the state from before. Its name is as long as the other one.
+    older: String,
+}
+
+impl Primary {
+    /// What comes after this is kept back.
+    async fn keeps(&self, db: &MongoDb, what: Keeps) {
+        let older = db.client.database(&self.older);
+        older.drop().await.expect("the last one is still there");
+        let names = db.client.database(&db.name).list_collection_names().await;
+        for name in names.expect("no collections") {
+            let rows = db.of(&name).find(doc! {}).await.expect("no rows");
+            let rows: Vec<_> = rows.try_collect().await.expect("no rows");
+            if !rows.is_empty() {
+                let copied = older.collection(&name).insert_many(rows).await;
+                copied.expect("no older state");
+            }
+        }
+        *self.keeps.lock().unwrap() = what;
+    }
+
+    /// It tells everything, after a while.
+    async fn tells(&self) {
+        sleep(SHORT).await;
+        *self.keeps.lock().unwrap() = Keeps::Nothing;
+    }
+}
+
+fn older(name: &str) -> String {
+    format!("o{}", &name[1..])
+}
+
+/// Passes on what comes, with this done to it.
+fn pass_on(mut from: TcpStream, mut to: TcpStream, changes: impl Fn(&mut [u8])) {
+    let _ = (from.set_nodelay(true), to.set_nodelay(true));
+    let mut bytes = vec![0; 1 << 16];
+    while let Ok(n @ 1..) = from.read(&mut bytes) {
+        changes(&mut bytes[..n]);
+        if to.write_all(&bytes[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
 }
 
 impl Database for MongoDb {
@@ -239,8 +365,10 @@ impl Database for MongoDb {
                 .await;
             ended.expect("the transactions cannot be ended");
         }
-        let dropped = self.client.database(&self.name).drop().await;
-        dropped.expect("the database cannot be removed");
+        for name in [&self.name, &older(&self.name)] {
+            let dropped = self.client.database(name).drop().await;
+            dropped.expect("the database cannot be removed");
+        }
     }
 }
 
@@ -750,7 +878,7 @@ fn r6_collections_are_made_once() {
         prepared.expect("several processes cannot make the collections at the same time");
         assert_eq!(db.table("version").await.len(), 1);
 
-        one.open("job", "key", &Value::Null, 1)
+        one.open("job", "key", &Value::Null, 1, LONG, false)
             .await
             .expect("no run");
         one.prepare().await.expect("the collections are there");
@@ -761,13 +889,1242 @@ fn r6_collections_are_made_once() {
         );
 
         // The next version does without one of the indexes.
-        db.set_version(Some(2)).await;
+        db.set_version(Some(3)).await;
         let leases = db.of("batchwright_lease");
         leases.drop_index("owner_1").await.expect("no index");
         let newer = one.prepare().await.expect_err("collections that are newer");
         assert_eq!(newer.kind(), ErrorKind::Tables, "{newer}");
         let left = leases.list_index_names().await.expect("no indexes");
         assert!(!left.contains(&"owner_1".into()), "{left:?}");
+    });
+}
+
+/// A program of version 1 has begun a run, which goes on after `prepare`. Its start said nothing about how long it is alive. While it is
+/// heard of, it is in the way of one that wants to be alone, and half a minute after that it is in nobody's.
+#[test]
+fn r6_older_collections_are_brought_up_to_date() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = parts(&store, 2).await;
+        let mut claim = own(&store, &at, start, Duration::from_millis(1)).await;
+        save(db, &store, &mut claim, 1)
+            .await
+            .expect("the owner can save");
+        let old = doc! { "$unset": { "until": "" } };
+        let changed = db.of("batchwright_start").update_many(doc! {}, old).await;
+        assert_eq!(changed.expect("no start").modified_count, 1);
+        db.set_version(Some(1)).await;
+
+        let open = async |alone| {
+            let next = number();
+            let opened = store
+                .open("job", "key", &Value::Null, next, LONG, alone)
+                .await;
+            opened.map(|opened| (opened, next))
+        };
+        let refused = open(false).await.expect_err("they are older").to_string();
+        assert!(
+            refused.contains("`Mongo::prepare` brings them up to date"),
+            "{refused}"
+        );
+        store
+            .prepare()
+            .await
+            .expect("they can be brought up to date");
+        store.prepare().await.expect("they are");
+        let (opened, _) = open(true).await.expect("they are up to date");
+        let left = opened.other.expect("nobody sees the older one").left;
+        assert!(
+            left > LONG / 3 && left <= Duration::from_secs(30),
+            "{left:?}"
+        );
+        let runs = store.runs(&RunQuery::new()).await.expect("no runs");
+        assert!(
+            runs[0]
+                .last_start
+                .as_ref()
+                .is_some_and(|start| start.is_alive)
+        );
+        assert_eq!(store.stop("job", "key").await.expect("no answer"), 1);
+        let long_ago = DateTime::from_millis(DateTime::now().timestamp_millis() - 31_000);
+        let silent = doc! { "$set": { "seen_at": long_ago } };
+        let changed = db
+            .of("batchwright_start")
+            .update_many(doc! {}, silent)
+            .await;
+        assert_eq!(changed.expect("no start").modified_count, 1);
+        let (opened, next) = open(true).await.expect("no answer");
+        assert_eq!((opened.run, opened.other), (at.run, None));
+        let taken = store.take(&at, next, number(), LONG, &[1], &[]).await;
+        let Take::Part(taken) = taken.expect("no answer") else {
+            panic!("the first part is free");
+        };
+        assert_eq!((taken.part, taken.seq), (0, 1));
+    });
+}
+
+/// A process that wants to be alone has written itself into the run and died before it was among the starts. It is in the way for
+/// one lease, as if it had come that far.
+#[test]
+fn r2_a_start_that_died_while_it_began_is_in_the_way_for_one_lease() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let ended = Ending::Stopped(None);
+        let ended = store.finish(at.run, start, &ended, &[]).await;
+        ended.expect("the start is known");
+        let now = DateTime::now().timestamp_millis();
+        let until = DateTime::from_millis(now + 500);
+        let claim = doc! { "start": -1_i64, "host": "a", "seen_at": DateTime::from_millis(now), "until": until };
+        let claimed = db.of("batchwright_run");
+        let claimed = claimed
+            .update_one(doc! {}, doc! { "$set": { "alone": claim } })
+            .await;
+        assert_eq!(claimed.expect("no run").matched_count, 1);
+        let open = async || {
+            let opened = store
+                .open("job", "key", &Value::Null, number(), LONG, true)
+                .await;
+            opened.expect("no answer").other
+        };
+        let other = open().await.expect("it may be alive");
+        assert_eq!((&*other.host, other.heard), ("a", now));
+        assert!(other.left <= Duration::from_millis(500), "{other:?}");
+        sleep(Duration::from_millis(550)).await;
+        assert_eq!(open().await, None);
+    });
+}
+
+/// So many pairs of processes, each with a line on which nothing is held by its words. They are used again and again, because each needs
+/// several connections.
+async fn pairs_of_lines(db: &MongoDb, count: usize) -> Vec<([Mongo; 2], [Line; 2])> {
+    let pairs = (0..count).map(async |_| {
+        let (one, one_line) = db.line("no such word").await;
+        let (two, two_line) = db.line("no such word").await;
+        let stores = [db.store_of(&one), db.store_of(&two)];
+        // So that only the calls are counted.
+        for store in &stores {
+            let admin = store.client().database("admin");
+            let answer = admin.run_command(doc! { "ping": 1 }).await;
+            answer.expect("no answer");
+        }
+        (stores, [one_line, two_line])
+    });
+    join_all(pairs).await
+}
+
+/// Two versions of a program begin a step at the same moment. Each knows the name that the other one has for it, or both know the same
+/// older names. The first one stands still at some request, and then the second one. The first one goes on, and after that the second
+/// one. Or the second one does not stand still, and has the step before the first one goes on. Or two have died before that, right
+/// after each had written its step. When both come again, the step is there under a single name, and both know it.
+#[test]
+fn r8_two_versions_that_stand_still_begin_a_step_once() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let lines = pairs_of_lines(db, 16).await;
+        // Each one splits it in another way.
+        let inputs = |name: &str| [json!(name), json!(name)];
+        // Whether each of them has so many requests.
+        let both = async |versions: [(&str, &[&str]); 2], before, first: usize, second: usize| {
+            let key = format!("{versions:?}, {before}, {first}, {second}");
+            let ([one, two], [one_line, two_line]) = &lines[second % lines.len()];
+            let starts = [number(), number()];
+            let mut run = 0;
+            for start in starts {
+                let opened = near.open("job", &key, &Value::Null, start, LONG, false);
+                run = opened.await.expect("no run").run;
+            }
+            if before {
+                let steps = [("a", "b"), ("b", "a")].map(|(name, formerly)| {
+                    let mut step = undecided(run, starts[0], name, formerly);
+                    let inputs = inputs(name).map(|input| input.to_string());
+                    step.extend(doc! { "parts": 2, "inputs": inputs.to_vec() });
+                    step
+                });
+                let rows = db.of("batchwright_step");
+                rows.insert_many(steps).await.expect("no answer");
+            }
+            let split = async |store: &Mongo, which: usize| {
+                let (name, formerly) = versions[which];
+                let at = StepId {
+                    run,
+                    step: name.into(),
+                };
+                let formerly: Vec<_> = formerly.iter().map(|&name| name.to_owned()).collect();
+                let inputs = inputs(name);
+                let split = store.split(&at, starts[which], &inputs, None, &[], &formerly);
+                split.await.expect("no answer");
+                at
+            };
+
+            one_line.end_after(first, End::Frozen);
+            let mut one = pin!(split(one, 0));
+            tokio::select! {
+                _ = &mut one => return (false, false),
+                () = one_line.frozen() => {}
+            }
+            // The first one of them does not stand still, and begins the step.
+            let (begins, requests) = (second == 0, second.wrapping_sub(1));
+            two_line.end_after(requests, End::Frozen);
+            let two = async {
+                let at = split(two, 1).await;
+                if begins {
+                    let owner = number();
+                    let taken = near.take(&at, starts[1], owner, LONG, &[], &[]).await;
+                    taken.expect("no answer");
+                    near.release(owner).await.expect("no answer");
+                }
+            };
+            let mut two = pin!(two);
+            let is_late = tokio::select! {
+                _ = &mut two => false,
+                () = two_line.frozen() => true,
+            };
+            one_line.thaw();
+            one.await;
+            two_line.thaw();
+            if is_late {
+                two.await;
+            }
+            let mut its = vec![];
+            for which in [0, 1] {
+                let begins = async {
+                    loop {
+                        let at = split(&near, which).await;
+                        let owner = number();
+                        let taken = near.take(&at, starts[which], owner, LONG, &[], &[]).await;
+                        match taken.expect("no answer") {
+                            Take::Part(_) => {
+                                near.release(owner).await.expect("no answer");
+                                break at.step.to_string();
+                            }
+                            Take::Done(Done {
+                                renamed_to: Some(its),
+                                ..
+                            }) => break its,
+                            _ => sleep(SHORT / 20).await,
+                        }
+                    }
+                };
+                let begins = timeout(SOON, begins).await;
+                its.push(begins.unwrap_or_else(|_| panic!("{key}: nobody can begin it")));
+            }
+            assert_eq!(its[0], its[1], "{key}");
+            // Whoever works on it does that with the split that was made for this name.
+            let at = StepId {
+                run,
+                step: its[0].as_str().into(),
+            };
+            let split = inputs(&its[0]);
+            for _ in &split {
+                let input = own(&near, &at, starts[0], LONG).await.input;
+                assert_eq!(input, split[0], "{key}");
+            }
+            (true, is_late || begins)
+        };
+        let exchanged: [(&str, &[&str]); 2] = [("a", &["b"]), ("b", &["a"])];
+        let same: [(&str, &[&str]); 2] = [("a", &["x", "y"]), ("b", &["y", "x"])];
+        let third: [(&str, &[&str]); 2] = [("b", &["a"]), ("c", &["a"])];
+        let all = [
+            (exchanged, false),
+            (exchanged, true),
+            (same, false),
+            (third, true),
+        ];
+        for (versions, before) in all {
+            for versions in [versions, [versions[1], versions[0]]] {
+                let both = async |first, second| both(versions, before, first, second).await;
+                each_twice(lines.len(), both).await;
+            }
+        }
+    });
+}
+
+/// The row of a step that has older names, as it is before they are taken. Its process has died right after that, or stands still.
+fn undecided(run: i64, start: i64, step: &str, formerly: &str) -> Document {
+    doc! {
+        "_id": format!("{run}/{step}"), "run": run, "step": step, "parts": 1, "inputs": ["null"], "ready": false,
+        "formerly": [formerly], "start": start, "created_at": DateTime::now(),
+    }
+}
+
+/// The same after it has become another name for this one.
+fn renamed(run: i64, start: i64, step: &str, to: &str) -> Document {
+    doc! {
+        "_id": format!("{run}/{step}"), "run": run, "step": step, "parts": 0, "ready": true, "start": start,
+        "created_at": DateTime::now(), "renamed_to": to,
+    }
+}
+
+/// A start of a run of its own, for what happens to the names of its steps.
+struct Named {
+    near: Mongo,
+    run: i64,
+    start: i64,
+}
+
+impl Named {
+    async fn new(db: &MongoDb, key: &str) -> Self {
+        let (near, start) = (db.process().await, number());
+        let opened = near.open("job", key, &Value::Null, start, LONG, false);
+        let run = opened.await.expect("no run").run;
+        Named { near, run, start }
+    }
+
+    fn at(&self, step: &str) -> StepId {
+        StepId {
+            run: self.run,
+            step: step.into(),
+        }
+    }
+
+    async fn split(&self, store: &Mongo, step: &str, formerly: &[&str]) {
+        let formerly: Vec<_> = formerly.iter().map(|&name| name.to_owned()).collect();
+        let (at, null) = (self.at(step), [Value::Null]);
+        let split = store.split(&at, self.start, &null, None, &[], &formerly);
+        assert_eq!(split.await.expect("no answer"), [""; 0]);
+    }
+
+    async fn take(&self, store: &Mongo, step: &str) -> Take {
+        let at = self.at(step);
+        let taken = store.take(&at, self.start, number(), LONG, &[], &[]).await;
+        taken.expect("no answer")
+    }
+
+    /// What the step is called, and why it has failed, for whoever comes to it under this name and finds that it is over.
+    async fn ends(&self, step: &str) -> (Option<String>, Option<String>) {
+        let ends = async {
+            loop {
+                match self.take(&self.near, step).await {
+                    Take::Wait => sleep(SHORT / 20).await,
+                    Take::Done(done) => break (done.renamed_to, done.failure),
+                    other => panic!("somebody can work on it: {other:?}"),
+                }
+            }
+        };
+        timeout(SOON, ends).await.expect("no end")
+    }
+
+    async fn its_name(&self, step: &str) -> Option<String> {
+        self.ends(step).await.0
+    }
+}
+
+/// Two versions of a program begin a step at the same moment, and both know the same older name, which the second one has taken. The first
+/// one has decided that the step of the second one becomes another name for its own, and is slow with that. If that one has its parts by now,
+/// or is about to make them, the late decision does not count. If it was not settled yet that it stays a step, it does not any more.
+#[test]
+fn r8_a_step_that_was_begun_does_not_become_another_name() {
+    run(database(), async |db: &MongoDb| {
+        for is_late in [true, false] {
+            let its = Named::new(db, &format!("{is_late}")).await;
+            let steps = db.of("batchwright_step");
+            let rows = [
+                undecided(its.run, its.start, "b", "x"),
+                renamed(its.run, its.start, "x", "b"),
+            ];
+            steps.insert_many(rows).await.expect("no step");
+
+            let (client, decides) = db.line(on!("update", step)).await;
+            let late = db.store_of(&client);
+            decides.hold();
+            let mut split = pin!(its.split(&late, "a", &["x"]));
+            tokio::select! {
+                () = &mut split => panic!("the other one has the older name"),
+                () = decides.holds() => {}
+            }
+            let (client, settles) = match is_late {
+                true => db.line(on!("insert", part)).await,
+                false => db.line(on!("update", step)).await,
+            };
+            let second = db.store_of(&client);
+            settles.hold();
+            let mut begins = pin!(its.take(&second, "b"));
+            tokio::select! {
+                _ = &mut begins => panic!("it has to settle that, and to make the parts"),
+                () = settles.holds() => {}
+            }
+            decides.go();
+            split.await;
+            settles.go();
+            let begun = begins.await;
+
+            // Somebody has the only part, and nobody gets one under the other name.
+            let (step, other) = if is_late { ("b", "a") } else { ("a", "b") };
+            if is_late {
+                assert!(matches!(begun, Take::Part(_)), "{begun:?}");
+            } else {
+                assert_eq!(begun, Take::Wait);
+                own(&its.near, &its.at("a"), its.start, LONG).await;
+            }
+            assert_eq!(its.take(&its.near, step).await, Take::Wait);
+            assert_eq!(its.its_name(other).await.as_deref(), Some(step));
+            assert_eq!(its.its_name("x").await.as_deref(), Some(step));
+            let parts = db.of("batchwright_part");
+            let parts = parts.count_documents(doc! { "run": its.run }).await;
+            assert_eq!(parts.expect("no answer"), 1, "is late: {is_late}");
+        }
+    });
+}
+
+/// Two versions of a program have died right after each had written its step, and each knows the name that the other one has for it. Whoever
+/// comes next, and under whichever name: the first one of them is the step, and the other one is another name for it.
+#[test]
+fn r8_of_two_steps_that_are_not_settled_the_first_one_stays() {
+    run(database(), async |db: &MongoDb| {
+        for name in ["a", "b"] {
+            let its = Named::new(db, name).await;
+            let steps = db.of("batchwright_step");
+            let rows = [("a", "b"), ("b", "a")];
+            let rows = rows.map(|(step, formerly)| undecided(its.run, its.start, step, formerly));
+            steps.insert_many(rows).await.expect("no step");
+            if name == "b" {
+                assert_eq!(its.take(&its.near, "b").await, Take::Wait);
+            }
+            own(&its.near, &its.at("a"), its.start, LONG).await;
+            assert_eq!(its.its_name("b").await.as_deref(), Some("a"));
+        }
+    });
+}
+
+/// A process has made its step into another name for one that could still become another name itself, and both have died. Nobody hears
+/// of that step before it has all of its names: neither whoever asks for the other name, nor whoever asks what there is to do.
+#[test]
+fn r8_nobody_hears_of_a_step_that_is_not_settled() {
+    run(database(), async |db: &MongoDb| {
+        for asks_for_all in [false, true] {
+            let its = Named::new(db, &format!("{asks_for_all}")).await;
+            let steps = db.of("batchwright_step");
+            let rows = [
+                renamed(its.run, its.start, "b", "a"),
+                undecided(its.run, its.start, "a", "c"),
+            ];
+            steps.insert_many(rows).await.expect("no step");
+            if asks_for_all {
+                let open = its.near.unfinished(its.run, "", &[]).await;
+                let open = open.expect("no answer");
+                let open: Vec<_> = open.iter().map(|step| &*step.step).collect();
+                assert_eq!(open, ["a"]);
+            } else {
+                let done = its.near.done(&its.at("b")).await.expect("no answer");
+                let name = done.and_then(|done| done.renamed_to);
+                assert_eq!(name.as_deref(), Some("a"));
+            }
+            let row = steps.find_one(doc! { "run": its.run, "step": "a" }).await;
+            let row = row.expect("no answer").expect("it is there");
+            assert!(!row.contains_key("formerly"), "{row}");
+            assert_eq!(its.its_name("c").await.as_deref(), Some("a"));
+            own(&its.near, &its.at("a"), its.start, LONG).await;
+        }
+    });
+}
+
+/// Another version of the program does not have the step, and its start wants to complete the run. Meanwhile, or before that, two versions
+/// have split the step under two names, and their processes have died. Then there is something left to do, whatever it is called.
+#[test]
+fn r4_a_step_under_two_names_is_not_done() {
+    run(database(), async |db: &MongoDb| {
+        for meanwhile in [false, true] {
+            let its = Named::new(db, &format!("{meanwhile}")).await;
+            let steps = db.of("batchwright_step");
+            let first = undecided(its.run, its.start, "a", "b");
+            let splits = async || {
+                steps.insert_one(&first).await.expect("no step");
+                its.split(&its.near, "b", &["a"]).await;
+            };
+            let (client, line) = db.line(on!("update", run)).await;
+            let other = db.store_of(&client);
+            if !meanwhile {
+                splits().await;
+            }
+            line.hold();
+            let completed = Ending::Completed(Value::Null);
+            let completes = other.finish(its.run, its.start, &completed, &[]);
+            let completes = async {
+                let left = timeout(SOON, completes).await.expect("no end");
+                left.expect("no answer")
+            };
+            let goes_on = async {
+                if meanwhile {
+                    // It has found nothing to do.
+                    line.holds().await;
+                    splits().await;
+                }
+                line.go();
+            };
+            let (left, ()) = join(completes, goes_on).await;
+            assert_eq!(left, ["a"], "meanwhile: {meanwhile}");
+            own(&its.near, &its.at("a"), its.start, LONG).await;
+        }
+    });
+}
+
+/// A step was begun, its process has died before the step had any parts, and then another primary has taken over. It does not know yet that
+/// the step is there for sure. Whoever wants to complete the run hears of the step all the same.
+#[test]
+fn r4_a_new_primary_hides_no_step_from_whoever_completes_the_run() {
+    run(database(), async |db: &MongoDb| {
+        let its = Named::new(db, "key").await;
+        let (over, primary) = db.over_primary().await;
+        let far = over.process().await;
+        primary.keeps(db, Keeps::Unknown).await;
+        let mut begun = undecided(its.run, its.start, "a", "");
+        begun.remove("formerly");
+        let steps = db.of("batchwright_step");
+        steps.insert_one(begun).await.expect("no step");
+        let completed = Ending::Completed(Value::Null);
+        let left = far.finish(its.run, its.start, &completed, &[]).await;
+        assert_eq!(left.expect("no answer"), ["a"]);
+    });
+}
+
+/// The same for the end of a part. The next owner has a program without the step, and the one before has begun it inside of the part.
+#[test]
+fn r4_a_new_primary_hides_no_step_from_whoever_ends_the_part_around_it() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let (over, primary) = db.over_primary().await;
+        let far = over.process().await;
+        primary.keeps(db, Keeps::Unknown).await;
+        let inner = "step[0] > inner";
+        let mut begun = undecided(at.run, start, inner, "");
+        begun.remove("formerly");
+        let steps = db.of("batchwright_step");
+        steps.insert_one(begun).await.expect("no step");
+        let claim = own(&far, &at, start, LONG).await;
+        let save = Save {
+            seq: claim.seq + 1,
+            done: true,
+            inside: Some(Inside {
+                within: "step[0] > ".into(),
+                begun: vec![],
+            }),
+            ..Save::default()
+        };
+        let tx = far.begin(&claim).await.expect("no transaction");
+        let saved = far.commit(tx, &claim, &save).await;
+        let left = match saved.expect_err("the step inside is not done") {
+            CommitError::Undone(left) => left,
+            other => panic!("the owner has the part: {other:?}"),
+        };
+        assert_eq!(left, [inner]);
+    });
+}
+
+/// The last part of a run was saved as done, but most members do not have that yet. Nobody completes the run because of it, for a
+/// failover could still take it back.
+#[test]
+fn r4_what_is_not_sure_completes_no_run() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let mut claim = own(&near, &at, start, LONG).await;
+        let (over, primary) = db.over_primary().await;
+        let far = over.process().await;
+        primary.keeps(db, Keeps::Unsure).await;
+        let saved = save_and(db, &near, &mut claim, 1, true).await;
+        saved.expect("the owner can save");
+        let completed = Ending::Completed(Value::Null);
+        let left = far.finish(at.run, start, &completed, &[]).await;
+        assert_eq!(left.expect("no answer"), ["step"]);
+    });
+}
+
+/// A step has failed, or is there under another name, and then another primary has taken over. Whoever asks for the step waits until the
+/// primary knows that this is sure, and does not hear that the step is not done.
+#[test]
+fn r8_a_new_primary_hides_no_end_of_a_step() {
+    run(database(), async |db: &MongoDb| {
+        for is_renamed in [false, true] {
+            let its = Named::new(db, &format!("{is_renamed}")).await;
+            let at = its.at("a");
+            let (over, primary) = db.over_primary().await;
+            let far = over.process().await;
+            if is_renamed {
+                let other = renamed(its.run, its.start, "a", "b");
+                let steps = db.of("batchwright_step");
+                steps.insert_one(other).await.expect("no step");
+            }
+            primary.keeps(db, Keeps::Unknown).await;
+            if is_renamed {
+                its.split(&its.near, "b", &[]).await;
+            } else {
+                let failed = its.near.fail(&at, its.start, "it is broken", &[]).await;
+                failed.expect("no answer");
+            }
+            let (done, ()) = join(far.done(&at), primary.tells()).await;
+            let done = done.expect("no answer").expect("it is over");
+            let (name, failure) = (done.renamed_to.as_deref(), done.failure.as_deref());
+            match is_renamed {
+                true => assert_eq!((name, failure), (Some("b"), None)),
+                false => assert_eq!((name, failure), (None, Some("it is broken"))),
+            }
+        }
+    });
+}
+
+/// Somebody has completed a run, and then a process comes to a step that is there under another name. If the step is done, it hears the name.
+/// If its process had died before it had any parts, the run has ended without it.
+#[test]
+fn r8_another_name_in_a_run_that_has_ended() {
+    run(database(), async |db: &MongoDb| {
+        for is_done in [false, true] {
+            let its = Named::new(db, &format!("{is_done}")).await;
+            if is_done {
+                its.split(&its.near, "a", &["b"]).await;
+                let mut claim = own(&its.near, &its.at("a"), its.start, LONG).await;
+                let saved = save_and(db, &its.near, &mut claim, 1, true).await;
+                saved.expect("the owner can save");
+            } else {
+                let rows = [
+                    undecided(its.run, its.start, "a", "x"),
+                    renamed(its.run, its.start, "b", "a"),
+                ];
+                let steps = db.of("batchwright_step");
+                steps.insert_many(rows).await.expect("no step");
+            }
+            let over = doc! { "$set": { "state": "completed", "value": "null" } };
+            let runs = db.of("batchwright_run");
+            let over = runs.update_one(doc! { "_id": its.run }, over).await;
+            assert_eq!(over.expect("no answer").modified_count, 1);
+            let taken = its.take(&its.near, "b").await;
+            if is_done {
+                let Take::Done(done) = taken else {
+                    panic!("it is done: {taken:?}");
+                };
+                assert_eq!(done.renamed_to.as_deref(), Some("a"));
+            } else {
+                assert_eq!(taken, Take::Closed);
+            }
+        }
+    });
+}
+
+/// A program goes on without a step that has failed before it was split. Another version begins the step under another name at the same
+/// moment. Of the two names the first one stays. So either the step has failed, also for the other version. Or that one has it, and this
+/// program hears that it cannot go on without it.
+#[test]
+fn r8_a_step_that_has_failed_has_failed_under_all_names_or_under_none() {
+    run(database(), async |db: &MongoDb| {
+        for (fails, other) in [("a", "b"), ("b", "a")] {
+            let its = Named::new(db, fails).await;
+            let steps = db.of("batchwright_step");
+            let begun = undecided(its.run, its.start, other, fails);
+            steps.insert_one(begun).await.expect("no step");
+            let (client, decides) = db.line(on!("update", step)).await;
+            let late = db.store_of(&client);
+            decides.hold();
+            let (at, formerly) = (its.at(fails), [other.to_owned()]);
+            let mut failing = pin!(late.fail(&at, its.start, "it is broken", &formerly));
+            tokio::select! {
+                _ = &mut failing => panic!("it has an older name"),
+                () = decides.holds() => {}
+            }
+            let taken = its.take(&its.near, other).await;
+            assert_eq!(matches!(taken, Take::Part(_)), other == "a", "{taken:?}");
+            decides.go();
+            failing.await.expect("no answer");
+            let done = its.near.done(&at).await.expect("no answer");
+            let done = done.expect("it is over, or has another name");
+            if fails == "a" {
+                assert_eq!(done.failure.as_deref(), Some("it is broken"));
+                assert_eq!(its.ends("b").await, (Some("a".into()), None));
+            } else {
+                assert_eq!(done.renamed_to.as_deref(), Some("a"));
+                assert_eq!(its.take(&its.near, "a").await, Take::Wait);
+            }
+        }
+    });
+}
+
+/// The same program has died right after it had written that the step has failed. Somebody who asks whether it is done hears that it has
+/// failed, and not that it is done because it has no parts.
+#[test]
+fn r8_a_step_that_has_failed_before_it_was_split_is_not_done() {
+    run(database(), async |db: &MongoDb| {
+        let its = Named::new(db, "key").await;
+        let mut row = undecided(its.run, its.start, "a", "b");
+        row.remove("inputs");
+        row.extend(doc! { "parts": 0, "closing": "it is broken" });
+        let steps = db.of("batchwright_step");
+        steps.insert_one(row).await.expect("no step");
+        for (name, renamed_to) in [("a", None), ("b", Some("a"))] {
+            let done = its.near.done(&its.at(name)).await.expect("no answer");
+            let done = done.expect("it has ended");
+            let failure = renamed_to.is_none().then_some("it is broken");
+            assert_eq!(done.failure.as_deref(), failure, "{name}");
+            assert_eq!(done.renamed_to.as_deref(), renamed_to, "{name}");
+        }
+    });
+}
+
+/// A name leads to a step that a failover takes back. So nothing is made into another name for that. The same goes for the names of a
+/// step that was about to be ended.
+#[test]
+fn r8_a_step_that_a_failover_takes_back_keeps_no_name() {
+    run(database(), async |db: &MongoDb| {
+        let its = Named::new(db, "key").await;
+        let steps = db.of("batchwright_step");
+        let take_back = async |step: &str| {
+            let gone = steps.delete_one(doc! { "step": step }).await;
+            assert_eq!(gone.expect("no answer").deleted_count, 1);
+        };
+
+        let other = undecided(its.run, its.start, "a", "z");
+        steps.insert_one(other).await.expect("no step");
+        // First it finds that the older name is taken, and then it asks for the step that this leads to.
+        let (client, lines) = db.lines(["renamed_to", "majority"]).await;
+        let far = db.store_of(&client);
+        lines[0].hold();
+        let failover = fail_over(&lines, async || take_back("a").await);
+        join(its.split(&far, "b", &["a"]), failover).await;
+        own(&its.near, &its.at("b"), its.start, LONG).await;
+
+        let mut closing = undecided(its.run, its.start, "d", "e");
+        closing.insert("closing", "it is broken");
+        steps.insert_one(closing).await.expect("no step");
+        let (client, lines) = db.lines(["batchwright_step", "majority"]).await;
+        let far = db.store_of(&client);
+        lines[0].hold();
+        let failover = fail_over(&lines, async || take_back("d").await);
+        let (taken, ()) = join(its.take(&far, "d"), failover).await;
+        assert_eq!(taken, Take::Wait);
+        its.split(&its.near, "e", &[]).await;
+        own(&its.near, &its.at("e"), its.start, LONG).await;
+    });
+}
+
+/// Two processes want to be alone. The first one stands still at some request, for longer than its lease. The second one comes, and
+/// stands still at some request as well. Then the first one goes on, and after that the second one. They never both work, whatever
+/// each of them has seen and written before it stood still.
+#[test]
+fn r2_two_that_want_to_be_alone_and_stand_still_never_both_work() {
+    run(database(), async |db: &MongoDb| {
+        let lease = SHORT * 2;
+        let open = async |store: &Mongo, key: &str| {
+            let null = &Value::Null;
+            let opened = store.open("job", key, null, number(), lease, true).await;
+            opened.expect("no answer").other
+        };
+        let lines = pairs_of_lines(db, 16).await;
+        let count = lines.len();
+        // The number of the request at which each of them stands still, or `false` if it has fewer.
+        let both = async |first: usize, second: usize| {
+            let key = format!("{first}, {second}");
+            let ([one, two], [one_line, two_line]) = &lines[second % count];
+            one_line.end_after(first, End::Frozen);
+            let mut one = pin!(open(one, &key));
+            tokio::select! {
+                _ = &mut one => return (false, false),
+                () = one_line.frozen() => {}
+            }
+            sleep(lease + SHORT / 4).await;
+            two_line.end_after(second, End::Frozen);
+            let mut two = pin!(open(two, &key));
+            let two_first = tokio::select! {
+                other = &mut two => Some(other),
+                () = two_line.frozen() => None,
+            };
+            one_line.thaw();
+            let one = one.await;
+            let since = Instant::now();
+            two_line.thaw();
+            let stood_still = two_first.is_none();
+            let two = match two_first {
+                Some(other) => other,
+                None => two.await,
+            };
+            // After that the first one would count as dead.
+            let is_alive = since.elapsed() < lease;
+            let both = one.is_none() && two.is_none() && is_alive;
+            assert!(!both, "both of them work: {key}");
+            (true, stood_still)
+        };
+        each_twice(count, both).await;
+    });
+}
+
+/// What a start has written that began as long ago as this, and that is alive for as long as that.
+fn start_row(start: i64, run: i64, ago: Duration, left: Duration) -> Document {
+    let now = DateTime::now().timestamp_millis();
+    let since = DateTime::from_millis(now - ago.as_millis() as i64);
+    let until = DateTime::from_millis(now + left.as_millis() as i64);
+    doc! {
+        "_id": start, "run": run, "host": "a", "began_at": since, "seen_at": since, "until": until, "call": 0,
+    }
+}
+
+/// What it has written into the run if it wants to be alone.
+fn claim_row(call: i64, row: &Document) -> Document {
+    let mut claim = row.clone();
+    for name in ["_id", "run", "began_at"] {
+        claim.remove(name);
+    }
+    claim.insert("start", row.get_i64("_id").expect("no number"));
+    claim.insert("call", call);
+    claim
+}
+
+impl MongoDb {
+    /// A run that nobody works on.
+    async fn idle_run(&self, store: &Mongo) -> i64 {
+        let opened = store.open("job", "key", &Value::Null, 1, LONG, false);
+        let run = opened.await.expect("no run").run;
+        let ended = store.finish(run, 1, &Ending::Stopped(None), &[]).await;
+        ended.expect("the start is known");
+        run
+    }
+
+    async fn claim(&self, claim: Document) {
+        let claim = doc! { "$set": { "alone": claim } };
+        let claimed = self.of("batchwright_run").update_one(doc! {}, claim).await;
+        assert_eq!(claimed.expect("no answer").matched_count, 1);
+    }
+
+    async fn write_start(&self, row: Document) {
+        let written = self.of("batchwright_start").insert_one(row).await;
+        written.expect("no answer");
+    }
+}
+
+/// Whether a start that wants to be alone has to wait for another one.
+async fn is_in_the_way(store: &Mongo, start: i64, lease: Duration) -> bool {
+    let opened = store.open("job", "key", &Value::Null, start, lease, true);
+    opened.await.expect("no answer").other.is_some()
+}
+
+/// A start that wants to be alone has lost its place and has taken back what it had written, all but the wish that it stops. Then it has
+/// written itself into the run once more, and got no answer. So it has not looked at the others since. The next call does that.
+#[test]
+fn r2_a_start_that_got_no_answer_looks_at_the_others() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let run = db.idle_run(&store).await;
+        let mut row = start_row(2, run, SHORT, LONG);
+        row.extend(doc! { "stop": [run], "ended_at": DateTime::now(), "ending": "stopped" });
+        db.claim(claim_row(3, &start_row(2, run, Duration::ZERO, LONG)))
+            .await;
+        db.write_start(row).await;
+        let other = store.open("job", "key", &Value::Null, 4, LONG, false).await;
+        assert_eq!(other.expect("no answer").other, None, "it only joins");
+        assert!(is_in_the_way(&store, 2, LONG).await, "two of them work");
+    });
+}
+
+/// A start has stood still for longer than its lease, was about to end then, and has died after the first request for that. So it was heard of
+/// just now, and is dead all the same.
+#[test]
+fn r2_a_start_that_died_while_it_ended_is_in_nobodys_way() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let run = db.idle_run(&store).await;
+        let mut row = start_row(2, run, LONG, Duration::ZERO);
+        row.insert("seen_at", DateTime::now());
+        db.write_start(row).await;
+        assert!(!is_in_the_way(&store, 3, LONG).await);
+    });
+}
+
+/// A start has written itself into the run twice. Another one that wants to be alone has seen the first claim, whose time was over, and
+/// is slow with its own. That does not go in the place of the second one. Neither is that one over because the start had to end
+/// before that, in the same millisecond.
+#[test]
+fn r2_the_last_claim_of_a_start_counts() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let run = db.idle_run(&store).await;
+        let old = start_row(2, run, LONG, Duration::ZERO);
+        db.claim(claim_row(3, &old)).await;
+        let (client, line) = db.line(on!("update", run)).await;
+        let slow = db.store_of(&client);
+        line.hold();
+        let claims = async {
+            line.holds().await;
+            let row = start_row(2, run, Duration::ZERO, LONG);
+            db.claim(claim_row(4, &row)).await;
+            line.go();
+            row
+        };
+        let (is_late, mut row) = join(is_in_the_way(&slow, 5, LONG), claims).await;
+        assert!(is_late, "it has taken the place of another one");
+        row.insert("ended_at", row.get("seen_at").cloned());
+        db.write_start(row).await;
+        assert!(is_in_the_way(&store, 6, LONG).await);
+    });
+}
+
+/// A start that wants to be alone stands still until another one has taken its place, and is about to take back what it has written.
+/// That arrives so late that the start has asked again by then, and works. It does not take away what the next call has written.
+#[test]
+fn r2_a_late_call_does_not_hide_a_start_that_works() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let run = db.idle_run(&near).await;
+        let words = [on!("update", start), on!("delete", start)];
+        let (client, [writes, takes_back]) = db.lines(words).await;
+        let slow = db.store_of(&client);
+        let lease = SHORT * 2;
+        writes.hold();
+        let mut late = Box::pin(is_in_the_way(&slow, 2, lease));
+        tokio::select! {
+            _ = &mut late => panic!("it has to write itself down"),
+            () = writes.holds() => {}
+        }
+        sleep(lease + SHORT / 4).await;
+        assert!(!is_in_the_way(&near, 3, LONG).await, "the lease is over");
+        let ended = near.finish(run, 3, &Ending::Stopped(None), &[]).await;
+        ended.expect("the start is known");
+        takes_back.hold();
+        writes.go();
+        tokio::select! {
+            _ = &mut late => panic!("it has lost its place"),
+            () = takes_back.holds() => {}
+        }
+        drop(late);
+        assert!(!is_in_the_way(&near, 2, LONG).await, "nobody else is there");
+        takes_back.go();
+        sleep(SHORT).await;
+        let asked = near.stop("job", "key").await;
+        assert_eq!(asked.expect("no answer"), 1, "nobody can see that it works");
+    });
+}
+
+/// A start is cut off while it writes itself down, and this is still on its way. Others complete the round and begin the next one. The start
+/// asks again, is written down for that one, and somebody asks it to stop. Then the first write arrives. It does not put the start back
+/// into the old round, and the wish is still there.
+#[test]
+fn r29_a_late_call_does_not_take_the_wish_to_stop_away() {
+    run(database(), async |db: &MongoDb| {
+        for alone in [false, true] {
+            let near = completed(db).await;
+            near.again("job", "key").await.expect("it is completed");
+            let (client, line) = db.line(on!("update", start)).await;
+            let slow = db.store_of(&client);
+            let (null, start) = (Value::Null, number());
+            line.hold();
+            let mut late = Box::pin(slow.open("job", "key", &null, start, LONG, alone));
+            tokio::select! {
+                _ = &mut late => panic!("it has to write itself down"),
+                () = line.holds() => {}
+            }
+            drop(late);
+            if alone {
+                // Nobody else waits until its lease is over.
+                let gone = doc! { "$unset": { "alone": "" } };
+                let gone = db.of("batchwright_run").update_many(doc! {}, gone).await;
+                gone.expect("no answer");
+            }
+            completed(db).await;
+            near.again("job", "key").await.expect("it is completed");
+            let open = async || {
+                let opened = near.open("job", "key", &null, start, LONG, alone).await;
+                let opened = opened.expect("no answer");
+                assert_eq!(opened.other, None);
+                opened.run
+            };
+            let run = open().await;
+            let asked = near.stop("job", "key").await;
+            assert_eq!(asked.expect("no answer"), 1);
+            line.go();
+            sleep(SHORT).await;
+            let rows = db.of("batchwright_start");
+            let row = rows.find_one(doc! { "_id": start }).await;
+            let row = row.expect("no answer").expect("it is there");
+            assert_eq!(row.get_i64("run"), Ok(run));
+            assert_eq!(open().await, run);
+            let beat = near.beat(start, LONG, &[]).await.expect("no answer");
+            assert!(beat.stop, "it does not hear of the wish");
+            let ended = Ending::Completed(Value::Null);
+            let left = near.finish(run, start, &ended, &[]).await;
+            assert_eq!(left.expect("no answer"), [""; 0]);
+            near.delete(Duration::ZERO).await.expect("no answer");
+        }
+    });
+}
+
+/// Somebody asks all starts to stop, and is slow with it. Meanwhile others complete the round and begin the next one, for which a start is
+/// written down, and is asked to stop there as well. A late call of the same start puts it back into the old round, and then the
+/// first wish arrives. It takes nothing from the second one.
+#[test]
+fn r29_a_late_wish_to_stop_does_not_take_another_one_away() {
+    run(database(), async |db: &MongoDb| {
+        let near = completed(db).await;
+        near.again("job", "key").await.expect("it is completed");
+        let start = number();
+        let open = async || {
+            let opened = near.open("job", "key", &Value::Null, start, LONG, false);
+            opened.await.expect("no answer").run
+        };
+        let first = open().await;
+        let (client, line) = db.line(on!("update", start)).await;
+        let slow = db.store_of(&client);
+        line.hold();
+        let mut late = pin!(slow.stop("job", "key"));
+        tokio::select! {
+            _ = &mut late => panic!("it has to ask the start"),
+            () = line.holds() => {}
+        }
+        completed(db).await;
+        near.again("job", "key").await.expect("it is completed");
+        let second = open().await;
+        let asked = near.stop("job", "key").await;
+        assert_eq!(asked.expect("no answer"), 1);
+        let back = doc! { "$set": { "run": first } };
+        let starts = db.of("batchwright_start");
+        let back = starts.update_one(doc! { "_id": start }, back).await;
+        assert_eq!(back.expect("no answer").modified_count, 1);
+        line.go();
+        assert_eq!(late.await.expect("no answer"), 1);
+        assert_eq!(open().await, second);
+        let beat = near.beat(start, LONG, &[]).await.expect("no answer");
+        assert!(beat.stop, "it does not hear of the second wish");
+    });
+}
+
+/// The same start asks twice at once. The first call has found a round and stands still. Others complete it and begin the next one, for which
+/// the second call writes the start down, and somebody asks it to stop. Then the first call goes on. The wish is still there.
+#[test]
+fn r29_a_call_beside_another_one_does_not_take_the_wish_to_stop_away() {
+    run(database(), async |db: &MongoDb| {
+        let near = completed(db).await;
+        near.again("job", "key").await.expect("it is completed");
+        let (client, line) = db.line(on!("find", start)).await;
+        let slow = db.store_of(&client);
+        let (null, start) = (Value::Null, number());
+        line.hold();
+        let mut first = pin!(slow.open("job", "key", &null, start, LONG, true));
+        tokio::select! {
+            _ = &mut first => panic!("it has to look whether the start is there"),
+            () = line.holds() => {}
+        }
+        completed(db).await;
+        near.again("job", "key").await.expect("it is completed");
+        let open = async || {
+            let opened = near.open("job", "key", &null, start, LONG, true).await;
+            let opened = opened.expect("no answer");
+            assert_eq!(opened.other, None);
+            opened.run
+        };
+        let run = open().await;
+        let asked = near.stop("job", "key").await;
+        assert_eq!(asked.expect("no answer"), 1);
+        line.go();
+        let _ = first.await;
+        assert_eq!(open().await, run);
+        let beat = near.beat(start, LONG, &[]).await.expect("no answer");
+        assert!(beat.stop, "it does not hear of the wish");
+    });
+}
+
+/// Such a call has written the start into a round that is over by then, and that round is deleted with its starts. When the start writes
+/// itself down once more, it still hears that it was asked to stop in the last round.
+#[test]
+fn r29_a_wish_to_stop_is_not_deleted_with_another_round() {
+    run(database(), async |db: &MongoDb| {
+        let near = completed(db).await;
+        let runs = near.runs(&RunQuery::new()).await.expect("no answer");
+        let first = runs[0].run;
+        near.again("job", "key").await.expect("it is completed");
+        let (null, start) = (Value::Null, number());
+        let open = async || {
+            let opened = near.open("job", "key", &null, start, LONG, false);
+            opened.await.expect("no answer").run
+        };
+        let last = open().await;
+        let asked = near.stop("job", "key").await;
+        assert_eq!(asked.expect("no answer"), 1);
+        let (starts, moved) = (db.of("batchwright_start"), doc! { "run": first });
+        let moved = starts.update_one(doc! { "_id": start }, doc! { "$set": moved });
+        assert_eq!(moved.await.expect("no answer").modified_count, 1);
+        let deleted = near.delete(Duration::ZERO).await;
+        assert_eq!(deleted.expect("no answer"), 1);
+        assert_eq!(open().await, last);
+        let beat = near.beat(start, LONG, &[]).await.expect("no answer");
+        assert!(beat.stop, "it does not hear of the wish");
+    });
+}
+
+/// A start that wants to be alone is cut off while it writes itself down, and asks again. Right before it begins, it stands still until
+/// another one has taken its place. Then the first write arrives. It looks as if the start had just been heard of, but the start
+/// does not take it for its own.
+#[test]
+fn r2_a_late_call_does_not_make_a_start_look_alive() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        db.idle_run(&near).await;
+        let (client, first) = db.line(on!("update", start)).await;
+        let one = db.store_of(&client);
+        let words = [on!("update", start), on!("find", start)];
+        let (client, [writes, looks]) = db.lines(words).await;
+        let two = db.store_of(&client);
+        let lease = SHORT * 4;
+        first.hold();
+        let mut late = Box::pin(is_in_the_way(&one, 2, lease));
+        tokio::select! {
+            _ = &mut late => panic!("it has to write itself down"),
+            () = first.holds() => {}
+        }
+        drop(late);
+        writes.hold();
+        let mut next = pin!(is_in_the_way(&two, 2, lease));
+        tokio::select! {
+            _ = &mut next => panic!("it has to write itself down"),
+            () = writes.holds() => {}
+        }
+        looks.hold();
+        writes.go();
+        tokio::select! {
+            _ = &mut next => panic!("it has to look whether it is alive"),
+            () = looks.holds() => {}
+        }
+        sleep(lease + SHORT / 4).await;
+        assert!(!is_in_the_way(&near, 3, LONG).await, "the lease is over");
+        first.go();
+        sleep(SHORT / 2).await;
+        looks.go();
+        assert!(next.await, "two of them work");
+    });
+}
+
+/// A start that wants to be alone stands still at some request for as long as its lease, and somebody asks all starts to stop. If it is
+/// written down by then, it was asked as well, and hears of that, although it has to write itself down once more. That holds also if it
+/// gets no answer to its call then, at whatever request, and asks again, and if another start has taken its place meanwhile.
+#[test]
+fn r29_a_start_that_writes_itself_down_twice_hears_of_the_wish_to_stop() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let lines = pairs_of_lines(db, 8).await;
+        for is_replaced in [false, true] {
+            // Whether it has so many requests before and after it has stood still.
+            let stands_still = async |before: usize, after: usize| {
+                let (key, start) = (format!("{is_replaced}, {before}, {after}"), number());
+                let ([slow, _], [line, _]) = &lines[after % 8];
+                let open = async |store: &Mongo, start: i64| {
+                    let opened = store.open("job", &key, &Value::Null, start, SHORT, true);
+                    opened.await.expect("no answer")
+                };
+                line.end_after(before, End::Frozen);
+                let mut opens = pin!(open(slow, start));
+                tokio::select! {
+                    _ = &mut opens => return (false, false),
+                    () = line.frozen() => {}
+                }
+                // Before that there is nobody to be asked, or not even a run.
+                let is_asked = near.stop("job", &key).await.is_ok_and(|asked| asked == 1);
+                sleep(SHORT).await;
+                let other = number();
+                if is_replaced {
+                    assert_eq!(open(&near, other).await.other, None);
+                }
+                line.end_after(after, End::Frozen);
+                let is_cut_off = tokio::select! {
+                    _ = &mut opens => false,
+                    () = line.frozen() => true,
+                };
+                line.thaw();
+                if is_replaced {
+                    let run = open(&near, other).await.run;
+                    let ended = near.finish(run, other, &Ending::Stopped(None), &[]).await;
+                    assert_eq!(ended.expect("no answer"), [""; 0]);
+                }
+                assert_eq!(open(&near, start).await.other, None, "{key}");
+                let beat = near.beat(start, LONG, &[]).await.expect("no answer");
+                assert_eq!(beat.stop, is_asked, "{key}, cut off: {is_cut_off}");
+                (true, is_cut_off)
+            };
+            each_twice(8, stands_still).await;
+        }
+    });
+}
+
+/// Tries a call that stands still after so many requests, and once more or another one after so many others, until they have no more of
+/// them. `count` of these tries go side by side.
+async fn each_twice(count: usize, stands_still: impl AsyncFn(usize, usize) -> (bool, bool)) {
+    for before in 0.. {
+        for first in (0..).step_by(count) {
+            let all = (first..first + count).map(|after| stands_still(before, after));
+            let all = join_all(all).await;
+            if all.iter().any(|(is_late, _)| !is_late) {
+                return;
+            }
+            if all.iter().any(|(_, is_late)| !is_late) {
+                break;
+            }
+        }
+    }
+}
+
+/// A process has begun to end a step that has failed, or an operator to take one out, and has died after its first write. Whoever
+/// comes to the step next, or tries the same again, goes on with that. The first reason counts.
+#[test]
+fn r4_what_was_begun_with_a_step_is_brought_to_its_end() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        for (closing, by_operator) in [
+            ("it is broken", false),
+            ("it is broken", true),
+            (TAKEN_OUT, false),
+            (TAKEN_OUT, true),
+        ] {
+            db.set_version(None).await;
+            store.prepare().await.expect("no collections");
+            let (at, start) = parts(&store, 3).await;
+            let mut claim = own(&store, &at, start, LONG).await;
+            save_and(db, &store, &mut claim, 1, true)
+                .await
+                .expect("the owner can save");
+            let mut claim = own(&store, &at, start, LONG).await;
+            let begun = db.of("batchwright_step");
+            let begun = begun.update_one(doc! {}, doc! { "$set": { "closing": closing } });
+            assert_eq!(begun.await.expect("no step").matched_count, 1);
+            // The owner can still save what it is at, but nobody gets a part any more.
+            save(db, &store, &mut claim, 2)
+                .await
+                .expect("nobody has taken the part from it");
+            if by_operator {
+                let dropped = store.drop_step("job", "key", "step").await;
+                assert_eq!(dropped.is_ok(), closing == TAKEN_OUT, "{dropped:?}");
+            } else {
+                let waits = store.take(&at, start, number(), LONG, &[], &[]).await;
+                assert_eq!(waits.expect("no answer"), Take::Wait);
+            }
+            save(db, &store, &mut claim, 3)
+                .await
+                .expect_err("the part is gone");
+            // Ends what is still open of that. Otherwise the collections could not be removed for a minute.
+            store.release(claim.owner).await.expect("no answer");
+            let found = store.take(&at, start, number(), LONG, &[], &[]).await;
+            let Take::Done(done) = found.expect("no answer") else {
+                panic!("it is over");
+            };
+            let expected = (Some(closing), 2);
+            assert_eq!((done.failure.as_deref(), done.counts.written), expected);
+            assert!(db.table("step").await[0].get("closing").is_none());
+            assert!(db.table("lease").await.is_empty());
+        }
+    });
+}
+
+/// Somebody has done the last part since an operator has begun to take the step out. So it is done, and stays.
+#[test]
+fn r4_a_step_that_was_done_meanwhile_is_not_taken_out() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let begun = db.of("batchwright_step");
+        let begun = begun.update_one(doc! {}, doc! { "$set": { "closing": TAKEN_OUT } });
+        assert_eq!(begun.await.expect("no step").matched_count, 1);
+        save_and(db, &store, &mut claim, 1, true)
+            .await
+            .expect("the owner can save");
+        let refused = store.drop_step("job", "key", "step").await;
+        let refused = refused.expect_err("it is done").to_string();
+        assert!(refused.contains("is done"), "{refused}");
+        let done = store.done(&at).await.expect("no answer");
+        assert_eq!(done.expect("it is done").failure, None);
+        assert_eq!(db.table("step").await[0].get("closing"), None);
     });
 }
 
@@ -782,7 +2139,7 @@ fn r10_a_split_that_is_too_large_is_refused_with_a_reason() {
             ..at
         };
         let inputs = vec![Value::from("x".repeat(1 << 20)); 17];
-        let split = store.split(&at, start, &inputs, None, &[]).await;
+        let split = store.split(&at, start, &inputs, None, &[], &[]).await;
         let refused = split.expect_err("it does not fit").to_string();
         assert!(refused.contains("16 MB"), "{refused}");
     });
@@ -803,12 +2160,14 @@ async fn one_part(store: &Mongo) -> (StepId, i64) {
 
 async fn parts(store: &Mongo, count: usize) -> (StepId, i64) {
     let start = number();
-    let opened = store.open("job", "key", &Value::Null, start).await;
+    let opened = store
+        .open("job", "key", &Value::Null, start, LONG, false)
+        .await;
     let run = opened.expect("no run").run;
     let step = "step".into();
     let at = StepId { run, step };
     let inputs = vec![Value::Null; count];
-    let split = store.split(&at, start, &inputs, None, &[]).await;
+    let split = store.split(&at, start, &inputs, None, &[], &[]).await;
     split.expect("no part");
     (at, start)
 }
@@ -879,16 +2238,6 @@ async fn cut_off<T: Debug>(call: impl Future<Output = T>, line: &Line) {
         answer = call => panic!("the call was not held up: {answer:?}"),
         () = line.holds() => {}
     }
-}
-
-/// The words of a call that writes to one of our collections.
-macro_rules! on {
-    ($call:literal, part) => {
-        concat!($call, "\0\u{11}\0\0\0batchwright_part")
-    };
-    ($call:literal, lease) => {
-        concat!($call, "\0\u{12}\0\0\0batchwright_lease")
-    };
 }
 
 /// The number of a session stays in the lease, and whoever takes the part or gives the run up ends
@@ -1115,12 +2464,14 @@ fn r11_a_session_is_kept_if_the_lease_of_its_part_is_made_again() {
             let lease = lease().await;
             lease.is_some_and(|lease| lease.get_i64("owner").ok() == Some(owner))
         };
-        let opened = maker.open("job", "key", &Value::Null, start).await;
+        let opened = maker
+            .open("job", "key", &Value::Null, start, LONG, false)
+            .await;
         let run = opened.expect("no run").run;
         let step = "step".into();
         let at = StepId { run, step };
         making.hold();
-        let split = maker.split(&at, start, &[Value::Null], None, &[]);
+        let split = maker.split(&at, start, &[Value::Null], None, &[], &[]);
         cut_off(split, &making).await;
         taking.hold();
         let late = slow.take(&at, start, owner, LONG, &[], &[]);
@@ -1221,6 +2572,502 @@ fn r11_a_session_that_the_driver_has_back_is_not_ended_by_who_settles_a_commit()
     });
 }
 
+/// A run that is completed, and the store that has done it.
+async fn completed(db: &MongoDb) -> Mongo {
+    let store = db.process().await;
+    let (at, start) = one_part(&store).await;
+    let mut claim = own(&store, &at, start, LONG).await;
+    let saved = save_and(db, &store, &mut claim, number(), true).await;
+    saved.expect("the owner can save");
+    let ending = Ending::Completed(Value::Null);
+    let undone = store.finish(at.run, start, &ending, &[]).await;
+    assert_eq!(undone.expect("the run can be completed"), [""; 0]);
+    store
+}
+
+/// The numbers and rounds of the runs that are open.
+async fn open_runs(store: &Mongo) -> Vec<(i64, i32)> {
+    let runs = store.runs(&RunQuery::new().open()).await;
+    let runs = runs.expect("no answer").into_iter();
+    runs.map(|run| (run.run, run.round)).collect()
+}
+
+/// Somebody begins a run anew, and is slow with it. Meanwhile the run is deleted, and perhaps begun from the beginning by a
+/// new start. If so, there is no second open round beside that one. If not, the new round is there, as if it had come first,
+/// also if the slow one has died right after its write. The next start works on what is there, and completes it.
+#[test]
+fn r5_there_is_one_open_round_if_the_last_one_is_deleted_meanwhile() {
+    run(database(), async |db: &MongoDb| {
+        for (is_begun, dies) in [(true, false), (true, true), (false, false), (false, true)] {
+            let when = format!("begun: {is_begun}, dies: {dies}");
+            let store = completed(db).await;
+            let (client, line) = db.line(on!("insert", run)).await;
+            let slow = db.store_of(&client);
+            line.hold();
+            let again = tokio::spawn(async move { slow.again("job", "key").await });
+            line.holds().await;
+            let deleted = store.delete(Duration::ZERO).await;
+            assert_eq!(deleted.expect("no answer"), 1);
+            let begun = match is_begun {
+                true => Some(one_part(&store).await.0.run),
+                false => None,
+            };
+            if dies {
+                again.abort();
+                line.go();
+                sleep(SHORT).await;
+            } else {
+                line.go();
+                match again.await.expect("no end") {
+                    Ok(()) => assert!(!is_begun, "{when}"),
+                    Err(refused) => {
+                        let refused = refused.to_string();
+                        assert!(is_begun && refused.contains("is open"), "{when}: {refused}");
+                    }
+                }
+            }
+            let open = open_runs(&store).await;
+            let round = if is_begun { 1 } else { 2 };
+            assert_eq!((open.len(), open[0].1), (1, round), "{when}");
+            assert!(begun.is_none_or(|run| run == open[0].0), "{when}");
+            completed(db).await;
+            assert_eq!(open_runs(&store).await, [], "{when}");
+            store.delete(Duration::ZERO).await.expect("no answer");
+        }
+    });
+}
+
+/// Somebody begins the first round anew, and is slow with it. Meanwhile the second and the third round were completed, and the first two
+/// deleted. The late round is not the last one, so no start would come to it. It becomes the next one, also if the slow one has died after
+/// its write: then whoever begins the run anew next sees to that.
+#[test]
+fn r5_a_round_that_comes_too_late_is_not_left_behind() {
+    run(database(), async |db: &MongoDb| {
+        for dies in [false, true] {
+            let store = completed(db).await;
+            let (client, line) = db.line(on!("insert", run)).await;
+            let slow = db.store_of(&client);
+            line.hold();
+            let again = tokio::spawn(async move { slow.again("job", "key").await });
+            line.holds().await;
+            for _ in 0..2 {
+                store.again("job", "key").await.expect("it is completed");
+                completed(db).await;
+            }
+            let runs = db.of("batchwright_run");
+            let old = doc! { "$set": { "ended_at": DateTime::from_millis(0) } };
+            let old = runs.update_many(doc! { "round": { "$lt": 3 } }, old).await;
+            assert_eq!(old.expect("no answer").modified_count, 2);
+            let deleted = store.delete(Duration::from_secs(3600)).await;
+            assert_eq!(deleted.expect("no answer"), 2);
+            if dies {
+                again.abort();
+                line.go();
+                sleep(SHORT).await;
+                assert_eq!(open_runs(&store).await[0].1, 2, "the late round");
+                store.again("job", "key").await.expect("it is completed");
+            } else {
+                line.go();
+                let again = again.await.expect("no end");
+                again.expect("it is completed");
+            }
+            let open = open_runs(&store).await;
+            assert_eq!((open.len(), open[0].1), (1, 4), "dies: {dies}");
+            completed(db).await;
+            store.delete(Duration::ZERO).await.expect("no answer");
+        }
+    });
+}
+
+/// Somebody begins a run anew, and stands still at some request. If there is a new round by then, a start completes it. However that
+/// goes, the call has begun one round, and not one more.
+#[test]
+fn r5_a_call_begins_one_round() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let lines = pairs_of_lines(db, 8).await;
+        let runs = db.of("batchwright_run");
+        let stands_still = async |after: usize| {
+            let key = format!("{after}");
+            let ([slow, _], [line, _]) = &lines[after % 8];
+            let complete = async || {
+                let start = number();
+                let opened = near.open("job", &key, &Value::Null, start, LONG, false);
+                let opened = opened.await.expect("no run");
+                if opened.state == RunState::Open {
+                    let ending = Ending::Completed(Value::Null);
+                    let left = near.finish(opened.run, start, &ending, &[]).await;
+                    assert_eq!(left.expect("no answer"), [""; 0]);
+                }
+            };
+            complete().await;
+            line.end_after(after, End::Frozen);
+            let mut again = pin!(slow.again("job", &key));
+            let has_ended = tokio::select! {
+                begun = &mut again => Some(begun),
+                () = line.frozen() => None,
+            };
+            complete().await;
+            line.thaw();
+            let stood_still = has_ended.is_none();
+            let begun = match has_ended {
+                Some(begun) => begun,
+                None => again.await,
+            };
+            begun.expect("it was completed");
+            let rounds = runs.count_documents(doc! { "key": &key }).await;
+            assert_eq!(rounds.expect("no answer"), 2, "after {after} requests");
+            stood_still
+        };
+        for first in (0..).step_by(8) {
+            let all = (first..first + 8).map(&stands_still);
+            if join_all(all).await.contains(&false) {
+                break;
+            }
+        }
+    });
+}
+
+/// Somebody has died right after giving a run up, and before its owner was told. Whoever begins the run anew does that first, so that nobody
+/// works in the new round beside the old owner, and notes it, so that it is done once.
+#[test]
+fn r5_nobody_works_in_the_new_round_beside_an_old_owner() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let runs = db.of("batchwright_run");
+        let given_up = doc! { "$set": { "state": "abandoned", "ended_at": DateTime::now() } };
+        let given_up = runs.update_one(doc! {}, given_up).await;
+        assert_eq!(given_up.expect("no answer").modified_count, 1);
+        let (client, line) = db.line(on!("insert", run)).await;
+        let slow = db.store_of(&client);
+        line.hold();
+        let mut again = pin!(slow.again("job", "key"));
+        tokio::select! {
+            _ = &mut again => panic!("it has to make a round"),
+            () = line.holds() => {}
+        }
+        let saved = save(db, &store, &mut claim, 1).await;
+        saved.expect_err("the run is about to begin anew");
+        line.go();
+        again.await.expect("it was given up");
+        let left = doc! { "state": "abandoned", "left": true };
+        let left = runs.count_documents(left).await;
+        assert_eq!(left.expect("no answer"), 1);
+    });
+}
+
+/// A round was given up by somebody who has died before its owner was told, and begun anew by somebody who has died as well. The next start
+/// does that before it works in the new round, and so does whoever calls `again` once more, although the run is open.
+#[test]
+fn r5_whoever_comes_next_does_what_is_missing_of_a_round_that_was_given_up() {
+    run(database(), async |db: &MongoDb| {
+        for starts in [true, false] {
+            db.set_version(None).await;
+            let store = db.process().await;
+            store.prepare().await.expect("no collections");
+            let (at, start) = one_part(&store).await;
+            let mut claim = own(&store, &at, start, LONG).await;
+            let runs = db.of("batchwright_run");
+            let given_up = doc! { "$set": { "state": "abandoned", "ended_at": DateTime::now() } };
+            let given_up = runs.update_one(doc! {}, given_up).await;
+            assert_eq!(given_up.expect("no answer").modified_count, 1);
+            let next = doc! {
+                "_id": at.run - 1, "job": "job", "key": "key", "round": 2, "state": "open", "params": null, "steps": 0_i64,
+                "created_at": DateTime::now(),
+            };
+            runs.insert_one(next).await.expect("no round");
+            if starts {
+                let opened = store.open("job", "key", &Value::Null, number(), LONG, false);
+                assert_eq!(opened.await.expect("no answer").run, at.run - 1);
+            } else {
+                let refused = store.again("job", "key").await.expect_err("it is open");
+                assert!(refused.to_string().contains("is open"), "{refused}");
+            }
+            let saved = save(db, &store, &mut claim, 1).await;
+            saved.expect_err("the run has begun anew");
+        }
+    });
+}
+
+/// Somebody begins the first round anew, and is slow with it. Meanwhile a later round was given up, or the run was deleted and its new
+/// first round was. Whoever did that has died before the owner was told. When the slow one says that the run has begun anew, the
+/// owner cannot save any more.
+#[test]
+fn r5_a_late_round_comes_after_one_that_nobody_goes_on_with() {
+    run(database(), async |db: &MongoDb| {
+        for is_deleted in [false, true] {
+            let store = completed(db).await;
+            let (client, line) = db.line(on!("insert", run)).await;
+            let slow = db.store_of(&client);
+            line.hold();
+            let again = tokio::spawn(async move { slow.again("job", "key").await });
+            line.holds().await;
+            if is_deleted {
+                store.delete(Duration::ZERO).await.expect("no answer");
+            } else {
+                store.again("job", "key").await.expect("it is completed");
+                completed(db).await;
+                store.again("job", "key").await.expect("it is completed");
+            }
+            let (at, start) = one_part(&store).await;
+            let mut claim = own(&store, &at, start, LONG).await;
+            let runs = db.of("batchwright_run");
+            let given_up = doc! { "$set": { "state": "abandoned", "ended_at": DateTime::now() } };
+            let given_up = runs.update_one(doc! { "_id": at.run }, given_up).await;
+            assert_eq!(given_up.expect("no answer").modified_count, 1);
+            let others = doc! { "_id": { "$ne": at.run } };
+            runs.delete_many(others).await.expect("no answer");
+            line.go();
+            let again = again.await.expect("no end");
+            again.expect("it is not open");
+            let open = open_runs(&store).await;
+            let round = if is_deleted { 2 } else { 4 };
+            assert_eq!((open.len(), open[0].1), (1, round));
+            let saved = save(db, &store, &mut claim, 1).await;
+            saved.expect_err("somebody goes on with what was given up");
+            completed(db).await;
+            store.delete(Duration::ZERO).await.expect("no answer");
+        }
+    });
+}
+
+/// A run was begun anew, and then another primary has taken over. It does not know yet that the new round is sure, so the one before looks like
+/// the last one, and that is completed. A start waits until the primary knows better, and works in the new round.
+#[test]
+fn r5_a_new_primary_hides_no_round() {
+    run(database(), async |db: &MongoDb| {
+        let near = completed(db).await;
+        let (over, primary) = db.over_primary().await;
+        let far = over.process().await;
+        primary.keeps(db, Keeps::Unknown).await;
+        near.again("job", "key").await.expect("it is completed");
+        let opened = far.open("job", "key", &Value::Null, number(), LONG, false);
+        let (opened, ()) = join(opened, primary.tells()).await;
+        let opened = opened.expect("no answer");
+        assert_eq!(opened.state, RunState::Open);
+        assert_eq!(open_runs(&near).await, [(opened.run, 2)]);
+    });
+}
+
+/// Somebody begins a run anew, and is slow with it. Meanwhile the run is deleted, and begun from the beginning by a new start. Somebody
+/// gives that up, and dies before its owner is told. Then another primary takes over, and does not know yet that this is sure. When the
+/// slow one says that the run has begun anew, the owner cannot save any more.
+#[test]
+fn r5_a_new_primary_hides_no_round_that_was_given_up() {
+    run(database(), async |db: &MongoDb| {
+        let near = completed(db).await;
+        let (over, primary) = db.over_primary().await;
+        let (client, line) = over.line(on!("insert", run)).await;
+        let slow = over.store_of(&client);
+        line.hold();
+        let again = tokio::spawn(async move { slow.again("job", "key").await });
+        line.holds().await;
+        near.delete(Duration::ZERO).await.expect("no answer");
+        let (at, start) = one_part(&near).await;
+        let mut claim = own(&near, &at, start, LONG).await;
+        primary.keeps(db, Keeps::Unknown).await;
+        let given_up = doc! { "$set": { "state": "abandoned", "ended_at": DateTime::now() } };
+        let given_up = db.of("batchwright_run").update_one(doc! {}, given_up).await;
+        assert_eq!(given_up.expect("no answer").modified_count, 1);
+        line.go();
+        let (again, ()) = join(again, primary.tells()).await;
+        again.expect("no end").expect("it is not open");
+        let saved = save(db, &near, &mut claim, 1).await;
+        saved.expect_err("the run has begun anew");
+    });
+}
+
+/// Somebody begins a run anew, and stands still at some request. Others complete two more rounds and delete the older ones. It goes on,
+/// and stands still once more. The others complete what is open and delete all of it, complete the run from the beginning and begin it
+/// anew. When it goes on after that, there is one open round, and the next start works in it. No round that somebody has begun is gone.
+#[test]
+fn r5_nobody_takes_a_round_away_that_somebody_else_has_begun() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let lines = pairs_of_lines(db, 8).await;
+        let runs = db.of("batchwright_run");
+        let stands_still = async |before: usize, after: usize| {
+            let key = format!("{before}, {after}");
+            let ([slow, _], [line, _]) = &lines[after % 8];
+            let complete = async || {
+                let start = number();
+                let opened = near.open("job", &key, &Value::Null, start, LONG, false);
+                let run = opened.await.expect("no run").run;
+                let ending = Ending::Completed(Value::Null);
+                let left = near.finish(run, start, &ending, &[]).await;
+                assert_eq!(left.expect("no answer"), [""; 0]);
+                run
+            };
+            let delete = async |round: i32| {
+                let old = doc! { "key": &key, "state": "completed", "round": { "$lte": round } };
+                runs.delete_many(old).await.expect("no answer");
+            };
+            complete().await;
+            line.end_after(before, End::Frozen);
+            let mut again = pin!(slow.again("job", &key));
+            tokio::select! {
+                _ = &mut again => return (false, false),
+                () = line.frozen() => {}
+            }
+            for _ in 0..2 {
+                let _ = near.again("job", &key).await;
+                complete().await;
+            }
+            delete(2).await;
+            line.end_after(after, End::Frozen);
+            let is_late = tokio::select! {
+                _ = &mut again => false,
+                () = line.frozen() => true,
+            };
+            for _ in 0..2 {
+                delete(9).await;
+                complete().await;
+            }
+            let begun = near.again("job", &key).await;
+            let open = async || {
+                let open = runs.find(doc! { "key": &key, "state": "open" }).await;
+                let open = open.expect("no answer").try_collect::<Vec<_>>().await;
+                let open = open.expect("no answer");
+                assert_eq!(open.len(), 1, "{key}: {begun:?}");
+                open[0].get_i64("_id").expect("no number")
+            };
+            let its = open().await;
+            line.thaw();
+            if is_late {
+                let _ = again.await;
+            }
+            assert_eq!(open().await, its, "{key}: that round is gone");
+            assert_eq!(complete().await, its, "{key}: no start comes to it");
+            (true, is_late)
+        };
+        each_twice(8, stands_still).await;
+    });
+}
+
+/// Two begin a run anew after its third round. One of them has looked when the first one was over, so it comes too late with the second one.
+/// Both stand still at some request, and the last round is deleted. If one of them says that the run has begun anew, it has.
+#[test]
+fn r5_a_run_that_two_have_begun_anew_is_open() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let runs = db.of("batchwright_run");
+        let lines = (0..8).map(async |_| {
+            let words = [on!("insert", run), "no such word"];
+            let (client, [insert, late]) = db.lines(words).await;
+            let (other, line) = db.line("no such word").await;
+            (
+                db.store_of(&client),
+                insert,
+                late,
+                db.store_of(&other),
+                line,
+            )
+        });
+        let lines = join_all(lines).await;
+        let stands_still = async |first: usize, second: usize| {
+            let key = format!("{first}, {second}");
+            let (slow, insert, late, other, line) = &lines[second % 8];
+            let complete = async || {
+                let start = number();
+                let opened = near.open("job", &key, &Value::Null, start, LONG, false);
+                let run = opened.await.expect("no run").run;
+                let ending = Ending::Completed(Value::Null);
+                let left = near.finish(run, start, &ending, &[]).await;
+                assert_eq!(left.expect("no answer"), [""; 0]);
+            };
+            let delete = async |round: i32| {
+                let old = doc! { "key": &key, "state": "completed", "round": { "$lte": round } };
+                runs.delete_many(old).await.expect("no answer");
+            };
+            complete().await;
+            insert.hold();
+            let mut one = pin!(slow.again("job", &key));
+            tokio::select! {
+                _ = &mut one => panic!("its write is held"),
+                () = insert.holds() => {}
+            }
+            for _ in 0..2 {
+                near.again("job", &key).await.expect("it is completed");
+                complete().await;
+            }
+            delete(2).await;
+            late.end_after(first, End::Frozen);
+            insert.go();
+            let one_first = tokio::select! {
+                begun = &mut one => Some(begun),
+                () = late.frozen() => None,
+            };
+            line.end_after(second, End::Frozen);
+            let mut two = pin!(other.again("job", &key));
+            let two_first = tokio::select! {
+                begun = &mut two => Some(begun),
+                () = line.frozen() => None,
+            };
+            delete(3).await;
+            late.thaw();
+            let has_more = (one_first.is_none(), two_first.is_none());
+            let one = match one_first {
+                Some(begun) => begun,
+                None => one.await,
+            };
+            line.thaw();
+            let two = match two_first {
+                Some(begun) => begun,
+                None => two.await,
+            };
+            if one.is_ok() || two.is_ok() {
+                let open = runs.count_documents(doc! { "key": &key, "state": "open" });
+                let open = open.await.expect("no answer");
+                assert_eq!(open, 1, "{key}: {one:?}, {two:?}");
+            }
+            has_more
+        };
+        each_twice(8, stands_still).await;
+    });
+}
+
+/// A start finds no run, and is slow with it. Meanwhile others make it, complete it, begin it anew and delete the first
+/// round, and perhaps the second one is completed as well. What the slow one has seen is long over, so it takes the round
+/// that there is.
+#[test]
+fn r5_a_start_that_is_late_makes_no_round_beside_the_last_one() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        for is_completed in [false, true] {
+            // The first request with this word makes the run.
+            let (client, line) = db.line("params").await;
+            let slow = db.store_of(&client);
+            let late = async move {
+                let opened = slow.open("job", "key", &Value::Null, number(), LONG, false);
+                opened.await.expect("no answer")
+            };
+            line.hold();
+            let late = tokio::spawn(late);
+            line.holds().await;
+            completed(db).await;
+            store.again("job", "key").await.expect("it is completed");
+            let deleted = store.delete(Duration::ZERO).await;
+            assert_eq!(deleted.expect("no answer"), 1);
+            let open = open_runs(&store).await;
+            assert_eq!((open.len(), open[0].1), (1, 2));
+            if is_completed {
+                completed(db).await;
+            }
+            line.go();
+            let late = late.await.expect("no end");
+            assert_eq!(late.run, open[0].0);
+            let is_over = matches!(late.state, RunState::Completed(_));
+            assert_eq!(is_over, is_completed);
+            let left = open_runs(&store).await;
+            assert_eq!(left.is_empty(), is_completed, "{left:?}");
+            store.abandon("job", "key").await.ok();
+            store.delete(Duration::ZERO).await.expect("no answer");
+        }
+    });
+}
+
 /// Somebody gives the run up, and is slow with it. A late call with the number of the owner takes the part once more in
 /// between. The owner cannot go on with it all the same, so it locks nothing. It gives the part back, and the program goes
 /// on with something else.
@@ -1276,6 +3123,97 @@ fn r5_a_late_call_does_not_bring_an_owner_back() {
         assert!(is_lost(&*refused), "{refused}");
         let committed = other.commit_transaction().await;
         committed.expect("whoever gave the run up has ended a transaction of the program");
+    });
+}
+
+/// A call wants a part, and is slow with it. When it comes to the part, somebody has begun to end the step, or the one
+/// around it, and has looked already for what is not done. So the call must not get the part: what it saves would stand
+/// beside the failure.
+#[test]
+fn r4_a_late_call_gets_no_part_of_a_step_that_is_being_ended() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        for of_an_inner_one in [false, true] {
+            db.set_version(None).await;
+            store.prepare().await.expect("no collections");
+            let (at, start) = one_part(&store).await;
+            let mut wanted = at.clone();
+            if of_an_inner_one {
+                wanted.step = "step[0] > inner".into();
+                let around = own(&store, &at, start, LONG).await;
+                let split = store.split(&wanted, start, &[Value::Null], Some(&around), &[], &[]);
+                split.await.expect("no part");
+                store.release(around.owner).await.expect("no answer");
+            }
+            let (client, part) = db.line(on!("findAndModify", part)).await;
+            let slow = db.store_of(&client);
+            part.hold();
+            let late =
+                tokio::spawn(
+                    async move { slow.take(&wanted, start, number(), LONG, &[], &[]).await },
+                );
+            part.holds().await;
+
+            let step = doc! { "step": &*at.step };
+            let begun = doc! { "$set": { "closing": "it is broken" } };
+            let begun = db.of("batchwright_step").update_one(step, begun).await;
+            assert_eq!(begun.expect("no step").matched_count, 1);
+            // Only the calls that note the failure after the parts have no owner any more have this word.
+            let (client, failure) = db.line("$and").await;
+            let far = db.store_of(&client);
+            failure.hold();
+            let of = at.clone();
+            let ends = tokio::spawn(async move { far.fail(&of, start, "", &[]).await });
+            failure.holds().await;
+            part.go();
+            let late = late.await.expect("no end").expect("no answer");
+            assert_eq!(late, Take::Wait, "inside: {of_an_inner_one}");
+            failure.go();
+            let ended = timeout(SOON, ends).await.expect("no end");
+            ended.expect("no end").expect("the step cannot be ended");
+            let done = store.done(&at).await.expect("no answer");
+            let done = done.expect("it is over");
+            assert_eq!(done.failure.as_deref(), Some("it is broken"));
+        }
+    });
+}
+
+/// Somebody asks what a step came to, and has the sums of its parts when another process ends it. Whoever hears of the
+/// failure also hears of everything that was saved or in doubt before it.
+#[test]
+fn r4_whoever_hears_that_a_step_has_failed_gets_its_last_counts() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let claim = own(&store, &at, start, LONG).await;
+        let mut counts = Counts::default();
+        (counts.read, counts.written) = (3, 3);
+        let save = Save {
+            seq: 1,
+            counts,
+            sending: Some(json!({ "maybe": [4, 5] })),
+            ..Save::default()
+        };
+        let (client, [lease, step]) = db.lines(["batchwright_lease", "batchwright_step"]).await;
+        let (slow, of) = (db.store_of(&client), at.clone());
+        lease.hold();
+        let asked = tokio::spawn(async move { slow.done(&of).await });
+        lease.holds().await;
+        step.hold();
+        lease.go();
+        step.holds().await;
+
+        let tx = store.begin(&claim).await.expect("no transaction");
+        let saved = store.commit(tx, &claim, &save).await;
+        saved.expect("the owner can save");
+        let failed = store.fail(&at, start, "it is broken", &[]).await;
+        failed.expect("the step cannot be ended");
+        step.go();
+        let done = asked.await.expect("no end").expect("no answer");
+        let done = done.expect("it is over");
+        assert_eq!(done.failure.as_deref(), Some("it is broken"));
+        counts.in_doubt = 2;
+        assert_eq!(done.counts, counts);
     });
 }
 
@@ -1567,7 +3505,7 @@ fn r20_such_a_commit_is_noticed_also_if_the_save_is_too_large() {
             match store.commit(tx, &claim, &save).await {
                 Err(CommitError::Ended) if commits => {}
                 Err(CommitError::Refused(e)) if !commits => {
-                    assert_eq!(store.cause(&*e), Cause::Data, "{e}");
+                    assert_eq!(store.cause(&*e), Some(Cause::Data), "{e}");
                 }
                 other => panic!("the function commits: {commits}, but the answer is {other:?}"),
             }
@@ -1626,7 +3564,7 @@ fn r11_a_split_that_comes_after_the_next_owner_is_for_nobody() {
                     return;
                 }
                 line.hold();
-                let split = far.split(&load, start, &[Value::Null], Some(&around), &[]);
+                let split = far.split(&load, start, &[Value::Null], Some(&around), &[], &[]);
                 assert_eq!(split.await.expect("no split"), [""; 0]);
             };
             let next = async {
@@ -1722,7 +3660,7 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
         ..at.clone()
     };
     // It has no parts, so it is done.
-    let split = near.split(&before, start, &[], None, &[]).await;
+    let split = near.split(&before, start, &[], None, &[], &[]).await;
     split.expect("no step");
     let mut slow = own(&near, &at, start, SHORT).await;
     let saved = save(db, &near, &mut slow, 1).await;
@@ -1759,8 +3697,9 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     assert_eq!(taken.expect("no answer"), Take::Undone(seen.to_vec()));
     assert_eq!(leases().await, left, "as if nobody had come to it");
     if goes_on {
-        let lost = near.beat(start, &[(slow.owner, LONG)]).await;
-        assert_eq!(lost.expect("no answer"), [0; 0], "nobody has the part");
+        let beat = near.beat(start, LONG, &[(slow.owner, LONG)]).await;
+        let lost = beat.expect("no answer").lost;
+        assert_eq!(lost, [0; 0], "nobody has the part");
         let saved = save(db, &near, &mut slow, 2).await;
         saved.expect("the owner cannot save any more");
         let released = near.release(slow.owner).await;
@@ -1775,7 +3714,7 @@ async fn lose_a_step(db: &MongoDb, is_marked: bool, goes_on: bool) {
     assert_eq!(taken.expect("no answer"), Take::Undone(seen.to_vec()));
 
     // Once the step is done again, nothing is left of those who could not take the part.
-    let split = near.split(&before, start, &[], None, &[]).await;
+    let split = near.split(&before, start, &[], None, &[], &[]).await;
     split.expect("no step");
     line.go();
     let taken = far.take(&at, start, number(), LONG, &[], &seen).await;
@@ -1846,17 +3785,89 @@ fn r10_a_split_that_a_failover_takes_back_leaves_no_parts() {
         });
         let (taken, ()) = join(taken, failover).await;
         assert_eq!(taken.expect("no answer"), Take::Wait);
-        let split = near.split(&at, start, &[json!(3)], None, &[]).await;
+        let split = near.split(&at, start, &[json!(3)], None, &[], &[]).await;
         split.expect("no step");
         assert_eq!(own(&near, &at, start, LONG).await.input, json!(3));
     });
 }
 
-/// The same for the end of a run. It is open after that, and its owners go on.
+/// The same, and in its place there is another one by then, which has other parts. Perhaps somebody was about to end the first one. The
+/// second one has its own parts, and nobody ends it.
+#[test]
+fn r10_a_split_in_the_place_of_one_that_a_failover_takes_back_has_its_own_parts() {
+    run(database(), async |db: &MongoDb| {
+        for closing in [false, true] {
+            let its = Named::new(db, &format!("{closing}")).await;
+            let steps = db.of("batchwright_step");
+            let mut first = undecided(its.run, its.start, "a", "b");
+            first.extend(doc! { "parts": 0, "inputs": [] });
+            if closing {
+                first.insert("closing", "it is broken");
+            }
+            steps.insert_one(first).await.expect("no step");
+            let mut second = undecided(its.run, its.start, "a", "b");
+            second.extend(doc! { "parts": 2, "inputs": ["3", "3"] });
+            let (client, lines) = db.lines(["batchwright_step", "majority"]).await;
+            let far = db.store_of(&client);
+            lines[0].hold();
+            let failover = fail_over(&lines, async || {
+                let gone = steps.delete_one(doc! { "run": its.run, "step": "a" }).await;
+                assert_eq!(gone.expect("no answer").deleted_count, 1);
+                steps.insert_one(second).await.expect("no step");
+            });
+            let (taken, ()) = join(its.take(&far, "a"), failover).await;
+            let first = match taken {
+                Take::Part(claim) => claim,
+                Take::Wait => own(&far, &its.at("a"), its.start, LONG).await,
+                other => panic!("the step is there: {other:?}"),
+            };
+            let second = own(&its.near, &its.at("a"), its.start, LONG).await;
+            assert_eq!((first.input, second.input), (json!(3), json!(3)));
+        }
+    });
+}
+
+/// A run was given up, and a failover takes that back right when somebody wants to begin it anew and looks for that. So its owner goes
+/// on. After that it is given up once more, by somebody who dies before the owner is told. The next call does that.
+#[test]
+fn r5_a_run_that_was_given_up_twice_is_left_after_the_second_time() {
+    run(database(), async |db: &MongoDb| {
+        let near = db.process().await;
+        let (at, start) = one_part(&near).await;
+        let mut claim = own(&near, &at, start, LONG).await;
+        let runs = db.of("batchwright_run");
+        let set = async |state: &str| {
+            let set = doc! { "$set": { "state": state, "ended_at": DateTime::now() } };
+            let set = runs.update_one(doc! { "_id": at.run }, set).await;
+            assert_eq!(set.expect("no answer").modified_count, 1);
+        };
+        set("abandoned").await;
+        // First it looks for those whose owners were not told. That is the same request on both lines.
+        let (client, [durable, looks]) = db.lines(["majority", "left"]).await;
+        let far = db.store_of(&client);
+        let lines = [looks, durable];
+        lines[0].hold();
+        let failover = fail_over(&lines, async || set("open").await);
+        let (begun, ()) = join(far.again("job", "key"), failover).await;
+        begun.expect_err("a run that is open was begun anew");
+        let saved = save(db, &near, &mut claim, 1).await;
+        saved.expect("nobody has given it up");
+        set("abandoned").await;
+        near.again("job", "key").await.expect("it was given up");
+        let saved = save(db, &near, &mut claim, 2).await;
+        saved.expect_err("the run has begun anew");
+    });
+}
+
+/// The same for the end of a run. Most members do not have that yet when somebody wants to begin the run anew, and a failover takes it back.
+/// The run is open after that, and its owners go on.
 #[test]
 fn r5_a_run_whose_end_a_failover_takes_back_is_not_begun_anew() {
     run(database(), async |db: &MongoDb| {
         one_part(&db.process().await).await;
+        let (over, primary) = db.over_primary().await;
+        let far = over.process().await;
+        primary.keeps(db, Keeps::Unsure).await;
         let runs = db.of("batchwright_run");
         let set = async |state: &str| {
             let set = doc! { "$set": { "state": state } };
@@ -1864,13 +3875,10 @@ fn r5_a_run_whose_end_a_failover_takes_back_is_not_begun_anew() {
             assert_eq!(set.expect("no answer").modified_count, 1);
         };
         set("completed").await;
-        let (client, durable) = db.line("majority").await;
-        let far = db.store_of(&client);
-        durable.hold();
         let failover = async {
-            durable.holds().await;
+            sleep(SHORT).await;
             set("open").await;
-            durable.go();
+            primary.tells().await;
         };
         let (begun, ()) = join(far.again("job", "key"), failover).await;
         begun.expect_err("a run that is open was begun anew");
@@ -1997,6 +4005,27 @@ fn r7_no_lease_is_left_of_a_completed_run() {
             let left = leases.count_documents(doc! {}).await.expect("no answer");
             assert_eq!(left, 0, "after {call} calls");
         }
+    });
+}
+
+/// The owner of a part has died between its last save and the end of its lease, so that this is still there. An operator who looks at
+/// the steps only reads: a user that may not write in this database gets the same answer.
+#[test]
+fn r33_whoever_looks_at_the_steps_changes_nothing() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = one_part(&store).await;
+        let mut claim = own(&store, &at, start, LONG).await;
+        let leases = db.of("batchwright_lease");
+        let left = leases.find_one(doc! {}).await.expect("no answer");
+        let left = left.expect("there is no lease");
+        let saved = save_and(db, &store, &mut claim, 1, true).await;
+        saved.expect("it was not saved");
+        leases.insert_one(&left).await.expect("it is not back");
+        let steps = store.steps(at.run).await.expect("no steps");
+        assert_eq!((steps[0].done, steps[0].owned), (1, 0));
+        let left = leases.count_documents(doc! {}).await.expect("no answer");
+        assert_eq!(left, 1, "`steps` has deleted a row");
     });
 }
 
@@ -2248,7 +4277,7 @@ fn r15_a_request_to_end_a_transaction_is_made_again_if_it_got_lost() {
             };
             line.lose();
             let lost = in_time().await.expect_err("nobody hears of what got lost");
-            assert_eq!(far.cause(&*lost), Cause::Passing, "{lost}");
+            assert_eq!(far.cause(&*lost), Some(Cause::Passing), "{lost}");
             line.go();
             let made = in_time().await;
             made.unwrap_or_else(|e| panic!("`{call}` cannot be made again: {e}"));
@@ -2490,7 +4519,7 @@ async fn r19_a_server_that_ends_during_a_login_is_passing() {
             matches!(kind, ErrorKindOf::Authentication { .. }),
             "{error}"
         );
-        assert_eq!(store.cause(&error), cause, "{code}: {error}");
+        assert_eq!(store.cause(&error), Some(cause), "{code}: {error}");
     }
 }
 
@@ -2513,7 +4542,7 @@ async fn r19_what_the_server_calls_passing_is_passing() {
         let store = store.expect("no store");
         let rows = store.client().database("shop").collection("rows");
         let error = rows.insert_one(doc! {}).await.unwrap_err();
-        assert_eq!(store.cause(&error), cause, "{label}: {error}");
+        assert_eq!(store.cause(&error), Some(cause), "{label}: {error}");
     }
 }
 
@@ -2528,10 +4557,10 @@ fn r11_a_lease_is_renewed_while_others_wait_for_their_answers() {
         let starts = db.of("batchwright_start");
         let change = starts.update_one(doc! { "_id": slow }, doc! { "$set": { "host": "" } });
         change.session(&mut lock).await.expect("no start");
-        let slow = join_all((0..5).map(|_| store.beat(slow, &[])));
+        let slow = join_all((0..5).map(|_| store.beat(slow, LONG, &[])));
         let others = async {
             sleep(SHORT).await;
-            let beat = timeout(SOON, store.beat(quick, &[])).await;
+            let beat = timeout(SOON, store.beat(quick, LONG, &[])).await;
             let ended = lock.abort_transaction().await;
             ended.expect("the transaction cannot be ended");
             beat
@@ -2703,5 +4732,35 @@ fn r19_a_row_that_is_there_is_left_out_without_an_error() {
         assert_eq!(db.rows().await, [1, 2, 3]);
         let old = rows.find_one(doc! { "_id": 2_i64, "is": "old" }).await;
         assert!(old.expect("no answer").is_some(), "the row was changed");
+    });
+}
+
+/// 3 is there already. The function returns what the server says to each item, and the server has ended the transaction with the first
+/// error. So the item is found in another way, as with `write`, and nobody tries the same until the time for it is over.
+#[test]
+fn r21_an_item_that_the_server_refuses_is_set_aside_with_single_results() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let rows = store.client().database(&db.name);
+        let rows = rows.collection::<Document>("rows");
+        let there = rows.insert_one(doc! { "_id": 3_i64 }).await;
+        there.expect("the row cannot be written");
+        let work = async |cx: Cx<MongoTx>| {
+            let items = cx.step("step").read(records(1..=5)).max_rejects(5);
+            let write = async |tx: &mut MongoTx, items: &[i64]| {
+                let mut results = vec![];
+                for n in items {
+                    let insert = rows.insert_one(doc! { "_id": n });
+                    let written = insert.session(&mut **tx).await;
+                    results.push(written.map(drop).map_err(Into::into));
+                }
+                Ok(results)
+            };
+            Ok(items.write_each(write).await?)
+        };
+        let job = Job::new("job", 1).patience(Duration::from_secs(5));
+        let done = job.run(&store, work).await;
+        let counts = done.expect("only 3 is there already").value;
+        assert_eq!((counts.written, counts.rejected), (4, 1));
     });
 }

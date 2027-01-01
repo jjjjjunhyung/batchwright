@@ -48,7 +48,7 @@ const OPEN: &str = "batchwright_lease l join batchwright_part p on not p.done an
 /// Those of the steps {seen} that are not done, or not there (R12).
 const LOST: &str = "
     select name from unnest({seen}::text[]) as seen (name)
-    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name)
+    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name and s.renamed_to is null)
         or exists (select from {open} where l.run = $1 and l.step = seen.name)";
 
 /// Takes the row of the part as well as that of the lease. An old owner that is about to commit
@@ -148,7 +148,9 @@ pub(crate) fn lost(seen: &str) -> String {
 /// What a step came to whose parts are all done.
 pub(crate) const DONE: &str = "
 select case when count(*) = 1 then (array_agg(output::text))[1] end, coalesce(sum(read), 0)::bigint,
-    coalesce(sum(written), 0)::bigint, coalesce(sum(rejected), 0)::bigint, coalesce(sum(in_doubt), 0)::bigint
+    coalesce(sum(written), 0)::bigint, coalesce(sum(rejected), 0)::bigint, coalesce(sum(in_doubt), 0)::bigint,
+    (select failure from batchwright_step where run = $1 and step = $2),
+    (select renamed_to from batchwright_step where run = $1 and step = $2)
 from batchwright_part where run = $1 and step = $2";
 
 /// The same, but no row if one of them is not.
@@ -156,6 +158,18 @@ pub(crate) fn done_only() -> String {
     let all = "(select parts from batchwright_step where run = $1 and step = $2)";
     format!("{DONE} having count(*) filter (where done) = {all}")
 }
+
+/// Makes the older names $4 of the step $2 into other names for it, unless it is there already (R8). True for each that nobody has
+/// begun. Another one of them can have become another name for one of these: then it is that one that counts.
+///
+/// A row that is there already is changed into itself, because this waits for whoever has just made it, and then sees it. All of
+/// it is undone if the step does not begin, so that every other name is one for a step that is there.
+pub(crate) const NAMES: &str = "
+insert into batchwright_step as s (run, step, parts, start, renamed_to)
+select $1, name, 0, $3, $2 from (select distinct unnest($4::text[]) as name) as x
+where not exists (select from batchwright_step where run = $1 and step = $2) order by name
+on conflict (run, step) do update set renamed_to = s.renamed_to
+returning coalesce(renamed_to = $2 or renamed_to = any ($4), false)";
 
 /// $5 are steps that have to be done, and $6 is the owner of the part around, or 0. Nobody can take
 /// that part while its lease is locked here, so what is split belongs to the one who has it.
@@ -203,7 +217,7 @@ select step, owned from (
         and exists (select from {open} where l.run = s.run and l.step = s.step)
     union all
     select begun.step, null, false from unnest($4::text[]) as begun (step)
-    where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step)
+    where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
 ) as unfinished order by created_at, step";
 
 /// The first steps from $2 to $3, but not those inside of their parts (R28).
@@ -224,15 +238,18 @@ select step from (
         and exists (select from {open} where l.run = s.run and l.step = s.step)
     union all
     select begun.step, null from unnest($4::text[]) as begun (step)
-    where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step)
+    where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
 ) as undone order by created_at, step";
 
-/// The owners whose lease was not renewed, and whether they still seemed to have it. Passes over
+/// The owners whose lease was not renewed: those who still seemed to have it, and the others. Passes over
 /// those that somebody has locked, because it can be their owner who is about to end the part, and
 /// the heartbeat must not wait for that. `owner <> 0` is there for the index.
+///
+/// Also says whether somebody has asked the start to stop.
 pub(crate) const BEAT: &str = "
 with start as (
-    update batchwright_start set seen_at = clock_timestamp() where start = $1
+    update batchwright_start set seen_at = clock_timestamp(), until = clock_timestamp() + make_interval(secs => $4)
+    where start = $1 returning stop
 ), mine as (
     select l.run, l.step, l.part, beat.lease
     from batchwright_lease l join unnest($2, $3) as beat (owner, lease) using (owner)
@@ -241,9 +258,13 @@ with start as (
     update batchwright_lease l set until = clock_timestamp() + make_interval(secs => mine.lease)
     from mine where (l.run, l.step, l.part) = (mine.run, mine.step, mine.part)
     returning l.owner
+), others as (
+    select owner, exists (select from batchwright_lease l where l.owner = beat.owner and l.owner <> 0) as is_there
+    from unnest($2) as beat (owner) where owner not in (select owner from renewed)
 )
-select owner, exists (select from batchwright_lease l where l.owner = beat.owner and l.owner <> 0)
-from unnest($2) as beat (owner) where owner not in (select owner from renewed)";
+select coalesce((select stop from start), false),
+    (select coalesce(array_agg(owner), '{}') from others where is_there),
+    (select coalesce(array_agg(owner), '{}') from others where not is_there)";
 
 /// The last statement of every transaction. The setting is gone if the transaction is another one
 /// than it was at the beginning (R20).
@@ -276,3 +297,214 @@ from level";
 /// because nobody looks at the lease of a part that is done.
 pub(crate) const FORGET: &str =
     "delete from batchwright_lease where run = $1 and step = $2 and part = $3 and owner = $4";
+
+/// Until when a start counts as alive. A process of version 0.0.1 can still be at work after the tables were brought up to date. It
+/// only says when it was heard of, and most have the usual lease.
+macro_rules! alive_until {
+    () => {
+        "case when until > seen_at then until else seen_at + interval '30 seconds' end"
+    };
+}
+
+/// Whether a start is at work, as far as anybody knows.
+macro_rules! is_alive {
+    () => {
+        concat!(
+            "ended_at is null and ",
+            $crate::postgres::statements::alive_until!(),
+            " >= clock_timestamp()"
+        )
+    };
+}
+pub(crate) use {alive_until, is_alive};
+
+/// If a start is written down already, because an answer was lost, it counts as alive again. It can be there from an earlier round, in
+/// which it has done nothing. Nobody has asked it to stop in this one.
+macro_rules! or_again {
+    () => {
+        "
+on conflict (start) do update set run = excluded.run, seen_at = clock_timestamp(), until = excluded.until,
+    stop = batchwright_start.stop and batchwright_start.run = excluded.run"
+    };
+}
+
+/// Writes a start down.
+pub(crate) const START: &str = concat!(
+    "
+insert into batchwright_start (start, run, host, until)
+values ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))",
+    or_again!()
+);
+
+/// Writes a start down that wants to be alone, unless another one is at work on the run. Then says how that is called, when it was
+/// heard of last and for how many seconds it still counts as alive (R2). The run has to be locked before, in a statement
+/// before this one, so that this sees what the last one with the same wish has written. If an answer was lost, the start is known.
+/// Then nobody is in its way, unless its lease is over: others can have begun since then.
+pub(crate) const ALONE: &str = concat!(
+    "
+with other as (
+    select host, seen_at, ",
+    alive_until!(),
+    " as until from batchwright_start
+    where run = $2 and start <> $1 and ",
+    is_alive!(),
+    "
+        and not exists (select from batchwright_start where start = $1 and run = $2 and until >= clock_timestamp())
+    order by seen_at desc limit 1
+), mine as (
+    insert into batchwright_start (start, run, host, until)
+    select $1, $2, $3, clock_timestamp() + make_interval(secs => $4) where not exists (select from other)",
+    or_again!(),
+    "
+)
+select host, (extract(epoch from seen_at) * 1000000)::bigint, extract(epoch from until - clock_timestamp())::float8 from other"
+);
+
+/// Whether a run is open and knows this start, which has not ended. From here on nobody takes or splits anything.
+pub(crate) const AT_WORK: &str = "
+select from batchwright_run r join batchwright_start b using (run)
+where r.run = $1 and b.start = $2 and r.state = 'open' and b.ended_at is null for no key update of r";
+
+/// The same for a split. Several can do that at the same time.
+pub(crate) const WORKS: &str = "
+select from batchwright_run r join batchwright_start b using (run)
+where r.run = $1 and b.start = $2 and r.state = 'open' and b.ended_at is null for share of r";
+
+/// The step $2 of the run $1 and the steps inside of its parts, such as `$2[3] > load`. The range is for the index, and the
+/// backslash is the character after the bracket. Others can be in it as well, such as a step `$2[old]` at the top.
+const ITS: &str = r"run = $1 and (step = $2 or step >= $2 || '[' and step < $2 || E'\\'
+    and substr(step, length($2) + 1) ~ '^[[][0-9]+[]] > ')";
+
+/// Whether a step is there under this name, whether it is done, and whether somebody works on it or inside of it.
+pub(crate) fn state_of_step() -> String {
+    STATE_OF_STEP.replace("{its}", ITS).replace("{open}", OPEN)
+}
+
+const STATE_OF_STEP: &str = "
+select exists (select from batchwright_step where run = $1 and step = $2 and renamed_to is null),
+    not exists (select from {open} where l.run = $1 and l.step = $2),
+    exists (select from batchwright_lease where {its} and owner <> 0 and until >= clock_timestamp())";
+
+/// Waits for the owners of the parts of a step that are about to commit, and lets none of them do it after this.
+pub(crate) fn hold() -> String {
+    format!(
+        "select count(*) from (select from batchwright_part where {ITS} and not done for no key update) as held"
+    )
+}
+
+/// Notes why a step has failed that was never split (R4). Nothing happens if this is only another name of a step.
+pub(crate) const FAIL: &str =
+    "insert into batchwright_step (run, step, parts, start, failure) values ($1, $2, 0, $3, $4)
+    on conflict do nothing";
+
+/// Notes why a step has no result, and those inside of it that are not done either (R4).
+pub(crate) fn fail_all() -> String {
+    let undone = "exists (select from {open} where l.run = s.run and l.step = s.step)"
+        .replace("{open}", OPEN);
+    format!("update batchwright_step s set failure = $3 where {ITS} and {undone}")
+}
+
+/// The notes about items on their way out, for the parts that are left of that step.
+pub(crate) fn notes() -> String {
+    format!(
+        "select step, part, sending::text from batchwright_part where {ITS} and not done and sending is not null
+        order by step, part"
+    )
+}
+
+/// Records these items as set aside and in doubt (R22).
+pub(crate) const DOUBT: &str = "
+with doubt as (
+    select * from unnest($2, $3, $4, $5, $6) with ordinality as x (step, part, position, kind, reason, n)
+), counted as (
+    update batchwright_part p set in_doubt = in_doubt + x.items
+    from (select step, part, count(*) as items from doubt group by step, part) as x
+    where p.run = $1 and (p.step, p.part) = (x.step, x.part)
+)
+insert into batchwright_reject (run, step, part, position, kind, reason)
+select $1, step, part, position::json, kind, reason from doubt order by n";
+
+/// Ends what is left of that step. Its owners find that the parts are not their own any more.
+pub(crate) fn close() -> [String; 2] {
+    [
+        "update batchwright_part set owner = 0, done = true, sending = null where {its} and not done",
+        "delete from batchwright_lease where {its}",
+    ]
+    .map(|sql| sql.replace("{its}", ITS))
+}
+
+/// A time in microseconds, which every client can read.
+fn micros(time: &str) -> String {
+    format!("(extract(epoch from {time}) * 1000000)::bigint")
+}
+
+/// The runs of the job $1, or of all if that is null, only the open ones if $2, and $3 of them at most.
+pub(crate) fn runs() -> String {
+    let times = [
+        "r.created_at",
+        "r.ended_at",
+        "s.began_at",
+        "s.seen_at",
+        "s.ended_at",
+    ];
+    let [created, ended, start_began, start_seen, start_ended] = times.map(micros);
+    let is_alive = is_alive!();
+    format!(
+        "select r.run, r.job, r.key, r.round, r.state, r.params::text, r.value::text, {created}, {ended},
+            s.host, {start_began}, {start_seen}, {start_ended}, s.is_alive,
+            s.ending, s.failure
+        from (
+            select * from batchwright_run where ($1::text is null or job = $1) and (not $2 or state = 'open')
+            order by run desc limit $3
+        ) as r left join lateral (
+            select *, {is_alive} as is_alive from batchwright_start b where b.run = r.run
+            order by began_at desc, start desc limit 1
+        ) as s on true
+        order by r.run desc"
+    )
+}
+
+/// The steps of the run $1. A part is given up if its owners vanished $2 times.
+pub(crate) fn steps() -> String {
+    let [created, saved] = ["s.created_at", "p.saved_at"].map(micros);
+    let vanished = VANISHED.replace("{inside}", INSIDE).replace("$4", "0");
+    format!(
+        "select s.step, s.parts::bigint, s.failure, {created}, p.done, p.read, p.written, p.rejected, p.in_doubt, {saved},
+            l.owned, l.given_up
+        from batchwright_step s cross join lateral (
+            select count(*) filter (where done) as done, coalesce(sum(read), 0)::bigint as read,
+                coalesce(sum(written), 0)::bigint as written, coalesce(sum(rejected), 0)::bigint as rejected,
+                coalesce(sum(in_doubt), 0)::bigint as in_doubt, max(saved_at) as saved_at
+            from batchwright_part where run = s.run and step = s.step
+        ) as p cross join lateral (
+            select count(*) filter (where is_owned) as owned,
+                coalesce(array_agg(part order by part) filter (where not is_owned and vanished >= $2), '{{}}') as given_up
+            from (
+                select l.part, l.owner <> 0 and l.until >= clock_timestamp() as is_owned, {vanished} as vanished
+                from {OPEN} where l.run = s.run and l.step = s.step and (l.owner <> 0 or l.vanished > 0)
+            ) as l
+        ) as l
+        where s.run = $1 and s.renamed_to is null order by s.created_at, s.step"
+    )
+}
+
+/// The items of the run $1 that were set aside, without the first $2, and $3 at most.
+pub(crate) fn rejects() -> String {
+    let created = micros("created_at");
+    format!(
+        "select step, part, position::text, kind, reason, {created} from batchwright_reject
+        where run = $1 order by id offset $2 limit $3"
+    )
+}
+
+/// Deletes some of the runs that ended more than $1 seconds ago. Not too many at once, because all that they have goes with them,
+/// and nobody waits for that without an end.
+pub(crate) const DELETE: &str = "
+with old as (
+    select r.run, (select coalesce(sum(parts), 0) from batchwright_step s where s.run = r.run) as parts
+    from batchwright_run r where ended_at < clock_timestamp() - make_interval(secs => $1)
+    order by r.run limit 100
+), few as (
+    select run, sum(parts) over (order by run) - parts as before from old
+)
+delete from batchwright_run where run in (select run from few where before < 10000)";

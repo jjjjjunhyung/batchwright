@@ -1,6 +1,6 @@
 //! Delimited files.
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{BoxError, Error, ErrorKind, Result, Said, bad, has};
 use crate::shared::lock;
 use crate::source::{Reader, Record, Source};
 use serde::de::{
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,11 +33,18 @@ use std::time::{Duration, SystemTime};
 ///   step fails, because it does not go on in a file with other content. To get past bad rows, raise
 ///   [`max_rejects`](crate::Reading::max_rejects) and leave the file as it is. The corrected rows can be loaded from
 ///   another file under another key.
-/// - Empty lines are no rows. So a file with one column loses its empty values, unless they are written as `""`.
+/// - Empty lines are no rows. So a file with one column loses its empty values, unless they are written as `""`. An empty
+///   value is `None` for an `Option`, with quotes or without.
 /// - A row can have up to 64 MiB. A longer one ends the step, and so does a quote that is never closed, because the
 ///   rest of the file is inside of it. Any other row that is not valid counts as an item to blame.
+/// - If the quote at the end of a field is forgotten, the first one of a later field closes it. Nobody notices that, and the
+///   rows between the two are a part of one field. So if no value of your file can have a line end in it, let the function
+///   of the item refuse those that do.
 /// - `#[serde(deny_unknown_fields)]` tells you if a column has another name than its field. Without it, a field that is
 ///   an `Option` would just stay empty.
+/// - Columns that the type does not want are left out without a word: for a struct those without a field, and for a tuple
+///   those behind its last one, as for a struct without a header. If two columns have the same name, a map keeps the
+///   last one, and a struct with that field makes an error of every row.
 /// - A type that asks for any value, such as `rust_decimal::Decimal`, gets a number only if that is worth exactly what
 ///   the file says, and else the text. So every amount that a `Decimal` can hold is the same, but `1.10` becomes 1.1.
 ///   With `#[serde(with = "rust_decimal::serde::str")]`, from its feature `serde-with-str`, it keeps the last zero.
@@ -56,6 +63,14 @@ pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
         delimiter: b',',
         header: true,
         quotes: true,
+        quote: None,
+        escape: None,
+        comment: None,
+        skip: 0,
+        trim: false,
+        flexible: false,
+        decode: None,
+        by_time: false,
     };
     Csv {
         settings,
@@ -84,12 +99,22 @@ struct Known {
 
 type Stamp = (u64, SystemTime);
 
+type Decode = fn(&[u8]) -> Result<String>;
+
 #[derive(Debug, Clone)]
 struct Settings {
     path: PathBuf,
     delimiter: u8,
     header: bool,
     quotes: bool,
+    quote: Option<u8>,
+    escape: Option<u8>,
+    comment: Option<u8>,
+    skip: u64,
+    trim: bool,
+    flexible: bool,
+    decode: Option<Decode>,
+    by_time: bool,
 }
 
 impl<T> Csv<T> {
@@ -111,6 +136,87 @@ impl<T> Csv<T> {
         self.settings.quotes = quotes;
         self
     }
+
+    /// What a field is put in if it has a delimiter or a line end. `"` unless set. Two of them inside of a field stand
+    /// for one.
+    pub fn quote(mut self, quote: u8) -> Self {
+        self.settings.quote = Some(quote);
+        self
+    }
+
+    /// Inside of quotes, whatever comes after this byte is taken as it is, such as a quote after a backslash. There is
+    /// none unless set.
+    pub fn escape(mut self, escape: u8) -> Self {
+        self.settings.escape = Some(escape);
+        self
+    }
+
+    /// Leaves out every row that begins with this byte. It has to be the first one of its line. In a field in quotes it
+    /// is part of the text. All comments between two rows, and the row behind them, can have up to 64 MiB together.
+    ///
+    /// The names of the fields are left out as well if they come after such a byte, as in `#id,name`. Say `header(false)`
+    /// then, or the first row counts as the names.
+    ///
+    /// A comment ends with a `\n`. If a `\r` is in the middle of one, a row could begin behind it. Such a comment ends the
+    /// step, and a file whose lines all end with `\r` alone is refused at once.
+    pub fn comment(mut self, comment: u8) -> Self {
+        self.settings.comment = Some(comment);
+        self
+    }
+
+    /// Leaves out so many lines above the header, which are not part of the table. They still count for the numbers of
+    /// the lines below. A line ends with a `\n`. A file that does not have as many is refused, and so is one with a `\r` in
+    /// these lines that has no `\n` right behind it, because that could be the end of a line as well.
+    pub fn skip_lines(mut self, lines: u64) -> Self {
+        self.settings.skip = lines;
+        self
+    }
+
+    /// Leaves out the spaces and tabs around the names and the fields, also inside of quotes. A quote is only one if it
+    /// comes right after the delimiter, with or without this.
+    pub fn trim(mut self) -> Self {
+        self.settings.trim = true;
+        self
+    }
+
+    /// A row may have fewer or more fields than the first one. In a struct, one that is missing is `None` for an
+    /// `Option`, and an error for any other without `#[serde(default)]`. With `header(false)`, an `Option` needs that
+    /// as well. Those behind the last name are left out.
+    pub fn flexible(mut self) -> Self {
+        self.settings.flexible = true;
+        self
+    }
+
+    /// How the bytes of a name or a field become text, for a file that is not UTF-8. After an error the row is a bad item,
+    /// whatever the error looks like, unless it is marked: [`fatal`](crate::fatal) ends the step, and after
+    /// [`passing`](crate::passing) the row is read once more. An error in the header ends the step, or is tried again.
+    ///
+    /// The file is taken apart before that. So this is for encodings in which the delimiter, the quote and the line end
+    /// are the same single bytes as in ASCII, such as EUC-KR, CP949, Shift JIS, GBK and Latin-1. UTF-16 is none of
+    /// them. In Shift JIS and GBK, the second half of a letter can be any byte from `@` to `~`, such as `|` or `\`, so
+    /// none of these can be the delimiter, the quote or the escape.
+    ///
+    /// ```ignore
+    /// // With `encoding_rs`. Its `decode` changes the encoding if a field begins like a byte order mark.
+    /// let orders = csv::<Order>("orders.csv").decode(|bytes| {
+    ///     let (text, is_broken) = encoding_rs::EUC_KR.decode_without_bom_handling(bytes);
+    ///     if is_broken {
+    ///         return Err("this is not EUC-KR".into());
+    ///     }
+    ///     Ok(text.into_owned())
+    /// });
+    /// ```
+    pub fn decode(mut self, decode: fn(&[u8]) -> Result<String>) -> Self {
+        self.settings.decode = Some(decode);
+        self
+    }
+
+    /// Knows the file by its size and its time, so that a start does not read all of a very large one first. A copy is
+    /// another file then, and one that was changed without getting another size or time counts as the same.
+    pub fn by_time(mut self) -> Self {
+        self.settings.by_time = true;
+        self
+    }
 }
 
 impl<T> fmt::Debug for Csv<T> {
@@ -124,6 +230,13 @@ impl<T> fmt::Debug for Csv<T> {
 pub struct CsvPosition {
     line: u64,
     next: Place,
+}
+
+impl CsvPosition {
+    /// The line of the file on which the row begins. The first one is 1.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
 }
 
 /// The way the `csv` crate counts: bytes and records from 0, lines from 1.
@@ -144,8 +257,9 @@ pub struct CsvReader<T> {
     item: PhantomData<fn() -> T>,
 }
 
-/// What comes after the last byte of a file. It is a row of its own, unless a quote is still open.
-const LAST: &[u8] = b"\nend";
+/// One of them comes after the last byte of a file. It is a row of its own, unless a quote is still open. The
+/// delimiter, the quote, the escape and the comment can be four of these letters, so there are five.
+const LAST: [&[u8]; 5] = [b"\ne", b"\nn", b"\nd", b"\no", b"\nf"];
 
 /// A row that is longer than this most likely has a quote that is never closed. It must not fill
 /// the memory.
@@ -154,6 +268,64 @@ const LONGEST: u64 = 64 << 20;
 const NO_FILE: &str = "it is no file, or one that can be read only once, such as standard input or a pipe. A step that \
                        goes on has to read once more from the middle, so write the input to a file first";
 
+/// A line that is left out goes on to its `\n`. On this one there is a `\r` before that, and a row can come after it.
+fn can_hide_rows(line: u64) -> std::io::Error {
+    std::io::Error::other(format!(
+        "its lines end with `\\r` alone, or at least line {line} does, and `skip_lines` and `comment` go by `\\n`. \
+         Rows could be left out with that line, so give the file such line ends first"
+    ))
+}
+
+/// What comes before a row: empty lines and comments. The parser leaves them out without a word. This goes the same way,
+/// to know the line on which the row begins, and to find a comment that can have rows in it.
+struct Gap {
+    /// What a comment begins with.
+    comment: Option<u8>,
+    /// The line to which this has come.
+    line: u64,
+    at: At,
+}
+
+/// Where a [`Gap`] is on its line.
+enum At {
+    Begin,
+    /// Inside of a line that is left out, and whether a `\r` was there.
+    Comment(bool),
+    /// The row begins on this line.
+    Row,
+}
+
+impl Gap {
+    /// Goes on in the next bytes, up to the row.
+    fn pass(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while let [first, rest @ ..] = bytes {
+            match (&self.at, first) {
+                (At::Row, _) => break,
+                (_, b'\n') => (self.line, self.at, bytes) = (self.line + 1, At::Begin, rest),
+                (At::Begin, b'\r') => bytes = rest,
+                (At::Begin, _) if Some(*first) == self.comment => self.at = At::Comment(false),
+                (At::Begin, _) => self.at = At::Row,
+                (At::Comment(false), b'\r') => (self.at, bytes) = (At::Comment(true), rest),
+                // `\r\r\n` can be one line end or two. That matters only for whoever counts them.
+                (At::Comment(true), b'\r') if self.comment.is_some() => bytes = rest,
+                (At::Comment(true), _) => return Err(can_hide_rows(self.line)),
+                (At::Comment(false), _) => {
+                    let line = &bytes[..before(bytes, b'\n')?];
+                    bytes = &bytes[before(line, b'\r')?..];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many bytes come before the first one like this, or how many there are. A comment can be long, and nothing else in the
+/// standard library finds the end of it as fast.
+fn before(bytes: &[u8], byte: u8) -> std::io::Result<usize> {
+    let size = { bytes }.skip_until(byte)?;
+    Ok(size - usize::from(bytes[..size].ends_with(&[byte])))
+}
+
 /// A file with a row behind it. It remembers the last piece that was read from it.
 struct Pieces {
     file: File,
@@ -161,48 +333,64 @@ struct Pieces {
     whole: Option<u64>,
     /// How many it gave, if they were fewer or more.
     other: Option<u64>,
-    /// What is left of [`LAST`].
+    /// The one of [`LAST`] that comes after this file.
     last: &'static [u8],
+    /// What is left of it.
+    left: &'static [u8],
     /// Whether all of it was read.
     is_over: bool,
     /// The byte where the row begins that is read now, and a line before it.
     row: (u64, u64),
+    /// What is left out before that row.
+    gap: Gap,
     piece: Vec<u8>,
     /// Where the piece ends.
     end: u64,
-    /// The byte before the piece.
-    before: Option<u8>,
 }
 
 impl Pieces {
-    fn new(file: File, whole: Option<u64>) -> Self {
+    fn new(file: File, whole: Option<u64>, settings: &Settings, begin: &::csv::Position) -> Self {
+        let last = settings.last();
         Pieces {
             file,
             whole,
             other: None,
-            last: LAST,
+            last,
+            left: last,
             is_over: false,
-            row: (0, 0),
+            row: (begin.byte(), settings.skip),
+            gap: Gap {
+                comment: settings.comment,
+                line: begin.line(),
+                at: At::Begin,
+            },
             piece: vec![],
             end: 0,
-            before: None,
         }
     }
 
-    /// Whether this row, the one read last, has a quote that is still open where the file ends. If
-    /// not, it is [`LAST`], which the delimiter may have cut into fields.
-    fn is_open(&self, row: &::csv::ByteRecord, delimiter: u8) -> bool {
-        let last = LAST[1..].iter().filter(|byte| **byte != delimiter);
-        self.is_over && !row.as_slice().iter().eq(last)
+    /// Gets ready for the next row. The parser has come to this place, and has the rest of the piece already.
+    fn go_on(&mut self, at: &::csv::Position) -> std::io::Result<()> {
+        self.row = (at.byte(), at.line().saturating_sub(1));
+        (self.gap.line, self.gap.at) = (at.line(), At::Begin);
+        let rest = (self.end - at.byte()) as usize;
+        self.gap.pass(&self.piece[self.piece.len() - rest..])
     }
 
-    /// The byte before this place, if it was read lately.
-    fn before(&self, place: u64) -> Option<u8> {
-        let back = usize::try_from(self.end.checked_sub(place)?).ok()?;
-        match self.piece.len().checked_sub(back)? {
-            0 => self.before,
-            at => Some(self.piece[at - 1]),
-        }
+    /// Whether there is a `\n` after this place, and not far from it, or nothing at all.
+    fn has_newline(&mut self, place: u64) -> std::io::Result<bool> {
+        let mut next = vec![];
+        self.file.seek(SeekFrom::Start(place))?;
+        let mut rest = BufReader::new(&self.file).take(PIECE as u64);
+        rest.read_until(b'\n', &mut next)?;
+        self.file.seek(SeekFrom::Start(self.end))?;
+        Ok(next.is_empty() || next.ends_with(b"\n"))
+    }
+
+    /// Whether this row, the one read last, has a quote that is still open where the file ends. If not, it is what
+    /// comes after the file.
+    fn is_open(&self, row: &::csv::ByteRecord) -> bool {
+        self.is_over && row.as_slice() != &self.last[1..]
     }
 }
 
@@ -233,14 +421,19 @@ impl Read for Pieces {
             return Err(std::io::Error::other(what));
         }
         if size == 0 {
-            size = self.last.read(into)?;
+            size = self.left.read(into)?;
             self.is_over = size == 0;
         }
         if size > 0 {
-            self.before = self.piece.last().copied();
+            let mut piece = &into[..size];
             self.piece.clear();
-            self.piece.extend_from_slice(&into[..size]);
+            self.piece.extend_from_slice(piece);
+            if self.end == 0 {
+                // The mark is no part of the first line.
+                piece = piece.strip_prefix(b"\xef\xbb\xbf").unwrap_or(piece);
+            }
             self.end += size as u64;
+            self.gap.pass(piece)?;
         }
         Ok(size)
     }
@@ -249,8 +442,8 @@ impl Read for Pieces {
 impl Seek for Pieces {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         self.end = self.file.seek(to)?;
-        (self.last, self.is_over) = (LAST, false);
-        (self.before, self.piece) = (None, vec![]);
+        (self.left, self.is_over) = (self.last, false);
+        self.piece = vec![];
         Ok(self.end)
     }
 }
@@ -264,7 +457,7 @@ impl<T> fmt::Debug for CsvReader<T> {
 }
 
 impl Settings {
-    fn error(&self, what: &str, error: impl Into<crate::BoxError>) -> Error {
+    fn error(&self, what: &str, error: impl Into<BoxError>) -> Error {
         Error::new(
             ErrorKind::Function,
             format!("cannot {what} {}", self.path.display()),
@@ -272,9 +465,108 @@ impl Settings {
         .because(error)
     }
 
+    /// A setting that could not be followed is refused (R30).
+    fn check(&self) -> Result<()> {
+        let refuse = |what: String| Err(Error::new(ErrorKind::Misuse, what).into());
+        if !self.quotes && (self.quote.is_some() || self.escape.is_some()) {
+            return refuse("`quote` and `escape` do nothing with `quotes(false)`".into());
+        }
+        let quote = (self.quotes && self.quote.is_none()).then_some(b'"');
+        let mut taken = vec![Some(b'\n'), Some(b'\r'), quote];
+        for (name, byte) in [
+            ("delimiter", Some(self.delimiter)),
+            ("quote", self.quote),
+            ("escape", self.escape),
+            ("comment", self.comment),
+        ] {
+            if let (Some(is), true) = (byte, taken.contains(&byte)) {
+                let is = is.escape_ascii();
+                return refuse(format!(
+                    "`{name}(b'{is}')`: this byte means something else already"
+                ));
+            }
+            taken.push(byte);
+        }
+        Ok(())
+    }
+
+    /// What comes after the last byte of the file.
+    fn last(&self) -> &'static [u8] {
+        let taken = [Some(self.delimiter), self.quote, self.escape, self.comment];
+        let is_free = |last: &&[u8]| !taken.contains(&Some(last[1]));
+        let last = LAST.into_iter().find(is_free);
+        last.expect("four bytes cannot be five letters")
+    }
+
+    /// Where the header is, or the first row if there is none.
+    fn begin(&self, file: &File) -> Result<::csv::Position> {
+        let failed = |e| self.error("read", e);
+        let (mut bytes, mut file, mut part) = (0, BufReader::new(file), vec![]);
+        let mut gap = Gap {
+            comment: None,
+            line: 1,
+            at: At::Begin,
+        };
+        for line in 0..self.skip {
+            let before = bytes;
+            gap.at = At::Comment(false);
+            // It can be longer than the memory.
+            while matches!(gap.at, At::Comment(_)) {
+                part.clear();
+                let mut some = Read::by_ref(&mut file).take(PIECE as u64);
+                bytes += some.read_until(b'\n', &mut part).map_err(failed)? as u64;
+                gap.pass(&part).map_err(failed)?;
+                if part.is_empty() {
+                    break;
+                }
+            }
+            if bytes == before {
+                let what = format!("it has {line} lines, and {} are to be skipped", self.skip);
+                return Err(self.error("read", what).into());
+            }
+            if let At::Comment(true) = gap.at {
+                return Err(self.error("read", can_hide_rows(gap.line)).into());
+            }
+        }
+        let mut begin = ::csv::Position::new();
+        begin.set_byte(bytes).set_line(self.skip + 1);
+        Ok(begin)
+    }
+
+    /// A row that begins on this line, with its fields trimmed and decoded.
+    fn clean(&self, row: &::csv::ByteRecord, line: u64) -> Result<::csv::ByteRecord> {
+        let mut clean = ::csv::ByteRecord::with_capacity(row.as_slice().len(), row.len());
+        for (n, mut field) in row.iter().enumerate() {
+            if self.trim {
+                while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = field {
+                    field = rest;
+                }
+            }
+            match self.decode {
+                Some(decode) => {
+                    let text = decode(field).map_err(|error| NotDecoded {
+                        line,
+                        field: n,
+                        // It gets nothing but these bytes. So they are to blame, unless it says something else.
+                        error: if has::<Said>(&*error) {
+                            error
+                        } else {
+                            bad(error)
+                        },
+                    })?;
+                    clean.push_field(text.as_bytes());
+                }
+                None => clean.push_field(field),
+            }
+        }
+        clean.set_position(row.position().cloned());
+        Ok(clean)
+    }
+
     /// Opens the file. Whatever can be read only once is refused, and so nothing is opened that would wait for
     /// somebody to write.
     fn file(&self) -> Result<File> {
+        self.check()?;
         let path = &self.path;
         let about = std::fs::metadata(path).map_err(|e| self.error("open", e))?;
         if !about.is_file() {
@@ -300,6 +592,27 @@ impl Settings {
     }
 }
 
+/// A field that [`decode`](Csv::decode) could not read. The error it returned is the cause of this one, with its mark.
+#[derive(Debug)]
+struct NotDecoded {
+    line: u64,
+    field: usize,
+    error: BoxError,
+}
+
+impl fmt::Display for NotDecoded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NotDecoded { line, field, error } = self;
+        write!(f, "line {line}, field {field}: {error}")
+    }
+}
+
+impl std::error::Error for NotDecoded {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+
 impl<T: DeserializeOwned + Send> Source for Csv<T> {
     type Item = T;
     type Position = CsvPosition;
@@ -307,7 +620,7 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
     // It has nothing but whole numbers.
     const EXACT: bool = true;
 
-    /// The size of the file and a fingerprint of all of it.
+    /// The size of the file and a fingerprint of all of it, or its time.
     async fn describe(&self) -> Result<Value> {
         let failed = |e| self.settings.error("read", e);
         // A reader has seen that it is another one. Its size and its time may not tell.
@@ -316,6 +629,17 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
         }
         let mut file = self.settings.file()?;
         let about = file.metadata().map_err(failed)?;
+        if self.settings.by_time {
+            let time = about.modified().map_err(failed)?;
+            let (sign, since) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(since) => ("", since),
+                Err(before) => ("-", before.duration()),
+            };
+            let time = format!("{sign}{}.{:09}", since.as_secs(), since.subsec_nanos());
+            let what = json!({ "csv": { "bytes": about.len(), "time": time } });
+            lock(&self.known).read = Some((about.len(), what.clone()));
+            return Ok(what);
+        }
         let stamp = about.modified().ok().map(|time| (about.len(), time));
         if let Known {
             read: Some((_, what)),
@@ -353,27 +677,60 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
     async fn open(&self, after: Option<CsvPosition>) -> Result<CsvReader<T>> {
         let file = self.settings.file()?;
         let whole = lock(&self.known).read.as_ref().map(|(bytes, _)| *bytes);
+        let begin = self.settings.begin(&file)?;
         let mut rows = ::csv::ReaderBuilder::new()
             .delimiter(self.settings.delimiter)
-            .has_headers(self.settings.header)
             .quoting(self.settings.quotes)
-            .from_reader(Pieces::new(file, whole));
+            .quote(self.settings.quote.unwrap_or(b'"'))
+            .escape(self.settings.escape)
+            .comment(self.settings.comment)
+            .flexible(self.settings.flexible)
+            .from_reader(Pieces::new(file, whole, &self.settings, &begin));
+        // The first row is read here, wherever it is. A seek would look for it at the top of the file, unless it is
+        // told that it has it already.
+        rows.set_byte_headers(::csv::ByteRecord::new());
+        rows.seek(begin.clone())
+            .map_err(|e| self.settings.broken("skip lines in", e))?;
         // Also if there is no header: every row must have as many fields as the first one, and
         // reading may go on somewhere else.
-        let first = rows
-            .byte_headers()
-            .map_err(|e| self.settings.broken("read the first row of", e))?
-            .clone();
-        if rows.get_ref().is_open(&first, self.settings.delimiter) {
+        let mut first = ::csv::ByteRecord::new();
+        rows.read_byte_record(&mut first)
+            .map_err(|e| self.settings.broken("read the first row of", e))?;
+        if rows.get_ref().is_open(&first) {
             let what = "a quote in it is never closed";
             return Err(self.settings.error("read the first row of", what).into());
         }
-        if let Some(after) = after {
-            let mut position = ::csv::Position::new();
-            position
-                .set_byte(after.next.byte)
-                .set_line(after.next.line)
-                .set_record(after.next.record);
+        // In a file without any `\n` the first comment goes on to the end, and the rows before it would be written
+        // already.
+        let end = rows.position().clone();
+        if self.settings.comment.is_some() && end.line() == 1 {
+            let failed = |e| self.settings.error("read", e);
+            if !rows.get_mut().has_newline(end.byte()).map_err(failed)? {
+                return Err(failed(can_hide_rows(1)).into());
+            }
+        }
+        let header = match self.settings.header {
+            // The file has no row, and this one comes after its end.
+            true if rows.get_ref().is_over => Some(::csv::ByteRecord::new()),
+            true => {
+                let names = self.settings.clean(&first, rows.get_ref().gap.line);
+                Some(names.map_err(|e| self.settings.error("read the first row of", e))?)
+            }
+            false => None,
+        };
+        let go_on = match after {
+            Some(CsvPosition { next, .. }) => {
+                let mut position = ::csv::Position::new();
+                position
+                    .set_byte(next.byte)
+                    .set_line(next.line)
+                    .set_record(next.record);
+                Some(position)
+            }
+            // The first row is an item then.
+            None => header.is_none().then_some(begin),
+        };
+        if let Some(position) = go_on {
             rows.seek(position)
                 .map_err(|e| self.settings.broken("go on in", e))?;
         }
@@ -381,10 +738,32 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
             settings: self.settings.clone(),
             known: self.known.clone(),
             rows,
-            header: self.settings.header.then_some(first),
+            header,
             row: ::csv::ByteRecord::new(),
             item: PhantomData,
         })
+    }
+}
+
+impl<T: DeserializeOwned> CsvReader<T> {
+    /// What the job gets for the row that was read.
+    fn item(&self) -> Result<T> {
+        let names = self.header.as_ref();
+        let is_short = names.is_some_and(|names| names.len() > self.row.len());
+        let Exact(item) = if is_short || self.settings.trim || self.settings.decode.is_some() {
+            // The names of fields that are not there would be an error, also of columns that nobody wants.
+            let short = names.filter(|_| is_short).cloned().map(|mut names| {
+                names.truncate(self.row.len());
+                names
+            });
+            let row = self
+                .settings
+                .clean(&self.row, self.rows.get_ref().gap.line)?;
+            row.deserialize(short.as_ref().or(names))?
+        } else {
+            self.row.deserialize(names)?
+        };
+        Ok(item)
     }
 }
 
@@ -394,7 +773,8 @@ impl<T: DeserializeOwned + Send> Reader for CsvReader<T> {
 
     async fn next(&mut self) -> Result<Option<Record<T, CsvPosition>>> {
         let at = self.rows.position().clone();
-        self.rows.get_mut().row = (at.byte(), at.line().saturating_sub(1));
+        let ready = self.rows.get_mut().go_on(&at);
+        ready.map_err(|e| self.settings.error("read", e))?;
         let read = self.rows.read_byte_record(&mut self.row);
         // The engine asks what the file is now, and hears it from `describe`. It does not save what it has read since
         // the last chunk then, as it would after an error.
@@ -411,18 +791,13 @@ impl<T: DeserializeOwned + Send> Reader for CsvReader<T> {
             line: next.line(),
             record: next.record(),
         };
-        // The position the `csv` crate gives a row can be before the end of the line before it,
-        // and before empty lines. So the line is counted back from the end of the row.
-        let is_newline = |byte: &&u8| **byte == b'\n';
-        let inside = self.row.as_slice().iter().filter(is_newline).count() as u64;
-        let ended = u64::from(self.rows.get_ref().before(next.byte) == Some(b'\n'));
-        let line = next.line.saturating_sub(inside + ended).max(1);
+        // The position the `csv` crate gives a row can be before the end of the line before it, and before empty lines.
+        let line = self.rows.get_ref().gap.line;
         if let Some(mut position) = self.row.position().cloned() {
             position.set_line(line);
             self.row.set_position(Some(position));
         }
-        let delimiter = self.settings.delimiter;
-        if self.rows.get_ref().is_open(&self.row, delimiter) {
+        if self.rows.get_ref().is_open(&self.row) {
             let what = format!("a quote in the row on line {line} is never closed");
             return Err(self.settings.error("read", what).into());
         }
@@ -430,11 +805,7 @@ impl<T: DeserializeOwned + Send> Reader for CsvReader<T> {
             return Ok(None);
         }
         let item = match read {
-            Ok(_) => self
-                .row
-                .deserialize(self.header.as_ref())
-                .map(|Exact(item)| item)
-                .map_err(Into::into),
+            Ok(_) => self.item(),
             Err(e) => match e.kind() {
                 ::csv::ErrorKind::UnequalLengths {
                     expected_len, len, ..
@@ -793,6 +1164,116 @@ mod tests {
         assert_eq!(ids(&all), [Some(1), None, Some(3)]);
         let after = rest(&source, Some(all[0].1.clone())).await;
         assert_eq!(ids(&after), [None, Some(3)]);
+    }
+
+    /// The `csv` crate reads the same rows out of a random mix, with every mix of settings. Whoever goes on after any
+    /// of them gets the ones behind it, on the same lines.
+    #[tokio::test]
+    async fn r26_a_file_with_any_settings_has_the_rows_that_the_csv_crate_finds() {
+        let mut state = 1_u64;
+        let mut random = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        let all = async |source: &Csv<Vec<String>>, after: Option<CsvPosition>| {
+            let mut reader = source.open(after).await?;
+            let mut all = vec![];
+            while let Some((row, at)) = reader.next().await? {
+                all.push((row.map_err(|_| "broken"), at));
+            }
+            Ok::<_, crate::BoxError>(all)
+        };
+        let mut found = 0;
+        for _ in 0..2_000 {
+            // Some of the letters can come after a file.
+            let mut special = b",;'\"\\#ednof".to_vec();
+            let [delimiter, quote, escape, comment] =
+                [0; 4].map(|_| special.swap_remove(random(special.len())));
+            let [has_escape, has_comment, has_header, is_flexible] = [0; 4].map(|_| random(2) == 0);
+            let skip = random(3);
+            let mut text = vec![];
+            for _ in 0..random(30) {
+                let pieces: [&[u8]; 9] = [
+                    b"a",
+                    b"\n",
+                    b"\r\n",
+                    b"\r",
+                    b" ",
+                    &[delimiter],
+                    &[quote],
+                    &[escape],
+                    &[comment],
+                ];
+                text.extend_from_slice(pieces[random(pieces.len())]);
+            }
+            let whole = [b"\n".repeat(skip), text.clone()].concat();
+            let file = file("settings", &whole);
+            let mut source = csv::<Vec<String>>(&file).delimiter(delimiter).quote(quote);
+            let mut bare = ::csv::ReaderBuilder::new();
+            bare.delimiter(delimiter)
+                .quote(quote)
+                .has_headers(has_header)
+                .flexible(is_flexible);
+            source = source.header(has_header).skip_lines(skip as u64);
+            if has_escape {
+                source = source.escape(escape);
+                bare.escape(Some(escape));
+            }
+            if has_comment {
+                source = source.comment(comment);
+                bare.comment(Some(comment));
+            }
+            if is_flexible {
+                source = source.flexible();
+            }
+            // One that is never closed is an error here, and the rest of the file is one field there. A comment that goes on
+            // after a `\r` is an error, too.
+            let Ok(rows) = all(&source, None).await else {
+                continue;
+            };
+            // Without a line end after it, a comment at the end is a row there.
+            text.push(b'\n');
+            let bare = bare.from_reader(&*text);
+            let bare = bare.into_deserialize::<Vec<String>>();
+            let bare: Vec<_> = bare.map(|row| row.map_err(|_| "broken")).collect();
+            let what = format!("{:?} in {source:?}", String::from_utf8_lossy(&text));
+            let begins_on = |line| {
+                let mut from = csv::<Vec<String>>(&file);
+                from.settings = source.settings.clone();
+                from.header(false).flexible().skip_lines(line - 1)
+            };
+            // With a `\r` alone, two rows can be on one line.
+            let is_mac = whole
+                .iter()
+                .enumerate()
+                .any(|(n, byte)| *byte == b'\r' && whole.get(n + 1) != Some(&b'\n'));
+            let read: Vec<_> = rows.iter().map(|(row, _)| row.clone()).collect();
+            assert_eq!(read, bare, "{what}");
+            for (n, (row, at)) in rows.iter().enumerate() {
+                let left = all(&source, Some(at.clone())).await.unwrap();
+                assert_eq!(left, rows[n + 1..], "after row {n} of {what}");
+                // The row is the first one for whoever begins on its line, and this is not one that is left out.
+                if !is_mac {
+                    let begins = begins_on(at.line());
+                    let rows = all(&begins, None).await.unwrap();
+                    assert!(
+                        row.is_err() || rows[0].0 == *row,
+                        "line {} of {what}",
+                        at.line()
+                    );
+                    let line = whole
+                        .split(|byte| *byte == b'\n')
+                        .nth(at.line() as usize - 1);
+                    let first = line.unwrap().first();
+                    assert!(first.is_some_and(|byte| *byte != b'\r'), "{what}");
+                    assert!(!has_comment || first != Some(&comment), "{what}");
+                }
+                found += 1;
+            }
+        }
+        assert!(found > 1_000, "{found}");
     }
 
     #[tokio::test]

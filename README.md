@@ -6,6 +6,10 @@
 
 Batch jobs in Rust that carry on where they were killed.
 
+This is for the batch processing that Java programs do with Spring Batch: imports, exports, nightly runs and ETL, with
+chunks, restart, bad items that are set aside, parallel parts and more than one process. It has no beans, no builders and
+no XML.
+
 A job is an ordinary `async fn` made of steps. What a step has done is saved in your own database, in the
 same transaction as the rows it writes. Kill the process at any moment and start it again: it goes on
 after the last chunk that was committed, and every row is there once.
@@ -23,7 +27,7 @@ MongoDB, every row is there once.][overview]
 
 ```rust,no_run
 use batchwright::{Cx, Job, Result, csv};
-use batchwright::postgres::{Pg, PgTx, pool_options};
+use batchwright::postgres::{Pg, PgTx};
 
 #[derive(serde::Deserialize)]
 struct Order {
@@ -53,7 +57,7 @@ async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let store = Pg::new(pool_options().connect("postgres://localhost/shop").await?);
+    let store = Pg::connect("postgres://localhost/shop").await?;
     store.prepare().await?; // creates the tables of batchwright, if they are not there
 
     // The name of the job, and what this run is for. The same two again carry the run on.
@@ -82,7 +86,7 @@ This goes into `Cargo.toml`:
 
 ```toml
 [dependencies]
-batchwright = { version = "0.0.1", features = ["postgres"] }
+batchwright = { version = "0.1.0", features = ["postgres"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] } # and `tls-rustls` if the database wants it
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
@@ -95,11 +99,41 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 | `.read(..).write(..)` | items, into the database, in chunks | exactly once |
 | `.tx(..)` | one transaction | exactly once |
 | `.read(..).send(..)` | items, to somewhere else, in chunks | once. Each crash leaves at most one chunk per part in doubt, and you say beforehand whether it is sent again or left out and recorded |
+| `.write_each(..)`, `.send_each(..)` | the same, with a function that has a result for each item | as above. Only the items without an answer are in doubt |
 | `.run(..)` | anything | at least once |
 | `.parts(..).each(..)` | any of these, for many parts at the same time | as above |
 
 To use more processes, start the same job with the same key more than once. Each part belongs to one of
-them at a time, and if one dies, the others take over.
+them at a time, and if one dies, the others take over. A job that must not run twice at the same time says so with
+`Job::alone`.
+
+A server starts a job beside its other work with `Job::spawn`.
+
+## When something goes wrong
+
+A database that is away, a deadlock and a call without an answer are tried again without asking. Every other error of a
+function is about the item it was called for, unless the function says something else:
+
+| The function returns | What happens |
+|---|---|
+| `Err(error)` in `.map(..)`, or an item that the database refuses | the item is a bad one. It is set aside in a table with its position and the reason, up to `.max_rejects(10)`, and then the step ends |
+| `Err(passing(error))` | the same is tried again, with longer and longer pauses, for 2 minutes unless set |
+| `Err(bad(error))` | the item is a bad one, whatever the error looks like |
+| `Err(fatal(error))` | the step ends at once, and no item is to blame |
+
+A step that has ended with an error leaves the run open, and the next start goes on there. If the job can do without the
+step, `cx.go_on_without(error)` says so, and all later starts take the same way.
+
+## Watching it
+
+Every start says through [tracing](https://crates.io/crates/tracing) when it begins and ends, what each step has done,
+which items were set aside, what it waits for and why it tries something again. One line in `main` shows it on the terminal,
+with the crate `tracing-subscriber`: `tracing_subscriber::fmt().init();`. The report of a job has the counts and the time of
+each step.
+
+The database has the same for later. `store.runs(..)`, `store.steps(run)` and `store.rejects(run, ..)` read it, and `stop`,
+`abandon`, `again`, `unblock`, `drop_step` and `delete` are for whoever has to step in. An
+[example][operate] makes a small command line program of them.
 
 ## What it does not do
 
@@ -114,10 +148,15 @@ them at a time, and if one dies, the others take over.
 |---|---|
 | `postgres` | PostgreSQL 13 to 18, through [sqlx](https://crates.io/crates/sqlx). Needs Rust 1.94 |
 | `mongodb` | MongoDB 6 to 8 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb). Needs Rust 1.94.1 |
+| none | the memory of the program, with `batchwright::memory`. For tests, and for jobs that nobody has to carry on after a crash |
+
+The engine opens connections of its own beside those of your pool, so that a job that uses up the pool cannot stop its
+heartbeat. In PostgreSQL these are up to four and one for each transaction in which a function works at the same time.
+`Pg::max_transactions` limits them.
 
 ## Why you can rely on it
 
-[docs/rules.md][rules] says in 31 rules what the engine does, and what it cannot do. The tests are
+[docs/rules.md][rules] says in 33 rules what the engine does, and what it cannot do. The tests are
 written from the rules, not from the code:
 
 - Small jobs are run with a fault at every single call to the database, and with pairs of faults: the
@@ -130,9 +169,15 @@ written from the rules, not from the code:
 - [The tables, what to ask them, and what to do when a run is stuck][tables]
 - [Coming from Spring Batch][spring-batch]
 
-## Status
+## Versions
 
-An early release. The tables and the functions can still change with every version.
+- **The tables** of 0.1 can be brought up to date by every later version, with `prepare` or with the statements in
+  `UPGRADES`, and a run that is open then can be carried on. An older version refuses newer tables instead of guessing.
+- **The functions** only change in a way that breaks a program with a new second number, such as 0.2.
+- **The drivers** are part of the functions, because yours get a transaction of sqlx 0.9 or a session of the MongoDB driver 3. A new
+  major version of one of them, or a newer Rust than now, comes with a new second number as well.
+
+[The changelog][changelog] says what changes for a program with each version.
 
 ## License
 
@@ -148,5 +193,7 @@ terms or conditions.
 [sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
 [tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
 [spring-batch]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/spring-batch.md
+[operate]: https://github.com/jjjjjunhyung/batchwright/blob/main/crates/batchwright/examples/operate_postgres.rs
+[changelog]: https://github.com/jjjjjunhyung/batchwright/blob/main/CHANGELOG.md
 [apache]: https://github.com/jjjjjunhyung/batchwright/blob/main/LICENSE-APACHE
 [mit]: https://github.com/jjjjjunhyung/batchwright/blob/main/LICENSE-MIT

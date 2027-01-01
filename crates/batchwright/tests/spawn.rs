@@ -1,7 +1,7 @@
 //! A server can run a job with every kind of step beside its other work. This only has to compile.
 
 use batchwright::postgres::{Pg, PgTx};
-use batchwright::{Cx, Doubt, Job, Result, csv, pages};
+use batchwright::{Cx, Doubt, Job, Result, Spawned, csv, pages};
 use sqlx::PgPool;
 
 #[derive(serde::Deserialize)]
@@ -82,6 +82,12 @@ async fn job(cx: Cx<PgTx>, pool: PgPool) -> Result<i64> {
     Ok((files?.written + ranges?.written + sent.await?.written) as i64)
 }
 
+#[allow(dead_code)]
+fn beside_other_work(store: &Pg, pool: PgPool) -> Spawned<i64> {
+    Job::new("all", 1).spawn(store, async |cx| job(cx, pool).await)
+}
+
+/// The same by hand.
 #[allow(dead_code)]
 fn on_its_own_thread(store: Pg, pool: PgPool) -> tokio::task::JoinHandle<Result<i64>> {
     let runtime = tokio::runtime::Handle::current();

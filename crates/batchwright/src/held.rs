@@ -2,8 +2,8 @@
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use crate::shared::{
-    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Shared, Which, lock, names,
-    refused, stopped,
+    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Settings, Shared, Which, lock,
+    names, refused, stopped,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
@@ -15,12 +15,17 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, timeout};
+use tracing::{Instrument, debug, error_span};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
 
 pub(crate) struct Held<Tx: Send + 'static> {
     pub shared: Arc<Shared<Tx>>,
+    /// Those of the job, or what is set for the step.
+    pub settings: Settings,
+    /// How many items all parts of the step together may set aside, if that is limited.
+    pub most_rejects: Option<u64>,
     pub claim: Claim,
     /// Whether the step has only this part.
     whole: bool,
@@ -64,14 +69,16 @@ pub(crate) enum Tried {
 impl<Tx: Send + 'static> Held<Tx> {
     pub fn new(
         shared: &Arc<Shared<Tx>>,
+        settings: Settings,
+        most_rejects: Option<u64>,
         around: Option<Arc<Held<Tx>>>,
         whole: bool,
         claim: Claim,
     ) -> Self {
         let outer = std::iter::successors(around.as_deref(), |held| held.around.as_deref());
         let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
-        let limit = shared.settings.time_limit;
-        let ownership = Arc::new(Ownership::new(claim.owner, claim.lease, limit, outer));
+        let ownership = Ownership::new(&claim, settings.time_limit, outer);
+        let ownership = Arc::new(ownership);
         lock(&shared.owned).insert(claim.owner, Arc::clone(&ownership));
         // It was not done after all.
         let which = (Arc::clone(&claim.at.step), claim.part);
@@ -79,6 +86,8 @@ impl<Tx: Send + 'static> Held<Tx> {
         lock(&shared.cut_off).remove(&which);
         Held {
             shared: Arc::clone(shared),
+            settings,
+            most_rejects,
             claim,
             whole,
             around,
@@ -91,6 +100,11 @@ impl<Tx: Send + 'static> Held<Tx> {
             unknown: AtomicBool::new(false),
             given_back: AtomicBool::new(false),
         }
+    }
+
+    /// How long a passing error of a function is tried again in this step.
+    pub fn patience(&self) -> Patience<'_> {
+        self.shared.patience().lasting(self.settings.patience)
     }
 
     /// For the errors about this part.
@@ -110,8 +124,13 @@ impl<Tx: Send + 'static> Held<Tx> {
         format!("{}[{}]{INSIDE}", self.claim.at.step, self.claim.part)
     }
 
+    /// The part around this one.
+    pub fn around(&self) -> Option<&Arc<Held<Tx>>> {
+        self.around.as_ref()
+    }
+
     /// This part and the ones around it.
-    fn and_around(&self) -> impl Iterator<Item = &Self> {
+    pub fn and_around(&self) -> impl Iterator<Item = &Self> {
         std::iter::successors(Some(self), |held| held.around.as_deref())
     }
 
@@ -224,7 +243,15 @@ impl<Tx: Send + 'static> Held<Tx> {
             let _active = self.active(None);
             worked.as_mut().poll(cx)
         });
-        match worked.await {
+        let (step, part) = (&*self.claim.at.step, self.claim.part);
+        let worked = worked.instrument(error_span!("part", step, part)).await;
+        let worked = worked.map_err(|e| match e.kind() {
+            // It is about something else, such as another job that the function has run. If this counted as the end of the work here,
+            // the part would be taken again and again.
+            ErrorKind::Lost if !self.is_left() => e.of_kind(ErrorKind::Function),
+            _ => e,
+        });
+        match worked {
             Err(e) if [ErrorKind::Lost, ErrorKind::Stopped].contains(&e.kind()) => Err(e),
             Err(e) => {
                 // Those that stop wait for this one, or its error could get lost (R29).
@@ -288,7 +315,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     fn too_slow(&self) -> Error {
-        let limit = self.shared.settings.time_limit;
+        let limit = self.settings.time_limit;
         let what = format!(
             "{}: nothing was saved for {limit:?}, which is the `time_limit`",
             self.name()
@@ -335,6 +362,11 @@ impl<Tx: Send + 'static> Held<Tx> {
         if let Some(room) = store.room(is_urgent).now_or_never() {
             return own.has_room(room).then_some(InRoom(own)).ok_or_else(lost);
         }
+        debug!(
+            step = &*self.claim.at.step,
+            part = self.claim.part,
+            "waits for a connection, because other functions work with all of them"
+        );
         let since = Instant::now();
         let there = own.wait_for_room(Arc::clone(store), is_urgent);
         let there = there.ok_or_else(lost)?;
@@ -558,15 +590,19 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     /// Ends a transaction in which something was done. Undoes it if that failed, else saves,
     /// commits, and finds out what became of it (R12, R16, R18).
-    pub async fn conclude(&self, tx: Tx, worked: Result<()>, save: &Save) -> Tried {
-        if let Err(e) = worked {
-            return self.fail(tx, e).await;
-        }
+    ///
+    /// The database can have refused an item, and the function has gone on without it. Then `worked` is what it has said. If it
+    /// refuses the transaction as well, this is why, and it is sure that nothing is saved (R21).
+    pub async fn conclude(&self, tx: Tx, worked: Result<Option<BoxError>>, save: &Save) -> Tried {
+        let refused = match worked {
+            Ok(refused) => refused,
+            Err(e) => return self.fail(tx, e).await,
+        };
         let _saving = self.saving();
-        self.unless_lost(self.commit(tx, save).await)
+        self.unless_lost(self.commit(tx, save, refused).await)
     }
 
-    async fn commit(&self, tx: Tx, save: &Save) -> Tried {
+    async fn commit(&self, tx: Tx, save: &Save, refused: Option<BoxError>) -> Tried {
         let (shared, claim) = (&self.shared, &self.claim);
         let limit = shared.settings.lease;
         // Nobody knows when it is saved, only that it was not before this.
@@ -598,6 +634,10 @@ impl<Tx: Send + 'static> Held<Tx> {
                         Err(e) => return Tried::Failed(e.into()),
                     }
                 }
+                Err(CommitError::Refused(e)) => match refused {
+                    Some(item) => Tried::Data(item),
+                    None => self.not_committed(CommitError::Refused(e)),
+                },
                 Err(e) => self.not_committed(e),
             };
         self.unknown.store(false, Relaxed);
@@ -606,6 +646,17 @@ impl<Tx: Send + 'static> Held<Tx> {
 
     fn saved(&self, save: &Save) -> Tried {
         self.shared.steps.saved(&self.claim.at.step, save.counts);
+        let (counts, position) = (
+            save.counts,
+            save.position.as_ref().map(tracing::field::display),
+        );
+        debug!(
+            read = counts.read,
+            written = counts.written,
+            position,
+            done = save.done,
+            "saved"
+        );
         if save.done {
             self.done.store(true, Relaxed);
             self.forget();
@@ -623,7 +674,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         let failed = |e| refused("save its state", e).or_at(self.name());
         loop {
             let tried = match self.begin().await {
-                Ok(tx) => self.conclude(tx, Ok(()), save).await,
+                Ok(tx) => self.conclude(tx, Ok(None), save).await,
                 Err(tried) => tried,
             };
             match tried {

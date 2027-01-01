@@ -25,11 +25,15 @@ fn number() -> i64 {
 /// A part of a run that was just begun.
 async fn part(sim: &Sim) -> Claim {
     let start = number();
-    let run = sim.open("job", "1", &Value::Null, start).await.unwrap().run;
+    let run = sim
+        .open("job", "1", &Value::Null, start, LEASE, false)
+        .await
+        .unwrap()
+        .run;
     let step = "step".into();
     let at = StepId { run, step };
     let input = [Value::Null];
-    let lost = sim.split(&at, start, &input, None, &[]).await.unwrap();
+    let lost = sim.split(&at, start, &input, None, &[], &[]).await.unwrap();
     assert!(lost.is_empty());
     take(sim, &at).await.expect("nobody has it")
 }
@@ -55,7 +59,8 @@ fn save(claim: &Claim) -> Save {
 }
 
 fn cause(error: batchwright::BoxError) -> Cause {
-    Sim::new(0).cause(&*error)
+    let cause = Sim::new(0).cause(&*error);
+    cause.expect("an error of the database")
 }
 
 // ----- the database -----
@@ -87,7 +92,9 @@ async fn a_transaction_is_committed_whole_or_not_at_all() {
 #[should_panic(expected = "no store could read this back")]
 async fn a_value_that_cannot_be_read_back_is_noticed() {
     let deep = (0..200).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
-    let _ = Sim::new(1).open("job", "1", &deep, number()).await;
+    let _ = Sim::new(1)
+        .open("job", "1", &deep, number(), LEASE, false)
+        .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -296,6 +303,42 @@ async fn a_commit_in_flight_keeps_its_rows_until_it_lands() {
     }
 }
 
+/// The last part of a step is being saved when the step is ended without a result. It is not over before it is certain what
+/// comes of that: a step that is done does not fail any more.
+#[tokio::test(start_paused = true)]
+async fn r4_a_step_does_not_fail_while_a_commit_is_in_flight() {
+    for (lands, by_operator) in [(true, false), (false, false), (true, true), (false, true)] {
+        let sim = Sim::new(1);
+        let claim = part(&sim).await;
+        let start = sim.starts()[0].start;
+        let (secs, error) = (40, true);
+        let fault = Fault::InFlight { secs, lands, error };
+        let p = sim.process("p").on("commit", 1, fault);
+        let end = p.start(async |p| {
+            let mut tx = p.begin(&claim).await?;
+            tx.insert("t", 1, "").await?;
+            let save = Save {
+                done: true,
+                ..save(&claim)
+            };
+            p.commit(tx, &claim, &save).await.unwrap_err();
+            Ok::<_, batchwright::BoxError>(())
+        });
+        end.await.ok();
+        sim.release(claim.owner).await.unwrap();
+        let is_refused = match by_operator {
+            true => sim.drop_step("job", "1", "step").await.is_err(),
+            false => sim.fail(&claim.at, start, "broken", &[]).await.is_err(),
+        };
+        assert!(sim.elapsed() > Duration::from_secs(40));
+        assert_eq!(is_refused, by_operator && lands);
+        let done = sim.done(&claim.at).await.unwrap().expect("it is over");
+        assert_eq!(done.failure.is_none(), lands);
+        assert_eq!(sim.keys("t").len(), usize::from(lands));
+        assert_eq!(sim.parts()[0].seq, i64::from(lands));
+    }
+}
+
 /// Gives the part back when it is dropped, in a task of its own.
 struct Guard(Process, Claim);
 
@@ -317,7 +360,7 @@ async fn nothing_of_a_killed_process_reaches_the_database() {
         tokio::spawn(async move {
             loop {
                 sleep(Duration::from_secs(1)).await;
-                let _ = beating.beat(1, &[(owner, LEASE)]).await;
+                let _ = beating.beat(1, LEASE, &[(owner, LEASE)]).await;
             }
         });
         let mut tx = p.begin(&claim).await?;
@@ -348,7 +391,7 @@ async fn a_frozen_process_does_nothing_and_then_goes_on() {
         let (beating, owner) = (p.clone(), claim.owner);
         tokio::spawn(async move {
             loop {
-                let _ = beating.beat(1, &[(owner, LEASE)]).await;
+                let _ = beating.beat(1, LEASE, &[(owner, LEASE)]).await;
                 sleep(Duration::from_secs(5)).await;
             }
         });
@@ -489,7 +532,10 @@ enum Engine {
 
 async fn copy(p: Process, engine: Engine) -> Result<()> {
     let start = number();
-    let opened = insist(&p, async || p.open("copy", "1", &Value::Null, start).await).await?;
+    let opened = insist(&p, async || {
+        p.open("copy", "1", &Value::Null, start, LEASE, false).await
+    })
+    .await?;
     let run = opened.run;
     let step = "copy".into();
     let at = StepId { run, step };
@@ -516,7 +562,7 @@ async fn copy_parts(p: &Process, at: &StepId, start: i64, engine: Engine) -> Res
         let owner = number();
         match insist(p, async || p.take(at, start, owner, LEASE, &[], &[]).await).await? {
             Take::NotSplit => {
-                let split = async || p.split(at, start, &[Value::Null], None, &[]).await;
+                let split = async || p.split(at, start, &[Value::Null], None, &[], &[]).await;
                 insist(p, split).await?;
             }
             Take::Part(claim) => work(p, claim, start, engine).await?,
@@ -533,7 +579,7 @@ async fn insist<T>(p: &Process, call: impl AsyncFn() -> Result<T>) -> Result<T> 
     for _ in 0..100 {
         match timeout(LEASE, call()).await {
             Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(error)) if p.cause(&*error) != Cause::Passing => return Err(error),
+            Ok(Err(error)) if p.cause(&*error) != Some(Cause::Passing) => return Err(error),
             _ => sleep(Duration::from_secs(1)).await,
         }
     }
@@ -570,7 +616,7 @@ async fn work(p: &Process, mut claim: Claim, start: i64, engine: Engine) -> Resu
                 return tx.commit().await;
             }
             Err(CommitError::NotOwner) => return Ok(()),
-            Err(CommitError::Refused(error)) if p.cause(&*error) == Cause::Passing => {
+            Err(CommitError::Refused(error)) if p.cause(&*error) == Some(Cause::Passing) => {
                 sleep(Duration::from_secs(1)).await;
                 if engine == Engine::SkipsRefused {
                     position = last;

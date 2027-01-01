@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod conformance;
+pub mod events;
 pub mod explore;
 pub mod process;
 pub mod records;

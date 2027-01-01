@@ -8,6 +8,7 @@ use crate::receiver;
 use crate::trace::{LOG, chain};
 use batchwright::{
     Counts, Cx, Doubt, Error, Job, Keep, Part, Reading, Result, Source, csv, not_sent, pages,
+    passing,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -333,6 +334,21 @@ impl<D: Db> Hand<D> {
             .at_once(self.manner.at_once)
             .max_rejects(self.case.rows as u64)
             .filter_map(async |row| self.turn(row).await);
+        if self.case.each {
+            let write = async |tx: &mut D::Tx, rows: &[Row]| {
+                let is_good = |row: &Row| row.1 != REFUSED;
+                let good: Vec<_> = rows.iter().copied().filter(is_good).collect();
+                if !good.is_empty() {
+                    self.insert(tx, &good).await?;
+                }
+                let result = |row: &Row| match is_good(row) {
+                    true => Ok(()),
+                    false => Err(format!("row {} is refused", row.0).into()),
+                };
+                Ok(rows.iter().map(result).collect())
+            };
+            return Ok(rows.write_each(write).await?);
+        }
         let write = async |tx: &mut D::Tx, rows: &[Row]| self.insert(tx, rows).await;
         Ok(rows.write(write).await?)
     }
@@ -389,33 +405,83 @@ impl<D: Db> Hand<D> {
             .at_once(self.manner.at_once)
             .max_rejects(self.case.rows as u64)
             .filter_map(async |row| self.turn(row).await);
-        let send = async |rows: &[Row], again: bool| self.send(rows, again).await;
-        if !then {
-            return Ok(rows.send(doubt, send).await?);
-        }
         let table = self.case.table("told");
-        let note = async |tx: &mut D::Tx, rows: &[Row], sent: Option<&()>| {
-            let sent = i64::from(sent.is_some());
-            let rows: Vec<_> = rows.iter().map(|(id, _)| (*id, sent)).collect();
+        let note = async |tx: &mut D::Tx, rows: Vec<Row>| {
             let going = LOG.begin("write", format_args!("told {} rows", rows.len()));
             let written = self.db.insert(tx, &table, &rows).await;
             going.end(&written);
             written
         };
+        if self.case.each {
+            let send = async |rows: &[Row], again: bool| self.send_each(rows, again).await;
+            if !then {
+                return Ok(rows.send_each(doubt, send).await?);
+            }
+            let note = async |tx: &mut D::Tx, rows: &[(Row, Option<()>)]| {
+                let told = rows
+                    .iter()
+                    .map(|((id, _), sent)| (*id, i64::from(sent.is_some())));
+                note(tx, told.collect()).await
+            };
+            return Ok(rows.send_each_then(doubt, send, note).await?);
+        }
+        let send = async |rows: &[Row], again: bool| self.send(rows, again).await;
+        if !then {
+            return Ok(rows.send(doubt, send).await?);
+        }
+        let note = async |tx: &mut D::Tx, rows: &[Row], sent: Option<&()>| {
+            let sent = i64::from(sent.is_some());
+            note(tx, rows.iter().map(|(id, _)| (*id, sent)).collect()).await
+        };
         Ok(rows.send_then(doubt, send, note).await?)
     }
 
     async fn send(&self, rows: &[Row], again: bool) -> Result<()> {
+        match self.trouble() {
+            None => self.deliver(rows, again).await,
+            Some(Trouble::NotSent) => {
+                self.deliver(&[], again).await?;
+                Err(not_sent(TROUBLE[0]))
+            }
+            Some(Trouble::NoAnswer) => {
+                self.deliver(rows, again).await?;
+                Err(TROUBLE[1])?
+            }
+        }
+    }
+
+    /// Here every second row suffers from it, and may go out again at once if the receiver does not have it or may get it
+    /// twice.
+    async fn send_each(&self, rows: &[Row], again: bool) -> Result<Vec<Result<()>>> {
+        let trouble = self.trouble();
+        let is_fine = |at: usize| trouble.is_none() || at.is_multiple_of(2);
+        let arrives = |at: usize| is_fine(at) || trouble == Some(Trouble::NoAnswer);
+        let arrive = rows.iter().enumerate().filter(|(at, _)| arrives(*at));
+        let arrive: Vec<_> = arrive.map(|(_, row)| *row).collect();
+        self.deliver(&arrive, again).await?;
+        let result = |at| match trouble {
+            _ if is_fine(at) => Ok(()),
+            Some(Trouble::NotSent) => Err(passing(not_sent(TROUBLE[0]))),
+            _ => Err(passing(TROUBLE[1])),
+        };
+        Ok((0..rows.len()).map(result).collect())
+    }
+
+    /// What goes wrong by itself with this call.
+    fn trouble(&self) -> Option<Trouble> {
+        let turn = self.sends.fetch_add(1, Relaxed) + 1;
+        let trouble = self.manner.trouble.filter(|(when, _)| *when == turn);
+        trouble.map(|(_, trouble)| trouble)
+    }
+
+    async fn deliver(&self, rows: &[Row], again: bool) -> Result<()> {
         let (first, last) = (rows.first(), rows.last());
         let what = format_args!("{first:?} to {last:?}, again {again}").to_string();
         let going = LOG.begin("send", what);
         self.pause().await;
-        let turn = self.sends.fetch_add(1, Relaxed) + 1;
-        let trouble = self.manner.trouble.filter(|(when, _)| *when == turn);
-        let trouble = trouble.map(|(_, trouble)| trouble);
-        let sent = match (trouble, self.case.kind) {
-            (Some(Trouble::NotSent), _) => Err(not_sent(TROUBLE[0])),
-            (_, Kind::Send { table: true, .. }) => {
+        let sent = match self.case.kind {
+            _ if rows.is_empty() => Ok(()),
+            Kind::Send { table: true, .. } => {
                 let calls: Vec<_> = rows
                     .iter()
                     .map(|(id, _)| (*id, receiver::mark(self.who, again)))
@@ -426,10 +492,6 @@ impl<D: Db> Hand<D> {
         };
         self.pause().await;
         going.end(&sent);
-        sent?;
-        match trouble {
-            Some(Trouble::NoAnswer) => Err(TROUBLE[1])?,
-            _ => Ok(()),
-        }
+        sent
     }
 }

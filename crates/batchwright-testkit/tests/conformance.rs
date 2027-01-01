@@ -56,21 +56,23 @@ impl Database for Memory {
                 .iter()
                 .map(|s| {
                     json!({
-                        "start": s.start, "seen_at": s.seen_at.as_secs_f64(), "ending": s.ending, "failure": s.failure,
+                        "run": s.run, "start": s.start, "seen_at": s.seen_at.as_secs_f64(), "ending": s.ending, "failure": s.failure,
                     })
                 })
                 .collect(),
             "part" => sim
                 .parts()
                 .iter()
-                .map(|p| json!({ "run": p.run, "part": p.part, "input": p.input, "done": p.done }))
+                .map(|p| json!({ "run": p.run, "part": p.part, "input": p.input, "done": p.done, "sending": p.sending }))
                 .collect(),
+            "step" => sim.steps().iter().map(|s| json!({ "run": s.run })).collect(),
+            "lease" => sim.leases().iter().map(|l| json!({ "run": l.run })).collect(),
             "reject" => sim
                 .rejects()
                 .iter()
                 .map(|r| {
                     json!({
-                        "step": r.step, "part": r.part, "position": r.position, "kind": r.kind, "reason": r.reason,
+                        "run": r.run, "step": r.step, "part": r.part, "position": r.position, "kind": r.kind, "reason": r.reason,
                     })
                 })
                 .collect(),
@@ -80,6 +82,10 @@ impl Database for Memory {
 
     async fn set_version(&self, version: Option<i32>) {
         self.0.set_version(version);
+    }
+
+    fn has_a_clock_of_its_own(&self) -> bool {
+        true
     }
 
     async fn remove(self) {}

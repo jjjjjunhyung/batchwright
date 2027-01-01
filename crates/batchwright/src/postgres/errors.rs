@@ -36,8 +36,8 @@ pub(crate) fn severity(error: &sqlx::Error) -> Option<PgSeverity> {
 }
 
 /// The first error of the database among all the causes counts.
-pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Cause {
-    causes(error).find_map(of_one).unwrap_or(Cause::Other)
+pub(crate) fn cause(error: &(dyn StdError + 'static)) -> Option<Cause> {
+    causes(error).find_map(of_one)
 }
 
 fn of_one(error: &(dyn StdError + 'static)) -> Option<Cause> {
@@ -108,19 +108,22 @@ mod tests {
     #[test]
     fn only_errors_of_the_database_are_judged() {
         let lost = || io::Error::from(io::ErrorKind::ConnectionReset);
-        assert_eq!(cause(&sqlx::Error::Io(lost())), Cause::Passing);
-        assert_eq!(cause(&lost()), Cause::Other);
+        assert_eq!(cause(&sqlx::Error::Io(lost())), Some(Cause::Passing));
+        assert_eq!(cause(&lost()), None);
         let around = Error::new(ErrorKind::Function, "no rows").because(sqlx::Error::PoolTimedOut);
-        assert_eq!(cause(&around), Cause::Passing);
+        assert_eq!(cause(&around), Some(Cause::Passing));
     }
 
     #[test]
     fn a_statement_with_too_many_values_is_not_tried_again() {
         let text = "PgConnection::run(): too many arguments for query: 70000";
-        assert_eq!(cause(&sqlx::Error::Protocol(text.into())), Cause::Other);
+        assert_eq!(
+            cause(&sqlx::Error::Protocol(text.into())),
+            Some(Cause::Other)
+        );
         assert_eq!(
             cause(&sqlx::Error::Protocol("unexpected message".into())),
-            Cause::Passing
+            Some(Cause::Passing)
         );
     }
 

@@ -1,13 +1,15 @@
 //! What a database has to offer so that runs can be kept in it.
 //!
 //! This is for the crates that connect a database. A job does not need any of it, except
-//! for the calls of [`Store`] an operator uses: [`abandon`](Store::abandon),
-//! [`again`](Store::again) and [`unblock`](Store::unblock).
+//! for the calls of [`Store`] an operator uses. Some of them only look: [`runs`](Store::runs),
+//! [`steps`](Store::steps) and [`rejects`](Store::rejects). The others change a run: [`stop`](Store::stop),
+//! [`abandon`](Store::abandon), [`again`](Store::again), [`unblock`](Store::unblock) and
+//! [`drop_step`](Store::drop_step), or delete old ones: [`delete`](Store::delete).
 //!
 //! The rules in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md)
 //! say what the engine promises, and [`docs/tables.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md) what
 //! is stored. The engine makes every call again after its answer was lost, except for
-//! [`commit`](Store::commit), whose outcome [`settle`](Store::settle) finds out. The three calls
+//! [`commit`](Store::commit), whose outcome [`settle`](Store::settle) finds out. The calls
 //! of the operator are not made again: a second [`again`](Store::again) finds an open run and
 //! says so, or begins one more round if somebody has completed that one since.
 
@@ -21,7 +23,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -30,6 +32,15 @@ pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// How many owners of a part may vanish in a row before it is given up (R13).
 pub const VANISHED_LIMIT: i32 = 5;
+
+/// Longer than anything here lasts. The databases cannot count as far as a [`Duration`].
+pub(crate) const HUNDRED_YEARS: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// Why a step has no result that an operator has taken out of its run, see [`Store::drop_step`].
+pub const TAKEN_OUT: &str = "it was taken out of the run";
+
+/// Why an item is in doubt whose step has ended without a result, see [`left_in_doubt`].
+pub const LEFT_IN_DOUBT: &str = "it may have been sent, and the job goes on without the step";
 
 /// What became of the items.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +75,8 @@ pub struct Opened {
     pub state: RunState,
     /// The parameters of the first start.
     pub params: Value,
+    /// Another start that is at work on the run, if this one wants to be alone.
+    pub other: Option<Other>,
 }
 
 /// Where a run stands (R5).
@@ -178,6 +191,31 @@ pub struct Done {
     pub output: Value,
     /// The counts of all parts.
     pub counts: Counts,
+    /// Why the step has no result, if the job has gone on without it or somebody has taken it out of the run (R4).
+    pub failure: Option<String>,
+    /// What the run calls the step, if this is only another name of it (R8). Nothing was done under this one, and nobody can begin
+    /// it any more. The run is not completed because of it, and it does not count as done for a start that has come to it.
+    pub renamed_to: Option<String>,
+}
+
+/// What [`Store::beat`] says to a start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Beat {
+    /// The owner numbers that do not own a part any more.
+    pub lost: Vec<i64>,
+    /// Whether somebody wants the start to stop, see [`Store::stop`].
+    pub stop: bool,
+}
+
+/// Another start that counts as alive and has not ended, see [`Store::open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Other {
+    /// Where it runs.
+    pub host: String,
+    /// Another number whenever it was heard of.
+    pub heard: i64,
+    /// How long it still counts as alive if it is not heard of.
+    pub left: Duration,
 }
 
 /// What is saved together with a chunk, in its transaction (R16).
@@ -218,10 +256,31 @@ pub struct Inside {
 pub struct Reject {
     /// Where it was read.
     pub position: Value,
-    /// `read`, `work`, `write` or `doubt`.
+    /// `read`, `work`, `write`, `send` or `doubt`.
     pub kind: &'static str,
     /// The error, at most 4,000 characters.
     pub reason: String,
+}
+
+/// Whether a step is inside of a part of another one, as `files[3] > load` is inside of `files`. The name of one that is not
+/// can begin in the same way: `files[old]` and `files[3]` are steps like any other.
+pub fn is_inside(name: &str, step: &str) -> bool {
+    let part = name.strip_prefix(step).and_then(|s| s.strip_prefix('['));
+    let part = part.and_then(|part| Some(part.split_once("] > ")?.0));
+    part.is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The items that may have been sent, by the [note](Claim::sending) of a part that is not done. A store asks for them when
+/// it ends the step without a result, see [`Store::fail`]. No later start comes to them, so they are recorded then, each
+/// once, and count as in doubt (R22). The note goes away together with that.
+pub fn left_in_doubt(note: &Value) -> Vec<Reject> {
+    let maybe = note.get("maybe").and_then(Value::as_array);
+    let rejects = maybe.into_iter().flatten().map(|position| Reject {
+        position: position.clone(),
+        kind: "doubt",
+        reason: LEFT_IN_DOUBT.into(),
+    });
+    rejects.collect()
 }
 
 /// Why [`Store::commit`] did not return `Ok`.
@@ -256,6 +315,8 @@ pub enum Settled {
 pub enum Ending {
     /// With the value the job function returned.
     Completed(Value),
+    /// Without any work, because it has found the run completed.
+    AlreadyCompleted,
     /// Because it was asked to. If something went wrong as well, with what this was.
     Stopped(Option<String>),
     /// With this error.
@@ -271,6 +332,206 @@ pub enum Cause {
     Data,
     /// Something else, or it cannot be told.
     Other,
+}
+
+/// Which runs [`Store::runs`] returns. Unless something is set, the 100 that began last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunQuery {
+    job: Option<String>,
+    open: bool,
+    limit: u32,
+}
+
+impl Default for RunQuery {
+    fn default() -> Self {
+        RunQuery {
+            job: None,
+            open: false,
+            limit: 100,
+        }
+    }
+}
+
+impl RunQuery {
+    /// The 100 runs that began last.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only those of this job.
+    pub fn job(mut self, name: impl Into<String>) -> Self {
+        self.job = Some(name.into());
+        self
+    }
+
+    /// Only those that are open.
+    pub fn open(mut self) -> Self {
+        self.open = true;
+        self
+    }
+
+    /// At most so many.
+    pub fn limit(mut self, runs: u32) -> Self {
+        self.limit = runs;
+        self
+    }
+
+    /// For a store: the name of the job, whether only open runs are wanted, and how many at most.
+    pub fn parts(&self) -> (Option<&str>, bool, u32) {
+        (self.job.as_deref(), self.open, self.limit)
+    }
+}
+
+/// A run, for somebody who looks at it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RunInfo {
+    /// The number of the run.
+    pub run: i64,
+    /// The name of the job.
+    pub job: String,
+    /// The key.
+    pub key: String,
+    /// 1, and one more with each [`again`](Store::again).
+    pub round: i32,
+    /// `open`, `completed` or `abandoned` (R5).
+    pub state: String,
+    /// The parameters of the first start. Nothing if there was none since [`again`](Store::again).
+    pub params: Option<Value>,
+    /// What the job function returned.
+    pub value: Option<Value>,
+    /// When the run began.
+    pub created_at: SystemTime,
+    /// When it was completed or given up.
+    pub ended_at: Option<SystemTime>,
+    /// The start that began last.
+    pub last_start: Option<StartInfo>,
+}
+
+/// A start of a run.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StartInfo {
+    /// Where it runs, with the number of the process.
+    pub host: String,
+    /// When it began.
+    pub began_at: SystemTime,
+    /// When it was heard of last.
+    pub seen_at: SystemTime,
+    /// When it ended.
+    pub ended_at: Option<SystemTime>,
+    /// Whether it is at work, as far as its heartbeats tell. If it is not and has no `ending`, the process has vanished.
+    pub is_alive: bool,
+    /// `completed`, `stopped` or `failed`.
+    pub ending: Option<String>,
+    /// Why it did not come to the end of the job.
+    pub failure: Option<String>,
+}
+
+impl Default for RunInfo {
+    /// For a store, which fills it in.
+    fn default() -> Self {
+        RunInfo {
+            run: 0,
+            job: String::new(),
+            key: String::new(),
+            round: 1,
+            state: String::new(),
+            params: None,
+            value: None,
+            created_at: SystemTime::UNIX_EPOCH,
+            ended_at: None,
+            last_start: None,
+        }
+    }
+}
+
+impl Default for StartInfo {
+    /// For a store, which fills it in.
+    fn default() -> Self {
+        StartInfo {
+            host: String::new(),
+            began_at: SystemTime::UNIX_EPOCH,
+            seen_at: SystemTime::UNIX_EPOCH,
+            ended_at: None,
+            is_alive: false,
+            ending: None,
+            failure: None,
+        }
+    }
+}
+
+/// How far a step of a run has come, for somebody who looks at it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StepInfo {
+    /// The full name. A step inside of a part is called `files[3] > load`.
+    pub step: String,
+    /// How many parts it has.
+    pub parts: u64,
+    /// How many of them are done.
+    pub done: u64,
+    /// How many of them somebody works on, as far as the leases tell.
+    pub owned: u64,
+    /// The parts that were given up, because every process that worked on them vanished (R13).
+    pub given_up: Vec<i32>,
+    /// The counts of all parts.
+    pub counts: Counts,
+    /// Why it has no result, if the job has gone on without it or somebody has taken it out of the run (R4).
+    pub failure: Option<String>,
+    /// When it began.
+    pub created_at: SystemTime,
+    /// When something was saved for it last.
+    pub saved_at: Option<SystemTime>,
+}
+
+impl Default for StepInfo {
+    /// For a store, which fills it in.
+    fn default() -> Self {
+        StepInfo {
+            step: String::new(),
+            parts: 0,
+            done: 0,
+            owned: 0,
+            given_up: vec![],
+            counts: Counts::default(),
+            failure: None,
+            created_at: SystemTime::UNIX_EPOCH,
+            saved_at: None,
+        }
+    }
+}
+
+/// An item that was set aside, for somebody who looks at it (R21).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RejectInfo {
+    /// The full name of the step.
+    pub step: String,
+    /// The part of the step, counting from 0.
+    pub part: i32,
+    /// Where the item was read. What it looks like is up to the source.
+    pub position: Value,
+    /// `read`, `work`, `write`, `send` or `doubt`.
+    pub kind: String,
+    /// The error.
+    pub reason: String,
+    /// When it was set aside.
+    pub created_at: SystemTime,
+}
+
+impl Default for RejectInfo {
+    /// For a store, which fills it in.
+    fn default() -> Self {
+        RejectInfo {
+            step: String::new(),
+            part: 0,
+            position: Value::Null,
+            kind: String::new(),
+            reason: String::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+        }
+    }
 }
 
 /// Room for one more transaction in which a function of a job works, see [`Store::room`]. Others can have it once this
@@ -352,14 +613,25 @@ pub trait Store: Send + Sync + 'static {
     type Tx: Send + 'static;
 
     /// Finds the run, or makes it with these parameters. If it is open, writes down that
-    /// `start` works on it. The highest round counts (R5). Refuses tables of another
-    /// version with an [`Error`] of the kind `Tables` (R6).
+    /// `start` works on it, and counts as alive for the time of a `lease` from now on. The highest round counts (R5).
+    /// A new run has a number that no other one has had, also if the same start has made one that was deleted since (R33).
+    /// Refuses tables of another version with an [`Error`] of the kind `Tables` (R6).
+    ///
+    /// If the start wants to be `alone` and another one is at work on the run, it is not written down, and
+    /// [`Opened::other`] says who is in its way (R2). If there are several, it is the one that was heard of last. Of two that
+    /// want this at the same moment, one is written down, and the other one finds it in its way. A start that does not
+    /// want it can still join later.
+    ///
+    /// Without an answer this can be called again for the same `start`, also while the first call may still be under way. Then
+    /// the answer to the last one counts.
     fn open<'a>(
         &'a self,
         job: &'a str,
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>>;
 
     /// Ends a start. The parts it still has are free after this (R14).
@@ -369,7 +641,8 @@ pub trait Store: Send + Sync + 'static {
     /// steps in question are returned (R4). If the run is completed already, there is nothing to
     /// look at. A run that was given up cannot be completed: this is an [`Error`] of the kind
     /// `Abandoned`, and one of the kind `Database` if the run does not know the start. The other
-    /// endings need nothing, and an unknown start is not written down.
+    /// endings need nothing and leave the run as it is, and an unknown start is not written down.
+    /// This holds for [`Ending::AlreadyCompleted`] too: a failover can have opened the run again.
     ///
     /// `begun` are the steps at the top that the program has come to. One that is not in the
     /// database is not done, because it failed before it was split, or because a failover has
@@ -410,6 +683,11 @@ pub trait Store: Send + Sync + 'static {
     /// If the part changes hands in between, the next owner can come to this step as well, and then this
     /// split is the first one (R10). Or it does its work without the step. Then nobody may work on the
     /// step, and once the part is done the run does not wait for it (R4).
+    ///
+    /// `formerly` are other names that the step has in older versions of the program (R8). If the run has begun it under one of
+    /// them, it is not split. The store can note then that this is another name for that one. Otherwise nobody can begin it
+    /// under one of them after this: they are only other names for this one, see [`Done::renamed_to`]. Of two who come at the same
+    /// moment, each with the name of the other one among the older ones, one gets it.
     fn split<'a>(
         &'a self,
         at: &'a StepId,
@@ -417,6 +695,7 @@ pub trait Store: Send + Sync + 'static {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>>;
 
     /// Takes a part that is free or whose lease ran out, for the owner number `owner`.
@@ -448,10 +727,36 @@ pub trait Store: Send + Sync + 'static {
     /// What a step came to, if every part of it is done, as [`Take::Done`] says it. Takes nothing, whatever there is.
     fn done<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<Option<Done>>>;
 
-    /// Says that `start` is alive, and renews the leases of these owner numbers, each for
-    /// its own time. Returns the numbers that do not own a part any more. Must not need a
-    /// connection that the job can use up, and must not wait for the last save of a part (R11).
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>>;
+    /// How many items all parts of a step have set aside so far (R21). Those in doubt do not count.
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>>;
+
+    /// Ends a step without a result, because it has failed and the job goes on without it (R4). From then on it counts as
+    /// done, and [`Done::failure`] is this text. Nobody can take or save its parts any more, or work on the steps inside of
+    /// them, and those that were not done have the same failure. If it was never split, it is made without parts. `formerly` is for
+    /// that, as in [`split`](Self::split): if the run has begun it under one of these names, that one goes on.
+    ///
+    /// Nobody comes to its items any more, so those that may have been sent are recorded as in doubt, see [`left_in_doubt`].
+    /// Each of them is recorded once, also if this is cut off and done again. Whoever hears of the failure finds them there.
+    ///
+    /// If it is done already, it stays what it is. If somebody is just saving something for it, this waits to see what comes
+    /// of that. If the run is not open or the start has ended, nothing happens.
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>>;
+
+    /// Says that `start` is alive for the time of a `lease` from now on, and renews the leases of these owner numbers,
+    /// each for its own time. Must not need a connection that the job can use up, and must not wait for the last save
+    /// of a part (R11).
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>>;
 
     /// Gives back the part that belongs to this owner number, if there is one.
     fn release(&self, owner: i64) -> Fut<'_, Result<()>>;
@@ -524,8 +829,10 @@ pub trait Store: Send + Sync + 'static {
     /// no owner.
     fn settle<'a>(&'a self, claim: &'a Claim, seq: i64) -> Fut<'a, Result<Settled>>;
 
-    /// Whose fault an error is. Looks at the error and at what caused it, see [`causes`].
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause;
+    /// Whose fault an error is. Looks at the error and at what caused it, see [`causes`]. The first one that is an error
+    /// of this database counts, and one that neither passes nor says anything about the data is [`Cause::Other`]. `None`
+    /// means that there is none of this database among them, so that it can say nothing about them.
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause>;
 
     /// What an error says, without what caused it, if there are better words for it than its
     /// own: with the value that the database refused, or with what can be done about it.
@@ -535,14 +842,16 @@ pub trait Store: Send + Sync + 'static {
     }
 
     /// Gives an open run up. Whoever works on it cannot save anything any more (R5). If this fails
-    /// half way, it can be done again, and [`again`](Store::again) does what is missing, too.
+    /// half way, it can be done again. [`again`](Store::again) does what is missing, too, and so does
+    /// [`open`](Store::open) before a start works in a later round.
     ///
     /// Nobody limits this call and the two below, so they have to fail by themselves if the database does not
     /// answer (R15). [`limited`] does that.
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Begins a completed or abandoned run anew under the same key. What the earlier round
-    /// wrote stays where it is (R5).
+    /// wrote stays where it is (R5). There is never more than one open round, whoever else begins the run anew, starts or
+    /// deletes it at the same moment.
     ///
     /// The new round can be there although this fails, if the answer was lost. So look at the run before you call it
     /// once more. If the round is completed by then, another one would begin.
@@ -550,4 +859,39 @@ pub trait Store: Send + Sync + 'static {
 
     /// Lets the parts of an open run that were given up be taken again (R13).
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
+
+    /// Asks all starts that work on an open run now to stop, as with [`Job::stop_on`](crate::Job::stop_on) (R29). They
+    /// hear of it with their next heartbeat, after a third of a lease at most. Returns how many there are.
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>>;
+
+    /// Takes a step out of an open run that the program does not have any more (R4). This does what [`fail`](Store::fail)
+    /// does for a job: the step counts as done, with what is not done inside of it, and the reason is [`TAKEN_OUT`]. What it
+    /// has saved stays. So the run can be completed without it. A program that comes to the step all the same gets an error
+    /// with this reason, and does not begin it anew.
+    ///
+    /// Refuses a step that is done, one that is not there, and one that somebody works on. Somebody who takes a part of it
+    /// at this very moment loses that again.
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>>;
+
+    /// The runs, the one that began last first.
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>>;
+
+    /// The steps of a run in the order they were begun, also those inside of parts. Not what is only another name for one of them
+    /// (R8).
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>>;
+
+    /// The items of a run that were set aside, in the order in which that happened. Passes over the first `skip` of them, and
+    /// returns `limit` at most.
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>>;
+
+    /// Deletes the runs that ended longer ago than this, with everything about them. Returns how many there were. A run that
+    /// is deleted is forgotten: a start with the same key does its work again.
+    ///
+    /// It deletes some at a time. If it fails half way, it can be called again.
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>>;
 }

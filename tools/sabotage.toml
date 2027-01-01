@@ -15,8 +15,8 @@ test = 'batchwright-testkit::runs::r1_names_and_keys_have_1_to_200_bytes_without
 rule = 'R1'
 what = 'the key is not part of the run'
 file = 'crates/batchwright/src/job.rs'
-find = 'shared.store.open(&name, &key, &params, start)'
-replace = 'shared.store.open(&name, "key", &params, start)'
+find = 'store.open(&name, &key, &params, start, settings.lease, alone)'
+replace = 'store.open(&name, "key", &params, start, settings.lease, alone)'
 test = 'batchwright-testkit::runs::r1_another_key_or_another_name_is_another_run'
 
 [[change]]
@@ -42,6 +42,158 @@ file = 'crates/batchwright/src/chunk.rs'
 find = 'position: claim.position.clone(),'
 replace = 'position: None,'
 test = 'batchwright-testkit::runs::r2_a_start_carries_the_run_on'
+
+[[change]]
+rule = 'R2'
+what = 'a start that wants to be alone joins another one'
+file = 'crates/batchwright/src/job.rs'
+find = 'store.open(&name, &key, &params, start, settings.lease, alone)'
+replace = 'store.open(&name, &key, &params, start, settings.lease, false)'
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_is_refused_beside_another_one'
+
+[[change]]
+rule = 'R2'
+what = 'a start that wants to be alone is refused because of a dead one'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                    None => {
+                        info!(host = its.host, left = ?its.left, "waits to see whether another process is alive")
+                    }
+'''
+replace = '''
+                    None => return Err(Error::is_running(&its.host)),
+'''
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_goes_on_after_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'another dead start counts as a sign of life'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(heard) if its.heard > heard =>'
+replace = 'Some(heard) if its.heard != heard =>'
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_goes_on_after_two_dead_ones'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: two starts that want to be alone both begin'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let lock = if alone { "for no key update" } else { "" };'
+replace = 'let lock = "";'
+test = 'batchwright::postgres::r2_one_of_many_that_want_to_be_alone_is_written_down'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a dead start is in the way for a day'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+            " >= clock_timestamp()"
+'''
+replace = '''
+            " >= clock_timestamp() - interval '1 day'"
+'''
+test = 'batchwright::postgres::r2_a_start_that_wants_to_be_alone_does_not_wait_for_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a heartbeat does not say for how long the start is alive'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+set seen_at = clock_timestamp(), until = clock_timestamp() + make_interval(secs => $4)
+    where start = $1'''
+replace = '''
+set seen_at = clock_timestamp()
+    where start = $1 and $4 > 0::float8'''
+test = 'batchwright::postgres::r2_a_start_that_wants_to_be_alone_does_not_wait_for_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'PostgreSQL: a start that asks again is let in, however late it is'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'where start = $1 and run = $2 and until >= clock_timestamp())'
+replace = 'where start = $1 and run = $2)'
+test = 'batchwright::postgres::r2_a_start_that_asks_again_after_its_lease_can_be_refused'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that asks again is let in, however late it is'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"_id": start, "run": number, "ended_at": null, "$expr": { "$gte": ["$until", "$$NOW"] },'
+replace = '"_id": start, "run": number, "ended_at": null,'
+test = 'batchwright::mongodb::r2_a_start_that_asks_again_after_its_lease_can_be_refused'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that stood still for longer than its lease goes on beside the next one'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if self.is_there("run", own).await? && self.is_there("start", alive).await? {'
+replace = 'if !own.is_empty() && self.is_there("start", alive).await? {'
+test = 'batchwright::mongodb::r2_two_that_want_to_be_alone_never_both_work'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start begins although it has stood still until it counts as dead'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if self.is_there("run", own).await? && self.is_there("start", alive).await? {'
+replace = 'if self.is_there("run", own).await? && !alive.is_empty() {'
+test = 'batchwright::mongodb::r2_two_that_want_to_be_alone_and_stand_still_never_both_work'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start does not look at the others once it has written itself into the run'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let other = self.in_the_way(&run().await?, start).await?;'
+replace = 'let other: Option<Other> = None;'
+test = 'batchwright::mongodb::r2_two_that_want_to_be_alone_and_stand_still_never_both_work'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that got no answer does not look at those that have begun since it had to end'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"_id": start, "run": number, "ended_at": null, "$expr": { "$gte": ["$until", "$$NOW"] },'
+replace = '"_id": start, "run": number, "$expr": { "$gte": ["$until", "$$NOW"] },'
+test = 'batchwright::mongodb::r2_a_start_that_got_no_answer_looks_at_the_others'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that wants to be alone takes the place of a claim that it has not looked at'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            let last = last.and_then(|claim| claim.get_i64("call"));
+            let as_found = doc! { "_id": number, "alone.call": last.ok() };
+'''
+replace = '''
+            let last = last.and_then(|claim| claim.get_i64("start"));
+            let as_found = doc! { "_id": number, "alone.start": last.ok() };
+'''
+test = 'batchwright::mongodb::r2_the_last_claim_of_a_start_counts'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that had to end hides its next claim'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let since = doc! { "$gt": *claim.get_datetime("seen_at")? }'
+replace = 'let since = doc! { "$gte": *claim.get_datetime("seen_at")? }'
+test = 'batchwright::mongodb::r2_the_last_claim_of_a_start_counts'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a late call hides a start that works'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let this = doc! { "_id": start, "call": call };'
+replace = 'let this = doc! { "_id": start };'
+test = 'batchwright::mongodb::r2_a_late_call_does_not_hide_a_start_that_works'
+
+[[change]]
+rule = 'R2'
+what = 'MongoDB: a start that died while it ended counts as one of version 0.0.1'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+    doc! { "$ifNull": [until, usual] }
+'''
+replace = '''
+    doc! { "$cond": [{ "$gt": [&until, &seen] }, &until, usual] }
+'''
+test = 'batchwright::mongodb::r2_a_start_that_died_while_it_ended_is_in_nobodys_way'
 
 [[change]]
 rule = 'R3'
@@ -173,6 +325,166 @@ if self.claim.seq < 0 {
 test = 'batchwright::mongodb::r11_a_split_that_comes_after_the_next_owner_is_in_nobodys_way'
 
 [[change]]
+rule = 'R4'
+what = 'the next start tries a step again without which the job went on'
+file = 'crates/batchwright/src/step.rs'
+find = 'if let Some(failure) = &done.failure {'
+replace = 'if let Some(failure) = done.failure.as_ref().filter(|_| false) {'
+test = 'batchwright-testkit::runs::r4_a_job_can_go_on_without_a_step_that_has_failed'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that was only stopped'
+file = 'crates/batchwright/src/step.rs'
+find = 'if !error.is_about_the_work() || is_done || shared.steps.is_done(&at.step) {'
+replace = 'if is_done || shared.steps.is_done(&at.step) {'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_after_any_error'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that another process has done'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(done) if done.failure.is_some() => done,'
+replace = 'Some(done) => done,'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_without_a_step_that_somebody_else_has_done'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on because of an error of another run'
+file = 'crates/batchwright/src/step.rs'
+find = 'error.step().filter(|step| step.start == shared.start);'
+replace = 'error.step();'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_after_any_error'
+
+[[change]]
+rule = 'R4'
+what = 'one error of several decides about the step'
+file = 'crates/batchwright/src/error.rs'
+find = '!errors.iter().all(Error::is_about_the_work);'
+replace = '!errors.iter().any(Error::is_about_the_work);'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_if_one_of_several_errors_is_not_about_the_work'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: the owner of a part of a failed step can still save'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'set owner = 0, done = true, sending = null where {its}'
+replace = 'set done = true, sending = null where {its}'
+test = 'batchwright::postgres::r4_a_step_that_has_failed_counts_as_done'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step ends with one whose name only begins in the same way'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+
+    and substr(step, length($2) + 1) ~ '^[[][0-9]+[]] > ')'''
+replace = ')'
+test = 'batchwright::postgres::r4_only_what_is_inside_of_a_step_ends_with_it'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step that is done fails with the one around it'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = ' where {ITS} and {undone}")'
+replace = ' where {ITS}{}", &undone[..0])'
+test = 'batchwright::postgres::r4_the_end_of_a_step_that_was_cut_off_is_brought_to_its_end'
+
+[[change]]
+rule = 'R4'
+what = 'PostgreSQL: a step on which somebody works is taken out'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+            (.., true) => "has a part on which somebody works",
+'''
+replace = ''
+test = 'batchwright::postgres::r4_a_step_that_nobody_needs_is_taken_out'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a step ends while a chunk of it is being saved'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        self.dispossess(itself.clone()).await?;
+'''
+replace = ''
+test = 'batchwright::mongodb::r4_a_step_fails_or_is_done_but_not_both'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a step is done without any work if it is ended while its parts are made'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        not_made(&itself).await?;
+'''
+replace = ''
+test = 'batchwright::mongodb::r4_a_step_whose_split_was_cut_off_ends_or_goes_on'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a late call works on a step that has ended'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '["closing", "failure"].map('
+replace = '["closing"].map('
+test = 'batchwright::mongodb::r4_a_step_whose_split_was_cut_off_ends_or_goes_on'
+
+[[change]]
+rule = 'R4'
+what = 'an error around several others hides one that is not about the work'
+file = 'crates/batchwright/src/error.rs'
+find = 'error.0.is_mixed = own.is_some_and(|own| own.0.is_mixed);'
+replace = 'error.0.is_mixed = false;'
+test = 'batchwright-testkit::runs::r4_an_error_around_several_others_hides_none_of_them'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that a newer program has begun under another name'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(done) if done.renamed_to.is_some() => {'
+replace = 'Some(done) if done.renamed_to.is_some() && done.failure.is_some() => {'
+test = 'batchwright-testkit::steps::r8_an_older_program_cannot_go_on_without_a_step_that_a_newer_one_has_begun'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a run is completed although a step has just become another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                // Before this, so that whoever is about to complete the run looks again, and finds the step that this leads to.
+                self.counts(run).await?;
+'''
+replace = ''
+test = 'batchwright::mongodb::r4_a_step_under_two_names_is_not_done'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a run is completed without a step that was begun right before a failover'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let undone = self.undone(session, sure, run, "", begun).await?;'
+replace = '''
+let mut other = self.client.start_session().await?;
+            let undone = self.undone(&mut other, sure, run, "", begun).await?;'''
+test = 'batchwright::mongodb::r4_a_new_primary_hides_no_step_from_whoever_completes_the_run'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a run is completed although a failover can take back the end of a part'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let undone = self.undone(session, sure, run, "", begun).await?;'
+replace = '''
+let _ = sure;
+            let new = ReadConcern::local();
+            let undone = self.undone(session, new, run, "", begun).await?;'''
+test = 'batchwright::mongodb::r4_what_is_not_sure_completes_no_run'
+
+[[change]]
+rule = 'R4'
+what = 'MongoDB: a part is done without a step that was begun inside of it right before a failover'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let new = ReadConcern::local();'
+replace = 'let new = ReadConcern::majority();'
+test = 'batchwright::mongodb::r4_a_new_primary_hides_no_step_from_whoever_ends_the_part_around_it'
+
+[[change]]
 rule = 'R5'
 what = 'a run that was given up can be started'
 file = 'crates/batchwright/src/job.rs'
@@ -232,16 +544,18 @@ test = 'batchwright::postgres::r5_nobody_can_save_in_a_run_that_was_given_up'
 rule = 'R5'
 what = 'MongoDB: a run that was begun anew has its old owners'
 file = 'crates/batchwright/src/mongodb.rs'
-find = '"abandoned" => self.dispossess(old.get_i64("_id")?).await?,'
-replace = '"abandoned" => {}'
+find = '''
+                self.dispossess(doc! { "run": run }).await?;
+                let left'''
+replace = '                let left'
 test = 'batchwright::mongodb::r5_a_run_that_was_begun_anew_has_no_old_owners'
 
 [[change]]
 rule = 'R5'
 what = 'MongoDB: a run is begun anew although a failover takes its end back'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'self.known_run(job, key, ReadConcern::majority())'
-replace = 'self.known_run(job, key, ReadConcern::local())'
+find = 'let old = self.sure_run(job, key).await?;'
+replace = 'let old = self.find_run(job, key, ReadConcern::local()).await?;'
 test = 'batchwright::mongodb::r5_a_run_whose_end_a_failover_takes_back_is_not_begun_anew'
 
 [[change]]
@@ -257,11 +571,11 @@ rule = 'R6'
 what = 'collections of another version are accepted (MongoDB)'
 file = 'crates/batchwright/src/mongodb.rs'
 find = '''
-            self.version().await?;
-            let runs = self.of("run");
+    async fn sure_run(&self, job: &str, key: &str) -> Result<Option<Document>> {
+        self.version().await?;
 '''
 replace = '''
-            let runs = self.of("run");
+    async fn sure_run(&self, job: &str, key: &str) -> Result<Option<Document>> {
 '''
 test = 'batchwright::mongodb::r6_tables_of_another_version_are_refused'
 
@@ -281,12 +595,8 @@ test = 'batchwright::postgres::r6_tables_of_another_version_are_refused'
 rule = 'R6'
 what = 'MongoDB: `prepare` changes tables of another version'
 file = 'crates/batchwright/src/mongodb.rs'
-find = '''
-        self.is_prepared().await?;
-        // An index'''
-replace = '''
-        let _ = self.is_prepared().await;
-        // An index'''
+find = 'is_some_and(|version| version > VERSION) {'
+replace = 'is_some_and(|version| version > VERSION + 9) {'
 test = 'batchwright::mongodb::r6_collections_are_made_once'
 
 [[change]]
@@ -304,6 +614,32 @@ file = 'crates/batchwright/src/postgres.rs'
 find = 'match version.checked_sub(1).map(usize::try_from) {'
 replace = 'match Some(usize::try_from(version - 1)) {'
 test = 'batchwright::postgres::r6_a_version_that_never_was_is_refused'
+
+[[change]]
+rule = 'R6'
+what = 'MongoDB: an operator changes a run in collections of another version'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+read: ReadConcern) -> Result<Document> {
+        self.version().await?;
+'''
+replace = '''
+read: ReadConcern) -> Result<Document> {
+'''
+test = 'batchwright::mongodb::r6_nobody_changes_a_run_in_tables_of_another_version'
+
+[[change]]
+rule = 'R6'
+what = 'MongoDB: a process of the version before counts as dead after the upgrade'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+    doc! { "$ifNull": [until, usual] }
+'''
+replace = '''
+    let _ = usual;
+    doc! { "$ifNull": [until, seen] }
+'''
+test = 'batchwright::mongodb::r6_older_collections_are_brought_up_to_date'
 
 [[change]]
 rule = 'R7'
@@ -325,10 +661,8 @@ test = 'batchwright-testkit::steps::r7_a_step_that_is_done_returns_what_it_retur
 rule = 'R7'
 what = 'a step can have the name of one inside of a part'
 file = 'crates/batchwright/src/step.rs'
-find = '''
-            || name.contains(INSIDE)
-'''
-replace = ''
+find = '|| name.contains(char::is_control) || name.contains(INSIDE)'
+replace = '|| name.contains(char::is_control)'
 test = 'batchwright-testkit::steps::r7_a_step_cannot_have_the_name_of_one_inside_of_a_part'
 
 [[change]]
@@ -405,8 +739,8 @@ test = 'batchwright::postgres::r2_a_completed_run_keeps_its_value'
 rule = 'R7'
 what = 'the end of a step that was left behind frees the name of the next one'
 file = 'crates/batchwright/src/steps.rs'
-find = 'state.filter(|state| **state == self.running)'
-replace = 'state.filter(|state| **state != State::Free)'
+find = 'if steps.states[at] == self.running {'
+replace = 'if steps.states[at] != State::Free {'
 test = 'batchwright-testkit::steps::r7_a_step_that_was_left_behind_does_not_free_its_name'
 
 [[change]]
@@ -461,8 +795,8 @@ test = 'batchwright-testkit::steps::r8_a_renamed_step_inside_of_a_part_stops_bef
 rule = 'R8'
 what = 'a new step is held against those in the first part and not against those in its own'
 file = 'crates/batchwright/src/step.rs'
-find = 'shared.unfinished(&self.within, &[]).await?;'
-replace = 'shared.unfinished(&self.within.replace("[1]", "[0]"), &[]).await?;'
+find = 'let mut open = shared.unfinished(&self.within, &[]).await?;'
+replace = 'let mut open = shared.unfinished(&self.within.replace("[1]", "[0]"), &[]).await?;'
 test = 'batchwright-testkit::steps::r8_an_unfinished_step_in_one_part_does_not_hold_up_another_part'
 
 [[change]]
@@ -532,6 +866,222 @@ replace = 'let owned = false;'
 test = 'batchwright-testkit::steps::r8_the_10_seconds_do_not_count_while_another_process_has_the_unfinished_step'
 
 [[change]]
+rule = 'R8'
+what = 'a step with a new name begins from the beginning'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        if self.formerly.is_empty() {
+            return Ok(false);'''
+replace = '''
+        if !self.formerly.is_empty() {
+            return Ok(false);'''
+test = 'batchwright-testkit::steps::r8_a_step_goes_on_under_the_name_that_the_run_knows'
+
+[[change]]
+rule = 'R8'
+what = 'the old name of a step is not looked for after a long split'
+file = 'crates/batchwright/src/step.rs'
+find = 'if is_here || self.formerly.is_empty() {'
+replace = 'if is_here || !inputs.is_empty() {'
+test = 'batchwright-testkit::steps::r8_a_step_is_not_split_under_its_new_name_after_an_older_process_has_done_it'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: a step begins under its new name beside the old one'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Ok(!names.contains(&false))'
+replace = 'Ok(names.len() < 999)'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: an older program begins a step that has another name now'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '(select distinct unnest($4::text[]) as name) as x'
+replace = '(select distinct unnest(($4::text[])[:0]) as name) as x'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step begins under its new name beside the old one'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                steps.update_one(open, now).await?;
+                if !stays {
+                    return Ok(false);
+'''
+replace = '''
+                let _ = (open, now);
+                if !stays {
+                    break;
+'''
+test = 'batchwright::mongodb::r8_two_versions_of_a_program_do_not_both_begin_a_step'
+
+[[change]]
+rule = 'R8'
+what = 'an older program takes a step for done that has another name now'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        if done.renamed_to.is_some() {
+            return Err(is_renamed(&self.at.step, done));'''
+replace = '''
+        if false {
+            return Err(is_renamed(&self.at.step, done));'''
+test = 'batchwright-testkit::steps::r8_an_older_program_does_not_begin_a_step_that_has_another_name_now'
+
+[[change]]
+rule = 'R8'
+what = 'a step is not looked for under its old name once an older program has completed the run'
+file = 'crates/batchwright/src/step.rs'
+find = '[ErrorKind::Changed, ErrorKind::Abandoned]'
+replace = '[ErrorKind::Changed; 2]'
+test = 'batchwright-testkit::steps::r8_two_versions_of_a_program_share_a_run_whatever_happens'
+
+[[change]]
+rule = 'R8'
+what = 'an older program begins a step without which the job has gone on'
+file = 'crates/batchwright/src/step.rs'
+find = 'store.fail(&at, shared.start, &failure, &formerly)'
+replace = 'store.fail(&at, shared.start, &failure, &formerly[..0])'
+test = 'batchwright-testkit::steps::r8_an_older_program_does_not_begin_a_step_that_the_newer_one_has_given_up'
+
+[[change]]
+rule = 'R8'
+what = 'PostgreSQL: a step counts as done for a start that has come to it under an older name'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 's.step = seen.name and s.renamed_to is null'
+replace = 's.step = seen.name'
+test = 'batchwright::postgres::r8_a_step_is_begun_under_one_of_its_names'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step that was begun becomes another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                let open = doc! { "_id": format!("{run}/{from}"), "formerly": { "$exists": true } };
+'''
+replace = '''
+                let open = doc! { "_id": format!("{run}/{from}"), "ready": false };
+'''
+test = 'batchwright::mongodb::r8_a_step_that_was_begun_does_not_become_another_name'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step is begun although it has just become another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'Ok(steps.update_one(this, settled).await?.matched_count == 1)'
+replace = 'Ok(steps.update_one(this, settled).await?.matched_count <= 1)'
+test = 'batchwright::mongodb::r8_a_step_that_was_begun_does_not_become_another_name'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step becomes another name for one that a failover takes back'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            let row = self.of("step").find_one(row).await?;
+            match row.as_ref()'''
+replace = '''
+            let row = self.newest("step", row).await?;
+            match row.as_ref()'''
+test = 'batchwright::mongodb::r8_a_step_that_a_failover_takes_back_keeps_no_name'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: somebody hears of a step that can still become another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            if self.takes_names(&step).await? {
+                return Ok(Some(step));
+'''
+replace = '''
+            if step.contains_key("step") {
+                return Ok(Some(step));
+'''
+test = 'batchwright::mongodb::r8_nobody_hears_of_a_step_that_is_not_settled'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step that can still become another name is one that is there'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                true => self.settled_step(run, step.get_str("step")?).await?,
+                false => None,
+'''
+replace = '''
+                _ => None,
+'''
+test = 'batchwright::mongodb::r8_nobody_hears_of_a_step_that_is_not_settled'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step without parts that somebody has begun to end is done'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                if step.contains_key("closing") {
+                    // Whoever has begun with that may have died. It can have no parts, and is not done all the same.
+'''
+replace = '''
+                if step.contains_key("closing") && !step.contains_key("parts") {
+'''
+test = 'batchwright::mongodb::r8_a_step_that_has_failed_before_it_was_split_is_not_done'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: of two steps that are not settled both become another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let stays = own < its && other.contains_key("formerly");'
+replace = 'let stays = false;'
+test = 'batchwright::mongodb::r8_of_two_steps_that_are_not_settled_the_first_one_stays'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step becomes another name for a later one that is not settled'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let stays = own < its && other.contains_key("formerly");'
+replace = 'let stays = own > its && other.contains_key("formerly");'
+test = 'batchwright::mongodb::r8_of_two_steps_that_are_not_settled_the_first_one_stays'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a step that stays one takes the place of a later one that does as well'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let stays = own < its && other.contains_key("formerly");'
+replace = 'let stays = own < its;'
+test = 'batchwright::mongodb::r8_a_step_that_was_begun_does_not_become_another_name'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a run that has ended goes on with a step under another name'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                if self.done(&its).await?.is_none() {
+                    return Ok(Take::Closed);
+                }
+'''
+replace = '''
+                let _ = self.done(&its).await?;
+'''
+test = 'batchwright::mongodb::r8_another_name_in_a_run_that_has_ended'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: nobody hears of the end of a step right after a failover'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if new? != sure {'
+replace = 'if new.is_err() {'
+test = 'batchwright::mongodb::r8_a_new_primary_hides_no_end_of_a_step'
+
+[[change]]
+rule = 'R8'
+what = 'MongoDB: a name that leads nowhere right after a failover is not there'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                    Take::Wait if step.contains_key("renamed_to") => {}
+'''
+replace = ''
+test = 'batchwright::mongodb::r8_a_new_primary_hides_no_end_of_a_step'
+
+[[change]]
 rule = 'R9'
 what = 'the work of a `tx` is saved first, and its step is marked as done after that'
 file = 'crates/batchwright/src/step.rs'
@@ -591,8 +1141,8 @@ test = 'batchwright-testkit::parts::r10_the_first_split_is_used_by_every_later_s
 rule = 'R10'
 what = 'a split that failed is stored without parts'
 file = 'crates/batchwright/src/step.rs'
-find = 'let inputs = begun.shared.persist(what, split).await?;'
-replace = 'let inputs = begun.shared.persist(what, split).await.unwrap_or_default();'
+find = 'persist(patience, what, split).await?;'
+replace = 'persist(patience, what, split).await.unwrap_or_default();'
 test = 'batchwright-testkit::parts::r10_a_split_that_failed_is_made_again'
 
 [[change]]
@@ -615,9 +1165,25 @@ test = 'batchwright::mongodb::r10_a_split_that_takes_longer_than_a_lease_comes_t
 rule = 'R10'
 what = 'MongoDB: parts are made from a split that a failover takes back'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'self.of("step").find_one(this).await?.is_none()'
-replace = 'self.newest("step", this).await?.is_none()'
+find = 'step = match self.of("step").find_one(this).await? {'
+replace = 'step = match self.newest("step", this).await? {'
 test = 'batchwright::mongodb::r10_a_split_that_a_failover_takes_back_leaves_no_parts'
+
+[[change]]
+rule = 'R10'
+what = 'MongoDB: the parts are those of a split that a failover has taken back'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'Some(sure) if !sure.contains_key("closing") => sure,'
+replace = 'Some(_) => step,'
+test = 'batchwright::mongodb::r10_a_split_in_the_place_of_one_that_a_failover_takes_back_has_its_own_parts'
+
+[[change]]
+rule = 'R10'
+what = 'MongoDB: somebody ends a step in the place of another one that a failover has taken back'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let sure = steps.find_one(doc! { "_id": step.get_str("_id")? }).await?;'
+replace = 'let sure = Some(step.clone());'
+test = 'batchwright::mongodb::r10_a_split_in_the_place_of_one_that_a_failover_takes_back_has_its_own_parts'
 
 [[change]]
 rule = 'R11'
@@ -797,16 +1363,16 @@ test = 'batchwright::postgres::r11_only_the_owner_of_a_part_splits_a_step_inside
 rule = 'R11'
 what = 'MongoDB: one owner number can have two parts'
 file = 'crates/batchwright/src/mongodb.rs'
-find = '("lease", true, doc! { "owner": 1 }),'
-replace = '("lease", false, doc! { "owner": 1 }),'
+find = '("lease", true, doc! { "owner": 1 }, Some(owned)),'
+replace = '("lease", false, doc! { "owner": 1 }, Some(owned)),'
 test = 'batchwright::mongodb::r11_a_slow_take_gets_the_part_of_a_quick_one'
 
 [[change]]
 rule = 'R11'
 what = 'MongoDB: a start that has ended can take a part'
 file = 'crates/batchwright/src/mongodb.rs'
-find = ', "ended_at": null'
-replace = ''
+find = 'let start = doc! { "_id": start, "run": run, "ended_at": null };'
+replace = 'let start = doc! { "_id": start, "run": run };'
 test = 'batchwright::mongodb::r11_a_start_that_has_ended_gets_nothing'
 
 [[change]]
@@ -945,8 +1511,8 @@ test = 'batchwright::mongodb::r11_a_session_is_not_kept_for_longer_than_its_part
 rule = 'R12'
 what = 'an owner gives up when its lease ran out, although nobody took the part'
 file = 'crates/batchwright/src/shared.rs'
-find = 'if lost.contains(owner) {'
-replace = 'if lost.contains(owner) || lock(&part.renewed).is_none_or(|at| at.elapsed() > part.lease) {'
+find = 'if beat.lost.contains(owner) {'
+replace = 'if beat.lost.contains(owner) || lock(&part.renewed).is_none_or(|at| at.elapsed() > part.lease) {'
 test = 'batchwright-testkit::parts::r12_an_owner_that_nobody_replaced_goes_on_after_its_lease'
 
 [[change]]
@@ -1119,16 +1685,16 @@ test = 'batchwright::mongodb::r12_no_part_is_taken_if_a_step_before_it_got_lost'
 rule = 'R12'
 what = 'MongoDB: a step before it is there if another run has one of its name'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'let made = doc! { "run": run, "step": { "$in": steps }, "ready": true };'
-replace = 'let made = doc! { "step": { "$in": steps }, "ready": true };'
+find = '"run": run, "step": { "$in": steps }, "ready": true, "renamed_to"'
+replace = '"step": { "$in": steps }, "ready": true, "renamed_to"'
 test = 'batchwright::mongodb::r12_no_part_is_taken_if_a_step_before_it_got_lost'
 
 [[change]]
 rule = 'R12'
 what = 'PostgreSQL: a step before it is there if another run has one of its name'
 file = 'crates/batchwright/src/postgres/statements.rs'
-find = 'where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name)'
-replace = 'where not exists (select from batchwright_step s where s.step = seen.name)'
+find = 'where s.run = $1 and s.step = seen.name and s.renamed_to is null'
+replace = 'where s.step = seen.name and s.renamed_to is null'
 test = 'batchwright::postgres::r12_no_part_is_taken_if_a_step_before_it_got_lost'
 
 [[change]]
@@ -1199,7 +1765,7 @@ test = 'batchwright-testkit::parts::r13_a_part_that_kills_every_process_is_given
 rule = 'R13'
 what = 'a step that was given up looks like any other failure'
 file = 'crates/batchwright/src/step.rs'
-find = 'Ok(Taken::Left(given_up)) => Err(begun.given_up(&given_up)),'
+find = 'Ok(Taken::Left(given_up)) => Err(begun.ends_with(begun.given_up(&given_up)).await),'
 replace = 'Ok(Taken::Left(_)) => Err(begun.error(ErrorKind::Database, " has lost its part")),'
 test = 'batchwright-testkit::parts::r13_a_step_that_kills_every_process_is_given_up'
 
@@ -1443,12 +2009,8 @@ test = 'batchwright-testkit::parts::r15_a_call_to_the_database_has_the_time_limi
 rule = 'R15'
 what = 'a heartbeat is waited for longer than the lease lasts'
 file = 'crates/batchwright/src/shared.rs'
-find = '''
-            self.settings.lease / 3,
-'''
-replace = '''
-            self.settings.lease * 4,
-'''
+find = '(self.settings.lease, self.settings.lease / 3);'
+replace = '(self.settings.lease, self.settings.lease * 4);'
 test = 'batchwright-testkit::parts::r15_a_heartbeat_that_is_never_answered_does_not_cost_the_lease'
 
 [[change]]
@@ -1897,8 +2459,8 @@ test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_
 rule = 'R15'
 what = 'the function of a `.write` goes on although its transaction is gone'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'let worked = held.work_in(&mut tx, write).await;'
-replace = 'let worked = write(&mut tx).await;'
+find = 'let worked = match held.work_in(&mut tx, write).await {'
+replace = 'let worked = match write(&mut tx).await {'
 test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
 
 [[change]]
@@ -2042,16 +2604,16 @@ find = '''
             // First, because the job can have put the function aside and come back to it later.
             () = clock.over() => {
                 let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-                return Err(self.error(ErrorKind::TimeLimit, what));
+                Err(self.error(ErrorKind::TimeLimit, what))
             }
-            inputs = split => inputs?,
+            inputs = split => inputs,
 '''
 replace = '''
-            inputs = split => inputs?,
+            inputs = split => inputs,
             // First, because the job can have put the function aside and come back to it later.
             () = clock.over() => {
                 let what = format!(": the function that splits it did not return for {limit:?}, which is the `time_limit`");
-                return Err(self.error(ErrorKind::TimeLimit, what));
+                Err(self.error(ErrorKind::TimeLimit, what))
             }
 '''
 test = 'batchwright-testkit::parts::r15_a_function_whose_time_is_up_does_not_go_on'
@@ -2143,14 +2705,46 @@ replace = 'true => None::<()>,'
 test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
 
 [[change]]
+rule = 'R15'
+what = 'the time limit of a step is that of the job'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.time_limit = limit;
+'''
+replace = '''
+        let _ = limit;
+'''
+test = 'batchwright-testkit::steps::r15_a_step_can_have_a_time_limit_of_its_own'
+
+[[change]]
+rule = 'R15'
+what = 'the end of another job is taken for the loss of the part'
+file = 'crates/batchwright/src/held.rs'
+find = 'ErrorKind::Lost if !self.is_left() =>'
+replace = 'ErrorKind::Lost if false && !self.is_left() =>'
+test = 'batchwright-testkit::sending::r15_an_error_of_another_job_does_not_make_a_step_go_on_for_ever'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: more functions work in a transaction than the program wants'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+Connections::new(pool, most)),
+            known: self.known,'''
+replace = '''
+Connections::new(pool, most + 9)),
+            known: self.known,'''
+test = 'batchwright::postgres::r15_the_functions_work_in_no_more_transactions_than_set'
+
+[[change]]
 rule = 'R16'
 what = 'the position is saved although the function failed'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            return self.fail(tx, e).await;
+            Err(e) => return self.fail(tx, e).await,
 '''
 replace = '''
-            drop(e);
+            Err(_) => None,
 '''
 test = 'batchwright-testkit::spring::spring_2de325d1b_the_position_stays_when_a_chunk_fails'
 
@@ -2167,11 +2761,15 @@ rule = 'R16'
 what = 'the items that were set aside are not saved with the chunk'
 file = 'crates/batchwright/src/chunk.rs'
 find = '''
+                ..Counts::default()
+            },
             rejects,
-            ..Save::default()'''
+'''
 replace = '''
+                ..Counts::default()
+            },
             rejects: vec![],
-            ..Save::default()'''
+'''
 test = 'batchwright-testkit::chunks::r16_data_position_counts_and_rejects_are_saved_in_one_transaction'
 
 [[change]]
@@ -2183,6 +2781,14 @@ halted = Some(halt);
                     break;'''
 replace = 'return Err(halt);'
 test = 'batchwright-testkit::chunks::r16_what_was_read_before_a_failure_is_saved_first'
+
+[[change]]
+rule = 'R16'
+what = 'a record counts twice if the way of sending changes'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'read -= u64::from(self.is_settled(&self.json(place)?));'
+replace = 'read -= u64::from(false && self.is_settled(&self.json(place)?));'
+test = 'batchwright-testkit::sending::r16_a_record_counts_once_although_the_way_of_sending_changes'
 
 [[change]]
 rule = 'R17'
@@ -2360,23 +2966,34 @@ test = 'batchwright-testkit::chunks::r19_a_service_that_is_away_is_tried_again'
 rule = 'R19'
 what = 'a passing error is only found if nothing is around it'
 file = 'crates/batchwright/src/shared.rs'
-find = 'if has::<Passing>(&**error) {'
-replace = 'if error.is::<Passing>() {'
+find = '''
+        if let Some(said) = find_own::<Said>(&**error) {
+            return said.cause;
+        }
+        // Also those that another job, which the function has run, has tried for as long as it could.
+        let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
+'''
+replace = '''
+        if let Some(said) = error.downcast_ref::<Said>() {
+            return said.cause;
+        }
+        let has_passed = false;
+'''
 test = 'batchwright-testkit::chunks::r19_a_passing_error_is_found_inside_of_an_error_of_the_job'
 
 [[change]]
 rule = 'R19'
 what = 'every step around the one that failed waits two minutes more'
 file = 'crates/batchwright/src/shared.rs'
-find = 'let patience = self.patience().counted_from(self.away());'
-replace = 'let patience = self.patience();'
+find = 'self.patience().counted_from(self.away())'
+replace = 'self.patience()'
 test = 'batchwright-testkit::chunks::r19_a_start_that_has_lost_its_database_ends_after_two_minutes'
 
 [[change]]
 rule = 'R19'
 what = 'a passing error of the source ends the step'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'Cause::Passing => Halt::Again(self.stayed(what, error)),'
+find = 'Cause::Passing => Halt::Again(self.stayed(what, error), None),'
 replace = 'Cause::Passing => Halt::End(self.stayed(what, error)),'
 test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done'
 
@@ -2384,8 +3001,8 @@ test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_ag
 rule = 'R19'
 what = 'a passing error of the function of an item ends the step'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if self.held.shared.cause(&e) == Cause::Passing {'
-replace = 'if false {'
+find = 'Err((kind, e)) if shared.cause(&e) == Cause::Passing => {'
+replace = 'Err((kind, e)) if false => {'
 test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done'
 
 [[change]]
@@ -2400,16 +3017,16 @@ test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_ag
 rule = 'R19'
 what = 'a function that always fails is tried for ever'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if chunk.places.len() > before {'
-replace = 'if chunk.places.len() >= before {'
+find = 'if chunk.known() > before {'
+replace = 'if chunk.known() >= before {'
 test = 'batchwright-testkit::chunks::r19_a_function_that_always_fails_is_tried_for_two_minutes'
 
 [[change]]
 rule = 'R19'
 what = 'a source that fails now and then is given up after two minutes'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if chunk.places.len() > before {'
-replace = 'if chunk.places.len() > usize::MAX - 1 - before {'
+find = 'if chunk.known() > before {'
+replace = 'if chunk.known() > usize::MAX - 1 - before {'
 test = 'batchwright-testkit::chunks::r19_a_source_that_fails_before_any_chunk_is_full_comes_to_its_end'
 
 [[change]]
@@ -2493,8 +3110,10 @@ test = 'batchwright::postgres::r19_what_another_job_has_given_up_can_work_the_ne
 rule = 'R19'
 what = 'that another job had no answer is an error of the function'
 file = 'crates/batchwright/src/shared.rs'
-find = 'has::<NoAnswer>(&**error) || has::<Gone>'
-replace = 'has::<Gone>'
+find = '''
+            || has::<NoAnswer>(&**error)
+'''
+replace = ''
 test = 'batchwright-testkit::parts::r19_what_another_job_has_given_up_can_work_the_next_time'
 
 [[change]]
@@ -2638,6 +3257,60 @@ replace = '|| PASSING_LABELS[..1]'
 test = 'batchwright::mongodb::r19_what_the_server_calls_passing_is_passing'
 
 [[change]]
+rule = 'R19'
+what = 'a step is tried for as long as the job, whatever it says'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.patience = patience;
+'''
+replace = '''
+        let _ = patience;
+'''
+test = 'batchwright-testkit::steps::r19_a_step_can_be_tried_for_a_time_of_its_own'
+
+[[change]]
+rule = 'R19'
+what = 'every item behind one that failed is worked on again'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'chunk.ahead.push_back((position, turned));'
+replace = '''
+drop(turned);
+                        chunk.ahead.push_back((position, Turned::Again(0, None)));'''
+test = 'batchwright-testkit::chunks::r19_only_the_item_that_failed_is_worked_on_again'
+
+[[change]]
+rule = 'R19'
+what = 'a service that is away is asked about every item of the chunk'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if has_failed.get() {'
+replace = 'if false {'
+test = 'batchwright-testkit::chunks::r19_a_service_that_is_away_is_not_asked_about_every_item'
+
+[[change]]
+rule = 'R19'
+what = 'what is known of an item counts for another one in its place'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'Some((at, _)) if *at == record.1 => ahead'
+replace = 'Some(_) => ahead'
+test = 'batchwright-testkit::chunks::r19_what_is_known_of_an_item_does_not_count_for_another_one'
+
+[[change]]
+rule = 'R19'
+what = 'a passing error of one item is blamed on it, although the whole transaction is undone'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let passes = |error: &BoxError| shared.cause(error) == Cause::Passing;'
+replace = 'let passes = |_: &BoxError| false;'
+test = 'batchwright-testkit::chunks::r19_a_passing_error_of_one_item_is_about_the_whole_transaction'
+
+[[change]]
+rule = 'R19'
+what = 'the second function of a step is tried for as long as the job'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let mut own = shared.stubborn().lasting(self.held.settings.patience);'
+replace = 'let mut own = shared.stubborn();'
+test = 'batchwright-testkit::sending::r19_the_second_function_is_tried_for_as_long_as_the_step_says'
+
+[[change]]
 rule = 'R20'
 what = 'a function is called again although the database refuses to say whether it has committed'
 file = 'crates/batchwright/src/held.rs'
@@ -2715,8 +3388,10 @@ test = 'batchwright-testkit::chunks::r20_nor_is_it_called_again_from_the_moment_
 rule = 'R5'
 what = 'MongoDB: whoever gives a run up waits for an owner that has the part again'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'let begun = doc! { "run": run, "session"'
-replace = 'let begun = doc! { "run": run, "owner": 0_i64, "session"'
+find = 'begun.insert("session", doc! { "$exists": true });'
+replace = '''
+begun.insert("session", doc! { "$exists": true });
+        begun.insert("owner", 0_i64);'''
 test = 'batchwright::mongodb::r5_a_late_call_that_goes_on_hides_no_transaction'
 
 [[change]]
@@ -2742,6 +3417,189 @@ file = 'crates/batchwright/src/mongodb.rs'
 find = 'if now == turn || !self.goes_on(claim.at.run, start).await? {'
 replace = 'if now == turn {'
 test = 'batchwright::mongodb::r5_a_late_call_does_not_bring_an_owner_back'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: two rounds of a run can be open'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            ("run", true, doc! { "job": 1, "key": 1 }, Some(open)),
+'''
+replace = '''
+            ("start", false, doc! { "job": 1, "key": 1 }, Some(open)),
+'''
+test = 'batchwright::mongodb::r5_there_is_one_open_round_if_the_last_one_is_deleted_meanwhile'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a late start makes the first round beside a later one'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let these = doc! { "job": job, "key": key };'
+replace = 'let these = doc! { "job": job, "key": key, "round": 1 };'
+test = 'batchwright::mongodb::r5_a_start_that_is_late_makes_no_round_beside_the_last_one'
+
+[[change]]
+rule = 'R5'
+what = 'PostgreSQL: a start that asks again in the next round stays in the last one'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'do update set run = excluded.run, seen_at'
+replace = 'do update set seen_at'
+test = 'batchwright::postgres::r5_a_start_that_asks_again_works_in_the_next_round'
+
+[[change]]
+rule = 'R5'
+what = 'PostgreSQL: a start is asked to stop although that was the round before'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'stop = batchwright_start.stop and batchwright_start.run = excluded.run'
+replace = 'stop = batchwright_start.stop'
+test = 'batchwright::postgres::r5_a_start_that_asks_again_works_in_the_next_round'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a round that comes too late is left behind'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if number < round {'
+replace = 'if number < round || number > 0 {'
+test = 'batchwright::mongodb::r5_a_round_that_comes_too_late_is_not_left_behind'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a late round is taken away, although it can be the last one by now'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        let late = doc! { "_id": id, "state": "open", "round": round };
+        let next = doc! { "$set": { "round": number + 1 } };
+        Ok(match runs.update_one(late, next).await?.matched_count {
+'''
+replace = '''
+        let late = doc! { "_id": id, "state": "open", "round": round };
+        runs.delete_one(late).await?;
+        Ok(match 0 {
+'''
+test = 'batchwright::mongodb::r5_a_run_that_two_have_begun_anew_is_open'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: whoever is late takes away a round that others have begun from the beginning'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        let late = doc! { "_id": id, "state": "open", "round": round };
+        let next = doc! { "$set": { "round": number + 1 } };
+        Ok(match runs.update_one(late, next).await?.matched_count {
+'''
+replace = '''
+        let late = doc! { "job": job, "key": key, "state": "open", "round": { "$lt": number } };
+        runs.delete_one(late).await?;
+        Ok(match 0 {
+'''
+test = 'batchwright::mongodb::r5_nobody_takes_a_round_away_that_somebody_else_has_begun'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a call begins one more round if its first one is over already'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                    Ok(_) => (true, Some(new)),
+'''
+replace = '''
+                    Ok(_) => {
+                        let open = doc! { "job": job, "key": key, "state": "open" };
+                        (true, self.newest("run", open).await?)
+                    }
+'''
+test = 'batchwright::mongodb::r5_a_call_begins_one_round'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a late round comes after one whose owners go on'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'return self.leaves(job, key).await;'
+replace = 'return Ok(());'
+test = 'batchwright::mongodb::r5_a_late_round_comes_after_one_that_nobody_goes_on_with'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a run begins anew while an old owner can still save'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                // Also if it is open. Whoever has begun it may have died before this.
+                self.leaves(job, key).await?;
+                if is_text(&old, "state", "open") {
+                    return Err(is_open(job, key));
+'''
+replace = '''
+                if is_text(&old, "state", "open") {
+                    return Err(is_open(job, key));
+'''
+test = 'batchwright::mongodb::r5_nobody_works_in_the_new_round_beside_an_old_owner'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a run that was given up is taken from its owners by every call'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            runs.update_one(doc! { "_id": run }, left).await?;
+'''
+replace = '''
+            let _ = left;
+'''
+test = 'batchwright::mongodb::r5_nobody_works_in_the_new_round_beside_an_old_owner'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: nobody does what is missing of a round that was given up if the next one is open'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                // Also if it is open. Whoever has begun it may have died before this.
+                self.leaves(job, key).await?;
+                if is_text(&old, "state", "open") {
+                    return Err(is_open(job, key));
+'''
+replace = '''
+                if is_text(&old, "state", "open") {
+                    return Err(is_open(job, key));
+                }
+                self.leaves(job, key).await?;
+                if false {
+'''
+test = 'batchwright::mongodb::r5_whoever_comes_next_does_what_is_missing_of_a_round_that_was_given_up'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a start works beside the owner of an earlier round'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                    if run.get_i32("round")? > 1 {
+                        self.leaves(job, key).await?;
+'''
+replace = '''
+                    if run.get_i32("round")? > 1 {
+'''
+test = 'batchwright::mongodb::r5_whoever_comes_next_does_what_is_missing_of_a_round_that_was_given_up'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a run that was given up twice keeps its owner'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'false => given_up(ReadConcern::majority()).await?,'
+replace = 'false => given_up(ReadConcern::local()).await?,'
+test = 'batchwright::mongodb::r5_a_run_that_was_given_up_twice_is_left_after_the_second_time'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a start finds an older round right after a failover'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if what(&new?) == what(&sure) {'
+replace = 'if new.is_ok() {'
+test = 'batchwright::mongodb::r5_a_new_primary_hides_no_round'
+
+[[change]]
+rule = 'R5'
+what = 'MongoDB: a round that was given up right before a failover keeps its owner'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'if new.iter().all(|run| sure.contains(run)) {'
+replace = 'if new.len() >= sure.len() {'
+test = 'batchwright::mongodb::r5_a_new_primary_hides_no_round_that_was_given_up'
 
 [[change]]
 rule = 'R11'
@@ -2819,8 +3677,8 @@ test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_with_the_start
 rule = 'R12'
 what = 'a step is begun inside of a part that is known to be lost'
 file = 'crates/batchwright/src/step.rs'
-find = 'if !stop.is_set() && !self.is_left() {'
-replace = 'if !stop.is_set() {'
+find = 'if !stop.is_set() && !self.is_left() && except().is_some() {'
+replace = 'if !stop.is_set() && except().is_some() {'
 test = 'batchwright-testkit::parts::r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost'
 
 [[change]]
@@ -2849,6 +3707,14 @@ replace = '''
 test = 'batchwright::mongodb::r12_a_client_with_only_the_stable_api_is_enough'
 
 [[change]]
+rule = 'R12'
+what = 'a start that has done nothing completes the run'
+file = 'crates/batchwright/src/job.rs'
+find = '.finish(&Ending::AlreadyCompleted, Instant::now())'
+replace = '.finish(&Ending::Completed(stored.clone()), Instant::now())'
+test = 'batchwright-testkit::runs::r12_a_run_that_was_completed_by_another_start_is_not_completed_again_without_its_work'
+
+[[change]]
 rule = 'R11'
 what = 'a step that was left behind is begun after the end of the start'
 file = 'crates/batchwright/src/shared.rs'
@@ -2868,24 +3734,24 @@ test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun
 rule = 'R11'
 what = 'a whole step that was left behind goes on until it has its part'
 file = 'crates/batchwright/src/step.rs'
-find = 'match begun.unless_left(first).await {'
-replace = 'match first.await {'
+find = 'let found = self.unless_left(self.look()).await;'
+replace = 'let found = self.look().await;'
 test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
 
 [[change]]
 rule = 'R11'
 what = 'a split step that was left behind goes on until it has a part'
 file = 'crates/batchwright/src/step.rs'
-find = 'let first = match begun.unless_left(begun.first(split)).await {'
-replace = 'let first = match begun.first(split).await {'
+find = 'match begun.unless_left(begun.in_time(inputs)).await {'
+replace = 'match begun.in_time(inputs).await {'
 test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
 
 [[change]]
 rule = 'R11'
 what = 'a worker that was left behind goes on until it has another part'
 file = 'crates/batchwright/src/step.rs'
-find = 'None => match self.unless_left(self.take(|| lock(here).taken())).await {'
-replace = 'None => match self.take(|| lock(here).taken()).await {'
+find = 'None => match self.unless_left(self.take(|| lock(here).wanted())).await {'
+replace = 'None => match self.take(|| lock(here).wanted()).await {'
 test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
 
 [[change]]
@@ -2914,9 +3780,9 @@ test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_pa
 rule = 'R22'
 what = 'a process that hears during its note that it lost its part sends'
 file = 'crates/batchwright/src/held.rs'
-find = 'self.unless_lost(self.commit(tx, save).await)'
+find = 'self.unless_lost(self.commit(tx, save, refused).await)'
 replace = '''
-match self.commit(tx, save).await {
+match self.commit(tx, save, refused).await {
             noted if save.sending.is_some() => noted,
             tried => self.unless_lost(tried),
         }'''
@@ -2926,8 +3792,8 @@ test = 'batchwright-testkit::sending::r22_a_process_that_hears_during_the_note_t
 rule = 'R11'
 what = 'a task that was left behind goes on after a save that was on its way'
 file = 'crates/batchwright/src/held.rs'
-find = 'self.unless_lost(self.commit(tx, save).await)'
-replace = 'self.commit(tx, save).await'
+find = 'self.unless_lost(self.commit(tx, save, refused).await)'
+replace = 'self.commit(tx, save, refused).await'
 test = 'batchwright-testkit::parts::r11_nothing_comes_after_the_last_save_of_what_was_left_behind'
 
 [[change]]
@@ -3126,11 +3992,13 @@ rule = 'R20'
 what = 'a function that ends its transaction and fails is called again'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-            return self.fail(tx, e).await;
+            Err(e) => return self.fail(tx, e).await,
 '''
 replace = '''
-            self.undo(tx).await;
-            return self.judge(e);
+            Err(e) => {
+                self.undo(tx).await;
+                return self.judge(e);
+            }
 '''
 test = 'batchwright-testkit::chunks::r20_a_function_that_ends_its_transaction_and_fails_is_not_called_again'
 
@@ -3178,16 +4046,20 @@ test = 'batchwright::mongodb::r21_check_notices_that_the_part_has_another_owner'
 rule = 'R21'
 what = 'one item more than the limit is set aside'
 file = 'crates/batchwright/src/chunk.rs'
-find = '        if already >= self.sizes.max_rejects {'
-replace = '        if already > self.sizes.max_rejects {'
-test = 'batchwright-testkit::chunks::r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named'
+find = '''
+asking()).await?;
+        if here >= limit.more {'''
+replace = '''
+asking()).await?;
+        if here > limit.more {'''
+test = 'batchwright-testkit::runs::r30_max_rejects_is_followed_before_write_and_before_send'
 
 [[change]]
 rule = 'R21'
 what = 'a record that cannot be read is recorded as one whose function failed'
 file = 'crates/batchwright/src/chunk.rs'
-find = '            Err(e) => Err(("read", e)),'
-replace = '            Err(e) => Err(("work", e)),'
+find = 'Err(e) => (&mut times.read, Err(("read", e))),'
+replace = 'Err(e) => (&mut times.read, Err(("work", e))),'
 test = 'batchwright-testkit::chunks::r21_each_item_set_aside_is_recorded_with_its_position_the_kind_and_the_reason'
 
 [[change]]
@@ -3218,32 +4090,32 @@ test = 'batchwright-testkit::chunks::r21_a_reason_has_at_most_4000_characters'
 rule = 'R21'
 what = 'the reason of an item in doubt can be longer than the others'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'true => short(&format!("it may have been sent, and fails now: {text}")),'
-replace = 'true => format!("it may have been sent, and fails now: {}", short(&text)),'
+find = 'true => shared.stored(&format!("it may have been sent, and fails now: {text}")),'
+replace = 'true => format!("it may have been sent, and fails now: {}", shared.stored(&text)),'
 test = 'batchwright-testkit::sending::r21_the_reason_of_an_item_in_doubt_has_at_most_4000_characters'
 
 [[change]]
 rule = 'R21'
 what = 'the limit begins anew with every start'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'let already = self.counts.rejected + here.count() as u64;'
-replace = 'let already = here.count() as u64;'
+find = 'let already = self.counts.rejected;'
+replace = 'let already = 0;'
 test = 'batchwright-testkit::chunks::r21_the_limit_counts_over_all_starts'
 
 [[change]]
 rule = 'R21'
 what = 'the limit is counted in the order in which bad items are found'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'chunk.rejects.get(more as usize)'
-replace = 'chunk.rejects.get(usize::MAX - more as usize)'
+find = 'chunk.rejects.get(limit.more as usize)'
+replace = 'chunk.rejects.get(usize::MAX - limit.more as usize)'
 test = 'batchwright-testkit::chunks::r21_the_limit_counts_what_was_found_later_but_read_before'
 
 [[change]]
 rule = 'R21'
 what = 'an error of a step is blamed on the item around it'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if has::<Error>(&*e) {'
-replace = 'if false {'
+find = 'if has::<Error>(&*e) || is_fatal(&e) {'
+replace = 'if is_fatal(&e) {'
 test = 'batchwright-testkit::chunks::r21_an_error_of_a_step_is_not_blamed_on_an_item'
 
 [[change]]
@@ -3258,8 +4130,8 @@ test = 'batchwright-testkit::chunks::r21_an_item_that_is_only_refused_at_the_end
 rule = 'R21'
 what = 'one too many is counted before the ones before it are known'
 file = 'crates/batchwright/src/chunk.rs'
-find = '        if let Some((at, reject)) = chunk.rejects.get(more as usize) {'
-replace = '        if let Some((at, reject)) = chunk.rejects.get(self.sizes.max_rejects as usize) {'
+find = 'if let Some(at) = chunk.rejects.get(limit.more as usize).map(|bad| bad.at) {'
+replace = 'if let Some(at) = chunk.rejects.get(self.sizes.max_rejects as usize).map(|bad| bad.at) {'
 test = 'batchwright-testkit::chunks::r21_the_order_of_reading_counts_for_every_mix_of_bad_items'
 
 [[change]]
@@ -3402,11 +4274,144 @@ replace = 'Ok(asked) if asked.is_now || asked.is_owned => return Ok(()),'
 test = 'batchwright::postgres::r21_check_notices_another_owner_whatever_the_isolation_level'
 
 [[change]]
+rule = 'R21'
+what = 'an item is tried for as long as the step, whatever is set'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'match self.sizes.tries.is_some_and(|tries| count >= tries) {'
+replace = 'match false {'
+test = 'batchwright-testkit::chunks::r21_an_item_that_was_tried_often_enough_is_to_blame'
+
+[[change]]
+rule = 'R21'
+what = 'an item is to blame although the job says that all of them are lost'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if has::<Error>(&*e) || is_fatal(&e) {'
+replace = 'if has::<Error>(&*e) {'
+test = 'batchwright-testkit::chunks::r21_the_job_can_say_who_is_to_blame'
+
+[[change]]
+rule = 'R21'
+what = 'the parts of a step have no limit together'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let Some(most) = self.held.most_rejects else {'
+replace = 'let Some(most) = self.held.most_rejects.filter(|_| false) else {'
+test = 'batchwright-testkit::chunks::r21_all_parts_of_a_step_can_share_a_limit'
+
+[[change]]
+rule = 'R21'
+what = 'items that a function could not write count as written'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+        save.counts.written -= errors.len() as u64;
+'''
+replace = ''
+test = 'batchwright-testkit::chunks::r21_a_function_can_say_which_items_were_not_written'
+
+[[change]]
+rule = 'R21'
+what = 'nothing is saved of a chunk with one item too many'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+                        Cut::At(at, error) => {
+                            drop(chunk.split(at));
+                            Chunk::failed(error)
+                        }
+'''
+replace = '''
+                        Cut::At(_, error) => return Err(error),
+'''
+test = 'batchwright-testkit::chunks::r21_what_is_before_the_item_that_ends_the_step_is_saved'
+
+[[change]]
+rule = 'R21'
+what = 'an item that cannot be sent ends the step'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+                    if here >= limit.more {
+                        *fate'''
+replace = '''
+                    if here < u64::MAX {
+                        *fate'''
+test = 'batchwright-testkit::sending::r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent'
+
+[[change]]
+rule = 'R21'
+what = 'other parts are begun although it is no use to go on'
+file = 'crates/batchwright/src/step.rs'
+find = 'here.is_over |= error.is_the_end();'
+replace = 'here.is_over |= false && error.is_the_end();'
+test = 'batchwright-testkit::chunks::r21_a_step_with_parts_ends_at_once_when_it_is_no_use_to_go_on'
+
+[[change]]
+rule = 'R21'
+what = 'a bad item is recorded before those in front of it have come to their end'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let is_behind = at < posting.passed;'
+replace = 'let is_behind = at <= posting.passed;'
+test = 'batchwright-testkit::sending::r21_what_was_sent_beside_one_too_many_is_not_sent_again'
+
+[[change]]
+rule = 'R21'
+what = 'it is forgotten what the function for `decode` says about its error'
+file = 'crates/batchwright/src/csv.rs'
+find = 'error: if has::<Said>(&*error) {'
+replace = 'error: if false {'
+test = 'batchwright-testkit::sources::r21_an_error_of_decode_says_who_is_to_blame'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: items in doubt count for the limit of a step'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'select coalesce(sum(rejected), 0)::bigint from'
+replace = 'select coalesce(sum(rejected + in_doubt), 0)::bigint from'
+test = 'batchwright::postgres::r21_the_items_that_a_step_has_set_aside_are_counted'
+
+[[change]]
+rule = 'R21'
+what = 'nobody hears of a fatal error behind another one'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'Some(first) => first.and([&error]),'
+replace = 'Some(first) => first,'
+test = 'batchwright-testkit::sending::r21_no_part_is_begun_after_a_fatal_error_behind_another_one'
+
+[[change]]
+rule = 'R21'
+what = 'reading an item and working on it share their tries'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'Err(e) => (&mut times.read, Err(("read", e))),'
+replace = 'Err(e) => (&mut times.work, Err(("read", e))),'
+test = 'batchwright-testkit::sources::r21_reading_an_item_and_working_on_it_have_tries_of_their_own'
+
+[[change]]
+rule = 'R21'
+what = 'the only item that goes out cannot be a bad one if others of its chunk were left out'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if places.len() == 1 && is_bad(&error)'
+replace = 'if chunk.places.len() == 1 && is_bad(&error)'
+test = 'batchwright-testkit::sending::r21_the_only_item_that_is_left_of_a_chunk_can_be_a_bad_one'
+
+[[change]]
+rule = 'R21'
+what = 'nobody hears of a fatal error behind items that fail'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if written.map_err(|e| e.and(known.chain(&failed)))? {'
+replace = 'if written.map_err(|e| e.and(known.take(0)))? {'
+test = 'batchwright-testkit::sending::r21_no_part_is_begun_after_a_fatal_error_behind_items_that_fail'
+
+[[change]]
+rule = 'R21'
+what = 'the last bad item is said to be one too many, and not the first'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let first = first - usize::from(first > before);'
+replace = 'let first = chunk.rejects.len().max(first) - 1;'
+test = 'batchwright-testkit::sending::r21_the_first_one_too_many_counts_although_another_part_was_faster'
+
+[[change]]
 rule = 'R22'
 what = 'the function is not told that items may have been sent'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'send(&chunk.items, chunk.again).await'
-replace = 'send(&chunk.items, false).await'
+find = 'match send(&chunk.items, again).await {'
+replace = 'match send(&chunk.items, false).await {'
 test = 'batchwright-testkit::sending::r22_resend_sends_exactly_the_noted_items_again_and_says_so'
 
 [[change]]
@@ -3422,9 +4427,12 @@ rule = 'R22'
 what = 'a process that was frozen sends what is in doubt without asking whose part it is'
 file = 'crates/batchwright/src/chunk.rs'
 find = '''
-        self.held.confirm().await?;
+            if chunk.again {
+                self.held.confirm().await?;
 '''
-replace = ''
+replace = '''
+            if chunk.again {
+'''
 test = 'batchwright-testkit::sending::r22_a_process_that_lost_its_part_does_not_send_what_is_in_doubt'
 
 [[change]]
@@ -3457,8 +4465,8 @@ test = 'batchwright-testkit::sending::r22_an_item_in_doubt_that_is_not_sent_agai
 rule = 'R22'
 what = 'a new chunk ends the doubt about older ones'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'sending: note(&self.maybe, places),'
-replace = 'sending: note(&BTreeMap::new(), places),'
+find = 'sending: note(&self.maybe, places, &self.settled),'
+replace = 'sending: note(&BTreeMap::new(), places, &self.settled),'
 test = 'batchwright-testkit::sending::r22_a_new_chunk_does_not_end_the_doubt_about_older_ones'
 
 [[change]]
@@ -3531,37 +4539,72 @@ replace = 'const DEEPEST: usize = 126;'
 test = 'batchwright-testkit::sending::r22_the_note_can_be_read_whatever_the_positions_are'
 
 [[change]]
+rule = 'R22'
+what = 'it is forgotten which items behind the position were sent'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'false => self.settled.insert(key, place.clone()),'
+replace = 'false => None,'
+test = 'batchwright-testkit::sending::r21_what_was_sent_beside_one_too_many_is_not_sent_again'
+
+[[change]]
+rule = 'R22'
+what = 'the function is not told that an item goes out once more'
+file = 'crates/batchwright/src/chunk.rs'
+find = '= match send(&items, again).await {'
+replace = '= match send(&items, false).await {'
+test = 'batchwright-testkit::sending::r23_only_the_item_without_an_answer_is_in_doubt'
+
+[[change]]
+rule = 'R22'
+what = 'what another job says about its items counts for the one that has run it'
+file = 'crates/batchwright/src/error.rs'
+find = 'let is_other = |e: &Error| e.0.step.is_some() || e.0.is_of_start;'
+replace = 'let is_other = |e: &Error| e.0.step.is_some() && e.0.is_of_start && false;'
+test = 'batchwright-testkit::sending::r22_what_another_job_says_about_its_items_is_not_said_about_this_one'
+
+[[change]]
 rule = 'R23'
 what = 'a chunk that was not sent is in doubt'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if !has::<NotSent>(&*error) {'
-replace = 'if true {'
+find = '''
+            if !is_back {
+                // From now on they are in doubt'''
+replace = '''
+            if true {
+                // From now on they are in doubt'''
 test = 'batchwright-testkit::sending::r23_a_chunk_that_was_not_sent_is_not_in_doubt'
 
 [[change]]
 rule = 'R23'
 what = 'after any error a chunk counts as not sent'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if !has::<NotSent>(&*error) {'
-replace = 'if false {'
+find = '''
+            if !is_back {
+                // From now on they are in doubt'''
+replace = '''
+            if false {
+                // From now on they are in doubt'''
 test = 'batchwright-testkit::sending::r23_an_error_from_sending_leaves_the_chunk_in_doubt'
 
 [[change]]
 rule = 'R23'
 what = '`not_sent` is only found if nothing is around it'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if !has::<NotSent>(&*error) {'
-replace = 'if !error.is::<NotSent>() {'
+find = 'find_own::<NotSent>(&**error).is_some()'
+replace = 'error.is::<NotSent>()'
 test = 'batchwright-testkit::sending::r23_not_sent_is_found_inside_of_an_error_of_the_job'
 
 [[change]]
 rule = 'R23'
 what = '`not_sent` ends a doubt from before'
 file = 'crates/batchwright/src/chunk.rs'
-find = '} else if !chunk.again {'
+find = '''
+            } else if !again {
+'''
 replace = '''
-} else {
-                self.maybe.clear();'''
+            } else {
+                self.maybe.clear();
+'''
 test = 'batchwright-testkit::sending::r23_a_chunk_that_was_in_doubt_before_stays_in_doubt'
 
 [[change]]
@@ -3575,10 +4618,18 @@ self.maybe.clear();
 test = 'batchwright-testkit::sending::r23_older_doubts_stay_when_a_chunk_was_not_sent'
 
 [[change]]
+rule = 'R23'
+what = 'an item without an answer goes out again although it must not'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if !is_back && doubt == Doubt::Record {'
+replace = 'if false && !is_back && doubt == Doubt::Record {'
+test = 'batchwright-testkit::sending::r23_only_the_item_without_an_answer_is_in_doubt'
+
+[[change]]
 rule = 'R24'
 what = 'the second function is not called for a chunk that is recorded'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'self.writes_too && !chunk.items.is_empty();'
+find = 'self.writes_too && !chunk.items.is_empty() && !is_bad;'
 replace = 'self.writes_too && !chunk.items.is_empty() && answer.is_some();'
 test = 'batchwright-testkit::sending::r24_the_rows_are_saved_in_the_transaction_that_marks_the_chunk'
 
@@ -3586,9 +4637,17 @@ test = 'batchwright-testkit::sending::r24_the_rows_are_saved_in_the_transaction_
 rule = 'R24'
 what = 'the second function does not get what the first one returned'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'then(tx, &chunk.items, answer).await'
+find = 'then(tx, &chunk.items, answer.as_ref()).await'
 replace = 'then(tx, &chunk.items, None).await'
 test = 'batchwright-testkit::sending::r24_the_rows_are_saved_in_the_transaction_that_marks_the_chunk'
+
+[[change]]
+rule = 'R24'
+what = 'nothing is written about items that were sent one by one'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'let then = async |tx: &mut Tx| then(tx, &items).await;'
+replace = 'let then = async |_: &mut Tx| Ok(());'
+test = 'batchwright-testkit::sending::r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent'
 
 [[change]]
 rule = 'R25'
@@ -3603,11 +4662,13 @@ rule = 'R25'
 what = 'items in doubt that come later are recorded as gone'
 file = 'crates/batchwright/src/chunk.rs'
 find = '''
+        self.pass(&chunk.places)?;
         if save.done {
-            for place in'''
+'''
 replace = '''
+        self.pass(&chunk.places)?;
         if save.done || !chunk.again {
-            for place in'''
+'''
 test = 'batchwright-testkit::sending::r25_an_item_in_doubt_is_known_at_another_place'
 
 [[change]]
@@ -3658,8 +4719,8 @@ test = 'batchwright-testkit::sources::r26_reading_goes_on_after_every_row_of_a_f
 rule = 'R26'
 what = 'a quote that is never closed swallows the rest of the file'
 file = 'crates/batchwright/src/csv.rs'
-find = 'self.is_over && !row.as_slice().iter().eq(last)'
-replace = 'self.is_over && row.as_slice().iter().eq(last.take(0))'
+find = 'self.is_over && row.as_slice() != &self.last[1..]'
+replace = 'self.is_over && row.as_slice().is_empty()'
 test = 'batchwright-testkit::sources::r26_a_quote_that_is_never_closed_ends_the_step'
 
 [[change]]
@@ -3700,8 +4761,8 @@ test = 'batchwright-testkit::sources::r26_a_description_that_json_cannot_bring_b
 rule = 'R26'
 what = 'the end of a file is not found if a letter of it is between the fields'
 file = 'crates/batchwright/src/csv.rs'
-find = 'let last = LAST[1..].iter().filter(|byte| **byte != delimiter);'
-replace = 'let last = LAST[1..].iter().filter(|byte| **byte != 0 || delimiter == 0);'
+find = 'let is_free = |last: &&[u8]| !taken.contains(&Some(last[1]));'
+replace = 'let is_free = |last: &&[u8]| !taken.is_empty() && last.len() > 1;'
 test = 'batchwright-testkit::sources::r26_the_end_of_a_file_is_found_whatever_is_between_its_fields'
 
 [[change]]
@@ -3803,6 +4864,22 @@ file = 'crates/batchwright/src/csv.rs'
 find = 'self.0.visit_some(Exact(from))'
 replace = 'self.0.visit_some(from)'
 test = 'batchwright::lib::csv::tests::r26_a_type_that_asks_for_any_value_gets_a_number_only_if_it_is_worth_the_same'
+
+[[change]]
+rule = 'R26'
+what = 'rows are left out with a comment that has another line end in it'
+file = 'crates/batchwright/src/csv.rs'
+find = '(At::Comment(true), _) => return Err(can_hide_rows(self.line)),'
+replace = '(At::Comment(true), _) => self.at = At::Comment(false),'
+test = 'batchwright-testkit::sources::r26_a_comment_that_can_have_rows_in_it_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'all rows are left out if the file ends while a line is skipped'
+file = 'crates/batchwright/src/csv.rs'
+find = 'if let At::Comment(true) = gap.at {'
+replace = 'if false {'
+test = 'batchwright-testkit::sources::r26_a_file_that_ends_its_lines_in_another_way_is_refused_wherever_the_first_one_ends'
 
 [[change]]
 rule = 'R27'
@@ -3996,10 +5073,14 @@ file = 'crates/batchwright/src/chunk.rs'
 find = '''
                 held.has_no_steps().await?;
                 let mut flow = Flow::new(&held, sizes);
-                flow.maybe'''
+                (flow.maybe, flow.settled) = flow.noted::<S::Position>()?;
+                flow.writes_too = writes_too;
+                flow.send('''
 replace = '''
                 let mut flow = Flow::new(&held, sizes);
-                flow.maybe'''
+                (flow.maybe, flow.settled) = flow.noted::<S::Position>()?;
+                flow.writes_too = writes_too;
+                flow.send('''
 test = 'batchwright-testkit::sources::r28_a_part_that_has_begun_with_steps_cannot_do_something_else'
 
 [[change]]
@@ -4033,8 +5114,8 @@ test = 'batchwright::postgres::r28_steps_that_are_not_there_are_unfinished'
 rule = 'R28'
 what = 'MongoDB: a step that is not there is not named as unfinished'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'let mut steps = self.undone(run, within, begun).await?;'
-replace = 'let mut steps = self.undone(run, within, &begun[..0]).await?;'
+find = 'let steps = self.undone(&mut session, sure, run, within, begun);'
+replace = 'let steps = self.undone(&mut session, sure, run, within, &begun[..0]);'
 test = 'batchwright::mongodb::r28_steps_that_are_not_there_are_unfinished'
 
 [[change]]
@@ -4235,14 +5316,8 @@ test = 'batchwright::postgres::r29_whether_a_step_is_done_is_told_without_taking
 rule = 'R29'
 what = 'MongoDB: a step is said to be done although a part of it is not'
 file = 'crates/batchwright/src/mongodb.rs'
-find = '''
-                Take::Done(done) => Some(done),
-                _ => None,
-'''
-replace = '''
-                Take::Done(done) => Some(done),
-                _ => Some(Done::default()),
-'''
+find = '_ => return Ok(None),'
+replace = '_ => return Ok(Some(Done::default())),'
 test = 'batchwright::mongodb::r29_whether_a_step_is_done_is_told_without_taking_a_part'
 
 [[change]]
@@ -4257,8 +5332,8 @@ test = 'batchwright-testkit::runs::r29_a_function_that_stops_after_the_work_of_i
 rule = 'R29'
 what = 'a part that was taken while the wish to stop came is worked on'
 file = 'crates/batchwright/src/step.rs'
-find = 'if !stop.is_set() && !self.is_left() {'
-replace = 'if !self.is_left() {'
+find = 'if !stop.is_set() && !self.is_left() && except().is_some() {'
+replace = 'if !self.is_left() && except().is_some() {'
 test = 'batchwright-testkit::runs::r29_no_function_is_called_after_the_wish_to_stop'
 
 [[change]]
@@ -4333,6 +5408,68 @@ replace = 'stop.wait() =>'
 test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
 
 [[change]]
+rule = 'R29'
+what = 'a start does not hear that somebody has asked it to stop'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if beat.stop && !self.stop.is_set() {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r29_a_run_can_be_stopped_from_outside_of_its_processes'
+
+[[change]]
+rule = 'R29'
+what = 'PostgreSQL: a start that has died counts among those that are asked to stop'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+                is_alive!()
+'''
+replace = '''
+                "ended_at is null"
+'''
+test = 'batchwright::postgres::r29_all_starts_at_work_are_asked_to_stop'
+
+[[change]]
+rule = 'R29'
+what = 'MongoDB: a start that writes itself down once more forgets that it was asked to stop'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+            gone.insert("stop", doc! { "$exists": false });
+'''
+replace = ''
+test = 'batchwright::mongodb::r29_a_start_that_writes_itself_down_twice_hears_of_the_wish_to_stop'
+
+[[change]]
+rule = 'R29'
+what = 'MongoDB: a late call writes over what a later one has written'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let not_later = doc! { "_id": start, "call": { "$not": { "$gt": call } } };'
+replace = 'let not_later = doc! { "_id": start };'
+test = 'batchwright::mongodb::r29_a_late_call_does_not_take_the_wish_to_stop_away'
+
+[[change]]
+rule = 'R29'
+what = 'MongoDB: a wish to stop holds for every round'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'asked.map(Bson::as_i64).any(|asked| asked == run)'
+replace = 'asked.count() > 0'
+test = 'batchwright::mongodb::r29_a_wish_to_stop_is_about_one_round'
+
+[[change]]
+rule = 'R29'
+what = 'MongoDB: a late wish to stop takes another one away'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let stop = doc! { "$addToSet": { "stop": run } };'
+replace = 'let stop = doc! { "$set": { "stop": [run] } };'
+test = 'batchwright::mongodb::r29_a_late_wish_to_stop_does_not_take_another_one_away'
+
+[[change]]
+rule = 'R29'
+what = 'MongoDB: a wish to stop is deleted with another round'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'starts.insert("stop", doc! { "$not": other });'
+replace = 'let _ = other;'
+test = 'batchwright::mongodb::r29_a_wish_to_stop_is_not_deleted_with_another_round'
+
+[[change]]
 rule = 'R30'
 what = '`each(0, ..)` does nothing and says nothing'
 file = 'crates/batchwright/src/step.rs'
@@ -4360,8 +5497,8 @@ test = 'batchwright-testkit::runs::r30_a_patience_of_zero_is_followed_and_nothin
 rule = 'R30'
 what = '`max_rejects` is ignored'
 file = 'crates/batchwright/src/chunk.rs'
-find = 'if already >= self.sizes.max_rejects {'
-replace = 'if already >= 1000 {'
+find = 'more: self.sizes.max_rejects.saturating_sub(already),'
+replace = 'more: 1000,'
 test = 'batchwright-testkit::runs::r30_max_rejects_is_followed_before_write_and_before_send'
 
 [[change]]
@@ -4376,7 +5513,7 @@ test = 'batchwright-testkit::runs::r30_the_longest_time_there_is_can_be_set'
 rule = 'R30'
 what = 'a lease can be longer than a database can count'
 file = 'crates/batchwright/src/job.rs'
-find = 'Duration::from_secs(1)..=LONGEST_LEASE;'
+find = 'Duration::from_secs(1)..=HUNDRED_YEARS;'
 replace = 'Duration::from_secs(1)..=Duration::MAX;'
 test = 'batchwright-testkit::runs::r30_a_lease_can_last_a_hundred_years_and_no_longer'
 
@@ -4384,8 +5521,8 @@ test = 'batchwright-testkit::runs::r30_a_lease_can_last_a_hundred_years_and_no_l
 rule = 'R30'
 what = 'a lease of less than a second is accepted'
 file = 'crates/batchwright/src/job.rs'
-find = 'Duration::from_secs(1)..=LONGEST_LEASE;'
-replace = 'Duration::from_millis(1)..=LONGEST_LEASE;'
+find = 'Duration::from_secs(1)..=HUNDRED_YEARS;'
+replace = 'Duration::from_millis(1)..=HUNDRED_YEARS;'
 test = 'batchwright-testkit::runs::r30_a_lease_is_followed_and_one_of_less_than_a_second_is_refused'
 
 [[change]]
@@ -4464,6 +5601,22 @@ replace = ''
 test = 'batchwright::mongodb::r30_a_server_without_transactions_is_refused'
 
 [[change]]
+rule = 'R30'
+what = 'a limit of all parts can be passed inside of a part'
+file = 'crates/batchwright/src/chunk.rs'
+find = '} if is_limited => {'
+replace = '} if is_limited && name.is_empty() => {'
+test = 'batchwright-testkit::chunks::r30_a_step_inside_of_a_part_cannot_pass_the_limit_of_all_parts'
+
+[[change]]
+rule = 'R30'
+what = 'a step inside of a part can ask for more time than the one around it'
+file = 'crates/batchwright/src/step.rs'
+find = 'if settings.time_limit > limit {'
+replace = 'if settings.time_limit > limit && limit.is_zero() {'
+test = 'batchwright-testkit::steps::r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it'
+
+[[change]]
 rule = 'R31'
 what = 'an error of the database does not name the step'
 file = 'crates/batchwright/src/shared.rs'
@@ -4514,6 +5667,28 @@ replace = '''
                     Err(sqlx::Error::PoolTimedOut)
                 }'''
 test = 'batchwright::postgres::r31_an_error_says_that_the_server_refuses_connections'
+
+[[change]]
+rule = 'R31'
+what = 'an error is stored with the data that the job wants to keep out'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => short(&mask(text)),'
+replace = 'Some(_) => short(text),'
+test = 'batchwright-testkit::runs::r31_the_job_can_keep_data_out_of_the_tables'
+
+[[change]]
+rule = 'R31'
+what = 'the start returns what is stored about an item, and not its error'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+        let Bad { reject, error, .. } = chunk.split(at).rejects.swap_remove(0);
+        let error = error.unwrap_or_else(|| reject.reason.into());
+'''
+replace = '''
+        let Bad { reject, .. } = chunk.split(at).rejects.swap_remove(0);
+        let error: BoxError = reject.reason.into();
+'''
+test = 'batchwright-testkit::chunks::r31_the_error_of_an_item_that_was_set_aside_before_stays_as_it_is'
 
 [[change]]
 rule = 'R20'
@@ -4636,3 +5811,104 @@ file = 'crates/batchwright/src/mongodb.rs'
 find = 'if now == turn || !self.goes_on('
 replace = 'if now == turn || turn != 0 || !self.goes_on('
 test = 'batchwright::mongodb::r18_settle_takes_nothing_from_the_owner'
+
+[[change]]
+rule = 'R18'
+what = 'an item is looked for although nobody knows whether its chunk was saved'
+file = 'crates/batchwright/src/held.rs'
+find = 'Err(e) => return Tried::Failed(e.into()),'
+replace = 'Err(e) => return refused.map_or(Tried::Failed(e.into()), Tried::Data),'
+test = 'batchwright-testkit::chunks::r18_no_item_is_looked_for_if_nobody_knows_what_became_of_the_chunk'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start waits for something'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if self.pause >= WORTH_A_WARNING {'
+replace = 'if false {'
+test = 'batchwright-testkit::events::r32_a_start_says_why_it_waits'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears of an item that is set aside'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+            warn!(%position, kind, reason, "an item is set aside");
+'''
+replace = '''
+            let _ = (position, kind, reason);
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start goes on where another one was'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            info!(
+                step,
+                part, position, "goes on with a part that was begun before"
+            );
+'''
+replace = ''
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a part kills its processes'
+file = 'crates/batchwright/src/step.rs'
+find = 'if claim.lease > self.shared.settings.lease {'
+replace = 'if false {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_a_part_may_kill_its_processes'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a start looks alive although its process is dead'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'select *, {is_alive} as is_alive from'
+replace = 'select *, b.ended_at is null as is_alive from'
+test = 'batchwright::postgres::r33_whoever_looks_at_a_run_sees_all_of_it'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a part that kills its processes looks like any other'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'not is_owned and vanished >= $2'
+replace = 'not is_owned and vanished > $2'
+test = 'batchwright::postgres::r33_whoever_looks_at_a_run_sees_all_of_it'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a run is deleted while it is open'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = 'from batchwright_run r where ended_at < clock_timestamp()'
+replace = 'from batchwright_run r where created_at < clock_timestamp()'
+test = 'batchwright::postgres::r33_old_runs_are_deleted_and_forgotten'
+
+[[change]]
+rule = 'R33'
+what = 'PostgreSQL: a start fails if its old run is deleted at this moment'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+query.fetch_optional(&mut *connection).await?;
+            // Somebody can have begun'''
+replace = '''
+Some(query.fetch_one(&mut *connection).await?);
+            // Somebody can have begun'''
+test = 'batchwright::postgres::r33_a_start_can_meet_the_moment_in_which_its_old_run_is_deleted'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: who looks at the steps deletes leases'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'for free in self.sort_out(some.to_vec(), 0).await?.0 {'
+replace = 'for free in self.look_at(some.to_vec(), 0).await? {'
+test = 'batchwright::mongodb::r33_whoever_looks_at_the_steps_changes_nothing'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: a run that is made after another one was deleted has its number'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"_id": random(), "round": 1, "state": "open"'
+replace = '"_id": start, "round": 1, "state": "open"'
+test = 'batchwright::mongodb::r33_no_run_has_the_number_of_a_deleted_one'

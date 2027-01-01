@@ -1,9 +1,9 @@
 //! What everything in one start has in common: the database, the leases, the names of the
 //! steps, and the wish to stop.
 
-use crate::error::{BoxError, Error, ErrorKind, Passing, Result, causes, chain, has};
+use crate::error::{BoxError, Error, ErrorKind, Result, Said, causes, chain, find, find_own, has};
 use crate::steps::Steps;
-use crate::store::{Cause, Fut, Room, StepId, Store, Take};
+use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as _;
 use std::fmt;
@@ -17,11 +17,12 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout};
+use tracing::{Instrument, debug, info, warn};
 
 /// A part, by the name of its step and its number.
 pub(crate) type Which = (Arc<str>, i32);
 
-/// The times a job can set.
+/// The times that can be set for a job, and all but the first one also for a step.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Settings {
     /// How long an owner counts as alive without being heard of (R11), and how long one
@@ -33,11 +34,15 @@ pub(crate) struct Settings {
     pub time_limit: Duration,
 }
 
+/// What a job does with a text about an error before it is stored or shown.
+pub(crate) type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub(crate) struct Shared<Tx: Send + 'static> {
     pub store: Arc<dyn Store<Tx = Tx>>,
     pub run: i64,
     pub start: i64,
     pub settings: Settings,
+    pub mask: Option<Mask>,
     pub stop: Arc<Flag>,
     /// The steps that ended because of the wish to stop, and when the first one did.
     obeyed: Mutex<Option<(Instant, BTreeSet<Arc<str>>)>>,
@@ -68,6 +73,7 @@ pub(crate) struct Shared<Tx: Send + 'static> {
 pub(crate) struct Ownership {
     pub lease: Duration,
     pub owner: i64,
+    pub step: Arc<str>,
     /// The parts around it.
     pub around: Vec<Arc<Ownership>>,
     pub lost: Flag,
@@ -92,10 +98,11 @@ enum Place {
 }
 
 impl Ownership {
-    pub fn new(owner: i64, lease: Duration, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
+    pub fn new(claim: &Claim, limit: Duration, around: Vec<Arc<Ownership>>) -> Self {
         Ownership {
-            lease,
-            owner,
+            lease: claim.lease,
+            owner: claim.owner,
+            step: Arc::clone(&claim.at.step),
             around,
             lost: Flag::default(),
             still: Arc::new(Clock::new(limit)),
@@ -391,6 +398,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             run: 0,
             start: random(),
             settings,
+            mask: None,
             stop: Arc::default(),
             obeyed: Mutex::default(),
             told: AtomicBool::new(false),
@@ -413,14 +421,21 @@ impl<Tx: Send + 'static> Shared<Tx> {
         if own.any(|e| e.kind() == ErrorKind::Misuse) {
             return Cause::Other;
         }
-        if has::<Passing>(&**error) {
-            return Cause::Passing;
+        if let Some(said) = find_own::<Said>(&**error) {
+            return said.cause;
         }
         // Also those that another job, which the function has run, has tried for as long as it could.
-        if has::<NoAnswer>(&**error) || has::<Gone>(&**error) || has::<OfTheEngine>(&**error) {
+        let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
+        if has_passed
+            || has::<NoAnswer>(&**error)
+            || has::<Gone>(&**error)
+            || has::<OfTheEngine>(&**error)
+        {
             return Cause::Passing;
         }
         match self.cause_in_database(error) {
+            // It is about an item of that job.
+            Cause::Data if has::<Error>(&**error) => Cause::Other,
             Cause::Other if got_no_answer(&**error) || crate::is_passing_elsewhere(&**error) => {
                 Cause::Passing
             }
@@ -428,12 +443,17 @@ impl<Tx: Send + 'static> Shared<Tx> {
         }
     }
 
+    /// Whether the database has failed, and neither the data is to blame nor does it pass.
+    pub fn is_broken(&self, error: &BoxError) -> bool {
+        self.store.cause(&**error) == Some(Cause::Other)
+    }
+
     /// The same, but only if the error is one of the database.
-    fn cause_in_database(&self, error: &BoxError) -> Cause {
+    pub fn cause_in_database(&self, error: &BoxError) -> Cause {
         if error.is::<NoAnswer>() || error.is::<Gone>() || error.is::<OfTheEngine>() {
             Cause::Passing
         } else {
-            self.store.cause(&**error)
+            self.store.cause(&**error).unwrap_or(Cause::Other)
         }
     }
 
@@ -442,9 +462,33 @@ impl<Tx: Send + 'static> Shared<Tx> {
         chain(error, |error| self.store.words(error))
     }
 
-    /// The same, short enough to be stored.
+    /// The same, short enough to be stored, and without what the job does not want to have there.
     pub fn reason(&self, error: &(dyn std::error::Error + 'static)) -> String {
-        short(&self.text(error))
+        self.stored(&self.text(error))
+    }
+
+    /// For whoever watches the job (R32). Gives the error back.
+    pub fn says_it_failed(&self, since: Instant, error: Error) -> Error {
+        let (elapsed, is_stopped) = (since.elapsed(), error.kind() == ErrorKind::Stopped);
+        if is_stopped && error.source().is_none() {
+            info!(?elapsed, "the start was stopped");
+            return error;
+        }
+        let what = match is_stopped {
+            // Something else went wrong in it (R29).
+            true => "the start was stopped",
+            false => "the start has failed",
+        };
+        warn!(?elapsed, error = self.reason(&error), "{what}");
+        error
+    }
+
+    /// What is stored for a text about an error.
+    pub fn stored(&self, text: &str) -> String {
+        match &self.mask {
+            Some(mask) => short(&mask(text)),
+            None => short(text),
+        }
     }
 
     /// For steps that are not done when what is around them ends (R4). If this start has seen
@@ -482,6 +526,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     pub fn patience(&self) -> Patience<'_> {
         Patience {
             stop: &self.stop,
+            speaker: self,
             grace: Some(Duration::ZERO),
             total: self.settings.patience,
             since: None,
@@ -541,8 +586,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
         what: &str,
         call: impl Fn() -> Fut<'a, Result<T>>,
     ) -> Result<T, Error> {
-        let patience = self.patience().counted_from(self.away());
-        self.insist(patience, what, call).await
+        self.insist(self.asking(), what, call).await
+    }
+
+    /// For what only asks. All of these share the time since the database was heard of last (R19).
+    pub fn asking(&self) -> Patience<'_> {
+        self.patience().counted_from(self.away())
     }
 
     pub async fn insist<'a, T>(
@@ -572,7 +621,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     ) -> Result<Take, Error> {
         let (shared, at) = (Arc::clone(self), at.clone());
         let (send, answer) = oneshot::channel();
-        tokio::spawn(async move {
+        let take = async move {
             // The same number for every try, so that a lost answer does not lose the part.
             let (owner, lease) = (random(), shared.settings.lease);
             let take = || {
@@ -591,7 +640,8 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 owner,
                 taken,
             });
-        });
+        };
+        tokio::spawn(take.in_current_span());
         let answer = answer.await.ok();
         let taken = answer.and_then(|mut answer| answer.taken.take());
         taken.unwrap_or_else(|| {
@@ -782,10 +832,10 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// Calls a function of the job again and again for as long as its error is a passing one (R19).
     pub async fn persist<T>(
         &self,
+        mut patience: Patience<'_>,
         what: impl Fn() -> String,
         mut work: impl AsyncFnMut() -> Result<T>,
     ) -> Result<T, Error> {
-        let mut patience = self.patience();
         loop {
             match work().await {
                 Ok(value) => return Ok(value),
@@ -873,10 +923,24 @@ pub(crate) fn list<T: fmt::Display>(all: impl IntoIterator<Item = T>) -> String 
 
 const FIRST_PAUSE: Duration = Duration::from_millis(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+/// From this pause on somebody who watches the job hears of it.
+const WORTH_A_WARNING: Duration = Duration::from_secs(1);
+
+/// Who puts an error into words for whoever watches the job.
+pub(crate) trait Speaker: Sync {
+    fn say(&self, error: &Error) -> String;
+}
+
+impl<Tx: Send + 'static> Speaker for Shared<Tx> {
+    fn say(&self, error: &Error) -> String {
+        self.reason(error)
+    }
+}
 
 /// How long something is tried again, with longer and longer pauses (R19).
 pub(crate) struct Patience<'a> {
     stop: &'a Flag,
+    speaker: &'a dyn Speaker,
     /// How long it goes on after the wish to stop, if that matters.
     grace: Option<Duration>,
     total: Duration,
@@ -888,6 +952,11 @@ impl Patience<'_> {
     /// The same, but the time began then, if it did.
     pub fn counted_from(self, since: Option<Instant>) -> Self {
         Patience { since, ..self }
+    }
+
+    /// The same, but it lasts for this long.
+    pub fn lasting(self, total: Duration) -> Self {
+        Patience { total, ..self }
     }
 
     /// This time does not count, because nothing was tried in it.
@@ -909,20 +978,41 @@ impl Patience<'_> {
     /// time is used up or the start was asked to stop.
     pub async fn wait(&mut self, error: impl FnOnce() -> Error) -> Result<(), Error> {
         let since = *self.since.get_or_insert_with(Instant::now);
+        let error = error();
         let mut left = self.total.saturating_sub(since.elapsed());
         if left.is_zero() {
-            return Err(error());
+            return Err(error);
         }
         if let (Some(grace), Some(asked)) = (self.grace, self.stop.since()) {
             left = left.min(grace.saturating_sub(asked.max(since).elapsed()));
         }
         // The last try is at the very end of the time.
         let stop = self.grace.filter(Duration::is_zero).map(|_| self.stop);
-        if left.is_zero() || !pause(self.pause.min(left), stop).await {
-            return Err(stopped().because(error()));
+        let next = self.pause.min(left);
+        // Most of them pass at once, and nobody has to hear of those.
+        if self.pause >= WORTH_A_WARNING {
+            let error = self.speaker.say(&error);
+            warn!(error, after = ?since.elapsed(), pause = ?next, "tries again");
+        } else {
+            debug!(error = %self.speaker.say(&error), pause = ?next, "tries again");
+        }
+        if left.is_zero() || !pause(next, stop).await {
+            return Err(stopped().because(error));
         }
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
         Ok(())
+    }
+
+    /// The next pause is the one after so many tries of the same thing.
+    pub fn after(&mut self, tries: u32) -> &mut Self {
+        let doubled = 2_u32.saturating_pow(tries.saturating_sub(1));
+        self.pause = FIRST_PAUSE.saturating_mul(doubled).min(LONGEST_PAUSE);
+        self
+    }
+
+    /// Something got further, so the time begins anew. But the pauses stay as long as they are, for what still fails.
+    pub fn goes_on(&mut self) {
+        self.since = None;
     }
 
     /// Something worked, so the time begins anew.
@@ -973,6 +1063,19 @@ pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Du
 }
 
 impl<Tx: Send + 'static> Shared<Tx> {
+    /// The steps of the run with all that was ever saved for them.
+    pub async fn steps_of_the_run(&self) -> Result<Vec<StepInfo>, Error> {
+        let read = || -> Fut<'_, _> { Box::pin(async { Ok(self.store.steps(self.run).await?) }) };
+        self.call("read the steps of the run", read).await
+    }
+
+    /// Whether this start works on a part of the step right now.
+    pub fn works_on(&self, step: &str) -> bool {
+        let owned = lock(&self.owned);
+        let mut parts = owned.values();
+        parts.any(|part| &*part.step == step && !part.lost.is_set())
+    }
+
     /// Renews the leases of all parts, or of one.
     ///
     /// Not of a part whose time is up. A function that does not let go of its thread cannot be cut
@@ -998,18 +1101,19 @@ impl<Tx: Send + 'static> Shared<Tx> {
             .collect();
         // Less than a lease, so that there is time for another try.
         let since = Instant::now();
-        let answer = timeout(
-            self.settings.lease / 3,
-            self.store.beat(self.start, &owners),
-        )
-        .await;
-        let lost = answer.unwrap_or_else(|_| Err(NoAnswer(self.settings.lease / 3).into()))?;
+        let (lease, limit) = (self.settings.lease, self.settings.lease / 3);
+        let answer = timeout(limit, self.store.beat(self.start, lease, &owners)).await;
+        let beat = answer.unwrap_or_else(|_| Err(NoAnswer(limit).into()))?;
         *lock(&self.away) = None;
         for (owner, part) in &owned {
-            if lost.contains(owner) {
+            if beat.lost.contains(owner) {
                 part.lost.set();
             }
             *lock(&part.renewed) = Some(since);
+        }
+        if beat.stop && !self.stop.is_set() {
+            info!("somebody has asked this start to stop");
+            self.stop.set();
         }
         Ok(())
     }

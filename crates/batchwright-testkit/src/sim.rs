@@ -7,8 +7,8 @@
 //!   what it did itself.
 //! - **Locks.** A row that an open transaction has changed is locked until that transaction ends.
 //!   Another transaction that wants to change the row waits. If two of them wait for each other,
-//!   one gets an error with [`Cause::Passing`]. `settle` waits for the row of the part, and `take`
-//!   leaves such a part out.
+//!   one gets an error with [`Cause::Passing`]. `settle` waits for the row of the part, and so do
+//!   the calls that end a step or the run. `take` leaves such a part out.
 //! - **After an error** every other statement of the transaction fails, and the commit fails as
 //!   well, also if the function of the job swallowed the error.
 //! - **A silent transaction** is ended by the database when nothing was heard of it for as long as
@@ -44,8 +44,9 @@
 //! What an operator does goes through [`Store`]: `sim.abandon("import", "1").await`.
 
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Room, Rooms, RunState, Save,
-    Settled, StepId, Store, Take, Unfinished, VANISHED_LIMIT, causes,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Other, Reject, RejectInfo,
+    Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
+    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, causes, is_inside, left_in_doubt,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result};
 use serde_json::Value;
@@ -54,12 +55,12 @@ use std::error::Error as StdError;
 use std::fmt::{self, Display};
 use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 /// The version of the engine's tables.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 /// How many commits a failover can lose at most.
 const HISTORY: usize = 32;
@@ -158,6 +159,8 @@ pub struct Run {
     pub state: &'static str,
     pub params: Option<Value>,
     pub value: Option<Value>,
+    pub created_at: Duration,
+    pub ended_at: Option<Duration>,
 }
 
 /// A row of `batchwright_start`. The times count from the beginning of the test.
@@ -170,7 +173,11 @@ pub struct Start {
     pub process: String,
     pub began_at: Duration,
     pub seen_at: Duration,
+    /// How long it counts as alive.
+    pub until: Duration,
     pub ended_at: Option<Duration>,
+    /// Whether somebody wants it to stop.
+    pub stop: bool,
     /// `completed`, `stopped` or `failed`.
     pub ending: Option<&'static str>,
     pub failure: Option<String>,
@@ -184,6 +191,11 @@ pub struct Step {
     pub step: String,
     pub parts: usize,
     pub start: i64,
+    pub created_at: Duration,
+    /// Why it has failed, if the job has gone on without it.
+    pub failure: Option<String>,
+    /// The step that this is only another name of.
+    pub renamed_to: Option<String>,
 }
 
 /// A row of `batchwright_part`.
@@ -230,6 +242,7 @@ pub struct Rejected {
     pub position: Value,
     pub kind: &'static str,
     pub reason: String,
+    pub created_at: Duration,
 }
 
 /// A committed row of the user.
@@ -833,16 +846,70 @@ impl Tables {
         names.filter(move |step| step.starts_with(within) && self.is_undone(run, step))
     }
 
+    /// Ends a step without a result, with those inside of it that are not done (R4).
+    fn end_step(&mut self, run: i64, step: &str, failure: &str, now: Duration) {
+        let is_its = |r: i64, name: &str| r == run && is_in(name, step);
+        let undone = self.leases.iter().filter(|l| is_its(l.run, &l.step));
+        let undone: BTreeSet<_> = undone.map(|l| l.step.clone()).collect();
+        let steps = self.steps.iter_mut();
+        for row in steps.filter(|s| s.run == run && undone.contains(&s.step)) {
+            row.failure = Some(failure.to_owned());
+        }
+        let parts = self.parts.iter_mut();
+        for part in parts.filter(|p| is_its(p.run, &p.step) && !p.done) {
+            (part.owner, part.done) = (0, true);
+            let left = part.sending.take();
+            let left = left.map_or(vec![], |note| left_in_doubt(&note));
+            part.counts.in_doubt += left.len() as u64;
+            let left = left.into_iter();
+            self.rejects
+                .extend(left.map(|reject| rejected(run, &part.step, part.part, reject, now)));
+        }
+        self.leases.retain(|l| !is_its(l.run, &l.step));
+    }
+
+    /// Whether the run knows a step by one of its older names (R8).
+    fn is_known(&self, run: i64, step: &str, formerly: &[String]) -> bool {
+        let its = |s: &&Step| s.run == run && formerly.contains(&s.step);
+        let mut its = self.steps.iter().filter(its);
+        its.any(|old| match &old.renamed_to {
+            Some(its) => its != step && !formerly.contains(its),
+            None => true,
+        })
+    }
+
+    /// Makes the older names of a step into other names for it.
+    fn take_names(&mut self, step: &Step, formerly: &[String]) {
+        for name in formerly {
+            if !self.has_step(step.run, name) {
+                self.steps.push(Step {
+                    step: name.clone(),
+                    parts: 0,
+                    failure: None,
+                    renamed_to: Some(step.step.clone()),
+                    ..step.clone()
+                });
+            }
+        }
+    }
+
+    /// Whether there is a step that the run calls like this.
+    fn is_there(&self, run: i64, step: &str) -> bool {
+        let its = |s: &Step| s.run == run && s.step == step;
+        let mut steps = self.steps.iter();
+        steps.any(|s| its(s) && s.renamed_to.is_none())
+    }
+
     /// Those of these steps that are not done, or not there (R12).
     fn not_done(&self, run: i64, steps: &[String]) -> Vec<String> {
-        let is_done = |step: &&String| self.has_step(run, step) && !self.is_undone(run, step);
+        let is_done = |step: &&String| self.is_there(run, step) && !self.is_undone(run, step);
         steps.iter().filter(|s| !is_done(s)).cloned().collect()
     }
 
     /// The same, and after them those of `begun` that are not there (R4).
     fn undone_or_gone(&self, run: i64, within: &str, begun: &[String]) -> Vec<String> {
         let gone = begun.iter().map(String::as_str);
-        let gone = gone.filter(|step| !self.has_step(run, step));
+        let gone = gone.filter(|step| !self.is_there(run, step));
         let all = self.undone(run, within).chain(gone);
         all.map(Into::into).collect()
     }
@@ -873,16 +940,27 @@ impl Tables {
             self.leases
                 .retain(|l| (l.run, &*l.step, l.part) != (run, step, claim.part));
         }
+        let rejects = save.rejects.into_iter();
         self.rejects
-            .extend(save.rejects.into_iter().map(|r| Rejected {
-                run,
-                step: step.into(),
-                part: claim.part,
-                position: self::kept(&r.position),
-                kind: r.kind,
-                reason: r.reason,
-            }));
+            .extend(rejects.map(|reject| rejected(run, step, claim.part, reject, now)));
     }
+}
+
+fn rejected(run: i64, step: &str, part: i32, reject: Reject, created_at: Duration) -> Rejected {
+    Rejected {
+        run,
+        step: step.into(),
+        part,
+        position: kept(&reject.position),
+        kind: reject.kind,
+        reason: reject.reason,
+        created_at,
+    }
+}
+
+/// Whether this is the step itself, or one inside of its parts.
+fn is_in(name: &str, step: &str) -> bool {
+    name == step || is_inside(name, step)
 }
 
 impl Lease {
@@ -1127,22 +1205,25 @@ impl State {
         part.is_some_and(|p| p.owner == claim.owner)
     }
 
+    /// Refuses tables that this version does not know (R6).
+    fn version(&self) -> Result<(), Error> {
+        let what = match self.tables.version {
+            Some(VERSION) => return Ok(()),
+            None => "there are no tables".into(),
+            Some(other) => format!("the tables have version {other}, not {VERSION}"),
+        };
+        Err(Error::new(ErrorKind::Tables, what))
+    }
+
     fn open_run(
         &mut self,
         job: &str,
         key: &str,
         params: &Value,
-        start: i64,
+        (start, lease, alone): (i64, Duration, bool),
         process: usize,
     ) -> Result<Opened> {
-        match self.tables.version {
-            Some(VERSION) => {}
-            None => Err(Error::new(ErrorKind::Tables, "there are no tables"))?,
-            Some(other) => {
-                let what = format!("the tables have version {other}, not {VERSION}");
-                Err(Error::new(ErrorKind::Tables, what))?;
-            }
-        }
+        self.version()?;
         let (now, process) = (self.now(), self.processes[process].name.clone());
         let number = self.last_run + 1;
         let opened = self.change(|tables| {
@@ -1155,6 +1236,8 @@ impl State {
                     state: "open",
                     params: None,
                     value: None,
+                    created_at: now,
+                    ended_at: None,
                 });
             }
             let run = tables.latest(job, key).expect("it was made above");
@@ -1166,16 +1249,43 @@ impl State {
                     _ => RunState::Completed(run.value.clone().unwrap_or_default()),
                 },
                 params: run.params.get_or_insert_with(|| kept(params)).clone(),
+                other: None,
             };
-            let known = tables.starts.iter().any(|s| s.start == start);
-            if opened.state == RunState::Open && !known {
+            let is_at_work =
+                |s: &&Start| s.run == opened.run && s.ended_at.is_none() && s.until >= now;
+            let mut at_work = tables.starts.iter().filter(is_at_work);
+            let is_alive = at_work.any(|s| s.start == start);
+            if opened.state == RunState::Open && !is_alive {
+                let others = tables.starts.iter().filter(is_at_work);
+                let other = others.max_by_key(|s| s.seen_at);
+                if let Some(other) = other.filter(|_| alone) {
+                    let other = Other {
+                        host: other.process.clone(),
+                        heard: other.seen_at.as_nanos() as i64,
+                        left: other.until - now,
+                    };
+                    return Opened {
+                        other: Some(other),
+                        ..opened
+                    };
+                }
+                // Its lease was over before it has asked again.
+                if let Some(known) = tables.starts.iter_mut().find(|s| s.start == start) {
+                    (known.seen_at, known.until) = (now, now + lease);
+                    // It can be there from an earlier round, in which it has done nothing.
+                    known.stop &= known.run == opened.run;
+                    known.run = opened.run;
+                    return opened;
+                }
                 tables.starts.push(Start {
                     start,
                     run: opened.run,
                     process,
                     began_at: now,
                     seen_at: now,
+                    until: now + lease,
                     ended_at: None,
+                    stop: false,
                     ending: None,
                     failure: None,
                 });
@@ -1195,7 +1305,7 @@ impl State {
     ) -> Result<Vec<String>> {
         let now = self.now();
         let (name, failure) = match ending {
-            Ending::Completed(_) => ("completed", None),
+            Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
             Ending::Stopped(why) => ("stopped", why.clone()),
             Ending::Failed(why) => ("failed", Some(why.clone())),
         };
@@ -1225,6 +1335,7 @@ impl State {
                 let mut runs = tables.runs.iter_mut();
                 if let Some(run) = runs.find(|r| r.run == run && r.state == "open") {
                     (run.state, run.value) = ("completed", Some(kept(value)));
+                    run.ended_at = Some(now);
                 }
             }
             let leases = tables.leases.iter_mut();
@@ -1268,8 +1379,9 @@ impl State {
         inputs: &[Value],
         around: Option<&Claim>,
         seen: &[String],
+        formerly: &[String],
     ) -> Vec<String> {
-        let (run, step) = (at.run, at.step.to_string());
+        let (run, step, now) = (at.run, at.step.to_string(), self.now());
         let lost = self.tables.not_done(run, seen);
         let mine = around.is_none_or(|around| {
             let mut leases = self.tables.leases.iter();
@@ -1282,6 +1394,9 @@ impl State {
             || self.tables.has_step(run, &step)
         {
             return lost;
+        }
+        if self.tables.is_known(run, &step, formerly) {
+            return vec![];
         }
         let parts = (0..).zip(inputs).map(|(part, input)| Part {
             run,
@@ -1312,14 +1427,73 @@ impl State {
         self.change(|tables| {
             tables.parts.extend(parts);
             tables.leases.extend(leases);
-            tables.steps.push(Step {
+            let step = Step {
                 run,
                 step: step.clone(),
                 parts: inputs.len(),
                 start,
-            });
+                created_at: now,
+                failure: None,
+                renamed_to: None,
+            };
+            tables.take_names(&step, formerly);
+            tables.steps.push(step);
         });
         vec![]
+    }
+
+    fn rejected(&self, at: &StepId) -> u64 {
+        let parts = self.tables.parts.iter();
+        let parts = parts.filter(|p| p.run == at.run && p.step == *at.step);
+        parts.map(|p| p.counts.rejected).sum()
+    }
+
+    /// Until when somebody is saving something for a step or inside of it, at most.
+    fn saves_until(&self, run: i64, step: &str) -> Option<Duration> {
+        let is_its =
+            |lock: &Lock| matches!(lock, Lock::Part(r, s, _) if *r == run && is_in(s, step));
+        let mut open = self.open.values();
+        let saves = open.find(|tx| tx.locks.iter().any(is_its))?;
+        Some(saves.until(self.now()))
+    }
+
+    /// Waits for the commits that are in flight.
+    fn fail(
+        &mut self,
+        at: &StepId,
+        start: i64,
+        failure: &str,
+        formerly: &[String],
+    ) -> Result<Result<(), SimError>, Duration> {
+        if let Err(error) = self.reach() {
+            return Ok(Err(error));
+        }
+        let (run, step, now) = (at.run, at.step.to_string(), self.now());
+        if !self.tables.is_open(run) || !self.tables.is_at_work(run, start) {
+            return Ok(Ok(()));
+        }
+        if let Some(until) = self.saves_until(run, &step) {
+            return Err(until);
+        }
+        self.change(|tables| match tables.has_step(run, &step) {
+            true if tables.is_undone(run, &step) => tables.end_step(run, &step, failure, now),
+            true => {}
+            false if tables.is_known(run, &step, formerly) => {}
+            false => {
+                let step = Step {
+                    run,
+                    step,
+                    parts: 0,
+                    start,
+                    created_at: now,
+                    failure: Some(failure.to_owned()),
+                    renamed_to: None,
+                };
+                tables.take_names(&step, formerly);
+                tables.steps.push(step);
+            }
+        });
+        Ok(Ok(()))
     }
 
     fn take(
@@ -1427,23 +1601,30 @@ impl State {
         if let [only] = parts[..] {
             done.output = only.output.clone().unwrap_or_default();
         }
+        let mut steps = self.tables.steps.iter();
+        let step = steps.find(|s| s.run == at.run && s.step == *at.step);
+        if let Some(step) = step {
+            done.failure.clone_from(&step.failure);
+            done.renamed_to.clone_from(&step.renamed_to);
+        }
         done
     }
 
-    fn beat(&mut self, start: i64, owners: &[(i64, Duration)]) -> Vec<i64> {
+    fn beat(&mut self, start: i64, lease: Duration, owners: &[(i64, Duration)]) -> Beat {
         let now = self.now();
         self.change(|tables| {
+            let mut beat = Beat::default();
             for start in tables.starts.iter_mut().filter(|s| s.start == start) {
-                start.seen_at = now;
+                (start.seen_at, start.until) = (now, now + lease);
+                beat.stop = start.stop;
             }
-            let mut lost = vec![];
             for (owner, lease) in owners {
                 match tables.leases.iter_mut().find(|l| l.owner == *owner) {
                     Some(row) => row.until = now + *lease,
-                    None => lost.push(*owner),
+                    None => beat.lost.push(*owner),
                 }
             }
-            lost
+            beat
         })
     }
 
@@ -1473,7 +1654,8 @@ impl State {
             }
         }
         self.change(|tables| {
-            tables.known(job, key).expect("it was there").state = "abandoned";
+            let known = tables.known(job, key).expect("it was there");
+            (known.state, known.ended_at) = ("abandoned", Some(now));
             let parts = tables.parts.iter_mut();
             parts
                 .filter(|p| p.run == run && !p.done)
@@ -1496,6 +1678,8 @@ impl State {
             state: "open",
             params: None,
             value: None,
+            created_at: self.now(),
+            ended_at: None,
             ..last
         };
         self.change(|tables| tables.runs.push(next));
@@ -1512,6 +1696,159 @@ impl State {
         });
         Ok(())
     }
+
+    fn stop(&mut self, job: &str, key: &str) -> Result<u64, Error> {
+        let (now, run) = (self.now(), self.tables.known(job, key)?);
+        if run.state != "open" {
+            return Err(misuse(format!("the run `{key}` is not open")));
+        }
+        let run = run.run;
+        let is_at_work = |s: &&mut Start| s.run == run && s.ended_at.is_none() && s.until >= now;
+        Ok(self.change(|tables| {
+            let mut asked = 0;
+            for start in tables.starts.iter_mut().filter(is_at_work) {
+                start.stop = true;
+                asked += 1;
+            }
+            asked
+        }))
+    }
+
+    /// Waits for the commits that are in flight.
+    fn drop_step(
+        &mut self,
+        job: &str,
+        key: &str,
+        step: &str,
+    ) -> Result<Result<(), Error>, Duration> {
+        let run = match self.tables.known(job, key) {
+            Err(error) => return Ok(Err(error)),
+            Ok(run) if run.state != "open" => {
+                return Ok(Err(misuse(format!("the run `{key}` is not open"))));
+            }
+            Ok(run) => run.run,
+        };
+        if let Some(until) = self.saves_until(run, step) {
+            return Err(until);
+        }
+        let now = self.now();
+        let mut leases = self.tables.leases.iter();
+        let is_owned =
+            leases.any(|l| l.run == run && is_in(&l.step, step) && l.owner != 0 && l.until >= now);
+        let why = match self.tables.is_there(run, step) {
+            false => "is not one of them",
+            true if !self.tables.is_undone(run, step) => "is done",
+            true if is_owned => "has a part on which somebody works",
+            true => {
+                self.change(|tables| tables.end_step(run, step, TAKEN_OUT, now));
+                return Ok(Ok(()));
+            }
+        };
+        Ok(Err(misuse(format!(
+            "of the steps of the run `{key}`, `{step}` cannot be taken out: it {why}"
+        ))))
+    }
+
+    fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
+        let (job, open, limit) = query.parts();
+        let now = self.now();
+        let runs = self.tables.runs.iter().rev();
+        let runs =
+            runs.filter(|r| job.is_none_or(|job| r.job == job) && (!open || r.state == "open"));
+        let runs = runs.take(limit as usize).map(|r| {
+            let mut info = RunInfo::default();
+            (info.run, info.round) = (r.run, r.round);
+            (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
+            (info.params, info.value) = (r.params.clone(), r.value.clone());
+            (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
+            let last = self.tables.starts.iter().rfind(|s| s.run == r.run);
+            info.last_start = last.map(|s| {
+                let mut start = StartInfo::default();
+                start.host.clone_from(&s.process);
+                (start.began_at, start.seen_at) = (time(s.began_at), time(s.seen_at));
+                start.ended_at = s.ended_at.map(time);
+                start.is_alive = s.ended_at.is_none() && s.until >= now;
+                (start.ending, start.failure) = (s.ending.map(Into::into), s.failure.clone());
+                start
+            });
+            info
+        });
+        runs.collect()
+    }
+
+    fn step_infos(&self, run: i64) -> Vec<StepInfo> {
+        let now = self.now();
+        let steps = self.tables.steps.iter();
+        let steps = steps.filter(|s| s.run == run && s.renamed_to.is_none());
+        let steps = steps.map(|s| {
+            let mut info = StepInfo::default();
+            (info.step, info.parts) = (s.step.clone(), s.parts as u64);
+            (info.failure, info.created_at) = (s.failure.clone(), time(s.created_at));
+            for part in self
+                .tables
+                .parts
+                .iter()
+                .filter(|p| p.run == run && p.step == s.step)
+            {
+                info.done += u64::from(part.done);
+                info.counts += part.counts;
+                info.saved_at = info.saved_at.max(part.saved_at.map(time));
+            }
+            for lease in self
+                .tables
+                .leases
+                .iter()
+                .filter(|l| l.run == run && l.step == s.step)
+            {
+                let is_owned = lease.owner != 0 && lease.until >= now;
+                let saved = self.tables.saves(run, &s.step, lease.part);
+                info.owned += u64::from(is_owned);
+                if !is_owned && lease.vanished_for(0, saved) >= VANISHED_LIMIT {
+                    info.given_up.push(lease.part);
+                }
+            }
+            info
+        });
+        steps.collect()
+    }
+
+    fn reject_infos(&self, run: i64, skip: u64, limit: u32) -> Vec<RejectInfo> {
+        let rejects = self.tables.rejects.iter().filter(|r| r.run == run);
+        let rejects = rejects.skip(skip as usize).take(limit as usize).map(|r| {
+            let mut info = RejectInfo::default();
+            (info.step, info.part, info.position) = (r.step.clone(), r.part, r.position.clone());
+            (info.kind, info.reason) = (r.kind.into(), r.reason.clone());
+            info.created_at = time(r.created_at);
+            info
+        });
+        rejects.collect()
+    }
+
+    fn delete(&mut self, ended: Duration) -> u64 {
+        let now = self.now();
+        let is_old = |r: &&Run| r.ended_at.is_some_and(|at| now.saturating_sub(at) > ended);
+        let old: BTreeSet<_> = self
+            .tables
+            .runs
+            .iter()
+            .filter(is_old)
+            .map(|r| r.run)
+            .collect();
+        self.change(|tables| {
+            tables.runs.retain(|r| !old.contains(&r.run));
+            tables.starts.retain(|s| !old.contains(&s.run));
+            tables.steps.retain(|s| !old.contains(&s.run));
+            tables.parts.retain(|p| !old.contains(&p.run));
+            tables.leases.retain(|l| !old.contains(&l.run));
+            tables.rejects.retain(|r| !old.contains(&r.run));
+        });
+        old.len() as u64
+    }
+}
+
+/// The clock of the test begins with that of all computers.
+fn time(since: Duration) -> SystemTime {
+    SystemTime::UNIX_EPOCH + since
 }
 
 fn misuse(message: String) -> Error {
@@ -1533,8 +1870,14 @@ impl Store for Sim {
         key: &'a str,
         params: &'a Value,
         start: i64,
+        lease: Duration,
+        alone: bool,
     ) -> Fut<'a, Result<Opened>> {
-        let show = |_: &mut _, o: &Opened| format!("run {}, {:?}", o.run, o.state);
+        let show = |_: &mut _, o: &Opened| match &o.other {
+            None => format!("run {}, {:?}", o.run, o.state),
+            Some(other) => format!("run {}, {} is in the way", o.run, other.host),
+        };
+        let start = (start, lease, alone);
         let open = move |s: &mut State| s.open_run(job, key, params, start, self.process);
         Box::pin(self.call(format!("open {job}/{key}"), open, show))
     }
@@ -1581,13 +1924,14 @@ impl Store for Sim {
         inputs: &'a [Value],
         around: Option<&'a Claim>,
         seen: &'a [String],
+        formerly: &'a [String],
     ) -> Fut<'a, Result<Vec<String>>> {
         let what = format!("split {} into {}", at.step, inputs.len());
         let show = |_: &mut _, lost: &Vec<String>| match lost.is_empty() {
             true => "ok".into(),
             false => format!("lost: {lost:?}"),
         };
-        let split = move |s: &mut State| Ok(s.split(at, start, inputs, around, seen));
+        let split = move |s: &mut State| Ok(s.split(at, start, inputs, around, seen, formerly));
         Box::pin(self.call(what, split, show))
     }
 
@@ -1621,15 +1965,48 @@ impl Store for Sim {
         Box::pin(self.call(format!("done {}", at.step), done, show))
     }
 
-    fn beat<'a>(&'a self, start: i64, owners: &'a [(i64, Duration)]) -> Fut<'a, Result<Vec<i64>>> {
+    fn rejected<'a>(&'a self, at: &'a StepId) -> Fut<'a, Result<u64>> {
+        let count = move |s: &mut State| Ok(s.rejected(at));
+        Box::pin(self.call(format!("rejected {}", at.step), count, |_, n| n.to_string()))
+    }
+
+    fn fail<'a>(
+        &'a self,
+        at: &'a StepId,
+        start: i64,
+        failure: &'a str,
+        formerly: &'a [String],
+    ) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            self.travel().await;
+            let failed = self
+                .when_free(|s| s.fail(at, start, failure, formerly))
+                .await;
+            let outcome = match &failed {
+                Ok(()) => "ok".into(),
+                Err(error) => format!("error: {error}"),
+            };
+            self.note(format!("fail {}: {failure} -> {outcome}", at.step));
+            self.travel().await;
+            Ok(failed?)
+        })
+    }
+
+    fn beat<'a>(
+        &'a self,
+        start: i64,
+        lease: Duration,
+        owners: &'a [(i64, Duration)],
+    ) -> Fut<'a, Result<Beat>> {
         let what = format!(
             "beat {}",
             self.state().owner_names(owners.iter().map(|o| o.0))
         );
-        let beat = move |s: &mut State| Ok(s.beat(start, owners));
-        let show = |s: &mut State, lost: &Vec<i64>| match lost.is_empty() {
-            true => "none lost".into(),
-            false => format!("{} lost", s.owner_names(lost.iter().copied())),
+        let beat = move |s: &mut State| Ok(s.beat(start, lease, owners));
+        let show = |s: &mut State, beat: &Beat| match beat {
+            Beat { stop: true, .. } => "stop".into(),
+            Beat { lost, .. } if lost.is_empty() => "none lost".into(),
+            Beat { lost, .. } => format!("{} lost", s.owner_names(lost.iter().copied())),
         };
         Box::pin(self.call(what, beat, show))
     }
@@ -1761,14 +2138,15 @@ impl Store for Sim {
         })
     }
 
-    fn cause(&self, error: &(dyn StdError + 'static)) -> Cause {
+    fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         let own = causes(error).find_map(|e| e.downcast_ref::<SimError>());
-        own.map_or(Cause::Other, |e| e.cause)
+        own.map(|e| e.cause)
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             self.travel().await;
+            self.state().version()?;
             let result = self.when_free(|s| s.abandon(job, key)).await;
             self.note(format!("abandon {job}/{key} -> {result:?}"));
             result
@@ -1778,6 +2156,7 @@ impl Store for Sim {
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             self.travel().await;
+            self.state().version()?;
             let result = self.state().again(job, key);
             self.note(format!("again {job}/{key} -> {result:?}"));
             result
@@ -1787,9 +2166,66 @@ impl Store for Sim {
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             self.travel().await;
+            self.state().version()?;
             let result = self.state().unblock(job, key);
             self.note(format!("unblock {job}/{key} -> {result:?}"));
             result
+        })
+    }
+
+    fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>> {
+        Box::pin(async move {
+            self.travel().await;
+            self.state().version()?;
+            let result = self.state().stop(job, key);
+            self.note(format!("stop {job}/{key} -> {result:?}"));
+            result
+        })
+    }
+
+    fn drop_step<'a>(
+        &'a self,
+        job: &'a str,
+        key: &'a str,
+        step: &'a str,
+    ) -> Fut<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.travel().await;
+            self.state().version()?;
+            let result = self.when_free(|s| s.drop_step(job, key, step)).await;
+            self.note(format!("drop {step} of {job}/{key} -> {result:?}"));
+            result
+        })
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
+        Box::pin(async move {
+            let s = self.state();
+            s.version().map(|()| s.run_infos(query))
+        })
+    }
+
+    fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
+        Box::pin(async move {
+            self.state().version()?;
+            let read = |s: &mut State| Ok(s.step_infos(run));
+            let show = |_: &mut _, steps: &Vec<StepInfo>| format!("{} of them", steps.len());
+            let steps = self.call("steps".into(), read, show).await;
+            steps.map_err(|e| Error::new(ErrorKind::Database, "cannot read the steps").because(e))
+        })
+    }
+
+    fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
+        Box::pin(async move {
+            let s = self.state();
+            s.version().map(|()| s.reject_infos(run, skip, limit))
+        })
+    }
+
+    fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
+        Box::pin(async move {
+            let mut s = self.state();
+            s.version().map(|()| s.delete(ended))
         })
     }
 }

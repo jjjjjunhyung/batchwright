@@ -80,6 +80,7 @@ impl<D: Db> Place<D> {
             rows: 0,
             parts: 1,
             unique: true,
+            each: false,
             lease: 1000,
         };
         let db = D::connect(&url, "found").await?;

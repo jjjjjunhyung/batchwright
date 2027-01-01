@@ -3,7 +3,7 @@
 use batchwright::store::Cause;
 use batchwright::{
     BoxError, Counts, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result,
-    Source, Step, pages, passing,
+    Source, Step, bad, fatal, pages, passing,
 };
 use batchwright_testkit::budget;
 use batchwright_testkit::explore::{Case, Explorer};
@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
-use std::future::{pending, poll_fn};
+use std::future::{pending, poll_fn, ready};
 use std::net::ToSocketAddrs;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -2640,4 +2640,903 @@ async fn r21_a_reason_has_at_most_4000_characters() {
     end.await.completed();
     let reason = &sim.rejects()[0].reason;
     assert!((3900..=4000).contains(&reason.chars().count()));
+}
+
+// ----- what a job says about its errors, and how often an item is tried -----
+
+/// Four items are worked on at the same time. 3 is refused twice because the service is busy, and by then the others are done or
+/// under way. Only 3 is asked about again.
+#[tokio::test(start_paused = true)]
+async fn r19_only_the_item_that_failed_is_worked_on_again() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=12)).chunks(12).at_once(4);
+        let items = items.map(async |n| {
+            calls.borrow_mut().push(n);
+            let times = calls.borrow().iter().filter(|m| **m == n).count();
+            // The ones after it have been asked about by the time it is refused.
+            sleep(Duration::from_millis(10)).await;
+            match n == 3 && times < 3 {
+                true => Err(passing("busy")),
+                false => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), (1..=12).collect::<Vec<_>>());
+    let mut calls = calls.into_inner();
+    calls.sort_unstable();
+    let once = (1..=12).filter(|n| *n != 3);
+    let mut expected: Vec<_> = once.chain([3; 3]).collect();
+    expected.sort_unstable();
+    assert_eq!(calls, expected);
+}
+
+/// The service is away for a while. In each try it is asked once for each item that is worked on at the same time, and not for all of
+/// the chunk.
+#[tokio::test(start_paused = true)]
+async fn r19_a_service_that_is_away_is_not_asked_about_every_item() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=1000)).at_once(5);
+        let items = items.map(async |n| {
+            calls.set(calls.get() + 1);
+            sleep(Duration::from_millis(1)).await;
+            match sim.elapsed() < Duration::from_secs(10) {
+                true => Err(passing("busy")),
+                false => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(read_written_rejected(&sim), (1000, 1000, 0));
+    // The pauses are 10 ms, 20 ms and so on, so there are ten tries in 10 seconds.
+    assert!(calls.get() <= 1000 + 10 * 5, "{}", calls.get());
+}
+
+/// The source has another record at the place of 3 when it is read again. What was found out about the ones behind it does not count
+/// for others.
+#[tokio::test(start_paused = true)]
+async fn r19_what_is_known_of_an_item_does_not_count_for_another_one() {
+    let sim = Sim::new(1);
+    let reads = AtomicI64::new(0);
+    let end = start(sim.process("a"), async |step| {
+        let page = |after: Option<i64>| {
+            let third = if reads.fetch_add(1, Relaxed) == 0 {
+                3
+            } else {
+                4
+            };
+            let page = [1, 2, third, 5].into_iter().filter(|n| Some(*n) > after);
+            ready(Ok(page.collect::<Vec<_>>()))
+        };
+        let items = step.read(pages("id", page, |n| *n)).at_once(4);
+        let calls = Cell::new(0);
+        let items = items.map(async |n| {
+            calls.set(calls.get() + 1);
+            let is_first = calls.get() <= 4;
+            sleep(Duration::from_millis(10)).await;
+            match n == 2 && is_first {
+                true => Err(passing("busy")),
+                false => Ok(n),
+            }
+        });
+        items.write(insert).await
+    });
+    end.await.completed();
+    assert_eq!(sim.keys("rows"), [1, 2, 4, 5]);
+}
+
+/// The service always says for 2 that it is busy. With a limit it is a bad item after so many tries, and without one the step
+/// fails.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_that_was_tried_often_enough_is_to_blame() {
+    for tries in [None, Some(1), Some(4)] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(1);
+            let items = match tries {
+                Some(tries) => items.tries(tries),
+                None => items,
+            };
+            let items = items.map(async |n| match n {
+                2 => {
+                    calls.set(calls.get() + 1);
+                    Err(passing("busy"))
+                }
+                n => Ok(n),
+            });
+            items.write(insert).await
+        });
+        let Some(tries) = tries else {
+            assert_eq!(end.await.error().kind(), ErrorKind::Function);
+            assert!(sim.rejects().is_empty());
+            continue;
+        };
+        end.await.completed();
+        assert_eq!(calls.get(), tries);
+        assert_eq!(sim.keys("rows"), [1, 3]);
+        assert_eq!(rejected(&sim), [2]);
+        let reason = &sim.rejects()[0].reason;
+        let expected = if tries == 1 {
+            "busy"
+        } else {
+            "it was tried 4 times: busy"
+        };
+        assert_eq!(reason, expected);
+    }
+}
+
+/// What a function says about its error counts more than what the error looks like.
+#[tokio::test(start_paused = true)]
+async fn r21_the_job_can_say_who_is_to_blame() {
+    let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
+    for (error, is_bad) in [
+        // The host is one that only this item names.
+        (bad(refused()), true),
+        (bad(passing("busy")), true),
+        (ShopError(bad(refused())).into(), true),
+        ("status 404".into(), true),
+        (fatal("the password is wrong"), false),
+        (fatal(refused()), false),
+        (ShopError(fatal("the password is wrong")).into(), false),
+    ] {
+        let text = format!("{error:?}");
+        let sim = Sim::new(1);
+        let (calls, error) = (Cell::new(0), RefCell::new(Some(error)));
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(3);
+            let items = items.map(async |n| match n {
+                2 => {
+                    calls.set(calls.get() + 1);
+                    Err(error.take().expect("it is called once"))
+                }
+                n => Ok(n),
+            });
+            items.write(insert).await
+        });
+        let end = end.await;
+        assert_eq!(calls.get(), 1, "{text}");
+        if is_bad {
+            end.completed();
+            assert_eq!(rejected(&sim), [2], "{text}");
+            assert_eq!(sim.keys("rows"), [1, 3], "{text}");
+        } else {
+            let error = end.error();
+            assert_eq!(error.kind(), ErrorKind::Function, "{text}");
+            assert!(
+                format!("{error:?}").contains("the item at 2 failed"),
+                "{error:?}"
+            );
+            assert!(sim.rejects().is_empty(), "{text}");
+            assert_eq!(sim.keys("rows"), [1], "{text}");
+        }
+    }
+}
+
+/// The writer finds out itself that there is no account 3 or 6. The engine finds the items as it does for the database. If the writer
+/// says that it is no use, it does not look.
+#[tokio::test(start_paused = true)]
+async fn r21_a_writer_can_say_that_an_item_is_bad() {
+    for is_bad in [true, false] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=7)).max_rejects(2);
+            items
+                .write(async |tx, items| {
+                    calls.set(calls.get() + 1);
+                    insert(tx, items).await?;
+                    match items.iter().find(|n| **n % 3 == 0) {
+                        Some(n) if is_bad => Err(bad(format!("there is no account {n}"))),
+                        Some(_) => Err(fatal("the table is not there")),
+                        None => Ok(()),
+                    }
+                })
+                .await
+        });
+        let end = end.await;
+        if is_bad {
+            end.completed();
+            assert_eq!(sim.keys("rows"), [1, 2, 4, 5, 7]);
+            assert_eq!(rejected(&sim), [3, 6]);
+            assert_eq!(sim.rejects()[1].reason, "there is no account 6");
+        } else {
+            assert_eq!(end.error().kind(), ErrorKind::Function);
+            assert_eq!((calls.get(), sim.keys("rows")), (1, vec![]));
+        }
+    }
+}
+
+/// Each of the three files may have two bad items, and all of them together three. Whatever kind they are, and also in the next start.
+#[tokio::test(start_paused = true)]
+async fn r21_all_parts_of_a_step_can_share_a_limit() {
+    for bad in EACH {
+        let sim = Sim::new(1);
+        take_bad_items(&sim);
+        for n in [11, 12, 21] {
+            sim.put("taken", n, "");
+        }
+        let load = async |p: Process, most: u64| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![0, 10, 20]));
+                let each = async |part: Part<SimTx>, first: i64| {
+                    let is_bad = |n: i64| [2, 5, 11, 12, 21].contains(&n);
+                    let broken = (0..30).filter(|n| bad == Bad::Read && is_bad(*n));
+                    let items = part.read(records(first + 1..=first + 5).broken(broken));
+                    let items =
+                        items
+                            .max_rejects(2)
+                            .map(async |n| match bad == Bad::Work && is_bad(n) {
+                                true => Err(bad.reason(n))?,
+                                false => Ok(n),
+                            });
+                    let write = async |tx: &mut SimTx, items: &[i64]| {
+                        for n in items {
+                            if bad == Bad::Write && is_bad(*n) {
+                                tx.insert("taken", *n, "").await?;
+                            }
+                            tx.insert("rows", *n, "").await?;
+                        }
+                        Ok(())
+                    };
+                    items.write(write).await?;
+                    Ok(())
+                };
+                files.max_rejects(most).each(1, each).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        for name in ["a", "b"] {
+            let error = sim
+                .process(name)
+                .start(async |p| load(p, 3).await)
+                .await
+                .error();
+            let text = format!("{error:?}");
+            let says = "and 3 were set aside in all parts of the step before, which is the limit";
+            assert!(
+                text.contains(says) && text.contains("the item at 12 "),
+                "{text}"
+            );
+            assert_eq!(rejected(&sim), [2, 5, 11]);
+        }
+        sim.process("c")
+            .start(async |p| load(p, 5).await)
+            .await
+            .completed();
+        assert_eq!(rejected(&sim), [2, 5, 11, 12, 21]);
+    }
+}
+
+/// The items are in a step inside of each part. The limit of all parts does not know of those, so such a step cannot set anything aside,
+/// and says so before it has read anything. Without a limit of its own there is nothing to refuse.
+#[tokio::test(start_paused = true)]
+async fn r30_a_step_inside_of_a_part_cannot_pass_the_limit_of_all_parts() {
+    for most in [0, 2] {
+        let sim = Sim::new(1);
+        let load = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![0, 10, 20]));
+                let each = async |part: Part<SimTx>, first: i64| {
+                    let items = part.step("load").read(records(first + 1..=first + 5));
+                    let items =
+                        items
+                            .max_rejects(most)
+                            .map(async |n| match most > 0 && n % 2 == 0 {
+                                true => Err(format!("{n} is bad"))?,
+                                false => Ok(n),
+                            });
+                    items.write(insert).await?;
+                    Ok(())
+                };
+                files.max_rejects(1).each(1, each).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let end = sim.process("a").start(load).await;
+        if most == 0 {
+            end.completed();
+            continue;
+        }
+        let error = end.error();
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+        assert!(format!("{error:?}").contains("Part::read"), "{error:?}");
+        assert_eq!((rejected(&sim), sim.keys("rows").len()), (vec![], 0));
+    }
+}
+
+/// The password is wrong, and it is the same one for all ten parts. The first one says that it is no use to go on, so the step ends at
+/// once, and nobody asks the service nine times more. The same if a step inside of the first part says so, together with another error.
+#[tokio::test(start_paused = true)]
+async fn r21_a_step_with_parts_ends_at_once_when_it_is_no_use_to_go_on() {
+    for is_inside in [false, true] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let program = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let ask = async |part: Part<SimTx>, first: i64| {
+                    let items = part.read(records(10 * first + 1..=10 * first + 5));
+                    let items = items.map(async |_| {
+                        calls.set(calls.get() + 1);
+                        Err::<i64, _>(fatal("the password is wrong"))
+                    });
+                    items.write(insert).await?;
+                    Ok(())
+                };
+                let each = async |part: Part<SimTx>, first: i64| {
+                    if !is_inside {
+                        return ask(part, first).await;
+                    }
+                    let rows = part.step("rows").parts(async || Ok(vec![0, 1]));
+                    let one = async |part: Part<SimTx>, n: i64| match n {
+                        0 => Err("it is broken")?,
+                        _ => ask(part, first).await,
+                    };
+                    rows.each(1, one).await?;
+                    Ok(())
+                };
+                let files = cx.step("files").parts(async || Ok((0..10).collect()));
+                files.each(1, each).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        sim.process("a").start(program).await.error();
+        assert_eq!(calls.get(), 1, "inside: {is_inside}");
+    }
+}
+
+/// Two parts are worked on at the same time, and each has two bad items in each chunk. Both together may set aside ten. They do not know
+/// of each other's items before these are saved, so each of them can pass this by one chunk, and not by more.
+#[tokio::test(start_paused = true)]
+async fn r21_the_limit_of_all_parts_is_passed_by_one_chunk_for_each_part_at_most() {
+    for each_result in [false, true] {
+        let sim = Sim::new(1);
+        let load = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![0, 100]));
+                let is_bad = |n: i64| n % 2 == 0;
+                let each = async |part: Part<SimTx>, first: i64| {
+                    let items = part
+                        .read(records(first + 1..=first + 40))
+                        .chunks(4)
+                        .max_rejects(20);
+                    if each_result {
+                        let result = |n: &i64| match is_bad(*n) {
+                            true => Err("it is bad".into()),
+                            false => Ok(()),
+                        };
+                        let write = async |_: &mut SimTx, items: &[i64]| {
+                            Ok(items.iter().map(result).collect())
+                        };
+                        items.write_each(write).await?;
+                    } else {
+                        let items = items.map(async |n| match is_bad(n) {
+                            true => Err("it is bad")?,
+                            false => Ok(n),
+                        });
+                        items.write(insert).await?;
+                    }
+                    Ok(())
+                };
+                files.max_rejects(10).each(2, each).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let end = sim.process("a").start(load).await;
+        assert!(
+            (10..=10 + 2 * 2).contains(&rejected(&sim).len()),
+            "{} set aside, single results: {each_result}",
+            rejected(&sim).len()
+        );
+        end.error();
+    }
+}
+
+/// 3 is set aside when it is worked on. After that the database refuses 2, which comes before it, so 3 is one too many. What is stored is
+/// masked. The error that the start returns stays as it is, with the error of the function behind it.
+#[tokio::test(start_paused = true)]
+async fn r31_the_error_of_an_item_that_was_set_aside_before_stays_as_it_is() {
+    let sim = Sim::new(1);
+    sim.put("rows", 2, "");
+    let program = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let items = cx.step("step").read(records(1..=5)).max_rejects(1);
+            let items = items.map(async |n| match n {
+                3 => Err(ShopError("the card 4711 is blocked".into()).into()),
+                _ => Ok(n),
+            });
+            items.write(insert).await?;
+            Ok(())
+        };
+        let job = Job::new("job", "1").mask(|text| text.replace("4711", "****"));
+        p.job(job, work).await
+    };
+    let error = sim.process("a").start(program).await.error();
+    let stored = sim.starts()[0].failure.clone().unwrap_or_default();
+    assert!(stored.contains("the card **** is blocked"), "{stored}");
+    let text = format!("{error:?}");
+    assert!(text.contains("the card 4711 is blocked"), "{text}");
+    let source = error.source().and_then(|e| e.downcast_ref::<ShopError>());
+    assert!(source.is_some(), "the error of the job is gone: {text}");
+}
+
+/// The service always says for 2 that it is busy, and the item may be tried forty times. After that it is a bad one like any other.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_is_tried_as_often_as_the_job_says() {
+    for tries in [20, 40] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(1).tries(tries);
+            let items = items.map(async |n| match n {
+                2 => {
+                    calls.set(calls.get() + 1);
+                    Err(passing("busy"))
+                }
+                n => Ok(n),
+            });
+            items.write(insert).await
+        });
+        let end = end.await;
+        assert_eq!(calls.get(), tries, "in {:?}", sim.elapsed());
+        end.completed();
+        assert_eq!(rejected(&sim), [2]);
+    }
+}
+
+// ----- writing with a result for each item -----
+
+/// A number and why it cannot be written.
+type Refused = (i64, fn() -> BoxError);
+
+/// Writes 1 to 10 in chunks of 5. The function says of these numbers that they cannot be written, and why. The calls are what it
+/// was given.
+async fn write_each(
+    p: Process,
+    max_rejects: u64,
+    refused: &[Refused],
+    calls: &RefCell<Vec<Vec<i64>>>,
+) -> Result<Report<()>, Error> {
+    let work = async |cx: Cx<SimTx>| {
+        let items = cx.step("step").read(p.numbers(1..=10)).chunks(5);
+        let items = items.max_rejects(max_rejects).map(async |n| match n {
+            6 if max_rejects > 9 => Err("6 is not worked on")?,
+            n => Ok(n),
+        });
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            calls.borrow_mut().push(items.to_vec());
+            let mut results = vec![];
+            for n in items {
+                let why = refused.iter().find(|(m, _)| m == n);
+                results.push(match why {
+                    Some((_, why)) => Err(why()),
+                    None => tx.insert("rows", *n, "").await,
+                });
+            }
+            p.point("written").await?;
+            Ok(results)
+        };
+        items.write_each(write).await?;
+        Ok(())
+    };
+    p.job(Job::new("job", "1"), work).await
+}
+
+/// The bad ones are set aside with the chunk they are in, and every chunk is written once.
+#[tokio::test(start_paused = true)]
+async fn r21_a_function_can_say_which_items_were_not_written() {
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let refused: [Refused; 3] = [
+        (3, || "3 is negative".into()),
+        (4, || bad(passing("4 is unknown"))),
+        (10, || "10 is late".into()),
+    ];
+    let program = async |p| write_each(p, 10, &refused, &calls).await;
+    sim.process("a").start(program).await.completed();
+    assert_eq!(calls.into_inner(), [vec![1, 2, 3, 4, 5], vec![7, 8, 9, 10]]);
+    assert_eq!(sim.keys("rows"), [1, 2, 5, 7, 8, 9]);
+    let rejects: Vec<_> = sim
+        .rejects()
+        .into_iter()
+        .map(|r| (r.position, r.kind, r.reason))
+        .collect();
+    let expected = [
+        (3, "write", "3 is negative"),
+        (4, "write", "4 is unknown"),
+        (6, "work", "6 is not worked on"),
+        (10, "write", "10 is late"),
+    ];
+    assert_eq!(
+        rejects,
+        expected.map(|(n, kind, why)| (n.into(), kind, why.to_owned()))
+    );
+    assert_eq!(read_written_rejected(&sim), (10, 6, 4));
+}
+
+/// 4 is one too many, or ends the step for another reason. What is before it is saved, and nothing behind it. The next start
+/// goes on there.
+#[tokio::test(start_paused = true)]
+async fn r21_what_is_before_the_item_that_ends_the_step_is_saved() {
+    let too_many: fn() -> BoxError = || "4 is negative".into();
+    let ends: fn() -> BoxError = || fatal("the table is full");
+    for (why, most, says) in [
+        (
+            too_many,
+            1,
+            "the item at 4 cannot be written, and 1 were set aside before, which is the limit",
+        ),
+        (ends, 3, "the item at 4 cannot be written"),
+    ] {
+        let sim = Sim::new(1);
+        let calls = RefCell::new(vec![]);
+        let refused: [Refused; 3] = [(2, || "2 is negative".into()), (4, why), (5, too_many)];
+        let program = async |p| write_each(p, most, &refused, &calls).await;
+        for name in ["a", "b"] {
+            let error = sim.process(name).start(program).await.error();
+            let text = format!("{error:?}");
+            assert_eq!(error.kind(), ErrorKind::Function, "{text}");
+            assert!(text.contains(says), "{text}");
+            assert_eq!(sim.keys("rows"), [1, 3]);
+            assert_eq!(rejected(&sim), [2]);
+        }
+        let program = async |p| write_each(p, 9, &[], &calls).await;
+        sim.process("c").start(program).await.completed();
+        assert_eq!(sim.keys("rows"), [1, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+}
+
+/// The first one too many has failed before, in the function that works on it. The ones that the writer does not like are around it.
+#[tokio::test(start_paused = true)]
+async fn r21_the_first_one_too_many_counts_whoever_says_so() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=5)).max_rejects(1);
+        let items = items.map(async |n| match n {
+            3 => Err("3 is not worked on")?,
+            n => Ok(n),
+        });
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let mut results = vec![];
+            for n in items {
+                results.push(match [2, 5].contains(n) {
+                    true => Err(format!("{n} is not written").into()),
+                    false => tx.insert("rows", *n, "").await,
+                });
+            }
+            Ok(results)
+        };
+        items.write_each(write).await
+    });
+    let text = format!("{:?}", end.await.error());
+    assert!(
+        text.contains("the item at 3 failed, and 1 were set aside before"),
+        "{text}"
+    );
+    assert!(text.contains("3 is not worked on"), "{text}");
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![1], vec![2]));
+}
+
+/// A deadlock undoes the whole transaction, whatever item it is about. So all of them are written again.
+#[tokio::test(start_paused = true)]
+async fn r19_a_passing_error_of_one_item_is_about_the_whole_transaction() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=5)).max_rejects(5);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            calls.set(calls.get() + 1);
+            insert(tx, items).await?;
+            let result = |n: &i64| match n {
+                2 => Err("2 is negative".into()),
+                4 if calls.get() < 3 => Err(passing("a deadlock")),
+                _ => Ok(()),
+            };
+            Ok(items.iter().map(result).collect())
+        };
+        items.write_each(write).await
+    });
+    end.await.completed();
+    assert_eq!(calls.get(), 3);
+    assert_eq!(rejected(&sim), [2]);
+    assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+}
+
+/// The function can also leave it to the engine to find the bad item, for example with one statement for all of them.
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_of_the_function_itself_is_about_all_items() {
+    let sim = Sim::new(1);
+    sim.put("rows", 3, "");
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=5)).max_rejects(5);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            insert(tx, items).await?;
+            Ok(items.iter().map(|_| Ok(())).collect())
+        };
+        items.write_each(write).await
+    });
+    end.await.completed();
+    assert_eq!(rejected(&sim), [3]);
+    assert_eq!(sim.keys("rows"), [3, 1, 2, 4, 5]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r30_a_writer_has_to_return_one_result_for_each_item() {
+    for results in [0, 2, 4] {
+        let sim = Sim::new(1);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(3);
+            let write = async |_: &mut SimTx, _: &[i64]| Ok((0..results).map(|_| Ok(())).collect());
+            items.write_each(write).await
+        });
+        let error = end.await.error();
+        assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+        assert_eq!(read_written_rejected(&sim), (0, 0, 0));
+    }
+}
+
+/// The database refuses 2 in a savepoint, and the function goes on without it. The answer to the commit is lost, and the question what
+/// became of it fails for good. So nobody looks for the item now, and nothing is written once more. The next start finds that all of
+/// it is there.
+#[tokio::test(start_paused = true)]
+async fn r18_no_item_is_looked_for_if_nobody_knows_what_became_of_the_chunk() {
+    let sim = Sim::new(1);
+    let calls = Cell::new(0);
+    let work = async |step: Step<SimTx>| {
+        let items = step.read(records(1..=3)).max_rejects(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            calls.set(calls.get() + 1);
+            let mut results = vec![];
+            for n in items {
+                results.push(match n {
+                    2 => Err(SimError::new(Cause::Data, "2 is there already").into()),
+                    _ => tx.insert("rows", *n, "").await,
+                });
+            }
+            Ok(results)
+        };
+        items.write_each(write).await
+    };
+    let a = sim.process("a");
+    let a = a.on("commit", 1, Fault::FailAfter(Cause::Passing));
+    let a = a.on("settle", 1, Fault::FailBefore(Cause::Other));
+    let error = start(a, work).await.error();
+    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(calls.get(), 1);
+    start(sim.process("b"), work).await.completed();
+    assert_eq!(calls.get(), 1);
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![1, 3], vec![2]));
+}
+
+#[test]
+fn r16_items_with_single_results_are_written_exactly_once_whatever_happens() {
+    let refused: [Refused; 2] = [(3, || "3 is negative".into()), (8, || "8 is late".into())];
+    let program = async move |p| write_each(p, 2, &refused, &RefCell::default()).await;
+    let explorer = Explorer::new(program, |sim: &Sim, _: &Case| {
+        assert_eq!(sim.keys("rows"), [1, 2, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(rejected(sim), [3, 8]);
+        assert_eq!(read_written_rejected(sim), (10, 8, 2));
+    });
+    explorer.processes(2).pairs(300).run();
+}
+
+/// The database says something about 2 that looks like a mistake of the program. The job knows better and says that this item is to blame.
+#[tokio::test(start_paused = true)]
+async fn r21_the_job_can_blame_an_item_for_any_error_of_the_database() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let write = async |_: &mut SimTx, items: &[i64]| {
+            let result = |n: &i64| match n {
+                2 => Err(bad(SimError::new(
+                    Cause::Other,
+                    "there is no such currency",
+                ))),
+                _ => Ok(()),
+            };
+            Ok(items.iter().map(result).collect())
+        };
+        let items = step.read(records(1..=5)).max_rejects(1);
+        items.write_each(write).await
+    });
+    end.await.completed();
+    assert_eq!(rejected(&sim), [2]);
+}
+
+/// The table is not there. This says nothing about the items, so none of them is to blame, whichever function finds it out.
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_items_with_single_results()
+{
+    for each in [false, true] {
+        let sim = Sim::new(1);
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=5)).max_rejects(5);
+            let missing = || SimError::new(Cause::Other, "the table is not there");
+            if !each {
+                return items.write(async |_, _| Err(missing().into())).await;
+            }
+            // As the example in the documentation does it, with a savepoint for each item.
+            let write = async |_: &mut SimTx, items: &[i64]| {
+                Ok(items.iter().map(|_| Err(missing().into())).collect())
+            };
+            items.write_each(write).await
+        });
+        let end = end.await;
+        let aside = rejected(&sim);
+        assert!(
+            aside.is_empty(),
+            "{aside:?} set aside, single results: {each}"
+        );
+        end.error();
+    }
+}
+
+/// The function hears of the wish to stop, and writes its chunk all the same, because that does not take long. 3 is a bad item, and
+/// there may be five. So the start was stopped, as with every other way to find a bad item, and has not failed.
+#[tokio::test(start_paused = true)]
+async fn r29_a_bad_item_with_a_result_of_its_own_does_not_make_a_stopped_start_fail() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("called", 1, Fault::Stop);
+    let program = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let items = cx.step("step").read(records(1..=5)).max_rejects(5);
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                p.point("called").await?;
+                sleep(Duration::from_millis(10)).await;
+                assert!(cx.stopping());
+                let mut results = vec![];
+                for n in items {
+                    results.push(match n {
+                        3 => Err("3 is negative".into()),
+                        _ => tx.insert("rows", *n, "").await,
+                    });
+                }
+                Ok(results)
+            };
+            items.write_each(write).await?;
+            Ok(())
+        };
+        p.job(Job::new("job", "1"), work).await
+    };
+    let error = a.start(program).await.error();
+    let ending = sim.starts()[0].ending;
+    let expected = (ErrorKind::Stopped, Some("stopped"));
+    assert_eq!((error.kind(), ending), expected, "{error:?}");
+}
+
+/// 1 is busy for a long time, and 2 says that the password is wrong. So it is no use to go on, and the step ends at once with this
+/// reason, whether the functions work on the items or write them.
+#[tokio::test(start_paused = true)]
+async fn r21_no_use_to_go_on_counts_more_than_an_item_that_is_busy() {
+    for each in [false, true] {
+        let sim = Sim::new(1);
+        let calls = Cell::new(0);
+        let says = |n: i64| {
+            calls.set(calls.get() + 1);
+            match n {
+                1 => Err(passing("busy")),
+                2 => Err(fatal("the password is wrong")),
+                _ => Ok(()),
+            }
+        };
+        let end = start(sim.process("a"), async |step| {
+            let items = step.read(records(1..=3));
+            if each {
+                let write = async |_: &mut SimTx, items: &[i64]| {
+                    Ok(items.iter().map(|n| says(*n)).collect())
+                };
+                return items.write_each(write).await;
+            }
+            let items = items.at_once(3).map(async |n| {
+                let said = says(n);
+                sleep(Duration::from_millis(10)).await;
+                said.map(|()| n)
+            });
+            items.write(insert).await
+        });
+        let text = format!("{:?}", end.await.error());
+        let (took, calls) = (sim.elapsed(), calls.get());
+        assert!(
+            text.contains("the password is wrong") && took < Duration::from_secs(10),
+            "single results: {each}, {calls} calls in {took:?}: {text}"
+        );
+    }
+}
+
+/// The database goes away for good, right after a chunk was written. The start has two minutes, whichever call notices it first.
+#[tokio::test(start_paused = true)]
+async fn r19_a_start_without_a_database_ends_after_two_minutes_also_while_it_counts() {
+    for point in ["commit", "rejected"] {
+        let sim = Sim::new(1);
+        let load = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![0]));
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let write = async |_: &mut SimTx, items: &[i64]| {
+                        let result = |n: &i64| match n {
+                            3 => Err("3 is negative".into()),
+                            _ => Ok(()),
+                        };
+                        Ok(items.iter().map(result).collect())
+                    };
+                    let items = part.read(records(1..=5)).max_rejects(1);
+                    items.write_each(write).await?;
+                    Ok(())
+                };
+                files.max_rejects(1).each(1, each).await?;
+                Ok(())
+            };
+            p.job(Job::new("job", "1"), work).await
+        };
+        let a = sim.process("a").on(point, 1, Fault::Outage(100_000));
+        let error = a.start(load).await.error();
+        assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+        let took = sim.elapsed().as_secs();
+        assert!((115..=135).contains(&took), "away at `{point}`: {took} s");
+    }
+}
+
+/// The functions run another job for each item, and the one for 2 fails because a line of its own is bad. The error is one of the engine, so
+/// no item of this step is to blame, whichever function returns it.
+#[tokio::test(start_paused = true)]
+async fn r21_an_error_of_another_job_is_not_blamed_on_an_item() {
+    for way in ["map", "write each", "write"] {
+        let sim = Sim::new(1);
+        let p = sim.process("a");
+        let other = async |n: i64| -> Result<()> {
+            let work = async |cx: Cx<SimTx>| {
+                let lines = cx.step("lines").read(records([1]));
+                let lines = lines.map(async |line| match n {
+                    2 => Err(bad("the line is broken")),
+                    _ => Ok(line),
+                });
+                lines.write(async |_, _| Ok(())).await?;
+                Ok(())
+            };
+            let job = Job::new("other", n).run(&p, work);
+            let _: Report<()> = Box::pin(job).await?;
+            Ok(())
+        };
+        let end = start(p.clone(), async |step| {
+            let items = step.read(records(1..=3)).max_rejects(3);
+            match way {
+                "map" => {
+                    let items = items.map(async |n| other(n).await.map(|()| n));
+                    items.write(async |_, _| Ok(())).await
+                }
+                "write each" => {
+                    let write = async |_: &mut SimTx, items: &[i64]| {
+                        let mut results = vec![];
+                        for n in items {
+                            results.push(other(*n).await);
+                        }
+                        Ok(results)
+                    };
+                    items.write_each(write).await
+                }
+                _ => {
+                    let write = async |_: &mut SimTx, items: &[i64]| {
+                        for n in items {
+                            other(*n).await?;
+                        }
+                        Ok(())
+                    };
+                    items.write(write).await
+                }
+            }
+        });
+        let end = end.await;
+        let aside = sim.rejects();
+        assert!(aside.is_empty(), "{way}: {aside:?}");
+        end.error();
+    }
 }
