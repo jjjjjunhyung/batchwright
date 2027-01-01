@@ -178,7 +178,9 @@ it. So what must not get lost is a step of its own.
 
 **R15. Nothing waits for ever.** Every call the engine makes to the database has a time limit, at most the length of
 the lease. One that takes longer is given up and made again. A part for which nothing was saved for an hour, unless
-set for the job or the step (`stall_limit`), is given back, and its step fails with an error that says so. The hour
+set for the job or the step (`stall_limit`), is given back, and its step fails with an error that says so. It also says how
+many items of the chunk were ready, and which settings save sooner (`chunks`, `or_after`). If something was tried again
+since the last save, the last error of that is its cause. The hour
 begins when the engine asks for the save, also if the process stands still after that. A function that does not let go
 of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have the part.
 What is saved for a step inside of the part counts for the part, and such a step has the hour of the step around it,
@@ -298,9 +300,9 @@ is read or sent for it. If a task that the job has left behind waits for the ans
 function keeps a thread busy (R11), the start waits for that before it does anything for the part. Any other
 start does call the function again, because the chunk is not saved.
 
-Without an answer nobody can tell, and the function is called again. This is so if the function panics, or the code
-of its result, such as what turns that into JSON. It is so if the function is cut off, because the job drops the step,
-the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
+A function that panics has failed like one that returns an error, and the database is asked about its transaction in the same
+way. Without an answer nobody can tell, and the function is called again. This is so if it is cut off, because the job drops
+the step, the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
 silent for longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
@@ -351,7 +353,8 @@ MongoDB often uses the same number for a value that does not fit and for a mista
 refuses to write a document with such a number, this counts as an error of the data.
 
 An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
-step inside of the function of an item fails or does not begin any more, this ends the step around it. Each
+step inside of the function of an item fails or does not begin any more, this ends the step around it. So does a panic in any
+function of the step. It is an error of that function, and nobody calls it again in this start, whatever `tries` says. Each
 item set aside is recorded with its position, the kind and the reason, in the transaction that saves a position
 behind it.
 
@@ -428,6 +431,12 @@ compares the first record behind a position with that position, because a source
 sources of this crate see to this themselves, and are not asked for more than the chunk: a query of `pages` for what is not
 done yet gives other rows once these are saved. If a source fails in the place of the second record, nobody can look, and what
 was read before is saved (R16).
+
+A reader hears what is saved (`saved`): the position behind which the next start would begin, after each save that moves it, and
+between two calls for a record. So a source can acknowledge messages, or forget what it keeps. If that fails, it is as if the
+next record could not be read. After the last save the part is done, so it is only a warning then, and nobody waits for it for
+longer than a lease. A reader whose place another one has taken hears nothing more, and after a crash the call can be
+missing. So whoever acknowledges messages like this still has to know those that come twice.
 
 No value of a file changes silently. A type that asks for any value, as `Decimal` does and what is behind `flatten`,
 gets a number only if that is worth exactly what the field says, and else the text. `007` is a text, too. What the type
