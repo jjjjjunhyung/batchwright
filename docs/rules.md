@@ -361,16 +361,42 @@ position ends the step, and so does a position that comes back from JSON as anot
 before it is saved first (R16). A quote that is never closed in a file of `csv` is such an error, because everything
 after it is inside of it. A file that was written without quotes is read with `quotes(false)`.
 
+Files are protected in the same way in every format: `csv`, `fixed_width`, `lines`, `json_lines`, `json_array`, and several
+of them one after the other (`files`). A record that cannot be read is one bad record, and its error has the text that the
+file has for it. Reading goes on behind it. Where nobody can tell where the next record begins, the step ends. In a JSON
+array that is a quote or a bracket that is never closed, a bracket that is closed by one of another kind, and a missing `]`
+at the end, because the file was most likely cut off. So does anything behind that `]`. A record has up to 64 MiB, so that
+one without an end does not fill the memory. A line ends with `\n`, `\r\n` or `\r`, and the last one needs no end. A byte
+order mark at the beginning of the file belongs to no record. Whoever goes on in the middle of a large file does not read
+what comes before that. A reader that cannot read on says so each time it is asked, and never that it has come to the end.
+
 No value of a file changes silently. A type that asks for any value, as `Decimal` does and what is behind `flatten`,
-gets a number only if that is worth exactly what the field says, and else the text. `007` is a text, too. What the type
-makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text.
+gets a number only if that is worth exactly what the file says, and else the text. `007` in a field is a text, too. What the
+type makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text. What
+`csv_line` and `json_line` write for a record is read back as the same values. Only an empty text in an `Option` is no
+value any more in a file of `csv`.
+
+A column of `csv` that the type has no field for is left out. Each start says so once for each file, and names the fields for which there is
+no column as well, because a column with a new name is in both. If only fields are left over this is no warning: they can have
+another name (`alias`) or a default. With `exact_columns` a column without a field ends the step before a row is read. An error
+about a field names its column.
 
 The settings of a file, such as `skip_lines`, `comment` or `decode`, change what its rows are, and not how the lines are
 counted. A file whose lines end with `\r` alone is refused if lines of it are to be left out, because all of it is one
 line then. The same goes for a single line that is left out and has a `\r` in the middle, because nobody can tell
 whether a row begins there. If it is a comment behind some rows, the step ends there. A row that cannot be read with the
 settings is a bad one. The function for `decode` can say that somebody else is to blame, as any other (R19, R21).
-Whoever goes on needs the same settings, and nobody notices others.
+Whoever goes on needs the same settings (R28).
+
+A packed file is read through a function of the job (`unpack`), which makes the text of it. If that function stops in front of
+the end of the file, as one does that only knows the first member of several, the step ends with an error. Nobody can jump to a
+place in there, so a start that goes on unpacks everything before it once more, without looking at it. Within a start the text
+since the last save is kept, up to 64 MiB, so that another try (R19) does not begin at the top.
+
+The parts of a step can each read a piece of one file (`pieces`). All pieces together have the records of the file, each of them
+once and with the same position. Where a record begins is never guessed: the file is read once to find the places at which it
+is cut. There is one piece at least, and no other one without a record. The order of the file (R17) only holds inside of a
+piece, so that a later record can be written before an earlier one.
 
 **R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
 across two pages. A number that does not grow, or a text that is the same as the last one, ends the step
@@ -384,11 +410,16 @@ size and a fingerprint of the file, or its size and its time if that was asked f
 description is saved with the first chunk. If it is another one when the part is carried on, the step fails
 and shows both, before it reads or writes. It is compared once more at the end of the source and whenever
 reading begins again. For a file its size and time are enough, unless they have changed or are only seconds
-old.
+old. They are also looked at while the file is read, so that a file that is written anew in the middle of the step is noticed
+before more of it is used. For several files the description is the list of what each of them says, in their order and
+without their names. For a packed file it is the one of the packed bytes.
 
 A source can also say how it reads that (`settings`): the delimiter of a file, or what a query asks for. This is saved beside the
 description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
 source can say more about itself, and go on with what an older one has begun.
+
+A piece of a file (R26) has both in it, because the split is stored long before the last piece is read. If the file is another one
+by then, or is read with other settings, the part ends before it reads anything, in every start.
 
 What can be read only once, such as standard input or a pipe, is refused before a row of it is read, because
 whoever goes on has to read once more from the middle. If a file ends somewhere else than it did for its
@@ -426,7 +457,9 @@ run.
 **R30. A setting is followed or refused.** Refused are `chunks(0)`, `at_once(0)`, `at_once` where no function works on
 the items, `tries(0)`, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a
 step. A step inside of a part cannot have a longer one than the step around it, which would end first, and no
-limit for bad items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
+limit for bad items if that one has a limit for all its parts, which would not know of them. Of a file are refused
+`pieces(0)`, `pieces` together with `unpack` or of a piece, `exact_columns` if the type does not name its fields or the file not its
+columns, a byte of `csv` that would mean two things, and `fixed_width` without columns or with one that is 0 bytes wide. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
 transactions. A part that comes back without having done anything is an error, and so is one that is used twice, or
@@ -476,8 +509,10 @@ with everything about them. A start with the same key does its work again after 
   description, such as a changed `where` clause.
 - That a quote was forgotten in a file, if a later field has quotes. The first of these closes it, and the rows in
   between are a part of one value.
-- That a column of a file is left out, because the type has no field for it, or because it is a map and two columns have
-  the same name.
+- That a column of a file is left out, because the type is a tuple with fewer fields, or a map and two columns have the same
+  name. That a field of a JSON object is left out, because the type has none for it.
+- That a file was cut off before the step has begun, if what is left of its last record looks like a whole one. In a JSON array
+  and in a packed file it is noticed.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
 - A query for pages that sorts texts by other rules than it compares them, such as another collation. The

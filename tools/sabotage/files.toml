@@ -23,18 +23,18 @@ test = 'batchwright-testkit::sources::r26_a_row_that_is_not_valid_is_set_aside_w
 [[change]]
 rule = 'R26'
 what = 'a list of values that take no field never ends'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'if self.read > LONGEST {'
 replace = 'if self.read == u64::MAX {'
-test = 'batchwright::lib::files::csv::tests::r26_a_list_has_as_many_values_as_the_longest_row_has_fields'
+test = 'batchwright::lib::files::exact::tests::r26_a_list_has_as_many_values_as_the_longest_row_has_fields'
 
 [[change]]
 rule = 'R26'
 what = 'the longest row has one field too many'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'self.read += u64::from(next.is_some());'
 replace = 'self.read += 1;'
-test = 'batchwright::lib::files::csv::tests::r26_a_list_has_as_many_values_as_the_longest_row_has_fields'
+test = 'batchwright::lib::files::exact::tests::r26_a_list_has_as_many_values_as_the_longest_row_has_fields'
 
 [[change]]
 rule = 'R26'
@@ -73,7 +73,7 @@ rule = 'R26'
 what = '`quotes(false)` is ignored'
 file = 'crates/batchwright/src/files/csv.rs'
 find = '''
-            .quoting(self.settings.quotes)
+            .quoting(settings.quotes)
 '''
 replace = ''
 test = 'batchwright-testkit::sources::r26_a_file_without_quotes_is_read_as_it_is'
@@ -89,7 +89,7 @@ test = 'batchwright-testkit::sources::r26_the_end_of_a_file_is_found_whatever_is
 [[change]]
 rule = 'R26'
 what = 'an amount that no `f64` can hold is rounded'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'texts.iter().all(|other| worth(other) == worth(text))'
 replace = 'texts.iter().all(|other| worth(other) != worth("x"))'
 test = 'batchwright::lib::files::csv::tests::r26_an_amount_is_the_one_in_the_file'
@@ -97,7 +97,7 @@ test = 'batchwright::lib::files::csv::tests::r26_an_amount_is_the_one_in_the_fil
 [[change]]
 rule = 'R26'
 what = 'an amount becomes the one beside it in JSON, which is as near to the `f64`'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = '[format!("{number:e}"), json!(number).to_string()]'
 replace = '[format!("{number:e}")]'
 test = 'batchwright::lib::files::csv::tests::r26_an_amount_between_two_numbers_is_the_one_in_the_file'
@@ -105,7 +105,7 @@ test = 'batchwright::lib::files::csv::tests::r26_an_amount_between_two_numbers_i
 [[change]]
 rule = 'R26'
 what = 'an amount becomes the one beside it as a `Decimal`, which is as near to the `f64`'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'let texts = [format!("{number:e}"), '
 replace = 'let texts = ['
 test = 'batchwright::lib::files::csv::tests::r26_an_amount_between_two_numbers_is_the_one_in_the_file'
@@ -113,7 +113,7 @@ test = 'batchwright::lib::files::csv::tests::r26_an_amount_between_two_numbers_i
 [[change]]
 rule = 'R26'
 what = 'a text such as `nan` is taken for a number'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'let is_exact = number.is_finite() && texts'
 replace = 'let is_exact = !number.is_finite() || texts'
 test = 'batchwright::lib::files::csv::tests::r26_a_type_that_asks_for_any_value_gets_a_number_only_if_it_is_worth_the_same'
@@ -129,7 +129,7 @@ test = 'batchwright::lib::files::csv::tests::r26_an_amount_is_the_one_in_the_fil
 [[change]]
 rule = 'R26'
 what = 'a negative zero loses its sign'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files/exact.rs'
 find = 'if text != "-0" {'
 replace = 'if !text.is_empty() {'
 test = 'batchwright::lib::files::csv::tests::r26_a_type_that_asks_for_any_value_gets_a_number_only_if_it_is_worth_the_same'
@@ -137,17 +137,17 @@ test = 'batchwright::lib::files::csv::tests::r26_a_type_that_asks_for_any_value_
 [[change]]
 rule = 'R26'
 what = 'the fields of a struct are left to the `csv` crate'
-file = 'crates/batchwright/src/files/csv.rs'
-find = 'self.0.visit_map(Exact(fields))'
-replace = 'self.0.visit_map(fields)'
+file = 'crates/batchwright/src/files/exact.rs'
+find = 'self.of.visit_map(Around::new(values, self.any))'
+replace = 'self.of.visit_map(values)'
 test = 'batchwright::lib::files::csv::tests::r26_an_amount_is_the_one_in_the_file'
 
 [[change]]
 rule = 'R26'
 what = 'a field that can be empty is left to the `csv` crate'
-file = 'crates/batchwright/src/files/csv.rs'
-find = 'self.0.visit_some(Exact(from))'
-replace = 'self.0.visit_some(from)'
+file = 'crates/batchwright/src/files/exact.rs'
+find = 'self.of.visit_some(Around::new(from, self.any))'
+replace = 'self.of.visit_some(from)'
 test = 'batchwright::lib::files::csv::tests::r26_a_type_that_asks_for_any_value_gets_a_number_only_if_it_is_worth_the_same'
 
 [[change]]
@@ -224,6 +224,484 @@ test = 'batchwright-testkit::sources::r28_a_file_that_ended_somewhere_else_is_an
 rule = 'R28'
 what = 'the size and the time of a file count for more than its end'
 file = 'crates/batchwright/src/files.rs'
-find = 'lock(&self.known).other = Some(bytes);'
-replace = 'lock(&self.known).other = Some(bytes).filter(|_| false);'
+find = 'lock(&self.known).other = Some(now);'
+replace = 'lock(&self.known).other = Some(now).filter(|_| false);'
 test = 'batchwright-testkit::sources::r28_a_file_that_ended_somewhere_else_is_another_one'
+
+[[change]]
+rule = 'R19'
+what = 'another try unpacks a packed file from its beginning'
+file = 'crates/batchwright/src/files.rs'
+find = 'Some(kept) if lock(&kept).can_go_to(place) => *text = kept,'
+replace = 'Some(kept) if lock(&kept).can_go_to(place) && place == 0 => *text = kept,'
+test = 'batchwright-testkit::files::r19_another_try_does_not_unpack_the_file_from_its_beginning'
+
+[[change]]
+rule = 'R19'
+what = 'a packed file that was cut off is tried again for two minutes'
+file = 'crates/batchwright/src/files/packed.rs'
+find = 'ErrorKind::UnexpectedEof => {'
+replace = 'ErrorKind::UnexpectedEof if self.size == 0 => {'
+test = 'batchwright-testkit::files::r19_a_packed_file_that_was_cut_off_is_not_tried_again'
+
+[[change]]
+rule = 'R19'
+what = 'nobody can go on with a packed file after an error that passes'
+file = 'crates/batchwright/src/files.rs'
+find = 'match kept.filter(|kept| !lock(kept).has_failed()) {'
+replace = 'match kept.filter(|kept| lock(kept).seen() > 0) {'
+test = 'batchwright-testkit::files::r19_nobody_goes_on_with_what_could_not_be_unpacked'
+
+[[change]]
+rule = 'R26'
+what = 'a `\r` alone is no line end'
+file = 'crates/batchwright/src/files/lines.rs'
+find = '(Some(at), _) if at + 1 < rest.len() || self.text.is_over => Some((at, 1)),'
+replace = '(Some(_), Some(newline)) => Some((newline, 1)),'
+test = 'batchwright-testkit::files::r26_the_lines_of_a_file_are_found_whatever_ends_them'
+
+[[change]]
+rule = 'R26'
+what = '`\r\n` is two line ends if it comes in two pieces'
+file = 'crates/batchwright/src/files/lines.rs'
+find = 'if at + 1 < rest.len() || self.text.is_over => Some((at, 1)),'
+replace = 'if at < rest.len() => Some((at, 1)),'
+test = 'batchwright-testkit::files::r26_the_lines_of_a_file_are_found_whatever_ends_them'
+
+[[change]]
+rule = 'R26'
+what = 'the last line of a file gets lost if it has no end'
+file = 'crates/batchwright/src/files/lines.rs'
+find = '(self.text.is_over && !rest.is_empty()).then_some((rest.len(), 0))'
+replace = '(self.text.is_over && rest.len() > 999).then_some((rest.len(), 0))'
+test = 'batchwright-testkit::files::r26_the_lines_of_a_file_are_found_whatever_ends_them'
+
+[[change]]
+rule = 'R26'
+what = 'a line can fill the memory'
+file = 'crates/batchwright/src/files/lines.rs'
+find = 'if self.text.rest().len() as u64 > LONGEST {'
+replace = 'if self.text.rest().len() as u64 > 9 * LONGEST {'
+test = 'batchwright-testkit::files::r26_a_record_without_an_end_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'a byte order mark belongs to the first record'
+file = 'crates/batchwright/src/files.rs'
+find = 'if first == MARK {'
+replace = 'if first == MARK && first.is_empty() {'
+test = 'batchwright-testkit::files::r26_the_lines_of_a_file_are_found_whatever_ends_them'
+
+[[change]]
+rule = 'R26'
+what = 'an empty line is a broken JSON value'
+file = 'crates/batchwright/src/files/json_lines.rs'
+find = 'Some((_, line)) if is_blank(line) => {}'
+replace = '''Some((_, [b'!'])) => {}'''
+test = 'batchwright-testkit::files::r26_the_values_on_the_lines_of_a_file_are_found'
+
+[[change]]
+rule = 'R26'
+what = 'an element of an array ends at a comma in one of its strings'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '_ if is_quoted => {}'
+replace = '_ if is_quoted && seen > 999 => {}'
+test = 'batchwright-testkit::files::r26_the_elements_of_an_array_are_found'
+
+[[change]]
+rule = 'R26'
+what = 'a quote behind a backslash ends a string'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '''b'\\' if is_quoted => seen += 1,'''
+replace = '''b'\\' if is_quoted => {}'''
+test = 'batchwright-testkit::files::r26_the_elements_of_an_array_are_found'
+
+[[change]]
+rule = 'R26'
+what = 'an element of an array ends at a comma in its brackets'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '''b',' | b']' if open.is_empty() => return Ok(size),'''
+replace = '''
+b',' => return Ok(size),
+                    b']' if open.is_empty() => return Ok(size),'''
+test = 'batchwright-testkit::files::r26_the_elements_of_an_array_are_found'
+
+[[change]]
+rule = 'R26'
+what = 'a bracket closes one of another kind'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = 'if open.pop().is_some_and(|end| end != *byte) {'
+replace = 'if open.pop().is_some_and(|end| end == 0) {'
+test = 'batchwright-testkit::files::r26_an_array_that_is_not_whole_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'an array that was cut off between two elements counts as whole'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = 'None => Err(Stop::Because(NOT_CLOSED.into())),'
+replace = 'None => Err(Stop::End),'
+test = 'batchwright-testkit::files::r26_an_array_that_is_not_whole_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'an array that was cut off in an element counts as whole'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = 'false => Stop::Because(NOT_CLOSED.into()),'
+replace = 'false => Stop::End,'
+test = 'batchwright-testkit::files::r26_an_array_that_is_not_whole_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'what comes behind the end of an array is passed over'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = 'if self.token()?.is_some() {'
+replace = 'if self.token()?.is_some() && self.element > 999 {'
+test = 'batchwright-testkit::files::r26_an_array_that_is_not_whole_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'an element can fill the memory'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = 'if seen as u64 > LONGEST {'
+replace = 'if seen as u64 > 9 * LONGEST {'
+test = 'batchwright-testkit::files::r26_a_record_without_an_end_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'whoever goes on in an array reads the last element once more'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '(element + 1, next, At::Behind)'
+replace = '(element, next, At::Behind)'
+test = 'batchwright-testkit::files::r26_the_elements_of_an_array_are_found'
+
+[[change]]
+rule = 'R26'
+what = 'a number in JSON is rounded'
+file = 'crates/batchwright/src/files/json.rs'
+find = 'if !has_inexact_number(text) {'
+replace = 'if !text.is_empty() || !has_inexact_number(text) {'
+test = 'batchwright-testkit::files::r26_a_number_in_json_is_the_one_in_the_file'
+
+[[change]]
+rule = 'R26'
+what = 'a number in an enum is rounded'
+file = 'crates/batchwright/src/files/exact.rs'
+find = 'self.of.newtype_variant_seed(Around::new(seed, self.any))'
+replace = 'self.of.newtype_variant_seed(seed)'
+test = 'batchwright-testkit::files::r26_a_number_in_json_is_the_one_in_the_file'
+
+[[change]]
+rule = 'R26'
+what = 'a JSON value with very many levels ends the program'
+file = 'crates/batchwright/src/files/json.rs'
+find = 'match self.levels.checked_sub(1) {'
+replace = 'match Some(self.levels) {'
+test = 'batchwright-testkit::files::r26_a_json_value_with_very_many_levels_is_a_bad_one'
+
+[[change]]
+rule = 'R26'
+what = 'a line that is too long loses its end'
+file = 'crates/batchwright/src/files/fixed_width.rs'
+find = 'if line.len() != all {'
+replace = 'if line.len() < all {'
+test = 'batchwright-testkit::files::r26_the_columns_of_a_line_are_cut_by_their_bytes'
+
+[[change]]
+rule = 'R26'
+what = 'the spaces in front of a value of a fixed width stay'
+file = 'crates/batchwright/src/files/fixed_width.rs'
+find = '''while let [b' ', inside @ ..] | [inside @ .., b' '] = value {'''
+replace = '''while let [inside @ .., b' '] = value {'''
+test = 'batchwright-testkit::files::r26_the_columns_of_a_line_are_cut_by_their_bytes'
+
+[[change]]
+rule = 'R26'
+what = 'an empty line has the wrong width'
+file = 'crates/batchwright/src/files/fixed_width.rs'
+find = 'Some((_, [])) => {}'
+replace = '''Some((_, [b'!'])) => {}'''
+test = 'batchwright-testkit::files::r26_the_columns_of_a_line_are_cut_by_their_bytes'
+
+[[change]]
+rule = 'R26'
+what = 'a record that cannot be read has no text'
+file = 'crates/batchwright/src/files.rs'
+find = 'raw(text, error)'
+replace = 'raw(text.get(..0).unwrap_or_default(), error)'
+test = 'batchwright-testkit::files::r26_a_record_that_cannot_be_read_comes_with_its_text'
+
+[[change]]
+rule = 'R26'
+what = 'the text of a row begins with what is left out in front of it'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'let (begin, mut row) = (self.gap.place, vec![]);'
+replace = 'let (begin, mut row) = (self.row.0, vec![]);'
+test = 'batchwright-testkit::files::r26_a_record_that_cannot_be_read_comes_with_its_text'
+
+[[change]]
+rule = 'R26'
+what = 'all of a very long record comes with its error'
+file = 'crates/batchwright/src/files.rs'
+find = 'None => SHOWN,'
+replace = 'None => LONGEST as usize,'
+test = 'batchwright-testkit::files::r26_the_text_of_a_long_record_is_not_all_of_it'
+
+[[change]]
+rule = 'R26'
+what = 'an error does not say in which of several files it is'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'match error.is::<Error>() {'
+replace = 'match !path.is_empty() {'
+test = 'batchwright-testkit::files::r26_several_files_are_read_one_after_the_other'
+
+[[change]]
+rule = 'R26'
+what = 'whoever goes on in several files begins with the first one'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'reader.file = file as usize;'
+replace = 'reader.file = file as usize % 1;'
+test = 'batchwright-testkit::files::r26_several_files_are_read_one_after_the_other'
+
+[[change]]
+rule = 'R28'
+what = 'the next file is read although the one before it has changed'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'if first.is_some_and(|first| first != now) {'
+replace = 'if first.is_some_and(|first| first != now && first.is_null()) {'
+test = 'batchwright-testkit::files::r28_nothing_is_read_behind_a_file_that_has_changed'
+
+[[change]]
+rule = 'R28'
+what = 'only the first of several files says how it is read'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'if all.iter().all(|settings| settings == first) {'
+replace = 'if all.iter().any(|settings| settings == first) {'
+test = 'batchwright-testkit::files::r28_several_files_are_known_by_what_each_of_them_says'
+
+[[change]]
+rule = 'R26'
+what = 'the first member of a packed file counts as all of it'
+file = 'crates/batchwright/src/files/packed.rs'
+find = 'seen if size == 0 && seen < self.size => Err'
+replace = 'seen if size == 0 && seen > self.size => Err'
+test = 'batchwright-testkit::files::r26_whatever_unpacks_a_file_has_to_read_all_of_it'
+
+[[change]]
+rule = 'R26'
+what = 'the first member of a small packed file counts as all of it'
+file = 'crates/batchwright/src/files/packed.rs'
+find = 'Ok(0) | Err(_) => into.len(),'
+replace = '''
+_ if left < u64::MAX => into.len(),
+            Ok(0) | Err(_) => into.len(),'''
+test = 'batchwright-testkit::files::r26_whatever_unpacks_a_file_has_to_read_all_of_it'
+
+[[change]]
+rule = 'R26'
+what = 'a piece of `csv` has a row of the next one'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '.is_some_and(|until| at.byte() >= until)'
+replace = '.is_some_and(|until| at.byte() > until)'
+test = 'batchwright-testkit::files::r26_the_pieces_of_a_file_have_all_of_its_records'
+
+[[change]]
+rule = 'R26'
+what = 'a piece of a text has a line of the next one'
+file = 'crates/batchwright/src/files/lines.rs'
+find = '.is_some_and(|until| self.text.place >= until)'
+replace = '.is_some_and(|until| self.text.place > until)'
+test = 'batchwright-testkit::files::r26_the_pieces_of_a_file_have_all_of_its_records'
+
+[[change]]
+rule = 'R26'
+what = 'every piece begins at the top of the file'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'match (after, piece.and_then(|piece| piece.from)) {'
+replace = 'match (after, piece.and_then(|piece| piece.from.filter(|from| from.byte == 0))) {'
+test = 'batchwright-testkit::files::r26_the_pieces_of_a_file_have_all_of_its_records'
+
+[[change]]
+rule = 'R26'
+what = 'an empty line is a record if a file is cut'
+file = 'crates/batchwright/src/files/json_lines.rs'
+find = '.cut(pieces, self.described(), |line| !is_blank(line));'
+replace = '.cut(pieces, self.described(), |_| true);'
+test = 'batchwright-testkit::files::r26_the_pieces_of_a_file_have_all_of_its_records'
+
+[[change]]
+rule = 'R26'
+what = 'the last piece of a file has no record'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'self.next = Some(end);'
+replace = 'self.cuts.push(end);'
+test = 'batchwright-testkit::files::r26_a_file_has_no_more_pieces_than_records'
+
+[[change]]
+rule = 'R26'
+what = 'the pieces of a file have very different sizes'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if end.byte - begin >= size {'
+replace = 'if end.byte - begin >= size / 9 {'
+test = 'batchwright-testkit::files::r26_a_file_has_no_more_pieces_than_records'
+
+[[change]]
+rule = 'R28'
+what = 'a piece is read out of another file'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if now != piece.source {'
+replace = 'if now != piece.source && now.is_null() {'
+test = 'batchwright-testkit::files::r28_a_piece_belongs_to_the_file_out_of_which_it_was_cut'
+
+[[change]]
+rule = 'R28'
+what = 'a piece is read with other settings than it was cut with'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if other.is_empty() {'
+replace = 'if other.len() < 99 {'
+test = 'batchwright-testkit::files::r28_a_piece_belongs_to_the_file_out_of_which_it_was_cut'
+
+[[change]]
+rule = 'R28'
+what = 'a file that changes while it is cut is split'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if now != self.source {'
+replace = 'if now != self.source && now.is_null() {'
+test = 'batchwright-testkit::files::r28_a_file_that_changes_while_it_is_cut_is_not_split'
+
+[[change]]
+rule = 'R28'
+what = 'a file is not looked at again before its end'
+file = 'crates/batchwright/src/files.rs'
+find = 'Ok(Some(_)) if seen != self.seen => {'
+replace = 'Ok(Some(_)) if seen != self.seen && seen == u64::MAX => {'
+test = 'batchwright-testkit::files::r28_a_file_that_changes_while_it_is_read_is_noticed_in_every_format'
+
+[[change]]
+rule = 'R28'
+what = 'an error that comes of a changed file hides that it has changed'
+file = 'crates/batchwright/src/files.rs'
+find = 'Err(_) => true,'
+replace = 'Err(_) => false,'
+test = 'batchwright-testkit::files::r28_a_file_that_changes_while_it_is_read_is_noticed_in_every_format'
+
+[[change]]
+rule = 'R28'
+what = 'it is not noticed in which way the lines of a file are read'
+file = 'crates/batchwright/src/files/lines.rs'
+find = 'json!({ "format": "lines" })'
+replace = 'json!({})'
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R26'
+what = 'nobody hears of a column that the type has no field for'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'if (&unknown, &missing) == (&None, &None) || !self.file.has_to_tell() {'
+replace = 'if missing.is_none() || !self.file.has_to_tell() {'
+test = 'batchwright-testkit::files::r26_a_start_says_once_which_columns_nobody_knows'
+
+[[change]]
+rule = 'R26'
+what = 'each part says which columns nobody knows'
+file = 'crates/batchwright/src/files.rs'
+find = '!std::mem::replace(&mut lock(&self.known).has_told, true)'
+replace = '!lock(&self.known).has_told'
+test = 'batchwright-testkit::files::r26_a_start_says_once_which_columns_nobody_knows'
+
+[[change]]
+rule = 'R26'
+what = 'a field that only has no column is a warning'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'None => info!('
+replace = 'None => warn!('
+test = 'batchwright-testkit::files::r26_a_start_says_once_which_columns_nobody_knows'
+
+[[change]]
+rule = 'R26'
+what = '`exact_columns` is only said in the log'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'if let (true, Some(columns)) = (self.exact_columns, &unknown) {'
+replace = 'if let (true, Some(columns)) = (self.exact_columns && self.trim, &unknown) {'
+test = 'batchwright-testkit::files::r26_exact_columns_are_an_error_if_there_is_another_one'
+
+[[change]]
+rule = 'R26'
+what = 'an error about a field does not name its column'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'Some(field) => Err(in_column(names, field, e.into())),'
+replace = 'Some(_) => Err(e.into()),'
+test = 'batchwright-testkit::files::r26_a_record_that_cannot_be_read_comes_with_its_text'
+
+[[change]]
+rule = 'R30'
+what = '`exact_columns` is followed for a type that does not name its fields'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'if self.exact_columns && fields.is_none() {'
+replace = 'if self.exact_columns && fields.is_none() && self.trim {'
+test = 'batchwright-testkit::files::r26_exact_columns_are_an_error_if_there_is_another_one'
+
+[[change]]
+rule = 'R30'
+what = '`exact_columns` is followed without a header'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'if self.exact_columns && !self.header {'
+replace = 'if self.exact_columns && !self.header && self.trim {'
+test = 'batchwright-testkit::files::r26_exact_columns_are_an_error_if_there_is_another_one'
+
+[[change]]
+rule = 'R26'
+what = 'a mark at the beginning of a written text is lost'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'match line.starts_with(MARK) {'
+replace = 'match line.is_empty() {'
+test = 'batchwright-testkit::files::r26_what_csv_line_and_json_line_write_is_read_back'
+
+[[change]]
+rule = 'R26'
+what = 'an infinite number is written as `null`'
+file = 'crates/batchwright/src/files/json_lines.rs'
+find = '''
+    check(record)?;
+'''
+replace = ''
+test = 'batchwright-testkit::files::r26_what_csv_line_and_json_line_write_is_read_back'
+
+[[change]]
+rule = 'R30'
+what = '`pieces(0)` is taken for one piece'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if pieces == 0 {'
+replace = 'if pieces == usize::MAX {'
+test = 'batchwright-testkit::files::r30_a_setting_of_a_format_that_cannot_be_followed_is_refused'
+
+[[change]]
+rule = 'R30'
+what = 'a packed file is cut into pieces'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = 'if file.unpack.is_some() {'
+replace = 'if file.unpack.is_some() && file.by_time {'
+test = 'batchwright-testkit::files::r30_a_setting_of_a_format_that_cannot_be_followed_is_refused'
+
+[[change]]
+rule = 'R30'
+what = 'a column without a width is always empty'
+file = 'crates/batchwright/src/files/fixed_width.rs'
+find = '.find(|column| column.width == 0)'
+replace = '.find(|column| column.width == usize::MAX)'
+test = 'batchwright-testkit::files::r30_a_setting_of_a_format_that_cannot_be_followed_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'each part reads all of the file to know it'
+file = 'crates/batchwright/src/files.rs'
+find = 'let _turn = self.turn.lock().await;'
+replace = 'let _turn = self.turn.try_lock();'
+test = 'batchwright-testkit::files::r28_the_parts_that_read_a_file_read_it_once_to_know_it'
+
+[[change]]
+rule = 'R26'
+what = 'a reader that has failed says that there is no more, or goes on somewhere'
+file = 'crates/batchwright/src/files.rs'
+find = 'self.has_failed = next.is_err();'
+replace = ''
+test = 'batchwright-testkit::files::r26_an_array_has_the_elements_that_it_has_as_a_whole'
