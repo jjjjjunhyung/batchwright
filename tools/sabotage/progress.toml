@@ -1,0 +1,57 @@
+# Changes to progress.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears how far a start has come'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+                its.tells_how_far(&mut before);
+'''
+replace = '''
+                before.clear();
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'a start that waits for another process says that it is at work'
+file = 'crates/batchwright/src/progress.rs'
+find = 'if !is_called && !self.works_on(&step) {'
+replace = 'if !is_called && false {'
+test = 'batchwright-testkit::events::r32_a_start_that_waits_is_not_at_work'
+
+[[change]]
+rule = 'R32'
+what = 'the speed of a step is that since its beginning'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+            before.insert(step, (read, now));
+'''
+replace = '''
+            drop((step, read));
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'let look = Instant::now() + its.tells_what_is_quiet();'
+replace = 'let look = Instant::now() + EVERY;'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'
+
+[[change]]
+rule = 'R32'
+what = 'one hears all the time that nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'lock(&part.told).replace(since) == Some(since)'
+replace = 'lock(&part.told).replace(since).is_some_and(|_| false)'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'
+
+[[change]]
+rule = 'R32'
+what = 'one hears of each part around the one for which nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'if is_around || lock'
+replace = 'if false && is_around || lock'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'

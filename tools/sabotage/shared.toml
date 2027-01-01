@@ -62,16 +62,16 @@ test = 'batchwright-testkit::runs::r6_a_start_refuses_tables_that_are_missing_ol
 rule = 'R11'
 what = 'a process that lives does not renew its leases in time'
 file = 'crates/batchwright/src/shared.rs'
-find = 'let mut pause = lease / 3;'
-replace = 'let mut pause = lease * 2;'
+find = 'let (mut pause, mut renewed) = (lease / 3, Instant::now());'
+replace = 'let (mut pause, mut renewed) = (lease * 2, Instant::now());'
 test = 'batchwright-testkit::parts::r11_a_part_is_worked_on_by_one_worker_at_a_time'
 
 [[change]]
 rule = 'R11'
 what = 'leases are not renewed'
 file = 'crates/batchwright/src/shared.rs'
-find = 'pause = if shared.renew(None).await.is_ok() {'
-replace = 'pause = if shared.start != 0 {'
+find = 'let renews = shared.renew(None);'
+replace = 'let renews = async { Result::<()>::Ok(()) };'
 test = 'batchwright-testkit::parts::r11_a_part_is_worked_on_by_one_worker_at_a_time'
 
 [[change]]
@@ -148,8 +148,8 @@ test = 'batchwright-testkit::parts::r15_a_function_that_never_returns_ends_after
 rule = 'R15'
 what = 'a call to the database may take as long as the work of a part'
 file = 'crates/batchwright/src/shared.rs'
-find = 'self.limited_to(self.settings.lease, call)'
-replace = 'self.limited_to(self.settings.stall_limit, call)'
+find = 'self.limited_to(what, self.settings.lease, call)'
+replace = 'self.limited_to(what, self.settings.stall_limit, call)'
 test = 'batchwright-testkit::parts::r15_a_call_to_the_database_has_the_time_limit_of_a_lease'
 
 [[change]]
@@ -637,3 +637,51 @@ file = 'crates/batchwright/src/shared.rs'
 find = 'if self.pause >= WORTH_A_WARNING {'
 replace = 'if false {'
 test = 'batchwright-testkit::events::r32_a_start_says_why_it_waits'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database does not answer before the call is given up'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let long = LONG_FOR_A_CALL.min(limit / 2);'
+replace = 'let long = limit;'
+test = 'batchwright-testkit::events::r32_a_start_says_that_the_database_does_not_answer'
+
+[[change]]
+rule = 'R32'
+what = 'with a short lease nobody hears that the database does not answer'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let long = LONG_FOR_A_CALL.min(limit / 2);'
+replace = 'let long = LONG_FOR_A_CALL;'
+test = 'batchwright-testkit::events::r32_a_start_with_a_short_lease_says_earlier_that_nobody_answers'
+
+[[change]]
+rule = 'R32'
+what = 'a call that waits for another transaction looks like one to a database that is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'match WAITING.contains(&what) {'
+replace = 'match WAITING.is_empty() {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_it_waits_for_another_transaction'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start can be taken for dead'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if !std::mem::replace(&mut has_failed, true) {'
+replace = 'if false && !std::mem::replace(&mut has_failed, true) {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R32'
+what = 'each heartbeat that fails is a warning of its own'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if !std::mem::replace(&mut has_failed, true) {'
+replace = 'if !std::mem::replace(&mut has_failed, true) || has_failed {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the leases are renewed again'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if std::mem::take(&mut has_failed) {'
+replace = 'if std::mem::take(&mut has_failed) && false {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'

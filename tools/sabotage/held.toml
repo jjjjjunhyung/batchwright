@@ -145,8 +145,8 @@ test = 'batchwright-testkit::parts::r14_a_part_that_got_lost_waits_for_a_save_in
 rule = 'R15'
 what = 'a commit is waited for without a limit'
 file = 'crates/batchwright/src/held.rs'
-find = 'let answer = timeout(limit, shared.store.commit(tx, claim, save)).await;'
-replace = 'let answer = timeout(std::time::Duration::MAX, shared.store.commit(tx, claim, save)).await;'
+find = 'let answer = timeout(limit, answer).await;'
+replace = 'let answer = timeout(std::time::Duration::MAX, answer).await;'
 test = 'batchwright-testkit::parts::r15_a_call_to_the_database_has_the_time_limit_of_a_lease'
 
 [[change]]
@@ -247,18 +247,8 @@ test = 'batchwright-testkit::chunks::r18_a_chunk_that_is_there_after_all_is_not_
 rule = 'R18'
 what = 'a commit without an answer is looked up only once'
 file = 'crates/batchwright/src/held.rs'
-find = '''
-                    match shared
-                        .insist(
-                            shared.stubborn(),
-                            "find out what became of a commit",
-                            settle,
-                        )
-                        .await
-'''
-replace = '''
-                    match shared.limited(settle()).await
-'''
+find = 'match shared.insist(shared.stubborn(), SETTLE, settle).await {'
+replace = 'match shared.limited(SETTLE, settle()).await {'
 test = 'batchwright-testkit::chunks::r18_a_chunk_that_is_there_after_all_is_not_written_again'
 
 [[change]]
@@ -736,3 +726,51 @@ file = 'crates/batchwright/src/held.rs'
 find = 'let steps = self.and_around().map(|held| &held.claim.at.step);'
 replace = 'let steps = std::iter::once(&self.claim.at.step);'
 test = 'batchwright-testkit::panics::r5_only_a_panic_goes_on_that_the_job_has_not_got_over'
+
+[[change]]
+rule = 'R32'
+what = 'a commit without an answer is not said to be one'
+file = 'crates/batchwright/src/held.rs'
+find = 'let answer = shared.says_if_slow("commit a transaction", limit, answer);'
+replace = ''
+test = 'batchwright-testkit::events::r32_a_start_says_that_the_database_does_not_answer'
+
+[[change]]
+rule = 'R32'
+what = 'a question about a transaction without an answer is not said to be one'
+file = 'crates/batchwright/src/held.rs'
+find = 'let checked = self.shared.says_if_slow(CHECK, limit, checked);'
+replace = ''
+test = 'batchwright-testkit::events::r32_a_start_says_that_the_database_does_not_answer'
+
+[[change]]
+rule = 'R32'
+what = 'one only hears at the end of the step that a part has failed'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+                if !is_inside {
+'''
+replace = '''
+                if !is_inside && self.whole {
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_at_once_that_a_part_has_failed'
+
+[[change]]
+rule = 'R32'
+what = 'a part that has failed is said to have done so twice'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+                if !is_inside {
+'''
+replace = '''
+                if !is_inside || !self.whole {
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_at_once_that_a_part_has_failed'
+
+[[change]]
+rule = 'R32'
+what = 'one hears too late that nothing is saved for a part with little time'
+file = 'crates/batchwright/src/held.rs'
+find = 'if settings.stall_limit / QUIET < EVERY {'
+replace = 'if settings.stall_limit.is_zero() {'
+test = 'batchwright-testkit::events::r32_the_while_goes_by_the_limit_of_the_step'

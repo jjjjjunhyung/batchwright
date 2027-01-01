@@ -3,16 +3,18 @@
 use std::fmt::{Debug, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::{DefaultGuard, set_default};
 use tracing::{Event, Metadata, Subscriber};
 
 /// Hears everything that batchwright says on this thread for as long as it lives. The steps are named by a line for each span,
-/// such as `SPAN job name=import key=1`, and the events by one like `WARN tries again error=.. pause=..`.
+/// such as `SPAN job job=import key=1`, and the events by one like `WARN tries again error=.. pause=..`.
 #[derive(Debug)]
 pub struct Events {
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<Mutex<Vec<(Duration, String)>>>,
     _guard: DefaultGuard,
 }
 
@@ -24,6 +26,7 @@ impl Events {
         let listener = Listener {
             lines: Arc::clone(&lines),
             spans: AtomicU64::new(0),
+            began: Instant::now(),
         };
         let _guard = set_default(listener);
         Events { lines, _guard }
@@ -31,24 +34,32 @@ impl Events {
 
     /// The lines with this text in them, in the order in which they came.
     pub fn with(&self, text: &str) -> Vec<String> {
+        self.all(text).into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// How long after the beginning each of these lines came, in milliseconds of the clock that a test can pause.
+    pub fn when(&self, text: &str) -> Vec<u64> {
+        let all = self.all(text).into_iter();
+        all.map(|(at, _)| at.as_millis() as u64).collect()
+    }
+
+    fn all(&self, text: &str) -> Vec<(Duration, String)> {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        lines
-            .iter()
-            .filter(|line| line.contains(text))
-            .cloned()
-            .collect()
+        let with = lines.iter().filter(|(_, line)| line.contains(text));
+        with.cloned().collect()
     }
 }
 
 struct Listener {
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<Mutex<Vec<(Duration, String)>>>,
     spans: AtomicU64,
+    began: Instant,
 }
 
 impl Listener {
     fn say(&self, line: String) {
         let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        lines.push(line);
+        lines.push((self.began.elapsed(), line));
     }
 }
 

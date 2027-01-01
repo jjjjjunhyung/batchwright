@@ -4,10 +4,10 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
-use crate::progress::Tally;
-use crate::shared::{Clock, Settings, Shared, list, lock, names, pause, stopped};
+use crate::progress::{Numbers, Phase, Tally};
+use crate::shared::{Clock, GO_ON, Settings, Shared, list, lock, millis, names, pause, stopped};
 use crate::source::Source;
-use crate::steps::Entered;
+use crate::steps::{Entered, Kind};
 use crate::store::{Claim, Counts, Done, Inside, Save, StepId, Take, Unfinished, VANISHED_LIMIT};
 use futures_util::future::join_all;
 use serde::{Serialize, de::DeserializeOwned};
@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -122,10 +123,9 @@ impl<Tx: Send + 'static> Cx<Tx> {
         let failure = shared.reason(&error);
         let store = &shared.store;
         let fail = || store.fail(&at, shared.start, &failure, &formerly);
-        let what = "note that the job goes on without a step";
-        shared.insist(shared.stubborn(), what, fail).await?;
+        shared.insist(shared.stubborn(), GO_ON, fail).await?;
         // Another process may have been faster, either way.
-        let done = || shared.store.done(&at);
+        let (what, done) = ("find out whether a step is done", || shared.store.done(&at));
         let done = shared.insist(shared.stubborn(), what, done).await?;
         let done = match done {
             Some(done) if done.renamed_to.is_some() => {
@@ -353,7 +353,8 @@ impl<Tx: Send + 'static> Step<Tx> {
             step: format!("{within}{name}").into(),
         };
         let inside = around.as_ref().map(|around| &around.tally);
-        let Some(entered) = shared.steps.enter(&within, &at.step, inside) else {
+        let entered = shared.steps.enter(Kind::Step, &within, &at.step, inside);
+        let Some(entered) = entered else {
             return Err(shared.misuse(format!("two steps are called `{}`", at.step)));
         };
         // This start has found an old name of it before.
@@ -375,7 +376,9 @@ impl<Tx: Send + 'static> Step<Tx> {
             before,
             entered,
             split: false,
+            says_it_begins: AtomicBool::new(false),
             says_it_waits: AtomicBool::new(false),
+            is_waiting: AtomicBool::new(false),
             has_asked: AtomicBool::new(false),
             most_rejects: None,
             losses: Mutex::default(),
@@ -395,8 +398,12 @@ pub(crate) struct Begun<Tx: Send + 'static> {
     entered: Entered,
     /// Whether it is one that the job splits.
     split: bool,
+    /// Whether it has said that it begins.
+    says_it_begins: AtomicBool,
     /// Whether it has said that it waits for others, since the last part that it got.
     says_it_waits: AtomicBool,
+    /// Whether one of its workers waits for others and measures how long.
+    is_waiting: AtomicBool,
     /// Whether the database was asked for a part of it.
     has_asked: AtomicBool,
     /// How many items all of its parts together may set aside, if that is limited.
@@ -494,6 +501,10 @@ impl<Tx: Send + 'static> Begun<Tx> {
                     let held = Held::new(&self.shared, settings, most, around, whole, claim, tally);
                     // All of this can have changed while the database answered.
                     if !stop.is_set() && !self.is_left() && except().is_some() {
+                        held.tally.add(Numbers {
+                            parts: 1,
+                            ..Numbers::default()
+                        });
                         return Ok(Taken::Part(Arc::new(held)));
                     }
                     held.give_back().await;
@@ -515,8 +526,32 @@ impl<Tx: Send + 'static> Begun<Tx> {
                 Take::Wait if time == longest => self.say_that_it_waits(),
                 Take::Wait => {}
             }
-            pause(time, Some(stop)).await;
+            self.wait(time).await;
             time = (time * 2).min(longest);
+        }
+    }
+
+    /// Waits before it asks again. This is time in which others work, unless this start works on the step itself. If several workers wait
+    /// at the same time, it is the time of one.
+    async fn wait(&self, time: Duration) {
+        let is_ours = self.shared.works_on(&self.at.step);
+        let waits = !is_ours && !self.is_waiting.swap(true, Relaxed);
+        let measured = waits.then(|| self.entered.tally.measure(Phase::Wait));
+        pause(time, Some(&self.shared.stop)).await;
+        if measured.is_some() {
+            self.is_waiting.store(false, Relaxed);
+        }
+    }
+
+    /// For whoever watches the job. What is done inside of parts is only said on a lower level, because there can be thousands of them.
+    fn say_that_it_begins(&self) {
+        if self.says_it_begins.swap(true, Relaxed) {
+            return;
+        }
+        let step = &*self.at.step;
+        match self.around {
+            None => info!(step, "a step begins"),
+            Some(_) => debug!(step, "a step begins"),
         }
     }
 
@@ -530,21 +565,23 @@ impl<Tx: Send + 'static> Begun<Tx> {
         let lease = self.shared.settings.lease;
         info!(
             step,
+            lease_ms = millis(lease),
             "waits for another process. If that is dead, this takes {lease:?}, or longer if it was not the first one"
         );
     }
 
     /// The same for a part.
     fn say_what_it_takes(&self, claim: &Claim) {
+        self.say_that_it_begins();
         let (step, part) = (&*self.at.step, claim.part);
         let position = claim.position.as_ref().map(tracing::field::display);
         if claim.lease > self.shared.settings.lease {
-            let lease = claim.lease;
+            let lease_ms = millis(claim.lease);
             warn!(
                 step,
                 part,
                 position,
-                ?lease,
+                lease_ms,
                 "goes on with a part whose processes vanish before they save anything"
             );
         } else if claim.again {
@@ -643,15 +680,28 @@ impl<Tx: Send + 'static> Begun<Tx> {
         if let Some(failure) = &done.failure {
             return Err(self.failed_before(failure));
         }
-        let elapsed = self.entered.elapsed();
-        info!(
-            step,
-            read = counts.read,
-            written = counts.written,
-            rejected = counts.rejected,
-            ?elapsed,
-            "the step is done"
-        );
+        let elapsed_ms = millis(self.entered.elapsed());
+        let Counts {
+            read,
+            written,
+            rejected,
+            in_doubt,
+        } = counts;
+        let what = "the step is done";
+        match (self.entered.was_done_before(), &self.around) {
+            // Without the counts, because somebody has said them already.
+            (true, _) => debug!(step, "the step was done before"),
+            (false, None) => info!(
+                step,
+                read, written, rejected, in_doubt, elapsed_ms, "{what}"
+            ),
+            (false, Some(_)) => {
+                debug!(
+                    step,
+                    read, written, rejected, in_doubt, elapsed_ms, "{what}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -746,6 +796,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
                     }
                 }
             }
+            let _waits = self.entered.tally.measure(Phase::Wait);
             if !pause(Duration::from_millis(200), Some(&shared.stop)).await {
                 return Err(stopped());
             }
@@ -1060,12 +1111,15 @@ where
             }
             let mut again = held.claim.again;
             let call = async || {
+                let _works = held.tally.measure(Phase::Write);
                 let returned = work(again).await;
                 again = true;
                 returned
             };
             let failed = || held.name() + " failed";
-            let value = held.shared.persist(held.patience(), failed, call);
+            let value = held
+                .shared
+                .persist(&held.tally, held.patience(), failed, call);
             let output = stored(&value.await?).map_err(|e| held.unusable(e))?;
             let seq = held.claim.seq + 1;
             held.save(&Save {
@@ -1119,6 +1173,7 @@ where
                     }
                     Ok(mut tx) => {
                         let work = async |tx: &mut Tx| {
+                            let _works = held.tally.measure(Phase::Write);
                             let returned = work(tx).await?;
                             save.output = Some(stored(&returned).map_err(|e| held.unusable(e))?);
                             Ok(None)
@@ -1134,7 +1189,8 @@ where
                     Tried::Lost => return Err(lost()),
                     Tried::Again(e) => {
                         let what = held.name() + " failed";
-                        patience.wait(|| held.shared.stayed(what, e)).await?;
+                        let wait = patience.wait(|| held.shared.stayed(what, e));
+                        held.tally.pause(wait).await?;
                     }
                     Tried::Data(e) | Tried::Failed(e) => {
                         return Err(Error::from_work(|| held.name() + " failed", e));
@@ -1229,7 +1285,8 @@ where
                 let inputs = async {
                     let what = || format!("cannot split step `{}`", begun.at.step);
                     let patience = begun.shared.patience().lasting(begun.settings.patience);
-                    let inputs = begun.shared.persist(patience, what, split).await?;
+                    let tally = &begun.entered.tally;
+                    let inputs = begun.shared.persist(tally, patience, what, split).await?;
                     let inputs = async { inputs.iter().map(stored).collect::<Result<_, _>>() };
                     let inputs = begun.shared.caught(inputs).await;
                     let inputs =
@@ -1239,7 +1296,14 @@ where
                         begun.error(ErrorKind::Misuse, what).because(e)
                     })
                 };
-                match begun.unless_left(begun.in_time(inputs)).await {
+                begun.say_that_it_begins();
+                let inputs = {
+                    let _called = begun.entered.calls();
+                    // The function can have steps in it, so there is room for its future only once.
+                    let inputs = pin!(inputs);
+                    begun.unless_left(begun.in_time(inputs)).await
+                };
+                match inputs {
                     Ok(inputs) => begun.split(&inputs).await,
                     Err(e) => Err(e),
                 }

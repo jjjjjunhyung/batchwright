@@ -460,12 +460,42 @@ first (`Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse`). It is 1 for the o
 
 ## Watching and operating
 
-**R32. A start says what it does.** It does so through `tracing`, in a span with the name of the job and the key: when
-it begins and how it ended, also if it was refused, a part that is taken over from an earlier owner, a step that is
-done, an item that is set aside, what it waits for, and why something is tried again. An error that passes within a
-second and the wait for a connection (R15) are only said on the level `DEBUG`, so that a warning means something. The
-span is there on every level, and one with the step and the part is inside of it. The report of a start has the counts
-of each step and how long this start was in it.
+**R32. A start says what it does.** It does so through `tracing`, with the target `batchwright`. All of it is in a span `job` with the
+fields `job` and `key`, and what is about a part in a span `part` with `step` and `part` inside of that. The spans are there on every
+level. A time is a number of milliseconds, in a field whose name ends with `_ms`.
+
+These four say how a start has ended, one of them for each start that has begun and for each one that was refused. Their words, levels
+and fields stay the same in all versions 1.x, and so do the fields `job`, `key`, `step` and `part`. So an alarm can go by them. More
+events and fields can come.
+
+| | | Fields |
+|---|---|---|
+| `INFO` | `the run is completed` | `run`, `start`, `elapsed_ms` |
+| `INFO` | `the run was completed before` | `run`, `start`, `elapsed_ms` |
+| `INFO` | `the start was stopped`. If something went wrong as well this is a `WARN`, and has an `error` | `run`, `start`, `elapsed_ms` |
+| `WARN` | `the start has failed` | `run`, `start`, `elapsed_ms`, `error` |
+
+In between a start says what happens to it. A warning means that somebody may want to look, so what passes within a second is only
+said on the level `DEBUG`, and so are the wait for a connection (R15) and the steps inside of parts, of which there can be thousands.
+
+| | | Fields |
+|---|---|---|
+| `INFO` | `a step begins`, before its first function is called | `step` |
+| `INFO` | `the step is done`, with the counts of all starts. If that was so before, `the step was done before` on the level `DEBUG` | `step`, `read`, `written`, `rejected`, `in_doubt`, `elapsed_ms` |
+| `INFO` | `at work`, every 30 seconds for each step at the top, with what this start has saved for it, and the records of each second since the line before | `step`, `read`, `written`, `rejected`, `per_second`, `elapsed_ms` |
+| `WARN` | `nothing was saved for a while`, after a sixth of the `stall_limit` (R15), once after each save. Not for a part if it is a step inside of it | `step`, `part`, `after_ms`, `stall_limit_ms` |
+| `WARN` | `a part has failed`, at that moment, also if others go on for hours | `step`, `part`, `error` |
+| `WARN` | `an item is set aside` | `position`, `kind`, `reason` |
+| `WARN` | `tries again`, why, and after which pause | `error` |
+| `WARN` | `the database does not answer`, while the start still waits, after 5 seconds or half of the time that the call has, once for each call. If the call waits for that on purpose, `waits for another transaction to end` | `what`, `after_ms` |
+| `WARN` | `the leases cannot be renewed`, once, and an `INFO` when `the leases are renewed again` | `after_ms`, `error` |
+| `INFO` | `goes on with a part that was begun before`. If its processes have vanished before they saved anything this is a `WARN` | `step`, `part`, `position` |
+| `WARN` | `another process has the part now` | `step`, `part` |
+| `INFO` | that it waits for another process or for another step, once for each part | `step` |
+| `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
+| `WARN` | `a function panicked, and the job has gone on` | `step`, `error` |
+
+The report of a start has the counts of each step and how long this start was in it.
 
 **R33. Whoever looks at a run changes nothing.** `runs`, `steps` and `rejects` read what is saved, and hold nobody
 up. Whether a process is alive is judged by its last heartbeat and its lease. `delete` only takes runs that have ended,

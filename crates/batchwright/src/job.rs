@@ -2,8 +2,9 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
+use crate::progress::tells;
 use crate::shared::{
-    JobAtWork, Mask, Settings, Shared, beat, names, pause, refused, stopped, unavailable,
+    JobAtWork, Mask, Settings, Shared, beat, millis, names, pause, refused, stopped, unavailable,
 };
 use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
@@ -223,7 +224,7 @@ impl Job {
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
         // On this level, because a program that only logs warnings has to hear which job they are about.
-        let span = error_span!("job", name = self.name, key = self.key);
+        let span = error_span!("job", job = self.name, key = self.key);
         self.run_here(store, work).instrument(span).await
     }
 
@@ -380,7 +381,11 @@ impl Job {
                 };
                 match other {
                     None => {
-                        info!(host = its.host, left = ?its.left, "waits to see whether another process is alive")
+                        let left_ms = millis(its.left);
+                        info!(
+                            host = its.host,
+                            left_ms, "waits to see whether another process is alive"
+                        )
                     }
                     Some(heard) if its.heard > heard => return Err(Error::is_running(&its.host)),
                     Some(_) => {}
@@ -434,7 +439,8 @@ impl Job {
             let value = serde_json::from_value(stored)
                 .map_err(|e| Error::new(ErrorKind::Changed, what).because(e))
                 .map_err(|e| shared.says_it_failed(began, e))?;
-            info!(run = shared.run, "the run was completed before");
+            let (run, elapsed_ms) = (shared.run, millis(began.elapsed()));
+            info!(run, start, elapsed_ms, "the run was completed before");
             // For whoever looks at the counts. An empty list would look as if nothing had been set aside.
             let steps = shared.steps_of_the_run().await;
             let steps = steps.map_err(|e| shared.says_it_failed(began, e))?;
@@ -457,6 +463,8 @@ impl Job {
         }
         let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
         let _beat = Task(tokio::spawn(beats).abort_handle());
+        let tells = tells(Arc::downgrade(&shared)).in_current_span();
+        let _tells = Task(tokio::spawn(tells).abort_handle());
         let ended = {
             let _at_work = JobAtWork(&shared);
             let cx = Cx(Arc::clone(&shared));
@@ -475,7 +483,8 @@ impl Job {
         }
         let mut report = ended?;
         report.elapsed = began.elapsed();
-        info!(elapsed = ?report.elapsed, "the run is completed");
+        let (run, elapsed_ms) = (report.run, millis(report.elapsed));
+        info!(run, start, elapsed_ms, "the run is completed");
         Ok(report)
     }
 }
@@ -620,7 +629,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             biased;
             noted = self.insist(patience, what, finish) => noted,
             () = over => {
-                let noted = self.limited_to(last, finish()).await;
+                let noted = self.limited_to(what, last, finish()).await;
                 noted.map_err(|e| match self.cause(&e) {
                     Cause::Passing => stopped().because(unavailable(what, e)),
                     _ => refused(what, e),

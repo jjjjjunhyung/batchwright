@@ -1,10 +1,10 @@
 //! A part that belongs to this start.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
-use crate::progress::Tally;
+use crate::progress::{EVERY, Numbers, Phase, QUIET, Tally};
 use crate::shared::{
-    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Settings, Shared, Which, lock,
-    names, refused, stopped, unavailable,
+    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, SETTLE, Settings, Shared,
+    Which, lock, names, refused, stopped, unavailable,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, timeout};
-use tracing::{Instrument, debug, error_span};
+use tracing::{Instrument, debug, error_span, warn};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
@@ -36,6 +36,9 @@ pub(crate) struct Held<Tx: Send + 'static> {
     around: Option<Arc<Held<Tx>>>,
     ownership: Arc<Ownership>,
     use_: Mutex<Use>,
+    /// Whether the work on it is watched. Of a part that was given to a function, the one piece of work that the function does is watched as
+    /// well, inside of that.
+    is_watched: AtomicBool,
     /// Whether the function that was given the part has returned.
     closed: AtomicBool,
     /// For as long as this function goes on after the work of the part.
@@ -83,6 +86,9 @@ impl<Tx: Send + 'static> Held<Tx> {
         let outer = outer.map(|held| Arc::clone(&held.ownership)).collect();
         let ownership = Ownership::new(&claim, settings.stall_limit, outer);
         let ownership = Arc::new(ownership);
+        if settings.stall_limit / QUIET < EVERY {
+            shared.is_short.notify_one();
+        }
         lock(&shared.owned).insert(claim.owner, Arc::clone(&ownership));
         // It was not done after all.
         let which = (Arc::clone(&claim.at.step), claim.part);
@@ -98,6 +104,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             around,
             ownership,
             use_: Mutex::new(Use::Nothing),
+            is_watched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             rest: Mutex::default(),
             saving: watch::Sender::new(0),
@@ -237,9 +244,13 @@ impl<Tx: Send + 'static> Held<Tx> {
         &self,
         mut work: Pin<Box<impl Future<Output = Result<T, Error>>>>,
     ) -> Result<T, Error> {
+        let is_inside = self.is_watched.swap(true, Relaxed);
         let mut worked = pin!(async {
             let work = async {
-                self.alone().await;
+                {
+                    let _waits = self.tally.measure(Phase::Wait);
+                    self.alone().await;
+                }
                 self.may_be_called()?;
                 // For code of the job that is none of its functions, such as what makes JSON of a result. The functions are called through
                 // `guard`.
@@ -285,6 +296,11 @@ impl<Tx: Send + 'static> Held<Tx> {
                     return Err(lost());
                 }
                 let failure = self.shared.text(&e);
+                if !is_inside {
+                    let error = self.shared.stored(&failure);
+                    let (step, part) = (&*self.claim.at.step, self.claim.part);
+                    warn!(step, part, error, "a part has failed");
+                }
                 lock(&self.shared.failures).insert(self.which(), failure);
                 Err(e)
             }
@@ -390,6 +406,7 @@ impl<Tx: Send + 'static> Held<Tx> {
             part = self.claim.part,
             "waits for a connection, because other functions work with all of them"
         );
+        let _waits = self.tally.measure(Phase::Wait);
         let since = Instant::now();
         let there = own.wait_for_room(Arc::clone(store), is_urgent);
         let there = there.ok_or_else(lost)?;
@@ -405,8 +422,9 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     pub async fn begin(&self) -> Result<Tx, Tried> {
+        let _saves = self.tally.measure(Phase::Save);
         self.shared
-            .limited(self.shared.store.begin(&self.claim))
+            .limited("begin a transaction", self.shared.store.begin(&self.claim))
             .await
             .map_err(|e| match self.judge(e) {
                 // No item has come to the database, so none is to blame.
@@ -562,8 +580,10 @@ impl<Tx: Send + 'static> Held<Tx> {
         judge: impl FnOnce(Result<(), CommitError>) -> Tried,
     ) -> Tried {
         let _asking = self.saving();
+        let _saves = self.tally.measure(Phase::Save);
         let limit = self.shared.settings.lease;
         let checked = self.shared.store.check(&mut tx, &self.claim);
+        let checked = self.shared.says_if_slow(CHECK, limit, checked);
         let judged = match timeout(limit, checked).await {
             Ok(checked) => {
                 let judged = judge(checked);
@@ -577,7 +597,12 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     pub async fn undo(&self, tx: Tx) {
-        let _ = timeout(self.shared.settings.lease, self.shared.store.rollback(tx)).await;
+        let limit = self.shared.settings.lease;
+        let undone = self.shared.store.rollback(tx);
+        let undone = self
+            .shared
+            .says_if_slow("undo a transaction", limit, undone);
+        let _ = timeout(limit, undone).await;
     }
 
     /// Undoes a transaction in which a function of the job has failed, and says what that means.
@@ -629,26 +654,23 @@ impl<Tx: Send + 'static> Held<Tx> {
         // Nobody knows when it is saved, only that it was not before this.
         let clocks = self.and_around().map(|held| &held.ownership.still);
         let began: Vec<_> = clocks.map(|clock| (clock, clock.now())).collect();
+        let saves = self.tally.measure(Phase::Save);
         let saved = || {
+            drop(saves);
             began.iter().for_each(|(clock, began)| clock.reset(*began));
             self.saved(save)
         };
         // The job can drop this before the answer comes.
         self.unknown.store(save.done, Relaxed);
-        let answer = timeout(limit, shared.store.commit(tx, claim, save)).await;
+        let answer = shared.store.commit(tx, claim, save);
+        let answer = shared.says_if_slow("commit a transaction", limit, answer);
+        let answer = timeout(limit, answer).await;
         let tried =
             match answer.unwrap_or_else(|_| Err(CommitError::Unknown(NoAnswer(limit).into()))) {
                 Ok(()) => saved(),
                 Err(CommitError::Unknown(e)) => {
                     let settle = || shared.store.settle(claim, save.seq);
-                    match shared
-                        .insist(
-                            shared.stubborn(),
-                            "find out what became of a commit",
-                            settle,
-                        )
-                        .await
-                    {
+                    match shared.insist(shared.stubborn(), SETTLE, settle).await {
                         Ok(Settled::Saved) => saved(),
                         Ok(Settled::NotSaved) => Tried::Again(e),
                         Ok(Settled::NotOwner) => self.not_committed(CommitError::NotOwner),
@@ -678,6 +700,13 @@ impl<Tx: Send + 'static> Held<Tx> {
             done = save.done,
             "saved"
         );
+        let mut numbers = Numbers::default();
+        numbers.times.chunks = u64::from(save.position.is_some());
+        // The steps inside of the part have counted theirs already.
+        if save.inside.is_none() {
+            numbers.counts = counts;
+        }
+        self.tally.add(numbers);
         if save.done {
             self.done.store(true, Relaxed);
             self.forget();
@@ -703,7 +732,7 @@ impl<Tx: Send + 'static> Held<Tx> {
                 Tried::Lost => return Err(lost()),
                 Tried::Again(e) => {
                     let error = || unavailable(what, e).or_at(self.name());
-                    patience.wait(error).await?;
+                    self.tally.pause(patience.wait(error)).await?;
                 }
                 Tried::Data(e) | Tried::Failed(e) => {
                     return Err(refused(what, e).or_at(self.name()));

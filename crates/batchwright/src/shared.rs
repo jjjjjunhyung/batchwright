@@ -5,6 +5,7 @@ use crate::error::{
     BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
     or_why_not,
 };
+use crate::progress::Tally;
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
 use futures_util::FutureExt;
@@ -78,6 +79,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub over: Flag,
     /// How many parts are being worked on right now.
     busy: watch::Sender<usize>,
+    /// There is a part whose time is so short that [`tells`](crate::progress::tells) has to look for it earlier.
+    pub is_short: Arc<Notify>,
 }
 
 /// A panic of a function of the job, kept until the start has noted its end (R5).
@@ -94,11 +97,14 @@ pub(crate) struct Ownership {
     pub lease: Duration,
     pub owner: i64,
     pub step: Arc<str>,
+    pub part: i32,
     /// The parts around it.
     pub around: Vec<Arc<Ownership>>,
     pub lost: Flag,
     /// How long nothing was saved.
     pub still: Arc<Clock>,
+    /// The save since which this was so long that somebody was told of it (R32).
+    pub told: Mutex<Option<Instant>>,
     /// When the last call that renewed the lease began.
     pub renewed: Mutex<Option<Instant>>,
     /// Kept here and not with the function that works in the transaction, because the job can put that aside and never come back
@@ -123,9 +129,11 @@ impl Ownership {
             lease: claim.lease,
             owner: claim.owner,
             step: Arc::clone(&claim.at.step),
+            part: claim.part,
             around,
             lost: Flag::default(),
             still: Arc::new(Clock::new(limit)),
+            told: Mutex::default(),
             renewed: Mutex::default(),
             place: Mutex::new(Place::None),
         }
@@ -222,7 +230,7 @@ impl Drop for Stopped {
 
 /// How long it is since something happened, without the time in which it stood still. Once this was too long, it stays so.
 pub(crate) struct Clock {
-    limit: Duration,
+    pub limit: Duration,
     now: Mutex<Ticking>,
     goes_on: Notify,
 }
@@ -255,6 +263,12 @@ impl Clock {
     /// What it shows now, for [`reset`](Self::reset).
     pub fn now(&self) -> Instant {
         lock(&self.now).now()
+    }
+
+    /// What it showed when that happened, and how long ago that is.
+    pub fn since(&self) -> (Instant, Duration) {
+        let its = lock(&self.now);
+        (its.since, its.elapsed())
     }
 
     /// Whether it was too long.
@@ -434,6 +448,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             owned: Mutex::default(),
             over: Flag::default(),
             busy: watch::Sender::new(0),
+            is_short: Arc::default(),
         }
     }
 
@@ -491,9 +506,11 @@ impl<Tx: Send + 'static> Shared<Tx> {
 
     /// For whoever watches the job (R32). Gives the error back.
     pub fn says_it_failed(&self, since: Instant, error: Error) -> Error {
-        let (elapsed, is_stopped) = (since.elapsed(), error.kind() == ErrorKind::Stopped);
+        let (run, start) = ((self.run != 0).then_some(self.run), self.start);
+        let elapsed_ms = millis(since.elapsed());
+        let is_stopped = error.kind() == ErrorKind::Stopped;
         if is_stopped && error.source().is_none() {
-            info!(?elapsed, "the start was stopped");
+            info!(run, start, elapsed_ms, "the start was stopped");
             return error;
         }
         let what = match is_stopped {
@@ -501,7 +518,8 @@ impl<Tx: Send + 'static> Shared<Tx> {
             true => "the start was stopped",
             false => "the start has failed",
         };
-        warn!(?elapsed, error = self.reason(&error), "{what}");
+        let error_text = self.reason(&error);
+        warn!(run, start, elapsed_ms, error = error_text, "{what}");
         error
     }
 
@@ -646,17 +664,18 @@ impl<Tx: Send + 'static> Shared<Tx> {
         }
     }
 
-    /// One call to the database, with a time limit (R15).
-    pub async fn limited<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
-        self.limited_to(self.settings.lease, call).await
+    /// One call to the database, with a time limit (R15). `what` is the call in words that go behind "cannot".
+    pub async fn limited<T>(&self, what: &str, call: impl Future<Output = Result<T>>) -> Result<T> {
+        self.limited_to(what, self.settings.lease, call).await
     }
 
     pub async fn limited_to<T>(
         &self,
+        what: &str,
         limit: Duration,
         call: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let answer = timeout(limit, call)
+        let answer = timeout(limit, self.says_if_slow(what, limit, call))
             .await
             .unwrap_or_else(|_| Err(NoAnswer(limit).into()));
         match &answer {
@@ -666,6 +685,26 @@ impl<Tx: Send + 'static> Shared<Tx> {
             _ => *lock(&self.away) = None,
         }
         answer
+    }
+
+    /// Waits for the answer to a call, and says so once if that takes long (R32). `limit` is when it is given up.
+    pub async fn says_if_slow<T>(
+        &self,
+        what: &str,
+        limit: Duration,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let mut call = pin!(call);
+        let long = LONG_FOR_A_CALL.min(limit / 2);
+        if let Ok(answer) = timeout(long, call.as_mut()).await {
+            return answer;
+        }
+        let message = match WAITING.contains(&what) {
+            true => "waits for another transaction to end",
+            false => "the database does not answer",
+        };
+        warn!(what, after_ms = millis(long), "{message}");
+        call.await
     }
 
     /// Since when the database has been away, if the last call did not come through.
@@ -697,7 +736,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
         call: impl Fn() -> Fut<'a, Result<T>>,
     ) -> Result<T, Error> {
         loop {
-            match self.limited(call()).await {
+            match self.limited(what, call()).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) if self.cause(&e) == Cause::Passing => {
                     patience.wait(|| unavailable(what, e)).await?;
@@ -928,6 +967,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// Calls a function of the job again and again for as long as its error is a passing one (R19).
     pub async fn persist<T>(
         &self,
+        tally: &Tally,
         mut patience: Patience<'_>,
         what: impl Fn() -> String,
         mut work: impl AsyncFnMut() -> Result<T>,
@@ -936,7 +976,8 @@ impl<Tx: Send + 'static> Shared<Tx> {
             match self.guard(work()).await {
                 Ok(value) => return Ok(value),
                 Err(e) if self.cause(&e) == Cause::Passing => {
-                    patience.wait(|| self.stayed(what(), e)).await?;
+                    let wait = patience.wait(|| self.stayed(what(), e));
+                    tally.pause(wait).await?;
                 }
                 Err(e) => return Err(Error::from_work(what, e)),
             }
@@ -1013,6 +1054,19 @@ const NO_ANSWER: [&str; 2] = [
     "connection closed before message completed",
     "operation timed out",
 ];
+
+/// After this time somebody who watches the job hears that a call has no answer yet.
+const LONG_FOR_A_CALL: Duration = Duration::from_secs(5);
+
+pub(crate) const SETTLE: &str = "find out what became of a commit";
+pub(crate) const GO_ON: &str = "note that the job goes on without a step";
+/// These calls wait until another transaction has ended. That says nothing about the database.
+const WAITING: [&str; 2] = [SETTLE, GO_ON];
+
+/// How long something took, as a number for whoever watches the job.
+pub(crate) fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// The names of steps for an error, such as "`load`, `sum`".
 pub(crate) fn names<T: fmt::Display>(steps: impl IntoIterator<Item = T>) -> String {
@@ -1156,16 +1210,30 @@ impl<Tx: Send + 'static> Drop for JobAtWork<'_, Tx> {
 
 /// Renews the leases of a start for as long as it lives (R11).
 pub(crate) async fn beat<Tx: Send + 'static>(shared: Weak<Shared<Tx>>, lease: Duration) {
-    let mut pause = lease / 3;
+    let (mut pause, mut renewed) = (lease / 3, Instant::now());
+    let mut has_failed = false;
     loop {
         sleep(pause).await;
         let Some(shared) = shared.upgrade() else {
             return;
         };
-        pause = if shared.renew(None).await.is_ok() {
-            lease / 3
-        } else {
-            lease / 10
+        let renews = shared.renew(None);
+        let renews = shared.says_if_slow("renew the leases", lease / 3, renews);
+        pause = match renews.await {
+            Ok(()) => {
+                if std::mem::take(&mut has_failed) {
+                    info!("the leases are renewed again");
+                }
+                renewed = Instant::now();
+                lease / 3
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut has_failed, true) {
+                    let (after_ms, error) = (millis(renewed.elapsed()), shared.reason(&*e));
+                    warn!(after_ms, error, "the leases cannot be renewed");
+                }
+                lease / 10
+            }
         };
     }
 }

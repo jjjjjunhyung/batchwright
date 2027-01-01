@@ -1,10 +1,14 @@
 //! How far a start has come, and where its time goes.
 
-use crate::shared::lock;
+use crate::shared::{Shared, lock, millis};
+use crate::steps::AtWork;
 use crate::store::Counts;
-use std::sync::{Arc, Mutex};
+use futures_util::TryFutureExt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
+use tracing::{info, warn};
 
 /// Where the time of some work went, and how often something was done for it.
 ///
@@ -93,7 +97,7 @@ pub(crate) struct Numbers {
 
 /// What a time is spent on.
 #[derive(Debug, Clone, Copy)]
-#[expect(dead_code, reason = "nobody measures anything yet")]
+#[expect(dead_code, reason = "reading and working are not measured yet")]
 pub(crate) enum Phase {
     Read,
     Work,
@@ -112,7 +116,6 @@ impl Tally {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "nobody measures anything yet"))]
 impl Tally {
     /// Adds this here and to everything around it. That comes first, so that it never has less than what is inside of it.
     pub fn add(&self, more: Numbers) {
@@ -131,6 +134,20 @@ impl Tally {
             phase,
             since: Instant::now(),
         }
+    }
+
+    /// Waits for the next try, and counts that as well if there is one.
+    pub fn pause<T, E>(
+        &self,
+        wait: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        let waits = self.measure(Phase::Wait);
+        wait.inspect_ok(move |_| {
+            drop(waits);
+            let mut more = Numbers::default();
+            more.times.tries = 1;
+            self.add(more);
+        })
     }
 
     /// All that this start has done.
@@ -202,6 +219,100 @@ impl Drop for Measure<'_> {
             Phase::Wait => times.wait = time,
         }
         self.tally.add(more);
+    }
+}
+
+/// How often a start says how far it has come.
+pub(crate) const EVERY: Duration = Duration::from_secs(30);
+/// It says so if nothing was saved for a part in this fraction of its time.
+pub(crate) const QUIET: u32 = 6;
+
+/// Tells whoever watches the job how far it has come, and where nothing is saved, for as long as the start lives (R32). In a task of its
+/// own, so that one also hears of a function that does not let go of its thread, if the program has more than one.
+pub(crate) async fn tells<Tx: Send + 'static>(shared: Weak<Shared<Tx>>) {
+    let mut next = Instant::now() + EVERY;
+    // How much was read of each step until the line before, and when that was.
+    let mut before: HashMap<String, (u64, Instant)> = HashMap::new();
+    loop {
+        let Some(its) = shared.upgrade() else {
+            return;
+        };
+        let look = Instant::now() + its.tells_what_is_quiet();
+        let is_short = Arc::clone(&its.is_short);
+        drop(its);
+        tokio::select! {
+            () = sleep_until(look.min(next)) => {}
+            () = is_short.notified() => {}
+        }
+        if Instant::now() >= next {
+            next = Instant::now() + EVERY;
+            if let Some(its) = shared.upgrade() {
+                its.tells_how_far(&mut before);
+            }
+        }
+    }
+}
+
+impl<Tx: Send + 'static> Shared<Tx> {
+    fn tells_how_far(&self, before: &mut HashMap<String, (u64, Instant)>) {
+        let now = Instant::now();
+        for at_work in self.steps.at_work() {
+            let AtWork {
+                step,
+                tally,
+                began,
+                is_called,
+            } = at_work;
+            // Otherwise it waits for another process, and has said that.
+            if !is_called && !self.works_on(&step) {
+                continue;
+            }
+            let Counts {
+                read,
+                written,
+                rejected,
+                ..
+            } = tally.all().counts;
+            let (had, since) = before.get(&step).copied().unwrap_or((0, began));
+            let time = now.saturating_duration_since(since).as_secs_f64();
+            let per_second = (read.saturating_sub(had) as f64 / time.max(0.001)).round() as u64;
+            let elapsed_ms = millis(now.saturating_duration_since(began));
+            info!(
+                step,
+                read, written, rejected, per_second, elapsed_ms, "at work"
+            );
+            before.insert(step, (read, now));
+        }
+    }
+
+    /// Says so once after each save. Returns when it has to look again.
+    fn tells_what_is_quiet(&self) -> Duration {
+        let owned: Vec<_> = lock(&self.owned).values().map(Arc::clone).collect();
+        let mut next = EVERY;
+        for part in &owned {
+            let (limit, (since, elapsed)) = (part.still.limit, part.still.since());
+            let long = limit / QUIET;
+            if elapsed < long {
+                next = next.min(long - elapsed);
+                continue;
+            }
+            next = next.min(long);
+            // Whatever is inside of it says more.
+            let is_around = owned.iter().flat_map(|inner| &inner.around);
+            let is_around = is_around.map(Arc::as_ptr).any(|it| it == Arc::as_ptr(part));
+            if is_around || lock(&part.told).replace(since) == Some(since) {
+                continue;
+            }
+            warn!(
+                step = &*part.step,
+                part = part.part,
+                after_ms = millis(elapsed),
+                stall_limit_ms = millis(limit),
+                "nothing was saved for a while"
+            );
+        }
+        // A limit can be so short that this would never end.
+        next.max(Duration::from_millis(100))
     }
 }
 

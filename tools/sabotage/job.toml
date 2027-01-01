@@ -46,7 +46,11 @@ what = 'a start that wants to be alone is refused because of a dead one'
 file = 'crates/batchwright/src/job.rs'
 find = '''
                     None => {
-                        info!(host = its.host, left = ?its.left, "waits to see whether another process is alive")
+                        let left_ms = millis(its.left);
+                        info!(
+                            host = its.host,
+                            left_ms, "waits to see whether another process is alive"
+                        )
                     }
 '''
 replace = '''
@@ -216,8 +220,8 @@ test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_e
 rule = 'R29'
 what = 'a start that was frozen until its time is over does not note its end'
 file = 'crates/batchwright/src/job.rs'
-find = 'let noted = self.limited_to(last, finish()).await;'
-replace = 'let noted = self.limited_to(last, async { Err(crate::shared::NoAnswer(last).into()) }).await;'
+find = 'let noted = self.limited_to(what, last, finish()).await;'
+replace = 'let noted = self.limited_to(what, last, async { Err(crate::shared::NoAnswer(last).into()) }).await;'
 test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
 
 [[change]]
@@ -235,3 +239,19 @@ file = 'crates/batchwright/src/job.rs'
 find = 'Duration::from_secs(1)..=HUNDRED_YEARS;'
 replace = 'Duration::from_millis(1)..=HUNDRED_YEARS;'
 test = 'batchwright-testkit::runs::r30_a_lease_is_followed_and_one_of_less_than_a_second_is_refused'
+
+[[change]]
+rule = 'R32'
+what = 'a log as JSON loses the name of the job'
+file = 'crates/batchwright/src/job.rs'
+find = 'error_span!("job", job = self.name, key = self.key)'
+replace = 'error_span!("job", name = self.name, key = self.key)'
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R32'
+what = 'the time of a start is a text'
+file = 'crates/batchwright/src/job.rs'
+find = 'info!(run, start, elapsed_ms, "the run is completed");'
+replace = 'info!(run, start, elapsed_ms = ?report.elapsed, "the run is completed");'
+test = 'batchwright-testkit::events::r32_a_time_is_a_number_of_milliseconds'

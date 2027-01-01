@@ -5,11 +5,11 @@ rule = 'R4'
 what = 'a step that failed is forgotten when its part is tried again'
 file = 'crates/batchwright/src/steps.rs'
 find = '''
-        let begun = steps.directly(within).iter();
+        let begun = steps.directly(within).filter(|step| step.is_step());
 '''
 replace = '''
-        let begun = steps.directly(within).iter();
-        let begun = begun.filter(|at| steps.states[**at] != State::Free);
+        let begun = steps.directly(within).filter(|step| step.is_step());
+        let begun = begun.filter(|step| step.state != State::Free);
 '''
 test = 'batchwright-testkit::steps::r7_a_part_that_is_tried_again_needs_the_steps_that_have_begun'
 
@@ -25,24 +25,24 @@ test = 'batchwright-testkit::steps::r7_a_step_that_failed_may_be_tried_again'
 rule = 'R7'
 what = 'a step that is done can be used once more'
 file = 'crates/batchwright/src/steps.rs'
-find = 'if steps.states[at] != State::Free => return None,'
-replace = 'if matches!(steps.states[at], State::Running(_)) => return None,'
+find = 'Some(step) if step.state != State::Free || step.kind != kind => return None,'
+replace = 'Some(step) if matches!(step.state, State::Running(_)) || step.kind != kind => return None,'
 test = 'batchwright-testkit::steps::r7_a_second_step_of_the_same_name_is_an_error'
 
 [[change]]
 rule = 'R7'
 what = 'a step can be used twice at the same time'
 file = 'crates/batchwright/src/steps.rs'
-find = 'if steps.states[at] != State::Free => return None,'
-replace = 'if steps.states[at] == State::Done => return None,'
+find = 'Some(step) if step.state != State::Free || step.kind != kind => return None,'
+replace = 'Some(step) if step.state == State::Done || step.kind != kind => return None,'
 test = 'batchwright-testkit::steps::r7_two_steps_of_the_same_name_side_by_side_are_an_error'
 
 [[change]]
 rule = 'R7'
 what = 'the end of a step that was left behind frees the name of the next one'
 file = 'crates/batchwright/src/steps.rs'
-find = 'if steps.states[at] == self.running {'
-replace = 'if steps.states[at] != State::Free {'
+find = 'let own = |step: &&mut Known| step.state == self.running;'
+replace = 'let own = |step: &&mut Known| step.state != State::Free;'
 test = 'batchwright-testkit::steps::r7_a_step_that_was_left_behind_does_not_free_its_name'
 
 [[change]]
@@ -50,11 +50,11 @@ rule = 'R12'
 what = 'a step that has failed after its work was never seen done'
 file = 'crates/batchwright/src/steps.rs'
 find = '''
-        let all = all.map(|at| &steps.reports[*at]);
+        let all = levels.flat_map(|level| steps.directly(level));
 '''
 replace = '''
-        let all = all.filter(|at| steps.states[**at] != State::Free);
-        let all = all.map(|at| &steps.reports[*at]);
+        let all = levels.flat_map(|level| steps.directly(level));
+        let all = all.filter(|step| step.state != State::Free);
 '''
 test = 'batchwright-testkit::parts::r12_no_part_is_worked_on_after_a_step_before_it_got_lost'
 
