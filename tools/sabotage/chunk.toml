@@ -176,7 +176,7 @@ file = 'crates/batchwright/src/chunk/fill.rs'
 find = 'chunk.ahead.push_back((position, turned));'
 replace = '''
 drop(turned);
-                        chunk.ahead.push_back((position, Turned::Again(Times::default(), None)));'''
+                        chunk.ahead.push_back((position, Turned::Again(Failures::default(), None)));'''
 test = 'batchwright-testkit::chunks::r19_only_the_item_that_failed_is_worked_on_again'
 
 [[change]]
