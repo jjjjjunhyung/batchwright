@@ -1,7 +1,7 @@
 //! Delimited files.
 
-use crate::error::{BoxError, Error, ErrorKind, Result, Said, bad, has};
-use crate::shared::lock;
+use super::{At, Gap, LONGEST, OpenFile, SourceFile, can_hide_rows};
+use crate::error::{Error, ErrorKind, Result};
 use crate::source::{Reader, Record, Source};
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
@@ -9,12 +9,9 @@ use serde::de::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
 
 /// Reads the rows of a delimited file with a header.
 ///
@@ -59,7 +56,7 @@ use std::time::{Duration, SystemTime};
 /// it was changed, and if so it is read once more. All this happens on the thread of the job, a small piece at a time.
 pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
     let settings = Settings {
-        path: path.as_ref().into(),
+        file: SourceFile::new(path.as_ref()),
         delimiter: b',',
         header: true,
         quotes: true,
@@ -69,12 +66,9 @@ pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
         skip: 0,
         trim: false,
         flexible: false,
-        decode: None,
-        by_time: false,
     };
     Csv {
         settings,
-        known: Arc::default(),
         row: PhantomData,
     }
 }
@@ -82,28 +76,12 @@ pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
 /// Made by [`csv()`].
 pub struct Csv<T> {
     settings: Settings,
-    known: Arc<Mutex<Known>>,
     row: PhantomData<fn() -> T>,
 }
 
-/// What this process has found out about the file.
-#[derive(Default)]
-struct Known {
-    /// Its description, and how many bytes were read for it.
-    read: Option<(u64, Value)>,
-    /// Its size and its time then, unless it can still change without getting another time.
-    stamp: Option<Stamp>,
-    /// How many bytes a reader has got, if they were fewer or more than that.
-    other: Option<u64>,
-}
-
-type Stamp = (u64, SystemTime);
-
-type Decode = fn(&[u8]) -> Result<String>;
-
 #[derive(Debug, Clone)]
 struct Settings {
-    path: PathBuf,
+    file: SourceFile,
     delimiter: u8,
     header: bool,
     quotes: bool,
@@ -113,8 +91,6 @@ struct Settings {
     skip: u64,
     trim: bool,
     flexible: bool,
-    decode: Option<Decode>,
-    by_time: bool,
 }
 
 impl<T> Csv<T> {
@@ -207,14 +183,14 @@ impl<T> Csv<T> {
     /// });
     /// ```
     pub fn decode(mut self, decode: fn(&[u8]) -> Result<String>) -> Self {
-        self.settings.decode = Some(decode);
+        self.settings.file.decode = Some(decode);
         self
     }
 
     /// Knows the file by its size and its time, so that a start does not read all of a very large one first. A copy is
     /// another file then, and one that was changed without getting another size or time counts as the same.
     pub fn by_time(mut self) -> Self {
-        self.settings.by_time = true;
+        self.settings.file.by_time = true;
         self
     }
 }
@@ -250,7 +226,6 @@ struct Place {
 /// Reads a [`Csv`].
 pub struct CsvReader<T> {
     settings: Settings,
-    known: Arc<Mutex<Known>>,
     rows: ::csv::Reader<Pieces>,
     header: Option<::csv::ByteRecord>,
     row: ::csv::ByteRecord,
@@ -261,78 +236,9 @@ pub struct CsvReader<T> {
 /// delimiter, the quote, the escape and the comment can be four of these letters, so there are five.
 const LAST: [&[u8]; 5] = [b"\ne", b"\nn", b"\nd", b"\no", b"\nf"];
 
-/// A row that is longer than this most likely has a quote that is never closed. It must not fill
-/// the memory.
-const LONGEST: u64 = 64 << 20;
-
-const NO_FILE: &str = "it is no file, or one that can be read only once, such as standard input or a pipe. A step that \
-                       goes on has to read once more from the middle, so write the input to a file first";
-
-/// A line that is left out goes on to its `\n`. On this one there is a `\r` before that, and a row can come after it.
-fn can_hide_rows(line: u64) -> std::io::Error {
-    std::io::Error::other(format!(
-        "its lines end with `\\r` alone, or at least line {line} does, and `skip_lines` and `comment` go by `\\n`. \
-         Rows could be left out with that line, so give the file such line ends first"
-    ))
-}
-
-/// What comes before a row: empty lines and comments. The parser leaves them out without a word. This goes the same way,
-/// to know the line on which the row begins, and to find a comment that can have rows in it.
-struct Gap {
-    /// What a comment begins with.
-    comment: Option<u8>,
-    /// The line to which this has come.
-    line: u64,
-    at: At,
-}
-
-/// Where a [`Gap`] is on its line.
-enum At {
-    Begin,
-    /// Inside of a line that is left out, and whether a `\r` was there.
-    Comment(bool),
-    /// The row begins on this line.
-    Row,
-}
-
-impl Gap {
-    /// Goes on in the next bytes, up to the row.
-    fn pass(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
-        while let [first, rest @ ..] = bytes {
-            match (&self.at, first) {
-                (At::Row, _) => break,
-                (_, b'\n') => (self.line, self.at, bytes) = (self.line + 1, At::Begin, rest),
-                (At::Begin, b'\r') => bytes = rest,
-                (At::Begin, _) if Some(*first) == self.comment => self.at = At::Comment(false),
-                (At::Begin, _) => self.at = At::Row,
-                (At::Comment(false), b'\r') => (self.at, bytes) = (At::Comment(true), rest),
-                // `\r\r\n` can be one line end or two. That matters only for whoever counts them.
-                (At::Comment(true), b'\r') if self.comment.is_some() => bytes = rest,
-                (At::Comment(true), _) => return Err(can_hide_rows(self.line)),
-                (At::Comment(false), _) => {
-                    let line = &bytes[..before(bytes, b'\n')?];
-                    bytes = &bytes[before(line, b'\r')?..];
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// How many bytes come before the first one like this, or how many there are. A comment can be long, and nothing else in the
-/// standard library finds the end of it as fast.
-fn before(bytes: &[u8], byte: u8) -> std::io::Result<usize> {
-    let size = { bytes }.skip_until(byte)?;
-    Ok(size - usize::from(bytes[..size].ends_with(&[byte])))
-}
-
 /// A file with a row behind it. It remembers the last piece that was read from it.
 struct Pieces {
-    file: File,
-    /// How many bytes it had when it was described.
-    whole: Option<u64>,
-    /// How many it gave, if they were fewer or more.
-    other: Option<u64>,
+    file: OpenFile,
     /// The one of [`LAST`] that comes after this file.
     last: &'static [u8],
     /// What is left of it.
@@ -349,12 +255,10 @@ struct Pieces {
 }
 
 impl Pieces {
-    fn new(file: File, whole: Option<u64>, settings: &Settings, begin: &::csv::Position) -> Self {
+    fn new(file: OpenFile, settings: &Settings, begin: &::csv::Position) -> Self {
         let last = settings.last();
         Pieces {
             file,
-            whole,
-            other: None,
             last,
             left: last,
             is_over: false,
@@ -379,11 +283,7 @@ impl Pieces {
 
     /// Whether there is a `\n` after this place, and not far from it, or nothing at all.
     fn has_newline(&mut self, place: u64) -> std::io::Result<bool> {
-        let mut next = vec![];
-        self.file.seek(SeekFrom::Start(place))?;
-        let mut rest = BufReader::new(&self.file).take(PIECE as u64);
-        rest.read_until(b'\n', &mut next)?;
-        self.file.seek(SeekFrom::Start(self.end))?;
+        let next = self.file.line_at(place)?;
         Ok(next.is_empty() || next.ends_with(b"\n"))
     }
 
@@ -408,18 +308,6 @@ impl Read for Pieces {
         let is_first = self.piece.is_empty() && self.end > 0;
         let most = if is_first { 1 } else { into.len() };
         let mut size = self.file.read(&mut into[..most])?;
-        // A row at an end that is somewhere else can be half of one. Behind the last row reading goes on after the
-        // line end that it did not have, so there it begins one byte further.
-        let now = self.end + size as u64;
-        let is_other = |whole: u64| match size {
-            0 => now < whole.max(begin),
-            _ => now > whole.max(begin),
-        };
-        if self.whole.is_some_and(is_other) {
-            self.other = Some(now);
-            let what = "it does not end where it did when it was read before";
-            return Err(std::io::Error::other(what));
-        }
         if size == 0 {
             size = self.left.read(into)?;
             self.is_over = size == 0;
@@ -457,14 +345,6 @@ impl<T> fmt::Debug for CsvReader<T> {
 }
 
 impl Settings {
-    fn error(&self, what: &str, error: impl Into<BoxError>) -> Error {
-        Error::new(
-            ErrorKind::Function,
-            format!("cannot {what} {}", self.path.display()),
-        )
-        .because(error)
-    }
-
     /// A setting that could not be followed is refused (R30).
     fn check(&self) -> Result<()> {
         let refuse = |what: String| Err(Error::new(ErrorKind::Misuse, what).into());
@@ -498,41 +378,6 @@ impl Settings {
         last.expect("four bytes cannot be five letters")
     }
 
-    /// Where the header is, or the first row if there is none.
-    fn begin(&self, file: &File) -> Result<::csv::Position> {
-        let failed = |e| self.error("read", e);
-        let (mut bytes, mut file, mut part) = (0, BufReader::new(file), vec![]);
-        let mut gap = Gap {
-            comment: None,
-            line: 1,
-            at: At::Begin,
-        };
-        for line in 0..self.skip {
-            let before = bytes;
-            gap.at = At::Comment(false);
-            // It can be longer than the memory.
-            while matches!(gap.at, At::Comment(_)) {
-                part.clear();
-                let mut some = Read::by_ref(&mut file).take(PIECE as u64);
-                bytes += some.read_until(b'\n', &mut part).map_err(failed)? as u64;
-                gap.pass(&part).map_err(failed)?;
-                if part.is_empty() {
-                    break;
-                }
-            }
-            if bytes == before {
-                let what = format!("it has {line} lines, and {} are to be skipped", self.skip);
-                return Err(self.error("read", what).into());
-            }
-            if let At::Comment(true) = gap.at {
-                return Err(self.error("read", can_hide_rows(gap.line)).into());
-            }
-        }
-        let mut begin = ::csv::Position::new();
-        begin.set_byte(bytes).set_line(self.skip + 1);
-        Ok(begin)
-    }
-
     /// A row that begins on this line, with its fields trimmed and decoded.
     fn clean(&self, row: &::csv::ByteRecord, line: u64) -> Result<::csv::ByteRecord> {
         let mut clean = ::csv::ByteRecord::with_capacity(row.as_slice().len(), row.len());
@@ -542,20 +387,8 @@ impl Settings {
                     field = rest;
                 }
             }
-            match self.decode {
-                Some(decode) => {
-                    let text = decode(field).map_err(|error| NotDecoded {
-                        line,
-                        field: n,
-                        // It gets nothing but these bytes. So they are to blame, unless it says something else.
-                        error: if has::<Said>(&*error) {
-                            error
-                        } else {
-                            bad(error)
-                        },
-                    })?;
-                    clean.push_field(text.as_bytes());
-                }
+            match self.file.decoded(field, line, Some(n))? {
+                Some(text) => clean.push_field(text.as_bytes()),
                 None => clean.push_field(field),
             }
         }
@@ -563,53 +396,12 @@ impl Settings {
         Ok(clean)
     }
 
-    /// Opens the file. Whatever can be read only once is refused, and so nothing is opened that would wait for
-    /// somebody to write.
-    fn file(&self) -> Result<File> {
-        self.check()?;
-        let path = &self.path;
-        let about = std::fs::metadata(path).map_err(|e| self.error("open", e))?;
-        if !about.is_file() {
-            return Err(self.error("read", NO_FILE).into());
-        }
-        let open = || File::open(path).map_err(|e| self.error("open", e));
-        let (file, mut other) = (open()?, open()?);
-        // On macOS `/dev/stdin` can look like a file, but whoever opens it goes on where the last one stopped.
-        let moved = other.seek(SeekFrom::Start(1));
-        let place = moved.and_then(|_| (&file).stream_position());
-        match place.map_err(|e| self.error("read", e))? {
-            0 => Ok(file),
-            _ => Err(self.error("read", NO_FILE).into()),
-        }
-    }
-
     /// The `csv` crate does not say that its error was caused by one of the file.
     fn broken(&self, what: &str, error: ::csv::Error) -> Error {
         match error.into_kind() {
-            ::csv::ErrorKind::Io(error) => self.error(what, error),
-            other => self.error(what, format!("{other:?}")),
+            ::csv::ErrorKind::Io(error) => self.file.error(what, error),
+            other => self.file.error(what, format!("{other:?}")),
         }
-    }
-}
-
-/// A field that [`decode`](Csv::decode) could not read. The error it returned is the cause of this one, with its mark.
-#[derive(Debug)]
-struct NotDecoded {
-    line: u64,
-    field: usize,
-    error: BoxError,
-}
-
-impl fmt::Display for NotDecoded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let NotDecoded { line, field, error } = self;
-        write!(f, "line {line}, field {field}: {error}")
-    }
-}
-
-impl std::error::Error for NotDecoded {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.error)
     }
 }
 
@@ -620,64 +412,21 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
     // It has nothing but whole numbers.
     const EXACT: bool = true;
 
-    /// The size of the file and a fingerprint of all of it, or its time.
     async fn describe(&self) -> Result<Value> {
-        let failed = |e| self.settings.error("read", e);
-        // A reader has seen that it is another one. Its size and its time may not tell.
-        if let Some(bytes) = lock(&self.known).other {
-            return Ok(json!({ "csv": { "bytes read": bytes } }));
-        }
-        let mut file = self.settings.file()?;
-        let about = file.metadata().map_err(failed)?;
-        if self.settings.by_time {
-            let time = about.modified().map_err(failed)?;
-            let (sign, since) = match time.duration_since(SystemTime::UNIX_EPOCH) {
-                Ok(since) => ("", since),
-                Err(before) => ("-", before.duration()),
-            };
-            let time = format!("{sign}{}.{:09}", since.as_secs(), since.subsec_nanos());
-            let what = json!({ "csv": { "bytes": about.len(), "time": time } });
-            lock(&self.known).read = Some((about.len(), what.clone()));
-            return Ok(what);
-        }
-        let stamp = about.modified().ok().map(|time| (about.len(), time));
-        if let Known {
-            read: Some((_, what)),
-            stamp: Some(then),
-            ..
-        } = &*lock(&self.known)
-        {
-            if stamp == Some(*then) {
-                return Ok(what.clone());
-            }
-        }
-        // One that was written just now can be written again without getting another time.
-        let stamp = stamp.filter(|(_, time)| time.elapsed().is_ok_and(|age| age > FRESH));
-        let (mut size, mut fingerprint) = (0, Fingerprint::default());
-        let mut piece = Vec::with_capacity(PIECE);
-        loop {
-            piece.clear();
-            let mut read = Read::by_ref(&mut file).take(PIECE as u64);
-            read.read_to_end(&mut piece).map_err(failed)?;
-            if piece.is_empty() {
-                break;
-            }
-            size += piece.len() as u64;
-            fingerprint.add(&piece);
-            // A large file takes a while, and the leases have to be renewed.
-            tokio::task::yield_now().await;
-        }
-        let fingerprint = format!("{:016x}", fingerprint.0);
-        let what = json!({ "csv": { "bytes": size, "fingerprint": fingerprint } });
-        let mut known = lock(&self.known);
-        (known.read, known.stamp) = (Some((size, what.clone())), stamp);
-        Ok(what)
+        self.settings.check()?;
+        self.settings.file.describe("csv").await
     }
 
     async fn open(&self, after: Option<CsvPosition>) -> Result<CsvReader<T>> {
-        let file = self.settings.file()?;
-        let whole = lock(&self.known).read.as_ref().map(|(bytes, _)| *bytes);
-        let begin = self.settings.begin(&file)?;
+        self.settings.check()?;
+        let mut file = self.settings.file.open()?;
+        // Where the header is, or the first row if there is none.
+        let skipped = self
+            .settings
+            .file
+            .skip_lines(&mut file, self.settings.skip)?;
+        let mut begin = ::csv::Position::new();
+        begin.set_byte(skipped).set_line(self.settings.skip + 1);
         let mut rows = ::csv::ReaderBuilder::new()
             .delimiter(self.settings.delimiter)
             .quoting(self.settings.quotes)
@@ -685,7 +434,7 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
             .escape(self.settings.escape)
             .comment(self.settings.comment)
             .flexible(self.settings.flexible)
-            .from_reader(Pieces::new(file, whole, &self.settings, &begin));
+            .from_reader(Pieces::new(file, &self.settings, &begin));
         // The first row is read here, wherever it is. A seek would look for it at the top of the file, unless it is
         // told that it has it already.
         rows.set_byte_headers(::csv::ByteRecord::new());
@@ -698,13 +447,17 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
             .map_err(|e| self.settings.broken("read the first row of", e))?;
         if rows.get_ref().is_open(&first) {
             let what = "a quote in it is never closed";
-            return Err(self.settings.error("read the first row of", what).into());
+            return Err(self
+                .settings
+                .file
+                .error("read the first row of", what)
+                .into());
         }
         // In a file without any `\n` the first comment goes on to the end, and the rows before it would be written
         // already.
         let end = rows.position().clone();
         if self.settings.comment.is_some() && end.line() == 1 {
-            let failed = |e| self.settings.error("read", e);
+            let failed = |e| self.settings.file.error("read", e);
             if !rows.get_mut().has_newline(end.byte()).map_err(failed)? {
                 return Err(failed(can_hide_rows(1)).into());
             }
@@ -714,7 +467,7 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
             true if rows.get_ref().is_over => Some(::csv::ByteRecord::new()),
             true => {
                 let names = self.settings.clean(&first, rows.get_ref().gap.line);
-                Some(names.map_err(|e| self.settings.error("read the first row of", e))?)
+                Some(names.map_err(|e| self.settings.file.error("read the first row of", e))?)
             }
             false => None,
         };
@@ -736,7 +489,6 @@ impl<T: DeserializeOwned + Send> Source for Csv<T> {
         }
         Ok(CsvReader {
             settings: self.settings.clone(),
-            known: self.known.clone(),
             rows,
             header,
             row: ::csv::ByteRecord::new(),
@@ -750,7 +502,8 @@ impl<T: DeserializeOwned> CsvReader<T> {
     fn item(&self) -> Result<T> {
         let names = self.header.as_ref();
         let is_short = names.is_some_and(|names| names.len() > self.row.len());
-        let Exact(item) = if is_short || self.settings.trim || self.settings.decode.is_some() {
+        let Settings { trim, file, .. } = &self.settings;
+        let Exact(item) = if is_short || *trim || file.decode.is_some() {
             // The names of fields that are not there would be an error, also of columns that nobody wants.
             let short = names.filter(|_| is_short).cloned().map(|mut names| {
                 names.truncate(self.row.len());
@@ -774,12 +527,9 @@ impl<T: DeserializeOwned + Send> Reader for CsvReader<T> {
     async fn next(&mut self) -> Result<Option<Record<T, CsvPosition>>> {
         let at = self.rows.position().clone();
         let ready = self.rows.get_mut().go_on(&at);
-        ready.map_err(|e| self.settings.error("read", e))?;
+        ready.map_err(|e| self.settings.file.error("read", e))?;
         let read = self.rows.read_byte_record(&mut self.row);
-        // The engine asks what the file is now, and hears it from `describe`. It does not save what it has read since
-        // the last chunk then, as it would after an error.
-        if let Some(bytes) = self.rows.get_ref().other {
-            lock(&self.known).other = Some(bytes);
+        if (self.settings.file).has_other_end(&self.rows.get_ref().file) {
             return Ok(None);
         }
         if let Ok(false) = read {
@@ -799,7 +549,7 @@ impl<T: DeserializeOwned + Send> Reader for CsvReader<T> {
         }
         if self.rows.get_ref().is_open(&self.row) {
             let what = format!("a quote in the row on line {line} is never closed");
-            return Err(self.settings.error("read", what).into());
+            return Err(self.settings.file.error("read", what).into());
         }
         if self.rows.get_ref().is_over {
             return Ok(None);
@@ -1010,58 +760,16 @@ fn worth(text: &str) -> Option<(bool, String, i64)> {
     Some((text.starts_with('-'), digits, power))
 }
 
-/// How much is read at once for the fingerprint.
-const PIECE: usize = 1 << 20;
-
-/// Some file systems keep the time of a file in steps of two seconds.
-const FRESH: Duration = Duration::from_secs(3);
-
-/// Tells files apart that differ by accident. It has to be the same in every version, because it is
-/// stored.
-struct Fingerprint(u64);
-
-impl Default for Fingerprint {
-    fn default() -> Self {
-        Fingerprint(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fingerprint {
-    /// Every call but the last one gets a multiple of 8 bytes.
-    fn add(&mut self, bytes: &[u8]) {
-        for word in bytes.chunks(8) {
-            let mut whole = [0; 8];
-            whole[..word.len()].copy_from_slice(word);
-            self.0 = (self.0 ^ u64::from_le_bytes(whole)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            // A product only carries upwards. This brings the upper bits down again.
-            self.0 ^= self.0 >> 32;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::file;
+    use std::path::PathBuf;
 
     #[derive(Debug, Deserialize, PartialEq)]
     struct Order {
         id: i64,
         note: String,
-    }
-
-    /// Deletes its file at the end of the test.
-    struct Temporary(PathBuf);
-
-    impl Drop for Temporary {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    impl AsRef<Path> for Temporary {
-        fn as_ref(&self) -> &Path {
-            &self.0
-        }
     }
 
     /// The engine does not try this with every row of a file.
@@ -1075,13 +783,6 @@ mod tests {
             };
             crate::json::kept(&CsvPosition { line: n, next }).unwrap();
         }
-    }
-
-    fn file(name: &str, text: impl AsRef<[u8]>) -> Temporary {
-        let name = format!("batchwright-{}-{name}.csv", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, text).unwrap();
-        Temporary(path)
     }
 
     async fn rest(
@@ -1616,28 +1317,6 @@ mod tests {
                     assert_eq!((inside.count, Some(inside.rate)), (5, expected));
                 }
                 Err(error) => assert_eq!(expected, None, "{error}"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_fingerprint_stays_the_same() {
-        let of = |pieces: &[&[u8]]| {
-            let mut fingerprint = Fingerprint::default();
-            pieces.iter().for_each(|piece| fingerprint.add(piece));
-            fingerprint.0
-        };
-        assert_eq!(of(&[]), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(of(&[b"batchwright"]), 0x365d_e113_0daa_26bb);
-        assert_eq!(of(&[b"batchwri", b"ght"]), of(&[b"batchwright"]));
-        // Changes in the upper bits of two words must not cancel each other.
-        let text = *b"AAAAAAAAAAAAAAAAAAAAAAAA";
-        let mut seen = std::collections::BTreeSet::from([of(&[&text])]);
-        for first in 0..24 {
-            for second in first + 1..24 {
-                let mut other = text;
-                (other[first], other[second]) = (b'a', b'a');
-                assert!(seen.insert(of(&[&other])), "{first} and {second}");
             }
         }
     }

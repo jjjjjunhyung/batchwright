@@ -3,7 +3,7 @@
 [[change]]
 rule = 'R21'
 what = 'it is forgotten what the function for `decode` says about its error'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'error: if has::<Said>(&*error) {'
 replace = 'error: if false {'
 test = 'batchwright-testkit::sources::r21_an_error_of_decode_says_who_is_to_blame'
@@ -153,7 +153,7 @@ test = 'batchwright::lib::files::csv::tests::r26_a_type_that_asks_for_any_value_
 [[change]]
 rule = 'R26'
 what = 'rows are left out with a comment that has another line end in it'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = '(At::Comment(true), _) => return Err(can_hide_rows(self.line)),'
 replace = '(At::Comment(true), _) => self.at = At::Comment(false),'
 test = 'batchwright-testkit::sources::r26_a_comment_that_can_have_rows_in_it_ends_the_step'
@@ -161,7 +161,7 @@ test = 'batchwright-testkit::sources::r26_a_comment_that_can_have_rows_in_it_end
 [[change]]
 rule = 'R26'
 what = 'all rows are left out if the file ends while a line is skipped'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'if let At::Comment(true) = gap.at {'
 replace = 'if false {'
 test = 'batchwright-testkit::sources::r26_a_file_that_ends_its_lines_in_another_way_is_refused_wherever_the_first_one_ends'
@@ -169,7 +169,7 @@ test = 'batchwright-testkit::sources::r26_a_file_that_ends_its_lines_in_another_
 [[change]]
 rule = 'R28'
 what = 'the content of a file does not count'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'format!("{:016x}", fingerprint.0)'
 replace = 'fingerprint.0 == 0'
 test = 'batchwright-testkit::sources::r28_a_file_with_other_content_is_refused'
@@ -177,7 +177,7 @@ test = 'batchwright-testkit::sources::r28_a_file_with_other_content_is_refused'
 [[change]]
 rule = 'R28'
 what = 'only the beginning of a file counts'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = '''
             fingerprint.add(&piece);
 '''
@@ -191,7 +191,7 @@ test = 'batchwright-testkit::sources::r28_a_change_at_the_beginning_or_the_end_o
 [[change]]
 rule = 'R28'
 what = 'a file is read once and never looked at again'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'if stamp == Some(*then) {'
 replace = 'if stamp.is_some() || then.0 == 0 {'
 test = 'batchwright-testkit::sources::r28_a_file_is_read_again_if_its_time_or_its_size_changed'
@@ -199,7 +199,7 @@ test = 'batchwright-testkit::sources::r28_a_file_is_read_again_if_its_time_or_it
 [[change]]
 rule = 'R28'
 what = 'a pipe is opened, and that can wait for ever'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'if !about.is_file() {'
 replace = 'if about.is_dir() {'
 test = 'batchwright-testkit::sources::r28_a_pipe_is_refused_before_anything_is_read'
@@ -207,7 +207,7 @@ test = 'batchwright-testkit::sources::r28_a_pipe_is_refused_before_anything_is_r
 [[change]]
 rule = 'R28'
 what = 'a file may end somewhere else than it did for its description'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'if self.whole.is_some_and(is_other) {'
 replace = 'if false && self.whole.is_some_and(is_other) {'
 test = 'batchwright-testkit::sources::r28_a_row_at_an_end_that_is_somewhere_else_is_not_read'
@@ -215,23 +215,23 @@ test = 'batchwright-testkit::sources::r28_a_row_at_an_end_that_is_somewhere_else
 [[change]]
 rule = 'R28'
 what = 'a file may have more bytes than it had for its description'
-file = 'crates/batchwright/src/files/csv.rs'
-find = '_ => now > whole.max(begin),'
+file = 'crates/batchwright/src/files.rs'
+find = '_ => now > whole,'
 replace = '_ => false,'
 test = 'batchwright-testkit::sources::r28_a_row_at_an_end_that_is_somewhere_else_is_not_read'
 
 [[change]]
 rule = 'R28'
 what = 'whoever goes on after the last row finds a file that is too long'
-file = 'crates/batchwright/src/files/csv.rs'
-find = '0 => now < whole.max(begin),'
+file = 'crates/batchwright/src/files.rs'
+find = '0 => now < whole,'
 replace = '0 => now != whole,'
 test = 'batchwright-testkit::sources::r28_a_file_that_ended_somewhere_else_is_another_one'
 
 [[change]]
 rule = 'R28'
 what = 'the size and the time of a file count for more than its end'
-file = 'crates/batchwright/src/files/csv.rs'
+file = 'crates/batchwright/src/files.rs'
 find = 'lock(&self.known).other = Some(bytes);'
 replace = 'lock(&self.known).other = Some(bytes).filter(|_| false);'
 test = 'batchwright-testkit::sources::r28_a_file_that_ended_somewhere_else_is_another_one'
