@@ -667,6 +667,60 @@ async fn r21_no_more_than_a_share_of_the_records_is_set_aside() {
     }
 }
 
+/// Whatever happens, the limits count over all starts, and each item that is set aside has its text. With a share of a quarter the first two bad
+/// ones are fine, and with a third one every start ends in front of it. Then nothing behind that is ever saved.
+#[test]
+fn r21_every_start_ends_at_the_same_item_whatever_happens() {
+    for (bad, ends) in [(vec![4, 9], false), (vec![4, 7], true)] {
+        for (chunks, writes) in [(2, true), (5, true), (5, false)] {
+            let all = bad.clone();
+            let program = move |p: Process| {
+                let bad = all.clone();
+                async move {
+                    one_step(&p, async |step| {
+                        let items = step.read(p.numbers(1..=10)).chunks(chunks);
+                        let items = items.max_reject_share(0.25, 4).keep_rejected(as_json);
+                        if writes {
+                            let write = async |tx: &mut SimTx, items: &[i64]| {
+                                if items.iter().any(|n| bad.contains(n)) {
+                                    tx.fail(Cause::Data).await?;
+                                }
+                                insert(tx, items).await
+                            };
+                            return items.write(write).await;
+                        }
+                        let items = items.map(async |n| match bad.contains(&n) {
+                            true => Err("bad")?,
+                            false => Ok(n),
+                        });
+                        items.write(insert).await
+                    })
+                    .await
+                }
+            };
+            let bad = bad.clone();
+            let explorer = Explorer::new(program, move |sim: &Sim, _: &Case| {
+                // 2 of 7 would be more than a quarter.
+                let last = if ends { 6 } else { 10 };
+                let good: Vec<_> = (1..=last).filter(|n| !bad.contains(n)).collect();
+                assert_eq!(sim.keys("rows"), good);
+                assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+                let aside = texts(sim);
+                let expected = bad.iter().filter(|n| **n <= last);
+                let expected = expected.map(|n| (*n as u64, Some(n.to_string())));
+                assert_eq!(aside, expected.collect());
+                assert_eq!(sim.parts()[0].position, Some(last.into()));
+                assert_eq!(sim.parts()[0].done, !ends);
+            });
+            let explorer = explorer.pairs(150);
+            match ends {
+                true => explorer.fails().run(),
+                false => explorer.run(),
+            };
+        }
+    }
+}
+
 /// Both limits hold, and whichever is reached first ends the step.
 #[tokio::test(start_paused = true)]
 async fn r21_the_share_and_the_number_hold_together() {

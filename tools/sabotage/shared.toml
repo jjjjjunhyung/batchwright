@@ -276,12 +276,14 @@ test = 'batchwright-testkit::parts::r15_a_part_has_no_more_time_because_it_has_w
 
 [[change]]
 rule = 'R19'
-what = 'the pauses do not grow'
+what = 'the pauses after an error of the database do not grow'
 file = 'crates/batchwright/src/shared.rs'
 find = '''
-        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+            self.quick = self.quick.saturating_add(1);
 '''
-replace = ''
+replace = '''
+            self.quick = 0;
+'''
 test = 'batchwright-testkit::chunks::r19_the_pauses_between_two_tries_grow'
 
 [[change]]
@@ -452,12 +454,42 @@ replace = ''
 test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
 
 [[change]]
+rule = 'R19'
+what = 'the pauses between the tries of a function do not grow'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let factor = 4_u32.saturating_pow(tries.saturating_sub(1));'
+replace = 'let factor = 1_u32.saturating_pow(tries);'
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
+rule = 'R19'
+what = 'all that wait for the same service come back at the same moment'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            pause += self.dice.part_of(pause / RANDOM_PART);
+'''
+replace = ''
+test = 'batchwright-testkit::reading::r19_not_all_come_back_at_the_same_moment'
+
+[[change]]
 rule = 'R21'
 what = 'a reason is stored whole'
 file = 'crates/batchwright/src/shared.rs'
 find = 'text.chars().take(4_000);'
 replace = 'text.chars().take(40_000);'
 test = 'batchwright-testkit::chunks::r21_a_reason_has_at_most_4000_characters'
+
+[[change]]
+rule = 'R21'
+what = 'others see the position of an item that is set aside as it is'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+            reject.position = self.held.shared.shown(&reject.position);
+'''
+replace = '''
+            let _ = self.held.shared.shown(&reject.position);
+'''
+test = 'batchwright::lib::chunk::tests::nobody_sees_the_position_of_an_item'
 
 [[change]]
 rule = 'R29'
@@ -523,6 +555,14 @@ replace = ''
 test = 'batchwright-testkit::runs::r30_the_job_cannot_hide_that_it_asked_for_something_impossible'
 
 [[change]]
+rule = 'R30'
+what = 'pauses that begin with zero are accepted'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let is_wrong = first.is_zero() || first > longest'
+replace = 'let is_wrong = first > longest'
+test = 'batchwright-testkit::reading::r30_pauses_that_cannot_be_followed_are_refused'
+
+[[change]]
 rule = 'R31'
 what = 'an error of the database does not name the step'
 file = 'crates/batchwright/src/shared.rs'
@@ -582,6 +622,14 @@ test = 'batchwright-testkit::runs::r31_the_job_can_keep_data_out_of_the_tables'
 rule = 'R32'
 what = 'nobody hears that a start waits for something'
 file = 'crates/batchwright/src/shared.rs'
-find = 'if self.pause >= WORTH_A_WARNING {'
+find = 'if failing >= WORTH_A_WARNING {'
 replace = 'if false {'
 test = 'batchwright-testkit::events::r32_a_start_says_why_it_waits'
+
+[[change]]
+rule = 'R32'
+what = 'every try is a warning'
+file = 'crates/batchwright/src/shared.rs'
+find = 'const WORTH_A_WARNING: Duration = Duration::from_secs(1);'
+replace = 'const WORTH_A_WARNING: Duration = Duration::ZERO;'
+test = 'batchwright-testkit::events::r32_a_try_is_worth_a_warning_once_the_same_thing_fails_for_a_second'

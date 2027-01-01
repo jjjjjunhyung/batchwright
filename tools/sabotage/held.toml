@@ -521,6 +521,22 @@ replace = '(async {'
 test = 'batchwright-testkit::parts::r11_what_was_put_aside_does_not_go_on_at_any_moment'
 
 [[change]]
+rule = 'R15'
+what = 'the error of a part that saves nothing does not say how far its chunk was'
+file = 'crates/batchwright/src/held.rs'
+find = 'if of > 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::functions::r15_the_error_of_a_part_that_saves_nothing_says_what_to_do'
+
+[[change]]
+rule = 'R15'
+what = 'the last error that passes is not the cause of a part that saves nothing'
+file = 'crates/batchwright/src/held.rs'
+find = 'Some(trouble) => error.because(trouble),'
+replace = 'Some(_) => error,'
+test = 'batchwright-testkit::functions::r15_the_last_error_that_passes_is_the_cause_of_a_part_that_saves_nothing'
+
+[[change]]
 rule = 'R20'
 what = 'a start does not remember a function if the code of the job panics while the engine says what it has asked'
 file = 'crates/batchwright/src/held.rs'

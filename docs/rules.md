@@ -430,8 +430,8 @@ of the kind `Misuse`, and nothing of the chunk is saved, so that every start end
 record of the next chunk. So the engine reads one record more before it saves a chunk, and looks at that one as well. It also
 compares the first record behind a position with that position, because a source could begin at it and not behind it. The
 sources of this crate see to this themselves, and are not asked for more than the chunk: a query of `pages` for what is not
-done yet gives other rows once these are saved. If a source fails in the place of the second record, nobody can look, and what
-was read before is saved (R16).
+done yet gives other rows once these are saved. If a source fails in the place of the second record, or has not given it when
+the time of the chunk is over (`or_after`), nobody can look, and what was read before is saved (R16).
 
 A reader hears what is saved (`saved`): the position behind which the next start would begin, after each save that moves it, and
 between two calls for a record. So a source can acknowledge messages, or forget what it keeps. If that fails, it is as if the

@@ -159,6 +159,18 @@ replace = '.finish(&Ending::Completed(stored.clone()), Instant::now())'
 test = 'batchwright-testkit::runs::r12_a_run_that_was_completed_by_another_start_is_not_completed_again_without_its_work'
 
 [[change]]
+rule = 'R19'
+what = 'the pauses of a job are not followed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        self.settings.pauses = Pauses::new(pauses);
+'''
+replace = '''
+        let _ = Pauses::new(pauses);
+'''
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
 rule = 'R29'
 what = 'the job can hide that it was asked to stop'
 file = 'crates/batchwright/src/job.rs'

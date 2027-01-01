@@ -606,6 +606,18 @@ replace = 'ErrorKind::Lost => lost(),'
 test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it'
 
 [[change]]
+rule = 'R19'
+what = 'the pauses of a step are not followed'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.pauses = Pauses::new(pauses);
+'''
+replace = '''
+        let _ = Pauses::new(pauses);
+'''
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
 rule = 'R21'
 what = 'other parts are begun although it is no use to go on'
 file = 'crates/batchwright/src/step.rs'

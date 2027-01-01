@@ -3,10 +3,10 @@
 //! The [explorer](crate::explore) tries every fault at every point of one job. This goes the other way round: each case is another job,
 //! with other items, settings and errors. Each of its starts has settings of its own, and some are dropped in the middle or asked to stop.
 //! After each of them, and at the end, the model looks at every item.
-//! - [`write`] is about steps that write.
-//! - [`send`] is about steps that send, with a receiver that remembers what it got.
-//! - [`many`] has several processes at once for both.
-//! - [`faulty`] is a database whose processes have bad luck.
+//! - [`mod@write`] is about steps that write.
+//! - [`mod@send`] is about steps that send, with a receiver that remembers what it got.
+//! - [`mod@many`] has several processes at once for both.
+//! - [`mod@faulty`] is a database whose processes have bad luck.
 //!
 //! The tests run some cases that are always the same ones. For more of them there are two variables of the environment: `BATCHWRIGHT_CASES` says
 //! how many, and `BATCHWRIGHT_SEED` with which one to begin.
