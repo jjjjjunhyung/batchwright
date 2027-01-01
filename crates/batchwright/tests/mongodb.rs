@@ -4015,8 +4015,22 @@ async fn r30_a_pool_that_is_too_small_is_refused() {
 #[tokio::test]
 async fn r30_an_address_with_a_load_balancer_is_refused() {
     let refused = Mongo::connect("mongodb://localhost/?loadBalanced=true", "shop").await;
-    let refused = refused.expect_err("nobody said a word").to_string();
-    assert!(refused.contains("loadBalanced"), "{refused}");
+    let refused = refused.expect_err("nobody said a word");
+    assert_eq!(refused.kind(), ErrorKind::Misuse);
+    assert!(refused.to_string().contains("loadBalanced"), "{refused}");
+}
+
+/// The error is one of this crate, with the words of the driver behind it. Nobody gets further by starting again later.
+#[tokio::test]
+async fn r31_an_address_that_is_none_is_refused() {
+    let refused = Mongo::connect("localhost/shop", "shop").await;
+    let refused = refused.expect_err("nobody said a word");
+    assert_eq!(refused.to_string(), "cannot connect to the database");
+    assert_ne!(refused.kind(), ErrorKind::Unavailable);
+    assert!(
+        format!("{refused:?}").contains("connection string"),
+        "{refused:?}"
+    );
 }
 
 /// Whoever completes the run takes away the leases that are left. If it does not come to that, for example because another server

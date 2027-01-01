@@ -401,7 +401,12 @@ impl Mongo {
     /// its calls is cut off, the driver (3.11) takes the late answer for that of the next call, the answer to
     /// that one for the next again, and so on, also after the transaction. But every call of the engine has a
     /// time limit.
-    pub async fn connect(uri: &str, database: &str) -> Result<Self> {
+    pub async fn connect(uri: &str, database: &str) -> Result<Self, Error> {
+        let connected = Self::connect_to(uri, database).await;
+        connected.map_err(|e| error("connect to the database", e))
+    }
+
+    async fn connect_to(uri: &str, database: &str) -> Result<Self> {
         let mut options = ClientOptions::parse(uri).await?;
         if options.load_balanced == Some(true) {
             let what = "`loadBalanced=true` does not work, because the driver mixes up answers after a time limit";
