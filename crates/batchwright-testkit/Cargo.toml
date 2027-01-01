@@ -16,6 +16,10 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "ti
 tracing.workspace = true
 
 [dev-dependencies]
+# What a job can unpack its files with.
+flate2 = "1.1"
+zstd = { version = "0.13.3", default-features = false }
+rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 # The driver of MongoDB turns this on for the whole program, and objects with the same fields can be
 # different texts then.
 serde_json = { workspace = true, features = ["preserve_order"] }
