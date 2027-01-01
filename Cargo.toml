@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# It needs the published 0.1.0 and has a lock file of its own, see its Cargo.toml.
+exclude = ["crates/batchwright-upgrade"]
 
 [workspace.package]
 version = "0.1.0"
