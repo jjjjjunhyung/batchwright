@@ -103,6 +103,10 @@ pub use chunk::{Doubt, FilterMap, Keep, Map, Process, Reading};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
 pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
+#[cfg(feature = "csv")]
+pub use files::packed::PackedFile;
+#[cfg(feature = "csv")]
+pub use files::pieces::Piece;
 pub use job::{Job, Report, Spawned};
 pub use json::as_json;
 pub use progress::{Progress, Times};

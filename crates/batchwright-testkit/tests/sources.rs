@@ -924,9 +924,9 @@ async fn r21_an_error_of_decode_says_who_is_to_blame() {
     assert_eq!(sim.keys("rows"), [1, 5]);
     let rejects = sim.rejects().into_iter().map(|r| (r.kind, r.reason));
     let reasons = [
-        "line 3, field 1: no such letter",
-        "line 5, field 1: connection refused",
-        "line 6, field 1: connection refused",
+        "column `name`: line 3, field 1: no such letter",
+        "column `name`: line 5, field 1: connection refused",
+        "column `name`: line 6, field 1: connection refused",
     ];
     assert!(rejects.eq(reasons.map(|reason| ("read", reason.to_string()))));
 
