@@ -308,7 +308,7 @@ impl Job {
     /// Nine tenths of the time are for the chunks and functions that are under way. What still works after that is cut off: its
     /// transaction is undone, and items on their way out are in doubt, as after a crash. But its part is given back, so the next start goes on
     /// at once, and the error of this one says what was cut off. The rest of the time is for that, also if the database does not
-    /// answer.
+    /// answer. So with less than some seconds there is hardly time for it, and the next start may have to wait for the lease.
     ///
     /// The time begins when this process hears of the wish. Only a function that computes without letting go of its thread can make it
     /// longer.
