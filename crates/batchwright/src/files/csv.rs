@@ -1,6 +1,6 @@
 //! Delimited files.
 
-use super::{At, Gap, LONGEST, OpenFile, SourceFile, can_hide_rows};
+use super::{At, Gap, LONGEST, MARK, OpenFile, SourceFile, can_hide_rows};
 use crate::error::{Error, ErrorKind, Result};
 use crate::source::{Reader, Record, Source};
 use serde::de::{
@@ -317,8 +317,7 @@ impl Read for Pieces {
             self.piece.clear();
             self.piece.extend_from_slice(piece);
             if self.end == 0 {
-                // The mark is no part of the first line.
-                piece = piece.strip_prefix(b"\xef\xbb\xbf").unwrap_or(piece);
+                piece = piece.strip_prefix(MARK).unwrap_or(piece);
             }
             self.end += size as u64;
             self.gap.pass(piece)?;

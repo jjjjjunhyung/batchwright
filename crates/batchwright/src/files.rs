@@ -52,6 +52,9 @@ const NO_FILE: &str = "it is no file, or one that can be read only once, such as
 /// the memory.
 const LONGEST: u64 = 64 << 20;
 
+/// What a file can begin with to say that it is UTF-8. It is no part of the first line.
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
 /// How much is read at once for the fingerprint.
 const PIECE: usize = 1 << 20;
 
