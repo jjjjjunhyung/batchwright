@@ -516,7 +516,7 @@ async fn survives_at(
         end.completed();
     } else {
         let error = end.error();
-        assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
         assert_eq!(sim.keys("rows"), written);
         sleep(Duration::from_secs(outage)).await;
         sim.process("b").start(import).await.completed();
@@ -569,7 +569,7 @@ async fn r19_a_start_that_has_lost_its_database_ends_after_two_minutes() {
     };
     let a = sim.process("a").on("commit", 1, Fault::Outage(10_000));
     let error = a.start(work).await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
     let took = sim.elapsed().as_secs();
     assert!((120..150).contains(&took), "it took {took} seconds");
 }
@@ -645,7 +645,7 @@ async fn r19_the_pauses_between_two_tries_grow() {
             .await
     });
     let error = end.await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
     let tries = tries.into_inner();
     let ended = sim.elapsed().as_secs_f64() - tries[0];
     assert!((115.0..=125.0).contains(&ended), "{ended}");
@@ -831,7 +831,7 @@ async fn r19_a_function_that_always_fails_is_tried_for_two_minutes() {
         items.write(insert).await
     });
     let error = end.await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
     let ended = sim.elapsed().as_secs();
     assert!((115..=125).contains(&ended), "{ended}");
     assert!(sim.rejects().is_empty());
@@ -883,7 +883,8 @@ async fn r31_an_error_says_who_stayed_away() {
         let away = Fault::Outage(1000);
         let a = Sim::new(1).process("a").on(point, 2, away);
         let error = a.start(import).await.error();
-        assert_eq!(error.kind(), ErrorKind::Database, "{point}: {error:?}");
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{point}: {error:?}");
+        assert_eq!(error.exit_code(), 75, "it is enough to start again later");
     }
     let end = start(Sim::new(1).process("a"), async |step| {
         let orders = step.read(records(1..=7));
@@ -893,6 +894,7 @@ async fn r31_an_error_says_who_stayed_away() {
     });
     let error = end.await.error();
     assert_eq!(error.kind(), ErrorKind::Function, "{error:?}");
+    assert_eq!(error.exit_code(), 1);
 }
 
 /// An error type of the job itself. What happened is in its `source`.
@@ -3490,7 +3492,7 @@ async fn r19_a_start_without_a_database_ends_after_two_minutes_also_while_it_cou
         };
         let a = sim.process("a").on(point, 1, Fault::Outage(100_000));
         let error = a.start(load).await.error();
-        assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
         let took = sim.elapsed().as_secs();
         assert!((115..=135).contains(&took), "away at `{point}`: {took} s");
     }

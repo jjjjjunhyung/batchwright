@@ -1693,7 +1693,7 @@ async fn r14_a_start_fails_when_it_cannot_find_out_whether_a_part_is_done() {
         match a.start(program).await {
             End::Returned(Ok(_)) => assert!(moved.get(), "nobody hears of it: {}", sim.log()),
             End::Returned(Err(error)) => {
-                assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+                assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
                 assert!(!moved.get());
                 told += 1;
             }
@@ -2513,7 +2513,7 @@ async fn r15_a_function_that_leaves_its_transaction_alone_ends_sooner() {
             .await?)
     };
     let (error, took) = never_ends(work).await;
-    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.to_string().contains("`step`"), "{error}");
     let patience = Duration::from_secs(120);
     assert!(took >= patience && took < patience + 2 * LEASE, "{took:?}");
@@ -2878,7 +2878,7 @@ async fn r15_a_start_ends_although_the_database_never_answers_again() {
         let error = job(a, work).await.unwrap_err();
         assert_eq!(
             error.kind(),
-            ErrorKind::Database,
+            ErrorKind::Unavailable,
             "from {first} on: {error}"
         );
         let took = sim.elapsed();

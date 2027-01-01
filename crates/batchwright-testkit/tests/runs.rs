@@ -2306,7 +2306,7 @@ async fn r30_a_patience_of_zero_is_followed_and_nothing_is_tried_again() {
         .process("a")
         .on("begin", 2, Fault::FailBefore(Cause::Passing));
     let error = a.start(import).await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert_eq!(names(&a).iter().filter(|name| **name == "begin").count(), 2);
     assert_eq!(sim.keys("orders"), [1, 2, 3]);
 }
@@ -3028,7 +3028,7 @@ async fn r19_the_steps_of_a_completed_run_are_asked_for_again() {
 
     let c = sim.process("c").on("steps", 1, Fault::Outage(100_000));
     let error = c.start(import).await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
 }
 
 /// The first file is broken for `a`, which thinks about it for a while. Meanwhile `b` takes this file and works on it. Then the job

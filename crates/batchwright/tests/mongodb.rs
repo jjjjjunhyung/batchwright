@@ -3991,7 +3991,7 @@ async fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
         let error = end
             .expect("it still waits")
             .expect_err("there is no server");
-        assert_eq!(error.kind(), ErrorKind::Database);
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
         let text = format!("{error:?}");
         assert!(text.contains("did not answer"), "{text}");
     }

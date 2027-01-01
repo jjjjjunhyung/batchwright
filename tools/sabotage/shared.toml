@@ -534,9 +534,25 @@ test = 'batchwright-testkit::runs::r31_every_error_names_its_step_and_says_who_f
 rule = 'R31'
 what = 'a database that stays away is the fault of the function'
 file = 'crates/batchwright/src/shared.rs'
-find = 'Cause::Passing => ErrorKind::Database,'
+find = 'Cause::Passing => ErrorKind::Unavailable,'
 replace = 'Cause::Passing => ErrorKind::Function,'
 test = 'batchwright-testkit::chunks::r31_an_error_says_who_stayed_away'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Cause::Passing => ErrorKind::Unavailable,'
+replace = 'Cause::Passing => ErrorKind::Database,'
+test = 'batchwright-testkit::chunks::r31_an_error_says_who_stayed_away'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a call of the engine'
+file = 'crates/batchwright/src/shared.rs'
+find = 'patience.wait(|| unavailable(what, e)).await?;'
+replace = 'patience.wait(|| refused(what, e)).await?;'
+test = 'batchwright-testkit::parts::r15_a_start_ends_although_the_database_never_answers_again'
 
 [[change]]
 rule = 'R31'

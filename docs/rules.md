@@ -429,14 +429,19 @@ a step works the same before `.write` and before `.send`.
 
 ## Errors
 
-**R31. An error names its step and says who failed.** Its kind is `Function` if a function of the job
-returned it, and `Database` if the database refused a call of the engine, stayed away or lost something. A
-part is named with its step, and if a step runs another job, both steps are named. The whole chain of
-reasons is kept, down to the words of the database. The error of the start has all of it, and the row of the
-start its first 4,000 characters.
+**R31. An error names its step and says who failed.** Its kind is `Function` if a function of the job returned it, and
+`Database` if the database refused a call of the engine or has lost something. It is `Unavailable` if the database could
+not be reached, did not answer in time, or said all the time that the same can work later (R19), no matter whether the
+engine has asked it or a function of the job. A part is named with its step, and if a step runs another job, both steps
+are named. The whole chain of reasons is kept, down to the words of the database. The error of the start has all of it,
+and the row of the start its first 4,000 characters.
 
 Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
 text before it is stored or logged. The error that the start returns stays as it is.
+
+The kind also says what to do next, and `exit_code` makes a number of it for whoever has started the program. It is 75 if
+the next start can just go on later (`Stopped`, `Running`, `Unavailable`, `Lost`), and 78 if somebody has to look at it
+first (`Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse`). It is 1 for the others, of which nobody can tell.
 
 ## Watching and operating
 

@@ -23,3 +23,11 @@ file = 'crates/batchwright/src/store.rs'
 find = 'place = urgent.acquire_owned() => place,'
 replace = 'place = std::future::pending() => place,'
 test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a call of an operator'
+file = 'crates/batchwright/src/store.rs'
+find = 'true => unavailable(what, error),'
+replace = 'true => refused(what, error),'
+test = 'batchwright-testkit::runs::r19_the_steps_of_a_completed_run_are_asked_for_again'

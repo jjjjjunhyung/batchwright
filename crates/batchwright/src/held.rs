@@ -3,7 +3,7 @@
 use crate::error::{BoxError, Error, ErrorKind, Result};
 use crate::shared::{
     Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Settings, Shared, Which, lock,
-    names, refused, stopped,
+    names, refused, stopped, unavailable,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
@@ -304,7 +304,7 @@ impl<Tx: Send + 'static> Held<Tx> {
         }
         let patience = match kind {
             // It has been away for long already.
-            ErrorKind::Database => self
+            ErrorKind::Unavailable | ErrorKind::Database => self
                 .shared
                 .patience()
                 .counted_from(self.shared.away())
@@ -671,7 +671,7 @@ impl<Tx: Send + 'static> Held<Tx> {
     /// Saves in a transaction that holds nothing else.
     pub async fn save(&self, save: &Save) -> Result<(), Error> {
         let mut patience = self.shared.stubborn();
-        let failed = |e| refused("save its state", e).or_at(self.name());
+        let what = "save its state";
         loop {
             let tried = match self.begin().await {
                 Ok(tx) => self.conclude(tx, Ok(None), save).await,
@@ -680,8 +680,13 @@ impl<Tx: Send + 'static> Held<Tx> {
             match tried {
                 Tried::Saved => return Ok(()),
                 Tried::Lost => return Err(lost()),
-                Tried::Again(e) => patience.wait(|| failed(e)).await?,
-                Tried::Data(e) | Tried::Failed(e) => return Err(failed(e)),
+                Tried::Again(e) => {
+                    let error = || unavailable(what, e).or_at(self.name());
+                    patience.wait(error).await?;
+                }
+                Tried::Data(e) | Tried::Failed(e) => {
+                    return Err(refused(what, e).or_at(self.name()));
+                }
             }
         }
     }

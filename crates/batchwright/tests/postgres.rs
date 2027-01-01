@@ -512,7 +512,7 @@ fn r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end() {
             tokio::time::resume();
             assert!(took < 2 * MINUTE + SHORT, "it took {took:?}");
             let error = end.expect("it still waits").expect_err("the row is locked");
-            assert_eq!(error.kind(), ErrorKind::Database);
+            assert_eq!(error.kind(), ErrorKind::Unavailable);
             let text = format!("{error:?}");
             assert!(text.contains("did not answer"), "{text}");
         }
@@ -1425,7 +1425,11 @@ fn a_store_is_made_from_an_address() {
         assert_eq!(found, 0);
         let refused = Pg::connect("postgres://postgres@127.0.0.1:1/nothing").await;
         let refused = refused.expect_err("there is no server");
-        assert_eq!(refused.kind(), ErrorKind::Database, "{refused:?}");
+        assert_eq!(refused.kind(), ErrorKind::Unavailable, "{refused:?}");
+        // This server answers, and it will say the same the next time.
+        let unknown = Pg::connect(&format!("{server}/nothing of the kind")).await;
+        let unknown = unknown.expect_err("there is no such database");
+        assert_eq!(unknown.kind(), ErrorKind::Database, "{unknown:?}");
     });
 }
 
@@ -1590,7 +1594,7 @@ fn r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done() {
             let (done, locked) = tokio::join!(start, lock);
             locked.expect(table);
             let kind = done.as_ref().err().map(Error::kind);
-            let expected = (secs > 1.0).then_some(ErrorKind::Database);
+            let expected = (secs > 1.0).then_some(ErrorKind::Unavailable);
             assert_eq!(kind, expected, "{table} for {secs} s: {done:?}");
             let says_why = format!("{done:?}").contains("statement timeout");
             assert_eq!(says_why, kind.is_some(), "{done:?}");

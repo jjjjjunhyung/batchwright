@@ -2,7 +2,9 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
-use crate::shared::{JobAtWork, Mask, Settings, Shared, beat, names, pause, refused, stopped};
+use crate::shared::{
+    JobAtWork, Mask, Settings, Shared, beat, names, pause, refused, stopped, unavailable,
+};
 use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
 use crate::store::{Cause, Ending, Fut, HUNDRED_YEARS, Opened, RunState, Store};
@@ -547,7 +549,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
                     };
                     ended = Err(self.undone(&undone, what));
                 }
-                Err(e) if e.kind() == ErrorKind::Database => {
+                Err(e) if [ErrorKind::Database, ErrorKind::Unavailable].contains(&e.kind()) => {
                     let text = self.text(&e);
                     return Err(e.of_start(text, self.steps.reports()));
                 }
@@ -602,7 +604,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             () = over => {
                 let noted = self.limited_to(last, finish()).await;
                 noted.map_err(|e| match self.cause(&e) {
-                    Cause::Passing => stopped().because(refused(what, e)),
+                    Cause::Passing => stopped().because(unavailable(what, e)),
                     _ => refused(what, e),
                 })
             }

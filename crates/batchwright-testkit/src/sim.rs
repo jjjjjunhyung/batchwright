@@ -46,7 +46,7 @@
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Other, Reject, RejectInfo,
     Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, causes, is_inside, left_in_doubt,
+    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, causes, failed_call, is_inside, left_in_doubt,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result};
 use serde_json::Value;
@@ -2211,7 +2211,10 @@ impl Store for Sim {
             let read = |s: &mut State| Ok(s.step_infos(run));
             let show = |_: &mut _, steps: &Vec<StepInfo>| format!("{} of them", steps.len());
             let steps = self.call("steps".into(), read, show).await;
-            steps.map_err(|e| Error::new(ErrorKind::Database, "cannot read the steps").because(e))
+            steps.map_err(|e| {
+                let cause = self.cause(&*e);
+                failed_call("read the steps", e, cause)
+            })
         })
     }
 

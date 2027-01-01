@@ -106,7 +106,7 @@
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
+    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished, failed_call,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
 use serde::Serialize;
@@ -599,9 +599,9 @@ impl Process {
     {
         let call = |sim| async move { Ok(call(sim).await?) };
         let result = self.call(name, call).await;
-        result.map_err(|error| match error.downcast::<Error>() {
-            Ok(own) => *own,
-            Err(other) => Error::new(batchwright::ErrorKind::Database, name).because(other),
+        result.map_err(|error| {
+            let cause = self.cause(&*error);
+            failed_call(name, error, cause)
         })
     }
 }

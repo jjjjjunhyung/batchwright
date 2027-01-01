@@ -1,7 +1,7 @@
 //! What the errors of the driver and of MongoDB mean, and how to say it.
 
-use crate::store::{Cause, causes};
-use crate::{BoxError, Error, ErrorKind};
+use crate::store::{Cause, causes, failed_call};
+use crate::{BoxError, Error};
 use mongodb::error::{
     ErrorKind as Kind, RETRYABLE_ERROR, RETRYABLE_WRITE_ERROR, SYSTEM_OVERLOADED_ERROR,
     TRANSIENT_TRANSACTION_ERROR, WriteFailure,
@@ -70,10 +70,8 @@ const PASSING_LABELS: [&str; 4] = [
 
 /// An error of a call that is not made by the engine.
 pub(crate) fn error(what: &str, error: BoxError) -> Error {
-    match error.downcast::<Error>() {
-        Ok(own) => *own,
-        Err(other) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(other),
-    }
+    let cause = cause(&*error);
+    failed_call(what, error, cause)
 }
 
 /// Whether nothing went wrong but that some rows were there.
@@ -198,6 +196,7 @@ pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorKind;
     use mongodb::error::CommandError;
     use serde_json::json;
     use std::io;

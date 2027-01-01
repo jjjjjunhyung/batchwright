@@ -59,9 +59,11 @@ pub(crate) struct OfStep {
 pub enum ErrorKind {
     /// A function of the job returned an error, or more items were to blame than allowed.
     Function,
-    /// The database refused something, did not answer for too long, or has lost what was
-    /// saved in it.
+    /// The database refused something, or has lost what was saved in it.
     Database,
+    /// The database could not be reached, did not answer in time, or said all the time that the same can work later. The next start
+    /// goes on once it is back.
+    Unavailable,
     /// The run was begun with other parameters, another source or other steps.
     Changed,
     /// The job returned without an error, but something it began is not done.
@@ -93,6 +95,40 @@ impl Error {
     /// The steps the program came to, if this is how a start ended.
     pub fn steps(&self) -> &[StepReport] {
         &self.0.steps
+    }
+
+    /// What the program can end with, so that whoever has started it knows what to do next. 75 and 78 are the numbers that
+    /// `sysexits.h` has for this.
+    ///
+    /// | Code | What to do | [`kind`](Self::kind) |
+    /// |---|---|---|
+    /// | 75 | start it again later, and it goes on | `Stopped`, `Running`, `Unavailable`, `Lost` |
+    /// | 78 | look at it first, because it would end like this again | `Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse` |
+    /// | 1 | nobody can tell | `Function` and all others |
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Job, Result, store::Store};
+    /// use std::process::ExitCode;
+    ///
+    /// # async fn import<Tx: Send>(cx: Cx<Tx>) -> Result<()> { Ok(()) }
+    /// # async fn end<S: Store + Clone>(store: S) -> ExitCode {
+    /// // At the end of `async fn main() -> ExitCode`.
+    /// match Job::new("import", "2026-12-27").run(&store, import).await {
+    ///     Ok(_) => ExitCode::SUCCESS,
+    ///     Err(error) => {
+    ///         eprintln!("{error:?}");
+    ///         error.exit_code().into()
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn exit_code(&self) -> u8 {
+        use ErrorKind::*;
+        match self.0.kind {
+            Stopped | Running | Unavailable | Lost => 75,
+            Changed | GivenUp | Abandoned | Tables | Misuse => 78,
+            Function | Database | Unfinished | Stalled => 1,
+        }
     }
 
     /// How a start ended. If a step of another job has made this start, that one still has to say
@@ -478,6 +514,22 @@ mod tests {
             (job.kind(), job.to_string()),
             (ErrorKind::Misuse, "step `load`: not sorted".into())
         );
+    }
+
+    #[test]
+    fn r31_an_error_says_what_the_program_can_end_with() {
+        use ErrorKind::*;
+        let later = [Stopped, Running, Unavailable, Lost];
+        let look_first = [Changed, GivenUp, Abandoned, Tables, Misuse];
+        let others = [Function, Database, Unfinished, Stalled];
+        for (kinds, code) in [(&later[..], 75), (&look_first, 78), (&others, 1)] {
+            for kind in kinds {
+                let error = Error::new(*kind, "it has ended");
+                // The one that the program gets is often inside of another one.
+                let of_job = Error::from_work(|| "`import` failed".into(), error.into());
+                assert_eq!(of_job.exit_code(), code, "{kind:?}");
+            }
+        }
     }
 
     #[test]

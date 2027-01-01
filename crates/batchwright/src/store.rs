@@ -15,7 +15,7 @@
 
 pub use crate::error::causes;
 use crate::error::{BoxError, Error, Result};
-use crate::shared::NoAnswer;
+use crate::shared::{NoAnswer, OfTheEngine, refused, unavailable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::any::Any;
@@ -600,6 +600,15 @@ pub async fn limited<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
     let limit = Duration::from_secs(120);
     let answer = timeout(limit, call).await;
     answer.unwrap_or_else(|_| Err(NoAnswer(limit).into()))
+}
+
+/// The error of such a call. `cause` is what the store makes of it, see [`Store::cause`]. One of the engine's own stays what it is.
+pub fn failed_call(what: &str, error: BoxError, cause: Option<Cause>) -> Error {
+    let is_over = error.is::<NoAnswer>() || error.is::<OfTheEngine>();
+    match is_over || cause == Some(Cause::Passing) {
+        true => unavailable(what, error),
+        false => refused(what, error),
+    }
 }
 
 /// A database that keeps runs.

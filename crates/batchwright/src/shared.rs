@@ -604,7 +604,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             match self.limited(call()).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) if self.cause(&e) == Cause::Passing => {
-                    patience.wait(|| refused(what, e)).await?;
+                    patience.wait(|| unavailable(what, e)).await?;
                 }
                 Err(e) => return Err(refused(what, e)),
             }
@@ -646,7 +646,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
         let taken = answer.and_then(|mut answer| answer.taken.take());
         taken.unwrap_or_else(|| {
             let what = "the runtime ended while a part was taken";
-            Err(Error::new(ErrorKind::Database, what))
+            Err(Error::new(ErrorKind::Unavailable, what))
         })
     }
 
@@ -850,7 +850,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     /// For a passing error that did not pass in all the time there was.
     pub fn stayed(&self, what: String, error: BoxError) -> Error {
         let kind = match self.cause_in_database(&error) {
-            Cause::Passing => ErrorKind::Database,
+            Cause::Passing => ErrorKind::Unavailable,
             _ => ErrorKind::Function,
         };
         match error.downcast::<Error>() {
@@ -862,9 +862,18 @@ impl<Tx: Send + 'static> Shared<Tx> {
 
 /// An error of the database. One of the engine's own stays what it is.
 pub(crate) fn refused(what: &str, error: BoxError) -> Error {
+    of_the_database(ErrorKind::Database, what, error)
+}
+
+/// The same for one that passes, if it has not done so in time.
+pub(crate) fn unavailable(what: &str, error: BoxError) -> Error {
+    of_the_database(ErrorKind::Unavailable, what, error)
+}
+
+fn of_the_database(kind: ErrorKind, what: &str, error: BoxError) -> Error {
     match error.downcast::<Error>() {
         Ok(own) => *own,
-        Err(other) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(other),
+        Err(other) => Error::new(kind, format!("cannot {what}")).because(other),
     }
 }
 

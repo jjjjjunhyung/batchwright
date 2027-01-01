@@ -788,7 +788,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
             }
             // What the other one has written just now can be there without being found yet.
             let what = " was begun under an old name, and cannot be found there";
-            let error = || self.error(ErrorKind::Database, what);
+            let error = || self.error(ErrorKind::Unavailable, what);
             patience.wait(error).await?;
         }
     }
