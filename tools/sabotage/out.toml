@@ -488,6 +488,14 @@ replace = 'note.get("files")?;'
 test = 'batchwright-testkit::out::r28_a_part_cannot_change_between_a_file_and_something_else'
 
 [[change]]
+rule = 'R28'
+what = 'a part that was refused because of its file is not asked any more how much there is'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'claim.source.is_none() && claim.position.is_none()'
+replace = 'claim.seq == 0'
+test = 'batchwright-testkit::out::r28_a_part_that_was_refused_is_still_asked_how_much_there_is'
+
+[[change]]
 rule = 'R34'
 what = 'an input without items makes no packed file'
 file = 'crates/batchwright/src/files/out.rs'

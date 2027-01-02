@@ -1234,6 +1234,34 @@ async fn r28_an_input_that_is_too_short_makes_no_file() {
     assert_eq!(disk.text("a.txt"), Some(lines_of(1..=7)));
 }
 
+/// That it was refused before because of its file is saved for a part, and it has read nothing so far.
+#[tokio::test(start_paused = true)]
+async fn r28_a_part_that_was_refused_is_still_asked_how_much_there_is() {
+    let (sim, disk) = (Sim::new(1), Disk::new());
+    let program = async |start: &str, name: &str, last: i64| {
+        let p = &sim.process(start);
+        let ended = p.job(Job::new("job", 1), async |cx| {
+            let write = async |step: &str, name: &str, last: i64| {
+                let numbers = cx.step(step).read(p.numbers(1..=last)).chunks(3);
+                let lines = numbers.at_least(5).map(async |n| Ok(format!("{n}\n")));
+                lines.write_to(disk.file(p, name)).await
+            };
+            write("one", "a.txt", 5).await?;
+            Ok(write("two", name, last).await?)
+        });
+        ended.await.map(drop)
+    };
+    let error = program("a", "a.txt", 7).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+    for start in ["b", "c"] {
+        let error = program(start, "b.txt", 4).await.unwrap_err();
+        assert!(format!("{error:?}").contains("the source has 4 records"));
+        assert_eq!(disk.names(), ["a.txt"]);
+    }
+    program("d", "b.txt", 7).await.unwrap();
+    assert_eq!(disk.text("b.txt"), Some(lines_of(1..=7)));
+}
+
 /// The functions in front of it work as they do for a step that writes to the database.
 #[tokio::test(start_paused = true)]
 async fn r30_the_settings_of_a_step_count_for_a_file_as_well() {
