@@ -20,6 +20,7 @@ use tracing::{Instrument, Level, debug, enabled, error_span, warn};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
+const BACK: &str = "go back to a savepoint";
 
 pub(crate) struct Held<Tx: Send + 'static> {
     pub shared: Arc<Shared<Tx>>,
@@ -454,17 +455,36 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     pub async fn begin(&self) -> Result<Tx, Tried> {
+        self.begin_one(false).await
+    }
+
+    /// The same with a savepoint at the beginning, for [`take_back`](Self::take_back).
+    pub async fn begin_with_savepoint(&self) -> Result<Tx, Tried> {
+        self.begin_one(true).await
+    }
+
+    async fn begin_one(&self, with_savepoint: bool) -> Result<Tx, Tried> {
         let _saves = self.tally.measure(Phase::Save);
-        self.shared
-            .limited("begin a transaction", self.shared.store.begin(&self.claim))
-            .await
-            .map_err(|e| match self.judge(e) {
-                // No item has come to the database, so none is to blame.
-                Tried::Data(e) | Tried::Failed(e) => {
-                    Tried::Failed(refused("begin a transaction", e).into())
-                }
-                tried => tried,
-            })
+        let (shared, store) = (&self.shared, &self.shared.store);
+        let begin = async {
+            let mut tx = store.begin(&self.claim).await?;
+            if with_savepoint {
+                store.savepoint(&mut tx).await.map_err(|e| match e {
+                    CommitError::Refused(e) | CommitError::Unknown(e) => e,
+                    // No function has come to it yet.
+                    other => format!("a new transaction is {other:?}").into(),
+                })?;
+            }
+            Ok(tx)
+        };
+        let begun = shared.limited("begin a transaction", begin).await;
+        begun.map_err(|e| match self.judge(e) {
+            // No item has come to the database, so none is to blame.
+            Tried::Data(e) | Tried::Failed(e) => {
+                Tried::Failed(refused("begin a transaction", e).into())
+            }
+            tried => tried,
+        })
     }
 
     /// Has a function of the job work in a transaction, for as long as the database knows that (R15).
@@ -643,7 +663,13 @@ impl<Tx: Send + 'static> Held<Tx> {
         if error.is::<Gone>() {
             return self.judge(error);
         }
-        let judged = self.check_and_undo(tx, |checked| match checked {
+        let judged = self.check_and_undo(tx, |checked| self.failed(error, checked));
+        judged.await
+    }
+
+    /// What it means that a function has failed, once the database has said what became of its transaction.
+    fn failed(&self, error: BoxError, checked: Result<(), CommitError>) -> Tried {
+        match checked {
             Err(CommitError::Ended) => self.never_again(|| ended().because(error)),
             Err(CommitError::NotOwner) => self.not_committed(CommitError::NotOwner),
             Err(CommitError::Unknown(e)) => {
@@ -662,8 +688,31 @@ impl<Tx: Send + 'static> Held<Tx> {
                 }
             }
             Ok(()) | Err(_) => self.judge(error),
-        });
-        judged.await
+        }
+    }
+
+    /// The same for a transaction with a savepoint at its beginning, if the data is to blame. Only what the function has done is undone.
+    /// So the transaction comes back as new for the next call, unless the database cannot do that.
+    pub async fn take_back(&self, mut tx: Tx, error: BoxError) -> (Tried, Option<Tx>) {
+        let _asking = self.saving();
+        let saves = self.tally.measure(Phase::Save);
+        let limit = self.shared.settings.lease;
+        let back = self.shared.store.back_to_savepoint(&mut tx, &self.claim);
+        let back = self.shared.says_if_slow(BACK, limit, back);
+        let Ok(back) = timeout(limit, back).await else {
+            // As for any other question, the transaction ends with its connection.
+            let no_answer = CommitError::Unknown(NoAnswer(limit).into());
+            return (self.failed(error, Err(no_answer)), None);
+        };
+        drop(saves);
+        let is_back = back.is_ok();
+        // Nobody asks for room any more before the next call.
+        let tried = self.unless_lost(self.failed(error, back));
+        if is_back && matches!(tried, Tried::Data(_)) {
+            return (tried, Some(tx));
+        }
+        self.undo(tx).await;
+        (tried, None)
     }
 
     /// Ends a transaction in which something was done. Undoes it if that failed, else saves,

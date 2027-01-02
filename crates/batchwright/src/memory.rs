@@ -57,6 +57,8 @@ pub struct Memory(Arc<Mutex<Tables>>);
 /// A transaction of [`Memory`].
 pub struct MemoryTx {
     at_the_end: Vec<Box<dyn FnOnce() + Send>>,
+    /// How much of this was there at the savepoint, if there is one.
+    savepoint: Option<usize>,
 }
 
 impl MemoryTx {
@@ -1208,7 +1210,32 @@ impl Store for Memory {
     }
 
     fn begin<'a>(&'a self, _: &'a Claim) -> Fut<'a, Result<MemoryTx>> {
-        Box::pin(ready(Ok(MemoryTx { at_the_end: vec![] })))
+        Box::pin(ready(Ok(MemoryTx {
+            at_the_end: vec![],
+            savepoint: None,
+        })))
+    }
+
+    fn has_savepoints(&self) -> bool {
+        true
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut MemoryTx) -> Fut<'a, Result<(), CommitError>> {
+        tx.savepoint = Some(tx.at_the_end.len());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut MemoryTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let Some(savepoint) = tx.savepoint else {
+            let what = misuse("the transaction has no savepoint".into());
+            return Box::pin(ready(Err(CommitError::Refused(what.into()))));
+        };
+        tx.at_the_end.truncate(savepoint);
+        self.check(tx, claim)
     }
 
     fn check<'a>(

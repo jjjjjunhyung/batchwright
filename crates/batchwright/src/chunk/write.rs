@@ -4,10 +4,10 @@ use super::fill::Intake;
 use super::flow::{Flow, is_bad, is_fatal};
 use super::piece::{Chunk, Cut};
 use super::{Doubt, Process, Reading, Uses};
-use crate::error::{BoxError, Error, ErrorKind, Result, has};
-use crate::held::{Tried, lost};
+use crate::error::{BoxError, Error, ErrorKind, Panicked, Result, has};
+use crate::held::{InRoom, Tried, lost};
 use crate::progress::Phase;
-use crate::shared::stopped;
+use crate::shared::{Patience, stopped};
 use crate::source::Source;
 use crate::step::Next;
 use crate::store::{Cause, Counts, Reject, Save};
@@ -64,7 +64,24 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 /// The items of a chunk that a function could not write, by their number.
 type Unwritten = Vec<(usize, BoxError)>;
 
-impl<Tx: Send + 'static> Flow<'_, Tx> {
+/// How far the search for bad items in a chunk has come.
+#[derive(Default)]
+struct Search {
+    /// Whether something was refused, and there can be more of it.
+    is_on: bool,
+    /// How many items were written since the last bad one.
+    written: usize,
+}
+
+/// A transaction in which nothing is done so far.
+struct Open<'a, Tx> {
+    tx: Tx,
+    /// Whether what a function does in it can be taken back without the end of it.
+    has_savepoint: bool,
+    _room: InRoom<'a>,
+}
+
+impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     async fn write<S, P, W>(&mut self, mut intake: Intake<'_, S, P>, write: &W) -> Result<(), Error>
     where
         S: Source,
@@ -75,9 +92,14 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             self.may_go_on()?;
             let (chunk, failed) = self.collect(&mut intake, Doubt::Record).await;
             // The last one is written next. The others come after it.
-            let mut chunks = vec![chunk];
+            let (mut chunks, mut search) = (vec![chunk], Search::default());
             while let Some(chunk) = chunks.pop() {
-                let written = self.write_chunk(chunk, &mut chunks, write).await;
+                let mut open = None;
+                let written = self.write_chunk(chunk, &mut chunks, &mut search, &mut open, write);
+                let written = written.await;
+                if let Some(Open { tx, .. }) = open {
+                    self.held.undo(tx).await;
+                }
                 let known = chunks.iter().filter_map(|next| next.failed.as_ref());
                 let (last, is_done) = written.map_err(|e| e.and(known.chain(&failed)))?;
                 if let Some(last) = last {
@@ -101,11 +123,15 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
     /// this was the end.
     ///
     /// If the database refuses the data, this writes the first half of them, and the others go to `later`. So whatever
-    /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21).
+    /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21). What was refused is
+    /// taken back with a savepoint, if the database has any, so the next call finds the transaction as new and nobody has to begin
+    /// another one. It is `open` then.
     async fn write_chunk<O, K: Serialize + DeserializeOwned>(
         &mut self,
         mut chunk: Chunk<O, K>,
         later: &mut Vec<Chunk<O, K>>,
+        search: &mut Search,
+        open: &mut Option<Open<'a, Tx>>,
         write: &impl AsyncFn(&mut Tx, &[O]) -> Result<Unwritten>,
     ) -> Result<(Option<K>, bool), Error> {
         if let Some(error) = chunk.failed.take() {
@@ -115,6 +141,9 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         let mut patience = held.patience();
         // Whether the database has refused the only item before.
         let mut refused = false;
+        if chunk.is_refused {
+            halve(&mut chunk, later);
+        }
         loop {
             // Since these were set aside, others before them were as well.
             let bad = chunk.bad();
@@ -130,28 +159,46 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             }
             let mut save = self.next(self.save(&chunk)?);
             save.counts.written = chunk.items.len() as u64;
+            let mut has_savepoint = false;
             let tried = if chunk.items.is_empty() {
-                match held.begin().await {
+                let begun = match open.take() {
+                    Some(open) => Ok(open.tx),
+                    None => held.begin().await,
+                };
+                match begun {
                     Err(tried) => tried,
                     Ok(tx) => held.conclude(tx, Ok(None), &save).await,
                 }
             } else {
-                let _room = held.room(false, &mut patience).await?;
-                match held.begin().await {
+                let begun = match open.take() {
+                    Some(open) => Ok(open),
+                    None => self.begin(search, &mut patience).await?,
+                };
+                match begun {
                     Err(tried) => tried,
-                    Ok(mut tx) => {
+                    Ok(mut now) => {
                         let write = async |tx: &mut Tx| {
                             let _writes = held.tally.measure(Phase::Write);
                             held.shared.guard(write(tx, &chunk.items)).await
                         };
                         // The database can have ended the transaction because of an item, as MongoDB always does. Then the item is
                         // looked for as if the function had not said which one it is.
-                        let worked = match held.work_in(&mut tx, write).await {
+                        let worked = match held.work_in(&mut now.tx, write).await {
                             Ok(unwritten) if unwritten.is_empty() => Ok(None),
                             Ok(unwritten) => self.leave_out(&chunk, unwritten, &mut save).await,
                             Err(e) => Err(e),
                         };
-                        held.conclude(tx, worked, &save).await
+                        has_savepoint = now.has_savepoint;
+                        match worked {
+                            Err(e) if has_savepoint && held.shared.cause(&e) == Cause::Data => {
+                                let (tried, tx) = held.take_back(now.tx, e).await;
+                                // The transaction could not go back, and the next one will not do so either.
+                                self.goes_back &= tx.is_some() || !matches!(tried, Tried::Data(_));
+                                *open = tx.map(|tx| Open { tx, ..now });
+                                tried
+                            }
+                            worked => held.conclude(now.tx, worked, &save).await,
+                        }
                     }
                 }
             };
@@ -159,6 +206,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             let error = match tried {
                 Tried::Saved => {
                     self.after(&save);
+                    search.written += chunk.items.len();
                     return Ok((chunk.places.pop(), save.done));
                 }
                 Tried::Lost => return Err(lost()),
@@ -175,6 +223,12 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                     return Err(stopped().because(self.failed(what(), e)));
                 }
                 Tried::Data(e) if !chunk.items.is_empty() => e,
+                // The savepoint can be the reason, such as for a function that chooses the isolation level. So only what it says without
+                // one counts.
+                Tried::Failed(e) if has_savepoint && !is_certain(&e) => {
+                    self.goes_back = false;
+                    continue;
+                }
                 Tried::Data(e) | Tried::Failed(e) => {
                     let cut = match e.downcast::<Cut>() {
                         Ok(cut) => *cut,
@@ -193,18 +247,39 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
                     continue;
                 }
             };
+            search.is_on = true;
             if chunk.items.len() > 1 {
-                later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
+                halve(&mut chunk, later);
             } else if !refused {
                 // Other processes write as well, and what was in the way can be gone in a moment.
                 refused = true;
                 continue;
             } else {
-                self.set_only_item_aside(&mut chunk, later, error).await?;
+                self.set_only_item_aside(&mut chunk, later, search, error)
+                    .await?;
                 refused = false;
             }
             patience.reset();
         }
+    }
+
+    /// Begins a transaction for the function. While there is something to look for, it can go back to its beginning.
+    async fn begin(
+        &self,
+        search: &Search,
+        patience: &mut Patience<'_>,
+    ) -> Result<Result<Open<'a, Tx>, Tried>, Error> {
+        let has_savepoint = search.is_on && self.goes_back;
+        let room = self.held.room(false, patience).await?;
+        let begun = match has_savepoint {
+            true => self.held.begin_with_savepoint().await,
+            false => self.held.begin().await,
+        };
+        Ok(begun.map(|tx| Open {
+            tx,
+            has_savepoint,
+            _room: room,
+        }))
     }
 
     /// Records the items that the function could not write, so that the others are saved with them (R21). Returns what the
@@ -307,6 +382,7 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         &self,
         chunk: &mut Chunk<O, K>,
         later: &mut Vec<Chunk<O, K>>,
+        search: &mut Search,
         error: BoxError,
     ) -> Result<(), Error> {
         let at = chunk.of[0];
@@ -336,13 +412,38 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
         chunk.places.extend(only.places);
         chunk.texts.extend(only.texts);
         chunk.append(rest);
+        // What was cut off while this one was looked for goes together again, as far as the next bad one seems to be.
+        let far = std::mem::take(&mut search.written).max(1);
         // But a long row of bad items must not keep the part from saving anything.
         let can_wait = chunk.rejects.len() < 2;
-        match later.pop() {
-            Some(next) if can_wait && next.failed.is_none() => chunk.append(next),
-            Some(next) => later.push(next),
-            None => {}
+        while let Some(mut next) = later.pop() {
+            if !can_wait || next.failed.is_some() || chunk.items.len() >= far {
+                // The bad one in it can have been this one.
+                next.is_refused = false;
+                later.push(next);
+                break;
+            }
+            chunk.append(next);
         }
         Ok(())
     }
+}
+
+/// Leaves the first half of the items in a chunk that was refused. The others come after it, and are refused as well if it is not.
+fn halve<O, K>(chunk: &mut Chunk<O, K>, later: &mut Vec<Chunk<O, K>>) {
+    let half = chunk.items.len() / 2;
+    if half == 0 {
+        return;
+    }
+    if let Some(next) = later.last_mut() {
+        next.is_refused = false;
+    }
+    let mut rest = chunk.split(chunk.of[half]);
+    rest.is_refused = true;
+    later.push(rest);
+}
+
+/// Whether the same comes out without a savepoint: it is an error of the engine, or the function has panicked and nobody calls it again.
+fn is_certain(error: &BoxError) -> bool {
+    error.is::<Cut>() || has::<Error>(&**error) || has::<Panicked>(&**error)
 }

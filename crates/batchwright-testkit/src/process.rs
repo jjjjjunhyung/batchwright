@@ -317,6 +317,13 @@ struct Plan {
     points: Vec<Point>,
 }
 
+/// What the engine asks of a transaction that goes on after that.
+enum Question<'a> {
+    Savepoint,
+    BackToSavepoint(&'a Claim),
+    Check(&'a Claim),
+}
+
 #[derive(Debug)]
 enum At {
     Number(usize),
@@ -590,6 +597,34 @@ impl Process {
         self.answered(&sim, answer)
     }
 
+    /// The same for a transaction that goes on. If the call fails, nothing else works in there.
+    async fn ask(&self, tx: &mut SimTx, question: Question<'_>) -> Result<(), CommitError> {
+        let name = match question {
+            Question::Savepoint => "savepoint",
+            Question::BackToSavepoint(_) => "back_to_savepoint",
+            Question::Check(_) => "check",
+        };
+        let (sim, fault) = self.arrive(name, Kind::Store).await;
+        let mut called = self.before(&sim, &fault).await;
+        let mut said = Ok(());
+        if called.is_ok() {
+            said = match question {
+                Question::Savepoint => sim.savepoint(tx).await,
+                Question::BackToSavepoint(claim) => sim.back_to_savepoint(tx, claim).await,
+                Question::Check(claim) => sim.check(tx, claim).await,
+            };
+            called = self.after(&fault).await;
+        }
+        let answer = match called {
+            Ok(()) => said,
+            Err(e) => {
+                tx.spoil();
+                Err(CommitError::Unknown(e.into()))
+            }
+        };
+        self.answered(&sim, answer)
+    }
+
     /// The same for what an operator does, which has an error type of its own.
     async fn operate<T, F>(
         &self,
@@ -749,7 +784,7 @@ impl Store for Process {
     }
 
     fn savepoint<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
-        self.sim.savepoint(tx)
+        Box::pin(self.ask(tx, Question::Savepoint))
     }
 
     fn back_to_savepoint<'a>(
@@ -757,7 +792,7 @@ impl Store for Process {
         tx: &'a mut SimTx,
         claim: &'a Claim,
     ) -> Fut<'a, Result<(), CommitError>> {
-        self.sim.back_to_savepoint(tx, claim)
+        Box::pin(self.ask(tx, Question::BackToSavepoint(claim)))
     }
 
     fn check<'a>(
@@ -765,23 +800,7 @@ impl Store for Process {
         tx: &'a mut SimTx,
         claim: &'a Claim,
     ) -> Fut<'a, Result<(), CommitError>> {
-        Box::pin(async move {
-            let (sim, fault) = self.arrive("check", Kind::Store).await;
-            let mut called = self.before(&sim, &fault).await;
-            let mut checked = Ok(());
-            if called.is_ok() {
-                checked = sim.check(tx, claim).await;
-                called = self.after(&fault).await;
-            }
-            let answer = match called {
-                Ok(()) => checked,
-                Err(e) => {
-                    tx.spoil();
-                    Err(CommitError::Unknown(e.into()))
-                }
-            };
-            self.answered(&sim, answer)
-        })
+        Box::pin(self.ask(tx, Question::Check(claim)))
     }
 
     fn commit<'a>(

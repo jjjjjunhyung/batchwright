@@ -30,6 +30,8 @@ pub(super) struct Flow<'a, Tx: Send + 'static> {
     pub(super) settled: BTreeMap<String, Value>,
     /// Whether a function of the job writes something about the items that were sent.
     pub(super) writes_too: bool,
+    /// Whether what a function has done in a transaction can be taken back without the end of it, as far as this is known (R21).
+    pub(super) goes_back: bool,
 }
 
 impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
@@ -46,6 +48,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             maybe: BTreeMap::new(),
             settled: BTreeMap::new(),
             writes_too: false,
+            goes_back: held.shared.store.has_savepoints(),
         }
     }
 

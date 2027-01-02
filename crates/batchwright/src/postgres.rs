@@ -227,7 +227,13 @@ pub struct PgTx {
     /// No other transaction has the same.
     mark: String,
     lease: Duration,
+    /// Whether the savepoint of the engine was set in it.
+    has_savepoint: bool,
 }
+
+/// The savepoint of the engine. Those of sqlx have other names, and a function can have some of its own.
+const SAVEPOINT: &str = "savepoint batchwright";
+const BACK: &str = "rollback to savepoint batchwright";
 
 /// How many transactions this process has begun for functions.
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
@@ -288,6 +294,27 @@ impl PgTx {
                 Ok(mark.as_ref() == Some(&self.mark))
             }
             open => Ok(open?.as_deref() != Some("open")),
+        }
+    }
+
+    /// Goes back to our savepoint, whatever the database has said since then, and asks what there is to know.
+    async fn go_back(&mut self, known: &Known, claim: &Claim) -> Result<(), CommitError> {
+        let why = match self.ask(known, BACK, claim).await {
+            Ok(asked) if !asked.is_open => return Err(CommitError::Ended),
+            Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
+            Ok(asked) if asked.is_now => return Ok(()),
+            // What it sees can be from before the next owner, and it will not see what others do from now on.
+            Ok(_) => "a transaction with this isolation level has to begin anew after an error".into(),
+            // The savepoint ends with its transaction. So this is another one, which the function has begun, or there is none.
+            Err(e) if matches!(code(&e).as_deref(), Some("3B001" | "25P01")) => {
+                return Err(CommitError::Ended);
+            }
+            Err(e) => BoxError::from(e),
+        };
+        match self.why(known, claim).await {
+            Ok(Some(why)) => Err(why),
+            Ok(None) => Err(CommitError::Refused(why)),
+            Err(e) => Err(CommitError::Unknown(e.into())),
         }
     }
 
@@ -1720,6 +1747,7 @@ impl Store for Pg {
                 process,
                 mark,
                 lease: claim.lease,
+                has_savepoint: false,
             })
         })
     }
@@ -1735,6 +1763,41 @@ impl Store for Pg {
                     return what.into();
                 }
             }
+        })
+    }
+
+    fn has_savepoints(&self) -> bool {
+        true
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut PgTx) -> Fut<'a, Result<(), CommitError>> {
+        Box::pin(async move {
+            // A second one with this name would only hide the first one.
+            let first = match std::mem::replace(&mut tx.has_savepoint, true) {
+                true => format!("release {SAVEPOINT}; {SAVEPOINT};"),
+                false => format!("{SAVEPOINT};"),
+            };
+            let refused = match tx.setting(&first, "tx").await {
+                Ok(open) if open.as_deref() == Some("open") => return Ok(()),
+                Ok(_) => return Err(CommitError::Ended),
+                Err(e) => e,
+            };
+            match tx.has_ended().await {
+                Ok(true) => Err(CommitError::Ended),
+                Ok(false) => Err(CommitError::Refused(refused.into())),
+                Err(e) => Err(CommitError::Unknown(e.into())),
+            }
+        })
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut PgTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        Box::pin(async move {
+            let known = self.known().await.map_err(CommitError::Unknown)?;
+            tx.go_back(known, claim).await
         })
     }
 
