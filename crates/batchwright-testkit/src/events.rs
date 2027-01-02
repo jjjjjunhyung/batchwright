@@ -22,12 +22,25 @@ impl Events {
     /// From now on.
     #[allow(clippy::new_without_default)] // It changes something.
     pub fn new() -> Self {
+        Self::of(false)
+    }
+
+    /// The same, and also what all others say, such as the driver of a database.
+    pub fn of_everybody() -> Self {
+        Self::of(true)
+    }
+
+    fn of(everybody: bool) -> Self {
         // `tracing` remembers of each event whether anybody wants to hear it. As long as there is one listener only, it asks the thread that
         // comes to the event first, and that can be the one of another test, which does not listen. So there is always a second one.
         static SECOND: OnceLock<Dispatch> = OnceLock::new();
         SECOND.get_or_init(|| Dispatch::new(Listener::new(&Arc::default())));
         let lines = Arc::default();
-        let _guard = set_default(Listener::new(&lines));
+        let listener = Listener {
+            everybody,
+            ..Listener::new(&lines)
+        };
+        let _guard = set_default(listener);
         Events { lines, _guard }
     }
 
@@ -60,6 +73,7 @@ impl Events {
 
 struct Listener {
     lines: Arc<Mutex<Vec<(Duration, String)>>>,
+    everybody: bool,
     prints: bool,
     spans: AtomicU64,
     began: Instant,
@@ -69,6 +83,7 @@ impl Listener {
     fn new(lines: &Arc<Mutex<Vec<(Duration, String)>>>) -> Self {
         Listener {
             lines: Arc::clone(lines),
+            everybody: false,
             prints: false,
             spans: AtomicU64::new(0),
             began: Instant::now(),
@@ -102,7 +117,7 @@ impl Visit for Line {
 
 impl Subscriber for Listener {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target().starts_with("batchwright")
+        self.everybody || metadata.target().starts_with("batchwright")
     }
 
     fn new_span(&self, span: &Attributes<'_>) -> Id {

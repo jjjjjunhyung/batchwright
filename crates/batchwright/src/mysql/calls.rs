@@ -113,6 +113,22 @@ impl Rows {
     }
 }
 
+/// How many characters the name of a step can have, with those of everything around it. An index does not take more.
+const LONGEST: usize = 750;
+
+/// Refuses a step whose name cannot be stored.
+fn fits(step: &str) -> Result<()> {
+    let length = step.chars().count();
+    if length <= LONGEST {
+        return Ok(());
+    }
+    let begin: String = step.chars().take(50).collect();
+    Err(misuse(format!(
+        "the name of a step has {length} characters together with the names of the steps around it, and the database can store {LONGEST}. \
+         It begins with `{begin}`"
+    )))
+}
+
 /// Records items that were set aside.
 pub(super) async fn record(
     known: &Known,
@@ -298,7 +314,12 @@ impl Mysql {
         if !ask(tx, known.sql(&there)).await?[0].rows.is_empty() {
             return Ok(true);
         }
-        let older: BTreeSet<_> = formerly.iter().collect();
+        // One that is too long cannot be there.
+        let older = formerly.iter().filter(|name| fits(name).is_ok());
+        let older: BTreeSet<_> = older.collect();
+        if older.is_empty() {
+            return Ok(true);
+        }
         let rows = older.iter().map(|name| {
             let name = text(name);
             format!("({run}, {name}, 0, {start}, utc_timestamp(6), {step})")
@@ -523,6 +544,7 @@ impl Mysql {
         (seen, formerly): (&[String], &[String]),
         most_bytes: usize,
     ) -> Result<(Vec<String>, bool)> {
+        fits(&at.step)?;
         let (run, step) = (at.run, text(&at.step));
         // Nobody else looks at the names of steps while this one takes some.
         let lock = if formerly.is_empty() { TOGETHER } else { ALONE };
@@ -587,6 +609,7 @@ impl Mysql {
         (failure, formerly): (&str, &[String]),
         most_bytes: usize,
     ) -> Result<bool> {
+        fits(&at.step)?;
         let (run, step) = (at.run, &*at.step);
         let state = Self::at_work(known, tx, (run, start), ALONE).await?;
         if state.as_deref() != Some("open") {

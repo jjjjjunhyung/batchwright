@@ -1,6 +1,7 @@
 //! The connections of the engine. Much is as in PostgreSQL, but the sessions are not: here nothing can be set for one transaction only. So
 //! the engine sets what it needs for a while, and sets it back together with the end of the transaction.
 
+use crate::shared::random;
 use crate::store::{Room, Rooms};
 use crate::{Error, ErrorKind, Result};
 use futures_util::TryStreamExt;
@@ -46,9 +47,9 @@ pub(crate) struct Connections {
     pub beats: Own,
     /// For the question whether a transaction is still there (R15). The heartbeat cannot wait for its answer.
     pub questions: Own,
-    /// The locks of sessions that were left in the middle of something. The server goes on with a statement although nobody waits for it
-    /// any more, and its rows stay locked. So the next call ends these sessions.
-    left: Mutex<Vec<String>>,
+    /// The names of sessions that were left in the middle of something. The server goes on with a statement although nobody waits for it
+    /// any more, or waits for a row without an end, and its own rows stay locked. So the next call ends them.
+    left: Mutex<Vec<Arc<str>>>,
 }
 
 /// The place of a connection for calls that come one after the other.
@@ -66,6 +67,8 @@ struct Idle {
 #[derive(Debug, Clone)]
 pub(crate) struct Made {
     at: Instant,
+    /// The name of a lock that only this session has. Its number on the server could be that of another one later, as after a failover.
+    name: Arc<str>,
     /// Asks for the settings of its session, with one row as the answer.
     about: Arc<str>,
     /// What the answer was.
@@ -90,8 +93,6 @@ pub(crate) struct Lent {
     /// There until it goes back.
     connection: Option<MySqlConnection>,
     pub made: Made,
-    /// The lock that says which session works for an owner, as long as a function works in it.
-    pub lock: Option<String>,
     owner: Arc<Connections>,
     _place: OwnedSemaphorePermit,
 }
@@ -112,6 +113,28 @@ type Stream<'a> = BoxStream<'a, Result<Either<MySqlQueryResult, MySqlRow>, sqlx:
 /// Sends a message with one or more statements. There must be no data of the user in the text, because the driver shows it in its log.
 fn send(connection: &mut MySqlConnection, sql: String) -> Stream<'_> {
     sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(connection)
+}
+
+/// The answers to a message, one after the other. For statements of which a later one can have to wait for somebody else.
+///
+/// The connection can only be used again after [`end`](Self::end). Until then the driver waits for more.
+pub(crate) struct Asked<'a>(Stream<'a>);
+
+impl<'a> Asked<'a> {
+    pub fn new(connection: &'a mut MySqlConnection, sql: String) -> Self {
+        Asked(send(connection, sql))
+    }
+
+    pub async fn next(&mut self) -> Result<Answer, sqlx::Error> {
+        let answer = next(&mut self.0).await?;
+        answer.ok_or_else(|| sqlx::Error::Protocol("an answer is missing".into()))
+    }
+
+    /// Passes over the answers that are left.
+    pub async fn end(mut self) -> Result<(), sqlx::Error> {
+        while next(&mut self.0).await?.is_some() {}
+        Ok(())
+    }
 }
 
 /// The answer to the next statement.
@@ -286,8 +309,8 @@ impl Connections {
     /// Ends the sessions that were left alone. One that has ended already is an error, which means nothing.
     async fn end_left(&self, connection: &mut MySqlConnection) {
         let left = std::mem::take(&mut *self.left.lock().unwrap_or_else(PoisonError::into_inner));
-        for lock in left {
-            let _ = ask(connection, end_session(&lock)).await;
+        for name in left {
+            let _ = ask(connection, end_session(&name)).await;
         }
     }
 
@@ -300,7 +323,6 @@ impl Connections {
         Lent {
             connection: Some(connection),
             made,
-            lock: None,
             owner: Arc::clone(self),
             _place: place,
         }
@@ -336,7 +358,7 @@ impl Drop for Silent<'_> {
 }
 
 /// Ends the session that has this lock, whatever it is doing, and with it its transaction. The server finds it by the name, so this is never
-/// the session of somebody else who has the same number, as on another server after a failover. Every user may end his own sessions.
+/// the session of somebody else who has its number on another server after a failover. Every user may end his own sessions.
 pub(crate) fn end_session(lock: &str) -> String {
     format!("kill connection is_used_lock({lock})")
 }
@@ -383,8 +405,12 @@ impl Made {
                 session lock_wait_timeout = {lock}; set session transaction isolation level {level}"
         );
         let most_bytes = usize::try_from(row.try_get::<i64, _>(5)?)?;
+        let name = format!("'batchwright.session.{:x}'", random());
+        // Without it nobody can end the session, but it does its work.
+        let _ = ask(connection, format!("do get_lock({name}, 0)")).await;
         let mut made = Made {
             at: Instant::now(),
+            name: name.into(),
             about: about.into(),
             settings: "".into(),
             restore: restore.into(),
@@ -466,9 +492,10 @@ impl Lent {
 impl Drop for Lent {
     /// A connection that did not go back is closed. The server does not notice that while it works on a statement.
     fn drop(&mut self) {
-        if let (Some(_), Some(lock)) = (self.connection.take(), self.lock.take()) {
+        if self.connection.take().is_some() {
             let left = self.owner.left.lock();
-            left.unwrap_or_else(PoisonError::into_inner).push(lock);
+            let mut left = left.unwrap_or_else(PoisonError::into_inner);
+            left.push(Arc::clone(&self.made.name));
         }
     }
 }

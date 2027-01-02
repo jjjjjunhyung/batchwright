@@ -55,6 +55,7 @@
 //! # Features
 //!
 //! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
+//! - `mysql`: the same in MySQL or MariaDB, also through sqlx. Needs Rust 1.94.
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
 //! - `csv`, on by default: reads files with delimiters, and those whose columns have a fixed width. The other formats need no
 //!   feature.
@@ -69,6 +70,8 @@
 struct ReadmeExamples;
 
 mod chunk;
+#[cfg(feature = "mysql")]
+mod each;
 mod error;
 mod files;
 mod held;

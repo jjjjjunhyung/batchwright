@@ -1,7 +1,7 @@
 //! What a database keeps of runs, and what an operator can do with them.
 //!
-//! An operator calls the functions of [`Store`], on the same `Pg`, `Mongo` or [`Memory`](crate::memory::Memory) that the jobs run
-//! with. Some of them only look: [`find`](Store::find) for one run and [`runs`](Store::runs) for many, and for what is in a run
+//! An operator calls the functions of [`Store`], on the same `Pg`, `Mysql`, `Mongo` or [`Memory`](crate::memory::Memory) that the jobs
+//! run with. Some of them only look: [`find`](Store::find) for one run and [`runs`](Store::runs) for many, and for what is in a run
 //! [`starts`](Store::starts), [`steps`](Store::steps) and [`rejects`](Store::rejects). The others change a run: [`stop`](Store::stop), [`abandon`](Store::abandon), [`again`](Store::again),
 //! [`unblock`](Store::unblock) and [`drop_step`](Store::drop_step), or delete old ones: [`delete`](Store::delete).
 //!

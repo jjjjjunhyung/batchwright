@@ -23,12 +23,15 @@
 mod answers;
 mod calls;
 mod connections;
+mod each;
 mod errors;
+mod rows;
 mod statements;
 mod take;
 mod tx;
 
 use crate::shared::NoAnswer;
+use crate::source::Fingerprint;
 use crate::store::{
     Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
     RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, VANISHED_LIMIT,
@@ -41,8 +44,10 @@ use answers::{
 };
 use calls::Locked;
 use connections::{CONNECT, Connections, ask};
+pub use each::each;
 pub(crate) use errors::cause;
 use errors::{NO_TABLE, TWICE, error, has_met_another, number, number_of, of_the_engine};
+pub use rows::{RowKey, Rows, RowsReader, rows};
 use serde_json::Value;
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection};
@@ -146,11 +151,23 @@ pub struct Mysql {
 struct Known {
     /// What the names of the tables begin with. It has the database in it, because a function of the job may choose another one.
     names: String,
+    /// What the names of locks begin with. All databases of a server have them together.
+    locks: String,
 }
 
 impl Known {
+    fn of(database: &str) -> Self {
+        let mut its = Fingerprint::default();
+        its.add(database.to_lowercase().as_bytes());
+        Known {
+            names: format!("`{}`.batchwright_", database.replace('`', "``")),
+            locks: format!("'batchwright.{}.", its.text()),
+        }
+    }
+
     fn sql(&self, statement: &str) -> String {
-        statement.replace("batchwright_", &self.names)
+        let sql = statement.replace("batchwright_", &self.names);
+        sql.replace("'batchwright.", &self.locks)
     }
 
     /// For a statement with values that are bound to it.
@@ -168,11 +185,17 @@ impl Mysql {
     /// Fails at once if the server refuses the connection. MySQL wants the password over TLS, or with a key of its own. If the program does
     /// not turn on one of them in sqlx (`tls-rustls` or `mysql-rsa`), the error says so.
     pub async fn connect(address: &str) -> Result<Self, Error> {
-        let what = "connect to the database";
-        let options: MySqlConnectOptions = address.parse().map_err(|e: sqlx::Error| {
-            let what = "the address of the database cannot be read";
-            Error::new(ErrorKind::Misuse, what).because(e)
-        })?;
+        let what = "the address of the database cannot be read. It has the form `mysql://user:password@host/name`";
+        let unreadable = || Error::new(ErrorKind::Misuse, what);
+        // The driver takes one of another database for its own.
+        if !["mysql://", "mariadb://"]
+            .iter()
+            .any(|begin| address.starts_with(begin))
+        {
+            return Err(unreadable());
+        }
+        let options = address.parse::<MySqlConnectOptions>();
+        let options = options.map_err(|e| unreadable().because(e))?;
         let connected = async {
             // A pool would try again for half a minute, and not say what is wrong after that.
             let connection = timeout(CONNECT, MySqlConnection::connect_with(&options)).await;
@@ -180,7 +203,9 @@ impl Mysql {
             let _ = connection.close().await;
             Ok(Self::new(pool_options().connect_lazy_with(options)))
         };
-        connected.await.map_err(|e| error(what, e))
+        connected
+            .await
+            .map_err(|e| error("connect to the database", e))
     }
 
     /// Keeps the runs in the database of this pool.
@@ -301,8 +326,7 @@ impl Mysql {
             let found = Found::on(&mut *connection).await?;
             let found = found.ok_or_else(no_tables)?;
             found.is_enough()?;
-            let names = format!("`{}`.batchwright_", found.database.replace('`', "``"));
-            Ok(Known { names })
+            Ok(Known::of(&found.database))
         };
         let known = self.known.get_or_try_init(find_out).await;
         known.map_err(of_the_engine)

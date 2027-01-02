@@ -1,4 +1,5 @@
 //! The statements. `batchwright_` stands for what the names of the tables begin with, and is replaced by that together with their database.
+//! `'batchwright.` stands for what the names of locks begin with, which are those of this database.
 //!
 //! Several statements go out as one message where that is possible. Such a message is a text, which the driver shows in its log. So it has
 //! numbers in it, and names of steps, which the log of the engine has as well. Everything else is bound to a statement of its own.
@@ -46,8 +47,10 @@ pub(crate) const BEGIN_TO_WAIT: [&str; 3] = [
     BEGIN[2],
 ];
 
-/// How often the session has rolled back a transaction, and a statement that has failed on a table.
-pub(crate) const UNDONE: &str = "show session status where variable_name in ('Com_rollback', 'Com_rollback_to_savepoint', 'Handler_rollback')";
+/// How often the session has rolled back a transaction, and a statement that has failed on a table. And how many tables it has made and taken
+/// away, which are temporary ones as long as its transaction is there. MariaDB counts those by themselves.
+pub(crate) const UNDONE: &str = "show session status where variable_name in ('Com_rollback', 'Com_rollback_to_savepoint', 'Handler_rollback',
+    'Com_create_table', 'Com_drop_table', 'Com_create_temporary_table', 'Com_drop_temporary_table')";
 
 /// How many parts are looked at to take one. Others can be taking the first ones at the same moment.
 const SOME: usize = 50;
@@ -106,7 +109,7 @@ fn since_1970(time: &str) -> String {
     format!("timestampdiff(microsecond, '1970-01-01', {time})")
 }
 
-/// The name of the lock of a session, as long as it works in a transaction for this owner.
+/// The name of the lock that a session has as long as it works in a transaction for this owner.
 pub(crate) fn lock_of(owner: i64) -> String {
     format!("'batchwright.{owner}'")
 }
@@ -403,10 +406,15 @@ fn owns(run: i64, step: &str, part: i32, owner: i64) -> String {
     )
 }
 
-/// What there is to know about a transaction that is not there any more: whether it was committed, and whether the part has this owner.
-pub(crate) fn what_became(run: i64, step: &str, part: i32, owner: i64, mark: i64) -> String {
+/// Whether the transaction with this mark was committed by its function.
+pub(crate) fn was_committed(mark: i64) -> String {
+    format!("select exists (select 1 from batchwright_mark where tx = {mark})")
+}
+
+/// Whether the part has this owner, for a transaction that sees what others have committed.
+pub(crate) fn is_owned(run: i64, step: &str, part: i32, owner: i64) -> String {
     format!(
-        "select exists (select 1 from batchwright_mark where tx = {mark}), exists (
+        "select exists (
             select 1 from batchwright_part force index (primary) where run = {run} and step = {} and part = {part} and owner = {owner}
         )",
         text(step)
@@ -435,12 +443,12 @@ where run = ? and step = ? and part = ? and owner = ? and seq = ?";
 ///
 /// The lease of a part that is done goes away after the transaction. In MariaDB a transaction of a higher level must not touch a row that has
 /// changed since it began, and the heartbeat changes that one every few seconds.
-pub(crate) fn commit(mark: i64, lock: &str, restore: &str, done: Option<String>) -> Message {
+pub(crate) fn commit(mark: i64, owner: i64, restore: &str, done: Option<String>) -> Message {
     let mut message = Message::new(&["release savepoint batchwright"]);
     message.add(format!("delete from batchwright_mark where tx = {mark}"));
     message.add(UNDONE);
     message.add(COMMIT);
-    message.add(format!("do release_lock({lock})"));
+    message.add(format!("do release_lock({})", lock_of(owner)));
     message.add(restore);
     if let Some(at) = done {
         message.add(format!("delete from batchwright_lease where {at}"));

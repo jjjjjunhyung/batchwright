@@ -192,7 +192,7 @@ impl Mysql {
         if !first.is_new {
             if first.is_left_open {
                 // What the last owner has left open ends with his session. He cannot save anything any more once this has the part.
-                let _ = ask(tx, end_session(&lock_of(first.last_owner))).await;
+                let _ = ask(tx, end_session(&known.sql(&lock_of(first.last_owner)))).await;
             }
             let inside = statements::inside(0, run, step, first.part);
             saves += int(&ask(tx, known.sql(&inside)).await?[0].rows[0], 1)?;

@@ -2,8 +2,8 @@
 
 use super::answers::{int, is_true};
 use super::calls::record;
-use super::connections::{Answers, Lent, ROLLBACK, ask, ask_all, end_session};
-use super::errors::{number, of_the_engine};
+use super::connections::{Answer, Answers, Asked, Lent, ROLLBACK, ask, ask_all, end_session};
+use super::errors::{has_met_another, has_no_savepoint, is_end, of_the_engine};
 use super::statements::{self, BEGUN, COMMITTED, SAVE, SAVEPOINT, UNDONE, lock_of, text};
 use super::{Known, Mysql};
 use crate::shared::{lock, random};
@@ -52,20 +52,24 @@ use tracing::warn;
 /// ```
 ///
 /// Another function gets the same connection later. The usual settings are looked at: if one of them was changed, the connection is not
-/// used again. But a temporary table, a user variable and a lock of `get_lock` stay there, so take them away at the end.
+/// used again, and the next function gets a new one. The same goes for a temporary table that is still there. It does not end with the
+/// transaction here, so drop it at the end, which is faster than a new connection. A user variable and a lock of `get_lock` stay there
+/// without anybody noticing.
 #[derive(Debug)]
 pub struct MysqlTx {
     connection: Lent,
     /// No other transaction has the same.
     mark: i64,
-    owner: i64,
-    lease: Duration,
-    /// Whether others can find the session by its lock.
+    /// The name of the lock by which others find the session, and whether it has that.
+    lock: String,
     has_lock: bool,
+    lease: Duration,
     /// How often it had rolled back a transaction when this one began, with what the engine has rolled back since.
     rollbacks: i64,
     /// The same for what has failed in it.
     failed: Failed,
+    /// How many more tables the session had made than taken away by then.
+    tables: i64,
     /// Whether the session is not to be used again.
     is_spoiled: bool,
 }
@@ -77,10 +81,11 @@ struct Failed {
     savepoints: i64,
 }
 
-/// What a session says about all it has undone.
+/// What a session says about all it has done.
 struct Undone {
     rollbacks: i64,
     failed: Failed,
+    tables: i64,
 }
 
 impl Undone {
@@ -91,6 +96,7 @@ impl Undone {
                 statements: 0,
                 savepoints: 0,
             },
+            tables: 0,
         };
         for row in rows {
             let (name, count): (String, String) = (row.try_get(0)?, row.try_get(1)?);
@@ -98,6 +104,8 @@ impl Undone {
             match &*name.to_ascii_lowercase() {
                 "com_rollback" => undone.rollbacks = count,
                 "com_rollback_to_savepoint" => undone.failed.savepoints = count,
+                "com_create_table" | "com_create_temporary_table" => undone.tables += count,
+                "com_drop_table" | "com_drop_temporary_table" => undone.tables -= count,
                 _ => undone.failed.statements = count,
             }
         }
@@ -136,11 +144,21 @@ impl MysqlTx {
         }
         let restore = Arc::clone(&self.connection.made.restore);
         let sql = format!(
-            "{ROLLBACK}; do release_lock({}); {restore}",
-            lock_of(self.owner)
+            "{ROLLBACK}; {UNDONE}; do release_lock({}); {restore}",
+            self.lock
         );
-        if ask(&mut self, sql).await.is_ok() {
-            self.connection.back();
+        if let Ok(answers) = ask(&mut self, sql).await {
+            self.back(&answers[1]).await;
+        }
+    }
+
+    /// Gives the session to the others, after this answer to [`UNDONE`].
+    async fn back(self, undone: &Answer) {
+        match Undone::of(&undone.rows) {
+            Ok(undone) if undone.tables <= self.tables => self.connection.back(),
+            // The next function would find a temporary table that it does not know, or could not make its own. It ends with the session, and
+            // not with the transaction.
+            _ => self.connection.close().await,
         }
     }
 
@@ -159,9 +177,14 @@ impl Mysql {
         let (owner, lease, mark) = (claim.owner, claim.lease, random());
         let message = statements::begin(owner, lease, mark, claim.at.run);
         let first = known.sql(&message.text());
-        let (mut connection, answers) = self.connections.lend(&first).await?;
-        let Undone { rollbacks, failed } = Undone::of(&answers[BEGUN].rows)?;
-        let lock = lock_of(owner);
+        let lent = self.connections.lend(&first).await;
+        let (mut connection, answers) = lent.map_err(of_the_engine)?;
+        let Undone {
+            rollbacks,
+            failed,
+            tables,
+        } = Undone::of(&answers[BEGUN].rows)?;
+        let lock = known.sql(&lock_of(owner));
         let mut has_lock = is_true(&answers[BEGUN + 1].rows[0], 0)?;
         if !has_lock {
             // The last transaction of the same owner was cut off, and the server still works on a statement of it.
@@ -169,15 +192,15 @@ impl Mysql {
             let again = ask(&mut connection, format!("select get_lock({lock}, 10)")).await?;
             has_lock = is_true(&again[0].rows[0], 0)?;
         }
-        connection.lock = has_lock.then_some(lock);
         Ok(MysqlTx {
             connection,
             mark,
-            owner,
-            lease,
+            lock,
             has_lock,
+            lease,
             rollbacks,
             failed,
+            tables,
             is_spoiled: false,
         })
     }
@@ -187,11 +210,15 @@ impl Mysql {
         &self,
         tx: &MysqlTx,
     ) -> impl Future<Output = BoxError> + Send + use<'_> {
-        let (owner, pause, has_lock) = (tx.owner, tx.lease / 3, tx.has_lock);
+        let lock = tx.has_lock.then(|| tx.lock.clone());
+        let pause = tx.lease / 3;
         async move {
+            let Some(lock) = lock else {
+                return std::future::pending().await;
+            };
             loop {
                 sleep(pause).await;
-                if let (true, Ok(Ok(false))) = (has_lock, timeout(pause, self.has(owner)).await) {
+                if let Ok(Ok(false)) = timeout(pause, self.has(&lock)).await {
                     let what = "the server has ended the transaction, or another server has taken its place. A function can \
                                 wait for no longer than the `lease` between two statements";
                     return what.into();
@@ -211,11 +238,16 @@ impl Mysql {
         let message = statements::back_to_savepoint(at.run, &at.step, part, claim.owner);
         let answers = match ask(tx, known.sql(&message.text())).await {
             Ok(answers) => answers,
-            // The transaction is not there any more, or cannot say anything.
-            Err(_) => return Err(self.why(known, tx, claim).await),
+            Err(e) => return Err(self.why_not(known, tx, claim, e).await),
         };
         let undone = Undone::of(&answers[2].rows);
-        tx.failed = undone.map_err(|e| CommitError::Unknown(e.into()))?.failed;
+        let undone = undone.map_err(|e| CommitError::Unknown(e.into()))?;
+        if undone.tables > tx.tables {
+            // It stays, whatever is undone, and the next call would find it.
+            let what = "the function has left a temporary table in the transaction";
+            return Err(CommitError::Refused(what.into()));
+        }
+        tx.failed = undone.failed;
         match answers[1].rows.first().map(|row| is_true(row, 0)) {
             Some(Ok(true)) => Ok(()),
             Some(Ok(false)) => Err(CommitError::NotOwner),
@@ -272,7 +304,7 @@ impl Mysql {
         if found[0].rows.is_empty() {
             // The lock is there as long as the lost transaction is. That ends with its session. If it is just being committed, it
             // comes to its end.
-            let _ = ask(tx, end_session(&lock_of(claim.owner))).await;
+            let _ = ask(tx, end_session(&known.sql(&lock_of(claim.owner)))).await;
             found = ask(tx, sql).await?;
         }
         Ok(match found[0].rows.first() {
@@ -347,18 +379,18 @@ impl Mysql {
                 at.run, claim.part, claim.owner
             )
         });
-        let message = statements::commit(tx.mark, &lock_of(tx.owner), &restore, lease);
+        let message = statements::commit(tx.mark, claim.owner, &restore, lease);
         let (answers, error) = ask_all(&mut tx, known.sql(&message.text())).await;
         if answers.len() > COMMITTED {
             // What comes after that does not matter.
             self.tell_what_has_failed(&tx, claim, save, &answers);
             if error.is_none() {
-                tx.connection.back();
+                tx.back(&answers[2]).await;
             }
             return Ok(());
         }
         let error = error.expect("there is one, or all statements would have an answer");
-        if number(&error).is_none() {
+        if is_end(&error) {
             // All of them were on their way together, and nobody knows how far the server has come. But a function that has ended the
             // transaction before is not to be called again (R20).
             return Err(match self.why_lost(known, &tx, claim).await {
@@ -366,14 +398,16 @@ impl Mysql {
                 _ => CommitError::Unknown(error.into()),
             });
         }
-        if answers.len() == COMMITTED {
-            return Err(CommitError::Unknown(error.into()));
-        }
-        match self.look_at(known, &mut tx, claim).await {
-            Err(CommitError::Unknown(_)) | Ok(()) => {
-                Err(CommitError::Refused(of_the_engine(error.into())))
-            }
-            why => why,
+        match answers.len() {
+            COMMITTED => Err(CommitError::Unknown(error.into())),
+            // The first statement has failed, so this is not the transaction that the engine has begun.
+            0 => match self.look_at(known, &mut tx, claim).await {
+                Ok(()) | Err(CommitError::Unknown(_)) => {
+                    Err(CommitError::Refused(of_the_engine(error.into())))
+                }
+                why => why,
+            },
+            _ => Err(CommitError::Refused(of_the_engine(error.into()))),
         }
     }
 
@@ -408,80 +442,116 @@ impl Mysql {
     ) -> Result<(), CommitError> {
         let (at, part) = (&claim.at, claim.part);
         let message = statements::still(at.run, &at.step, part, claim.owner);
-        let is_there = match ask(tx, known.sql(&message.text())).await {
+        match ask(tx, known.sql(&message.text())).await {
             Ok(answers) => match answers[2].rows.first().map(|row| is_true(row, 0)) {
-                Some(Ok(true)) => return Ok(()),
+                Some(Ok(true)) => Ok(()),
                 // Somebody else has the part, or is just changing its row.
-                _ => true,
+                _ => match self.why(known, tx, claim).await {
+                    // Nobody has ended it but this call.
+                    CommitError::Refused(_) => Ok(()),
+                    why => Err(why),
+                },
             },
-            Err(_) => false,
-        };
-        match self.why(known, tx, claim).await {
-            // Nobody has ended it but this call.
-            CommitError::Refused(_) if is_there => Ok(()),
-            why => Err(why),
+            Err(e) => Err(self.why_not(known, tx, claim, e).await),
         }
+    }
+
+    /// Why a question of the engine in the transaction has failed.
+    async fn why_not(
+        &self,
+        known: &Known,
+        tx: &mut MysqlTx,
+        claim: &Claim,
+        error: sqlx::Error,
+    ) -> CommitError {
+        let refused = |e: sqlx::Error| CommitError::Refused(of_the_engine(e.into()));
+        // It is another transaction, or there is no connection any more.
+        if is_end(&error) || has_no_savepoint(&error) {
+            return self.why(known, tx, claim).await;
+        }
+        // The server has just undone it. In MariaDB this can be because the row of the part has changed.
+        if has_met_another(&error) {
+            let why = self.why(known, tx, claim).await;
+            if !matches!(why, CommitError::Refused(_)) {
+                return why;
+            }
+        }
+        refused(error)
     }
 
     /// Why a transaction is not there any more, or cannot go on: the function has ended it, the part has another owner by now, or the server
     /// has undone it, for example after a deadlock. Undoes what is there now.
     async fn why(&self, known: &Known, tx: &mut MysqlTx, claim: &Claim) -> CommitError {
-        let (at, part) = (&claim.at, claim.part);
-        let what = statements::what_became(at.run, &at.step, part, claim.owner, tx.mark);
-        // A function can have locked tables, and then no other one can be asked.
-        let sql = format!("{ROLLBACK}; unlock tables; {what}; {UNDONE}");
-        let answers = match ask(tx, known.sql(&sql)).await {
-            Ok(answers) => answers,
-            Err(e) => {
-                tx.is_spoiled = true;
-                let why = self.why_lost(known, tx, claim).await;
-                return why.unwrap_or(CommitError::Unknown(e.into()));
-            }
-        };
+        // That of the engine in the next message comes on top.
         tx.rollbacks += 1;
-        let found = async {
-            let row = &answers[2].rows[0];
-            let undone = Undone::of(&answers[3].rows)?;
-            Ok((is_true(row, 0)?, is_true(row, 1)?, undone.rollbacks))
+        let (at, rollbacks) = (&claim.at, tx.rollbacks);
+        // A function can have locked tables, and then no other one can be asked. The last question can have to wait for somebody else,
+        // but what the function has done is known before that.
+        let sql = format!(
+            "{ROLLBACK}; unlock tables; {UNDONE}; {}; {}",
+            statements::was_committed(tx.mark),
+            statements::is_owned(at.run, &at.step, claim.part, claim.owner)
+        );
+        let why = async {
+            let mut asked = Asked::new(tx, known.sql(&sql));
+            asked.next().await?;
+            asked.next().await?;
+            let undone = Undone::of(&asked.next().await?.rows)?;
+            let was_committed = is_true(&asked.next().await?.rows[0], 0)?;
+            if was_committed || undone.rollbacks > rollbacks {
+                return Ok(CommitError::Ended);
+            }
+            let is_owned = is_true(&asked.next().await?.rows[0], 0)?;
+            asked.end().await?;
+            Ok::<_, BoxError>(match is_owned {
+                true => CommitError::Refused(undone_by_the_server()),
+                false => CommitError::NotOwner,
+            })
         };
-        match found.await {
-            Ok((was_committed, _, rollbacks)) if was_committed || rollbacks > tx.rollbacks => {
+        match why.await {
+            Ok(CommitError::Ended) => {
                 tx.is_spoiled = true;
                 CommitError::Ended
             }
-            Ok((_, false, _)) => CommitError::NotOwner,
-            Ok(_) => CommitError::Refused(undone_by_the_server()),
-            Err(e) => CommitError::Unknown(e),
+            Ok(why) => why,
+            Err(e) => {
+                tx.is_spoiled = true;
+                let why = self.why_lost(known, tx, claim).await;
+                why.unwrap_or(CommitError::Unknown(e))
+            }
         }
     }
 
     /// The same for one whose connection is lost, as far as the database can tell. Whoever takes a part ends the session of its last owner,
     /// and the server ends one that is silent for too long, also after the function has ended the transaction itself.
     async fn why_lost(&self, known: &Known, tx: &MysqlTx, claim: &Claim) -> Option<CommitError> {
-        let (at, part) = (&claim.at, claim.part);
-        let what = statements::what_became(at.run, &at.step, part, claim.owner, tx.mark);
-        let asked = async {
+        let at = &claim.at;
+        let sql = format!(
+            "{}; {}",
+            statements::was_committed(tx.mark),
+            statements::is_owned(at.run, &at.step, claim.part, claim.owner)
+        );
+        let why = async {
             // None of those that others could wait for while they have one themselves.
             let mut own = self.connections.own(&self.connections.questions).await?;
-            let answers = ask(&mut own, known.sql(&what)).await?;
+            let mut asked = Asked::new(&mut own, known.sql(&sql));
+            if is_true(&asked.next().await?.rows[0], 0)? {
+                return Ok(Some(CommitError::Ended));
+            }
+            let is_owned = is_true(&asked.next().await?.rows[0], 0)?;
+            asked.end().await?;
             own.back();
-            let row = &answers[0].rows[0];
-            Ok::<_, BoxError>((is_true(row, 0)?, is_true(row, 1)?))
+            Ok::<_, BoxError>((!is_owned).then_some(CommitError::NotOwner))
         };
-        match timeout(LOOK, asked).await {
-            Ok(Ok((true, _))) => Some(CommitError::Ended),
-            Ok(Ok((_, false))) => Some(CommitError::NotOwner),
-            _ => None,
-        }
+        timeout(LOOK, why).await.ok()?.ok()?
     }
 
-    /// Whether the session for this owner is still there. A server that only reads cannot tell, because the transactions of the
+    /// Whether a session still has this lock. A server that only reads cannot tell, because the transactions of the
     /// engine are on another one.
-    async fn has(&self, owner: i64) -> Result<bool> {
+    async fn has(&self, lock: &str) -> Result<bool> {
         let mut own = self.connections.own(&self.connections.questions).await?;
         let sql = format!(
-            "select is_used_lock({}) is not null or cast(@@global.read_only as char) not in ('0', 'OFF')",
-            lock_of(owner)
+            "select is_used_lock({lock}) is not null or cast(@@global.read_only as char) not in ('0', 'OFF')"
         );
         let answers = ask(&mut own, sql).await?;
         own.back();

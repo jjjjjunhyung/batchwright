@@ -6,11 +6,14 @@ use crate::{BoxError, Error};
 use sqlx::error::DatabaseError;
 use sqlx::mysql::MySqlDatabaseError;
 use std::error::Error as StdError;
+use std::io::{self, ErrorKind};
 
 /// A row with the same key is there.
 pub(crate) const TWICE: u16 = 1062;
 /// There is no such table, or no such database.
 pub(crate) const NO_TABLE: [u16; 2] = [1146, 1049];
+/// There is no such savepoint, because the transaction is another one.
+pub(crate) const NO_SAVEPOINT: u16 = 1305;
 
 /// An error of a call that is not made by the engine.
 pub(crate) fn error(what: &str, error: BoxError) -> Error {
@@ -38,6 +41,11 @@ pub(crate) fn number_of(error: &(dyn StdError + 'static)) -> Option<u16> {
     causes(error).find_map(|error| number(error.downcast_ref()?))
 }
 
+/// Whether there is no savepoint with the name that somebody wants to go back to. A savepoint ends with its transaction.
+pub(crate) fn has_no_savepoint(error: &sqlx::Error) -> bool {
+    number(error) == Some(NO_SAVEPOINT)
+}
+
 /// Whether two transactions have met. The server has undone this one, so all of it can be done once more.
 pub(crate) fn has_met_another(error: &(dyn StdError + 'static)) -> bool {
     matches!(number_of(error), Some(1020 | 1213))
@@ -54,6 +62,11 @@ fn is_end_of_session(number: u16) -> bool {
         number,
         1053 | 1077 | 1080 | 1152 | 1158..=1161 | 1184 | 1927 | 3169 | 4031
     )
+}
+
+/// Whether the connection has ended with this error. Some servers can still say why.
+pub(crate) fn is_end(error: &sqlx::Error) -> bool {
+    number(error).is_none_or(is_end_of_session)
 }
 
 /// The first error of the database among all the causes counts.
@@ -119,6 +132,7 @@ fn of_number(number: u16, state: Option<&str>) -> Cause {
 /// The message alone. sqlx writes the number and the state in front of it, which only say the same once more.
 pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
     let error = match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Io(e)) => return of_line(e),
         Some(error) => error.as_database_error()?,
         None => &**error.downcast_ref::<Box<dyn DatabaseError>>()?,
     };
@@ -129,4 +143,18 @@ pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
             " A function waited longer than the `lease` between two statements of its transaction";
     }
     Some(text)
+}
+
+/// The server closes the connection while a statement that is too large is still on its way, so it cannot say why.
+fn of_line(error: &io::Error) -> Option<String> {
+    let is_cut = matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    );
+    is_cut.then(|| {
+        format!(
+            "the connection to the database was lost: {error}. If this happens each time, the statement is larger than \
+             `max_allowed_packet` of the server, and can write fewer rows at once"
+        )
+    })
 }
