@@ -267,6 +267,7 @@ macro_rules! conformance {
             r19_a_store_judges_no_errors_but_its_own
             r21_the_items_that_a_step_has_set_aside_are_counted
             r22_items_in_doubt_are_recorded_when_their_step_ends
+            r34_a_file_that_was_begun_leaves_no_item_in_doubt
             r28_steps_that_are_not_there_are_unfinished
             r28_what_was_begun_inside_of_a_part_is_found
             r29_whether_a_step_is_done_is_told_without_taking_a_part
@@ -5498,6 +5499,43 @@ pub async fn r22_items_in_doubt_are_recorded_when_their_step_ends<D: Database>(d
 
         let _ = insist(&start.store, || way.end(&start)).await;
         assert_eq!(rejects_of(&start).await, expected, "{way:?}, once more");
+    }
+}
+
+/// A part has written a file when its step ends without a result. The next owner would have got the note about it as it was. Now nobody needs
+/// it any more, and no item is in doubt, other than those that the other part has sent.
+pub async fn r34_a_file_that_was_begun_leaves_no_item_in_doubt<D: Database>(db: &D) {
+    for way in Without::ALL {
+        let start = Start::new(db, way.reason()).await;
+        let files = start.split("files", 2).await;
+        let (mut writes, mut sends) =
+            (start.own(&files, LONG).await, start.own(&files, LONG).await);
+        let file = json!({ "name": ".주문 \"1\".csv.7-0-1", "bytes": 7, "fingerprint": "0f", "whole": true });
+        let noted = json!({ "file": file });
+        let save = |sending: &Value| Save {
+            counts: counts(3, 3, 0, 0),
+            sending: Some(sending.clone()),
+            ..Save::default()
+        };
+        start.save(&mut writes, number(), save(&noted)).await;
+        let sent = json!({ "maybe": [4] });
+        start.save(&mut sends, number(), save(&sent)).await;
+        start.release(&writes).await;
+        let next = start.own(&files, LONG).await;
+        assert_eq!((next.part, next.sending.as_ref()), (0, Some(&noted)));
+        for claim in [&next, &sends] {
+            start.release(claim).await;
+        }
+
+        let ended = insist(&start.store, || way.end(&start)).await;
+        ended.expect("nobody works on it");
+        let expected = [left_behind("files", 1, json!(4))];
+        assert_eq!(rejects_of(&start).await, expected, "{way:?}");
+        let done = start.step_done(&files).await.expect("it is over");
+        assert_eq!(done, failed(counts(6, 6, 0, 1), way.reason()));
+        for row in db.table("part").await {
+            assert!(row["sending"].is_null(), "a note was left behind: {row}");
+        }
     }
 }
 
