@@ -1,14 +1,22 @@
 //! Loads a file of orders and sums them up. Kill it at any moment and start it again. After a kill it waits for up to
 //! 30 seconds before it goes on, and after Ctrl-C it goes on at once. MariaDB has the same address.
 //!
+//! It needs two tables:
+//!
+//! ```sql
+//! create table orders (id bigint primary key, amount bigint not null);
+//! create table totals (amount bigint not null);
+//! ```
+//!
 //! ```sh
 //! export DATABASE_URL=mysql://root@localhost/shop
 //! cargo run -p batchwright --features mysql --example import_mysql -- orders.csv 2026-12-27
 //! ```
 
 use batchwright::mysql::{Mysql, MysqlTx};
-use batchwright::{Cx, Job, Result, csv};
+use batchwright::{Cx, Error, Job, Result, csv};
 use sqlx::QueryBuilder;
+use std::process::ExitCode;
 
 #[derive(serde::Deserialize)]
 struct Order {
@@ -47,25 +55,34 @@ async fn save(tx: &mut MysqlTx, orders: &[Order]) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    let [_, file, day] = &args[..] else {
-        return Err("usage: import <file> <day>")?;
-    };
-    let store = Mysql::connect(&std::env::var("DATABASE_URL")?).await?;
+async fn run(file: &str, day: &str) -> Result<(), Error> {
+    let address = std::env::var("DATABASE_URL").expect("DATABASE_URL says where the orders go");
+    let store = Mysql::connect(&address).await?;
     store.prepare().await?;
 
-    let report = Job::new("import-orders", day)
-        .params(file)
-        .stop_on(async { drop(tokio::signal::ctrl_c().await) })
-        .run(&store, async |cx| import(cx, file).await)
-        .await?;
-    if report.already_completed {
-        println!("run {} was done before", report.run);
-    }
-    for step in report.steps {
-        println!("{step:?}");
+    let job = Job::new("import-orders", day).params(&file);
+    let job = job.stop_on_signals();
+    let report = job.run(&store, async |cx| import(cx, file).await).await?;
+    println!("{report}");
+    if !report.is_clean() {
+        eprintln!("some rows were set aside, and somebody has to look at them");
     }
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().collect();
+    let [_, file, day] = &args[..] else {
+        eprintln!("usage: import_mysql <file> <day>");
+        return ExitCode::from(64);
+    };
+    match run(file, day).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error:?}");
+            // 75: start it again later. 78: look at it first. 1: nobody can tell.
+            error.exit_code().into()
+        }
+    }
 }

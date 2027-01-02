@@ -7,11 +7,12 @@
 //! ```
 
 use batchwright::mongodb::{Mongo, MongoTx};
-use batchwright::{Cx, Job, Result, csv};
+use batchwright::{Cx, Error, Job, Result, csv};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Document, doc};
 use mongodb::{Collection, Database};
 use serde::{Deserialize, Serialize};
+use std::process::ExitCode;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Order {
@@ -52,13 +53,9 @@ async fn import(cx: Cx<MongoTx>, shop: Database, file: &str) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    let [_, file, day] = &args[..] else {
-        return Err("usage: import <file> <day>")?;
-    };
-    let store = Mongo::connect(&std::env::var("MONGODB_URI")?, "batchwright").await?;
+async fn run(file: &str, day: &str) -> Result<(), Error> {
+    let address = std::env::var("MONGODB_URI").expect("MONGODB_URI says where the orders go");
+    let store = Mongo::connect(&address, "batchwright").await?;
     store.prepare().await?;
 
     let shop = store.client().database("shop");
@@ -66,16 +63,30 @@ async fn main() -> Result<()> {
     let _ = shop.create_collection("orders").await;
     let _ = shop.create_collection("totals").await;
 
-    let job = Job::new("import-orders", day).params(file);
-    let job = job.stop_on(async { drop(tokio::signal::ctrl_c().await) });
-    let report = job
-        .run(&store, async |cx| import(cx, shop, file).await)
-        .await?;
-    if report.already_completed {
-        println!("run {} was done before", report.run);
-    }
-    for step in report.steps {
-        println!("{step:?}");
+    let job = Job::new("import-orders", day).params(&file);
+    let job = job.stop_on_signals();
+    let work = async |cx| import(cx, shop, file).await;
+    let report = job.run(&store, work).await?;
+    println!("{report}");
+    if !report.is_clean() {
+        eprintln!("some rows were set aside, and somebody has to look at them");
     }
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().collect();
+    let [_, file, day] = &args[..] else {
+        eprintln!("usage: import_mongodb <file> <day>");
+        return ExitCode::from(64);
+    };
+    match run(file, day).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error:?}");
+            // 75: start it again later. 78: look at it first. 1: nobody can tell.
+            error.exit_code().into()
+        }
+    }
 }
