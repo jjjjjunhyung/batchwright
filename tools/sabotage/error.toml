@@ -61,7 +61,7 @@ rule = 'R31'
 what = 'the text that others may see is not changed'
 file = 'crates/batchwright/src/error.rs'
 find = 'self.0.masked = Some(or_why_not(|| mask(&text)));'
-replace = 'self.0.masked = Some(or_why_not(|| text.clone()).replace("", mask("").get(..0).unwrap_or("")));'
+replace = 'self.0.masked = Some(or_why_not(|| (text, mask).0));'
 test = 'batchwright-testkit::starts::r31_a_program_can_print_its_error_as_others_may_see_it'
 
 [[change]]

@@ -66,8 +66,8 @@ test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
 rule = 'R6'
 what = 'pages say under another name what their key is'
 file = 'crates/batchwright/src/source.rs'
-find = 'json!({ "key": self.name })'
-replace = 'json!({ "sorted by": self.name })'
+find = 'json!({ "key": &*self.name })'
+replace = 'json!({ "sorted by": &*self.name })'
 test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
 
 [[change]]
