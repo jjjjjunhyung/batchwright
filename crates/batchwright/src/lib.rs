@@ -17,7 +17,10 @@
 //! use std::process::ExitCode;
 //!
 //! #[derive(serde::Deserialize)]
-//! struct Order { id: i64, amount: i64 }
+//! struct Order {
+//!     id: i64,
+//!     amount: i64,
+//! }
 //!
 //! async fn import(cx: Cx<PgTx>, file: &str) -> Result<()> {
 //!     // 1000 rows in one transaction. Up to 10 bad ones are set aside, each with its reason.
@@ -33,7 +36,7 @@
 //! }
 //!
 //! async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
-//!     let (ids, amounts): (Vec<_>, Vec<_>) = orders.iter().map(|order| (order.id, order.amount)).unzip();
+//!     let (ids, amounts): (Vec<_>, Vec<_>) = orders.iter().map(|o| (o.id, o.amount)).unzip();
 //!     let sql = "insert into orders (id, amount) select * from unnest($1::bigint[], $2::bigint[])";
 //!     sqlx::query(sql).bind(ids).bind(amounts).execute(&mut **tx).await?;
 //!     Ok(())
@@ -41,12 +44,13 @@
 //!
 //! async fn run() -> Result<(), Error> {
 //!     let store = Pg::connect("postgres://localhost/shop").await?;
-//!     store.prepare().await?; // makes the tables of this crate, if they are not there
+//!     store.prepare().await?; // makes the tables of batchwright, if they are not there
 //!
 //!     // The name of the job, and the key of the run. The same two again go on with the same run.
 //!     let job = Job::new("import-orders", "2026-12-27").stop_on_signals();
 //!     let report = job.run(&store, async |cx| import(cx, "orders.csv").await).await?;
-//!     println!("{report}");
+//!
+//!     println!("{report}"); // how much was read, written and set aside, for each step
 //!     if !report.is_clean() {
 //!         eprintln!("some rows were set aside, and somebody has to look at them");
 //!     }
@@ -59,7 +63,7 @@
 //!         Ok(()) => ExitCode::SUCCESS,
 //!         Err(error) => {
 //!             eprintln!("{error:?}");
-//!             error.exit_code().into()
+//!             error.exit_code().into() // 75: start it again later. 78: look at it first. 1: nobody can tell
 //!         }
 //!     }
 //! }
@@ -118,11 +122,13 @@
 //! [This guide](guide/index.html) begins with the words that have a meaning of their own here. Its chapters are about the first job, reading
 //! and writing tables, sending things outside, choosing the settings, running it, and coming from Spring Batch.
 //!
-//! The repository has the [rules] that the engine follows, each with a number such as R12 and with tests, the [tables] with what to ask them, what
-//! stays the same in [all versions 1.x][stability], and a [comparison with Spring Batch][spring-batch].
+//! The repository has the [rules] that the engine follows, each with a number such as R12 and with tests. It has a page for whoever runs the
+//! jobs [in production][production], the [tables] with what to ask them, what stays the same in [all versions 1.x][stability], and a
+//! [comparison with Spring Batch][spring-batch].
 //!
 // A version of the documentation leads to the rules of this version.
 #![doc = concat!("[rules]: https://github.com/jjjjjunhyung/batchwright/blob/v", env!("CARGO_PKG_VERSION"), "/docs/rules.md")]
+#![doc = concat!("[production]: https://github.com/jjjjjunhyung/batchwright/blob/v", env!("CARGO_PKG_VERSION"), "/docs/production.md")]
 #![doc = concat!("[tables]: https://github.com/jjjjjunhyung/batchwright/blob/v", env!("CARGO_PKG_VERSION"), "/docs/tables.md")]
 #![doc = concat!("[stability]: https://github.com/jjjjjunhyung/batchwright/blob/v", env!("CARGO_PKG_VERSION"), "/docs/stability.md")]
 #![doc = concat!("[spring-batch]: https://github.com/jjjjjunhyung/batchwright/blob/v", env!("CARGO_PKG_VERSION"), "/docs/spring-batch.md")]

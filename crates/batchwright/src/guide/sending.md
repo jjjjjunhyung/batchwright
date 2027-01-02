@@ -89,7 +89,7 @@ async fn run() -> Result<(), Error> {
 
     let (calls, paid) = (bank.calls.into_inner(), bank.paid.into_inner().unwrap());
     println!("{calls} calls for {} payments", paid.len());
-#   assert!(calls > 4 && paid.len() == 4);
+#   assert_eq!((calls, paid.len()), (5, 4), "the guide says other numbers");
     Ok(())
 }
 

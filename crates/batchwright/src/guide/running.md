@@ -398,10 +398,13 @@ A run that has begun goes on with the next version of your program. Most changes
 A **new version of batchwright** goes on with the runs of an older one, from 0.1.0 on. Programs with both versions can use the same tables
 at the same time. Call `prepare` with the new version first. Then replace the programs, one after the other.
 
-# In your database
+# For whoever looks after the database
 
-[`docs/tables.md`] has all tables and columns, queries for a client of the database, and the rights that a role needs for each call.
+[`docs/production.md`] is about everything around the program: the user of the job and its rights, poolers such as PgBouncer, TLS,
+connections, backups, and what happens in a failover. [`docs/tables.md`] has all tables and columns, queries for a client of the database,
+and the rights that each call needs.
 
+[`docs/production.md`]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/production.md
 [`docs/rules.md`]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
 [`docs/tables.md`]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
 [OpenTelemetry]: https://github.com/jjjjjunhyung/batchwright/tree/main/examples/opentelemetry

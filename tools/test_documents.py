@@ -98,6 +98,13 @@ class Documents(unittest.TestCase):
         readme = read(ROOT / "README.md")
         self.assertEqual(int(one(r"in (\d+) rules", readme)), len(numbers))
 
+    def test_both_front_pages_show_the_same_program(self):
+        """That of GitHub and crates.io, and that of docs.rs."""
+        readme = one(r"```rust,no_run\n((?s:.+?))```", read(ROOT / "README.md"))
+        # The features decide what comes in front of it, so it only ends with a fence here.
+        code = self.pages[CRATE / "src/lib.rs"].split("\n```\n")[0]
+        self.assertEqual(code[code.index("use batchwright") :].strip(), readme.strip())
+
     def test_the_readme_says_how_many_changes_break_the_rules(self):
         said = int(one(r"more than ([\d,]+) changes", read(ROOT / "README.md")).replace(",", ""))
         there = len(sabotage.read_changes())

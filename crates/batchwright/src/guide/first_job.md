@@ -391,6 +391,7 @@ mod tests {
         std::fs::write(&file, "id,customer,amount\n1,kim,500\n2,lee,a lot\n3,park,700\n").unwrap();
         let file = file.to_str().unwrap();
 
+#       let crashes =
         at_every_crash(async |crash| {
             // Everything is new each time.
             let (store, orders, totals) = (Memory::new(), Fake::new(), Fake::new());
@@ -414,6 +415,7 @@ mod tests {
             Ok(())
         })
         .await;
+#       assert_eq!(crashes, 21, "the guide says another number");
     }
 }
 # #[tokio::main(flavor = "current_thread", start_paused = true)]

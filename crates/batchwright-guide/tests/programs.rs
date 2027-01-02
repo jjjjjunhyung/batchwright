@@ -160,25 +160,17 @@ async fn a_job_that_was_asked_to_stop_goes_on_at_once() -> Result<()> {
     .await
 }
 
-/// The programs at the top of the README and of the documentation, which are for the same tables.
+/// The program at the top of the README, which is also the one at the top of the documentation.
 #[tokio::test]
 async fn the_first_thing_that_a_reader_sees_works() -> Result<()> {
-    for (program, says) in [
-        (
-            "readme::batchwright",
-            "some rows were skipped, and somebody has to look at them",
-        ),
-        (
-            "start::module",
-            "some rows were set aside, and somebody has to look at them",
-        ),
-    ] {
+    for program in ["readme::batchwright", "start::module"] {
         on_postgres(&block(README, "sql", 0), async |shop| {
             let folder = folder(&program.replace("::", "-"));
             fs::write(folder.join("orders.csv"), orders(2_500, &[17, 1_800]))?;
             for starts in 1..=2 {
                 let said = shop.run(program, &folder, &[]);
-                assert_eq!((said.code, &*said.errors), (Some(0), &*format!("{says}\n")));
+                let look = "some rows were set aside, and somebody has to look at them\n";
+                assert_eq!((said.code, &*said.errors), (Some(0), look));
                 let report = "2,500 read, 2,498 written, 2 set aside";
                 assert!(said.out.contains(report), "start {starts}: {said}");
             }
