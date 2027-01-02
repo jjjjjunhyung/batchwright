@@ -751,22 +751,22 @@ goes wrong:
 - The start is asked to stop (R29): once it has a part, and in front of each save.
 
 After that the program is started again until it returns without an error, and then the test looks at what is there. A program that is not
-done after ten starts fails the test, and so does a start that does not come to its end. It has a minute for that, or ten seconds if the clock of
-the test is paused, and in any case twenty times as long as the longest one without a crash. A test in which no job has done anything fails as
-well, because it says nothing.
+done after ten starts fails the test, and so does a start that does not come to its end. Without a crash it has ten minutes for that. All others
+have a minute, or twenty times as long as the longest one without a crash if that is more. If the clock of the test is paused, ten seconds take the
+place of each minute. A test in which no job has done anything fails as well, because it says nothing.
 
 What dies does not clean up. Its functions are dropped where they are. Its transactions go away with them and not with a call, so the
 database undoes them. Its parts are not given back, and its start has no end. But nobody waits for a lease: those of the dead process are made so
 short that they are over at once. So the next start finds all of it as it would be some time later (R11, R13).
 
-A test that fails says which crash it was, in words such as `the process died right after the 3rd chunk of `load` was saved`, what the job has done in
-each start, and the number with which `at_crash` runs this one alone. The same job has the same numbers each time.
+A test that fails says which crash it was, in words such as ``the process died right after the 3rd chunk of `load` was saved``, what the job has
+done in each start, and the number with which `at_crash` runs this one alone. The same job has the same numbers each time.
 
 The program is tested as it is, with any store. Every job belongs to the process that the program starts in its own task, or with
 `Job::spawn`. Of moments that only differ in the number of a chunk or a part ten are tried, with the first one and the last.
 
-`testing::chunks` runs steps in a run of their own, and there the process dies after so many chunks were saved. No other chunk is saved after that, also
-if several parts are worked on at the same time.
+`testing::chunks` runs steps in a run of their own, and there the process dies after so many chunks were saved. No other chunk is saved after that,
+also if several parts are worked on at the same time.
 
 All of this is behind the feature `testing`. A program that is built without it has nothing of it.
 

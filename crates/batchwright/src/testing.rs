@@ -179,8 +179,8 @@ const STARTS: usize = 10;
 
 /// Something that goes wrong while a program works, and when it does. [`at_every_crash`] gives one to the test each time.
 ///
-/// As a text it says what that is, such as `the process died right after the 3rd chunk of `load` was saved`. If several parts are worked on at
-/// the same moment, another one of them can be the first to come there, and then a test that fails names that one.
+/// As a text it says what that is, such as ``the process died right after the 3rd chunk of `load` was saved``. If several parts are worked on
+/// at the same moment, another one of them can be the first to come there, and then a test that fails names that one.
 #[must_use = "nothing is tested until `run` is called and awaited"]
 pub struct Crash {
     number: usize,
