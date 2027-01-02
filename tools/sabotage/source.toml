@@ -51,30 +51,6 @@ replace = '            _ => None,'
 test = 'batchwright-testkit::sources::r27_a_key_that_does_not_grow_or_comes_twice_is_an_error'
 
 [[change]]
-rule = 'R27'
-what = 'the same key can come again'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !can_follow(&last, &next) {'
-replace = 'if last.is_null() && !can_follow(&last, &next) {'
-test = 'batchwright-testkit::sources::r27_a_key_that_comes_twice_ends_the_step'
-
-[[change]]
-rule = 'R27'
-what = 'pages whose texts are in the wrong order are used'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !self.count.is_power_of_two() {'
-replace = 'if self.count > 0 {'
-test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
-
-[[change]]
-rule = 'R27'
-what = 'a page with a single text is used without a look at the next one'
-file = 'crates/batchwright/src/source.rs'
-find = 'if !keys.iter().all(has_order) || !keys.windows(2).all(is_known) {'
-replace = 'if !keys.windows(2).all(is_known) {'
-test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
-
-[[change]]
 rule = 'R28'
 what = 'the content of a file does not count'
 file = 'crates/batchwright/src/source.rs'
@@ -89,3 +65,523 @@ file = 'crates/batchwright/src/source.rs'
 find = 'self.0.settings()'
 replace = 'Value::Null'
 test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R27'
+what = 'an item is used before the rest of its page was looked at'
+file = 'crates/batchwright/src/source.rs'
+find = 'self.pages.look_at(&page.keys)?'
+replace = 'self.pages.look_at(&page.keys[..page.keys.len().min(1)])?'
+test = 'batchwright-testkit::pages::r27_a_query_without_an_order_ends_every_start'
+
+[[change]]
+rule = 'R27'
+what = 'the last item of a page does not wait for the next page'
+file = 'crates/batchwright/src/source.rs'
+find = '''
+        self.held = items.pop();
+        self.gives(items);
+'''
+replace = '''
+        self.held = None;
+        self.gives(std::mem::take(&mut items));
+'''
+test = 'batchwright-testkit::pages::r27_two_rows_with_the_same_key_end_every_start'
+
+[[change]]
+rule = 'R27'
+what = 'an item that does not come again gets lost'
+file = 'crates/batchwright/src/source.rs'
+find = 'if comes_first && page.place_of(&key).is_none() {'
+replace = 'if comes_first && page.place_of(&key).is_none() && page.keys.is_empty() {'
+test = 'batchwright-testkit::pages::r27_an_item_that_does_not_come_again_is_given_out_all_the_same'
+
+[[change]]
+rule = 'R27'
+what = 'a text beside a number passes for a key that can be put in order here'
+file = 'crates/batchwright/src/source.rs'
+find = 'let mut is_known = keys.iter().all(has_order);'
+replace = 'let mut is_known = true;'
+test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'texts that were in front of the one before the last can come again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if let Some(again) = next.keys.iter().find(|key| there.contains(key)) {'
+replace = 'if let Some(again) = next.keys.iter().find(|key| there.len() == 1 && there.contains(key)) {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'nobody asks what is behind the last text if it does not come again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if next.place_of(&page.keys[last]).is_none() {'
+replace = 'if next.place_of(&page.keys[last]).is_none() && !next.keys.is_empty() {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'a query with a wrong comparison of texts passes for one that does not look at the key'
+file = 'crates/batchwright/src/source.rs'
+find = 'behind.place_of(&page.keys[last]).is_some_and(|at| at > 0)'
+replace = 'behind.place_of(&page.keys[last]).is_some()'
+test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_before_it_is_used'
+
+[[change]]
+rule = 'R27'
+what = 'a query for what is not done yet counts as a mistake'
+file = 'crates/batchwright/src/source.rs'
+find = '            return self.comes_again(self.pages.unsorted(again, &last));'
+replace = '            return Err(self.pages.unsorted(again, &last));'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R27'
+what = 'a source that wants everything to be saved first is asked again before it is'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) => return (chunk, None),'
+replace = 'Err(Halt::Save) => continue,'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R28'
+what = 'pages do not hand on what their query asks for'
+file = 'crates/batchwright/src/source.rs'
+find = 'Some(what) => json!({ "of": what }),'
+replace = 'Some(what) => json!({ "of": what.len() }),'
+test = 'batchwright-testkit::pages::r28_pages_can_say_what_their_query_asks_for'
+
+[[change]]
+rule = 'R26'
+what = 'a list begins again with the last item that is saved'
+file = 'crates/batchwright/src/source/list.rs'
+find = 'after.saturating_add(1)'
+replace = 'after'
+test = 'batchwright-testkit::lists::r26_the_position_of_an_item_is_its_number'
+
+[[change]]
+rule = 'R28'
+what = 'the order of its fields makes another list'
+file = 'crates/batchwright/src/source/list.rs'
+find = 'json::key(&item).as_bytes()'
+replace = 'item.to_string().as_bytes()'
+test = 'batchwright-testkit::lists::r28_the_order_of_fields_makes_no_other_list'
+
+[[change]]
+rule = 'R28'
+what = 'nobody notices where one item of a list ends and the next one begins'
+file = 'crates/batchwright/src/source.rs'
+find = '        self.add(&(piece.len() as u64).to_le_bytes());'
+replace = ''
+test = 'batchwright-testkit::lists::r28_every_other_list_has_another_fingerprint'
+
+[[change]]
+rule = 'R26'
+what = 'a task that is gone looks like the end of the source'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '''
+        let next = said(self.from.recv().await.ok_or_else(cut_off)?)?;
+'''
+replace = '''
+        let Some(next) = self.from.recv().await else {
+            return Ok(None);
+        };
+        let next = said(next)?;
+'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_task_that_was_cut_off_is_no_end'
+
+[[change]]
+rule = 'R26'
+what = 'a panic while reading ahead looks like the end of the source'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '                next.map(|next| next.map_err(not_ahead))'
+replace = '                Ok(next.map_or(Ok(None), |next| next.map_err(not_ahead)))'
+test = 'batchwright-testkit::ahead::r26_a_panic_while_reading_ahead_is_not_the_end_of_the_source'
+
+[[change]]
+rule = 'R26'
+what = 'more is read ahead than set'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'mpsc::channel(records.min(Semaphore::MAX_PERMITS));'
+replace = 'mpsc::channel(records.min(Semaphore::MAX_PERMITS) + 1);'
+test = 'batchwright::lib::source::ahead::tests::r26_no_more_is_read_ahead_than_set'
+
+[[change]]
+rule = 'R26'
+what = 'a source that is read ahead does not hear what is saved'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '        self.hears.saved(position, self.records.is_over).await'
+replace = '''
+        let _ = position;
+        Ok(())'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_that_is_read_ahead_hears_what_is_saved_between_two_records'
+
+[[change]]
+rule = 'R26'
+what = 'nobody waits until the source has heard of the last save'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '''
+        if !is_over {
+            return Ok(());
+        }
+        sent'''
+replace = '''
+        if !is_over || sent.is_ok() {
+            return Ok(());
+        }
+        sent'''
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_that_is_read_ahead_hears_what_is_saved_between_two_records'
+
+[[change]]
+rule = 'R26'
+what = 'what a source says to what is saved gets lost at its end'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '            None => failed = Some(said),'
+replace = '            None => {}'
+test = 'batchwright::lib::source::ahead::tests::r26_what_a_source_says_to_what_is_saved_is_not_lost'
+
+[[change]]
+rule = 'R26'
+what = 'the task reads on although nobody waits for it'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '            self.task.abort();'
+replace = ''
+test = 'batchwright::lib::source::ahead::tests::r26_nothing_is_read_any_more_once_the_reader_is_gone'
+
+[[change]]
+rule = 'R26'
+what = 'something comes behind the panic of a function that computes'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '                    _ => Some(End::Failed),'
+replace = '                    _ => None,'
+test = 'batchwright::lib::source::compute::tests::r26_a_panic_of_a_function_that_computes_goes_on_at_its_item'
+
+[[change]]
+rule = 'R26'
+what = 'the threads go on although nobody waits for them'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '        self.is_left.store(true, Relaxed);'
+replace = ''
+test = 'batchwright::lib::source::compute::tests::r26_no_thread_computes_any_more_once_the_reader_is_gone'
+
+[[change]]
+rule = 'R17'
+what = 'one thread more computes than set'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'Semaphore::new(threads)'
+replace = 'Semaphore::new(threads + 1)'
+test = 'batchwright::lib::source::compute::tests::r17_as_many_threads_compute_at_the_same_time_as_set'
+
+[[change]]
+rule = 'R21'
+what = 'an error of a function that computes looks like one of reading'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'OfWork(e).into()'
+replace = 'e'
+test = 'batchwright::lib::source::compute::tests::r21_an_error_of_a_function_that_computes_is_none_of_reading'
+
+[[change]]
+rule = 'R27'
+what = 'nobody says that a query for what is not done yet cannot be read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'if !has::<SaveFirst>(&*error) {'
+replace = 'if true {'
+test = 'batchwright-testkit::ahead::r27_a_query_for_what_is_not_done_yet_cannot_be_read_ahead'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source get lost when it is read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'self.source.settings()'
+replace = 'Value::Null'
+test = 'batchwright-testkit::ahead::r28_a_source_that_is_read_ahead_is_still_the_same_one'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source get lost when several threads compute'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'self.source.settings()'
+replace = 'Value::Null'
+test = 'batchwright-testkit::ahead::r28_a_source_that_is_read_ahead_is_still_the_same_one'
+
+[[change]]
+rule = 'R30'
+what = '`ahead(0)` is not refused'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = 'if self.records == 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::ahead::r30_to_read_nothing_ahead_or_to_compute_on_no_thread_is_refused'
+
+[[change]]
+rule = 'R30'
+what = '`compute(0, ..)` is not refused'
+file = 'crates/batchwright/src/source/compute.rs'
+find = 'if self.threads == 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::ahead::r30_to_read_nothing_ahead_or_to_compute_on_no_thread_is_refused'
+
+[[change]]
+rule = 'R35'
+what = 'the last row of a page is not compared with the one behind it'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = 'self.query.after(self.last.as_deref(), self.page + 1);'
+replace = 'self.query.after(self.last.as_deref(), self.page);'
+test = 'batchwright::rows::r35_two_rows_with_the_same_key_end_every_start'
+
+[[change]]
+rule = 'R35'
+what = 'two rows with the same key are both used'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = '            if is_same {'
+replace = '            if is_same && key.is_empty() {'
+test = 'batchwright::rows::r35_two_rows_with_the_same_key_end_every_start'
+
+[[change]]
+rule = 'R35'
+what = 'the row that only shows that there are more is given out as well'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = '''
+        ready.truncate(self.page);
+'''
+replace = ''
+test = 'batchwright::rows::r35_two_rows_with_the_same_key_end_every_start'
+
+[[change]]
+rule = 'R35'
+what = 'nobody looks for rows without a key at the beginning'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = 'if is_first && self.query.has_gaps().await? {'
+replace = 'if false {'
+test = 'batchwright::rows::r35_a_row_without_a_key_ends_every_start'
+
+[[change]]
+rule = 'R35'
+what = 'nobody looks for rows without a key at the end'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = 'if is_over && !is_first && self.query.has_gaps().await? {'
+replace = 'if false {'
+test = 'batchwright::rows::r35_a_row_that_loses_its_key_meanwhile_is_not_passed_over'
+
+[[change]]
+rule = 'R35'
+what = 'a time looks as the settings of the session want it'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'match base == "date" || base.starts_with("timestamp ") {'
+replace = 'match base == "no such type" {'
+test = 'batchwright::rows::r35_the_settings_of_a_session_change_nothing_about_where_reading_goes_on'
+
+[[change]]
+rule = 'R35'
+what = 'only texts that are the same make the same key'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'coalesce(({columns}) = ({before}), false)'
+replace = 'coalesce(({columns})::text = ({before})::text, false)'
+test = 'batchwright::rows::r35_the_database_says_which_keys_are_the_same'
+
+[[change]]
+rule = 'R35'
+what = 'one of our columns has the name of one of the query'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = '"{} as batchwright_key_{n}"'
+replace = '"{} as id /* {n} */"'
+test = 'batchwright::rows::r35_every_row_is_read_once_whatever_its_key_is'
+
+[[change]]
+rule = 'R35'
+what = 'a semicolon at the end of a query stays there'
+file = 'crates/batchwright/src/source/sql.rs'
+find = "                    inside.push(' ');"
+replace = "                    inside.push(';');"
+test = 'batchwright::rows::r35_a_query_can_be_written_in_any_way'
+
+[[change]]
+rule = 'R35'
+what = 'a semicolon in a text ends the query'
+file = 'crates/batchwright/src/source/sql.rs'
+find = "        '\"' | '`' => until(end_of_quote(rest, false)),"
+replace = "        '`' => until(end_of_quote(rest, false)),"
+test = 'batchwright::lib::source::sql::tests::r35_a_query_is_the_same_however_it_is_written'
+
+[[change]]
+rule = 'R28'
+what = 'a comment makes another query'
+file = 'crates/batchwright/src/source/sql.rs'
+find = '''
+                Piece::Nothing => {
+                    inside += text;'''
+replace = '''
+                Piece::Nothing => {
+                    words += text.trim();
+                    inside += text;'''
+test = 'batchwright::rows::r28_the_query_its_keys_and_its_values_are_remembered'
+
+[[change]]
+rule = 'R28'
+what = 'nobody notices another value'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = '''
+            self.fingerprint.add_piece(&sent);
+'''
+replace = ''
+test = 'batchwright::rows::r28_a_run_is_not_carried_on_with_another_query'
+
+[[change]]
+rule = 'R28'
+what = 'nobody notices another key'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = '"key": key, "bound": bound'
+replace = '"key": key.len(), "bound": bound'
+test = 'batchwright::rows::r28_a_run_is_not_carried_on_with_another_query'
+
+[[change]]
+rule = 'R30'
+what = '`rows` without a key is not refused'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'if self.keys.is_empty() {'
+replace = 'if false {'
+test = 'batchwright::rows::r30_rows_that_cannot_be_read_are_refused'
+
+[[change]]
+rule = 'R30'
+what = '`page(0)` is not refused'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'if self.page == 0 {'
+replace = 'if false {'
+test = 'batchwright::rows::r30_rows_that_cannot_be_read_are_refused'
+
+[[change]]
+rule = 'R30'
+what = '`page(0)` of a collection is not refused'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = 'if self.page == 0 {'
+replace = 'if false {'
+test = 'batchwright::documents::r30_documents_that_cannot_be_read_are_refused'
+
+[[change]]
+rule = 'R35'
+what = 'only the documents whose key has the type of the last one are found'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = 'doc! { "$expr": { "$or": ways.collect::<Vec<_>>() } }'
+replace = 'doc! { "$and": [doc! { "$expr": { "$or": ways.collect::<Vec<_>>() } }, doc! { &self.keys[0]: { "$gt": last[0].1.get("$literal").cloned() } }] }'
+test = 'batchwright::documents::r35_the_ids_of_a_collection_can_have_many_types'
+
+[[change]]
+rule = 'R35'
+what = 'the type of a number gets lost'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = 'Bson::Double(n) => {'
+replace = '''
+Bson::Double(n) if n.fract() == 0.0 && n.abs() < 1e15 => json!(n.to_string()),
+        Bson::Double(n) => {'''
+test = 'batchwright::documents::r35_the_ids_of_a_collection_can_have_many_types'
+
+[[change]]
+rule = 'R35'
+what = 'a list passes for a key'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = '''
+                gaps.push(doc! { &name[..end]: { "$type": "array" } });
+'''
+replace = ''
+test = 'batchwright::documents::r35_a_document_without_a_key_ends_every_start'
+
+[[change]]
+rule = 'R28'
+what = 'the values of a filter are stored'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = '        _ => "?".into(),'
+replace = '        other => json!(other.to_string()),'
+test = 'batchwright::documents::r28_the_filter_and_the_keys_are_remembered'
+
+[[change]]
+rule = 'R28'
+what = 'nobody notices another value in a filter'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = '''
+        values.add_piece(filter.to_string().as_bytes());
+'''
+replace = '''
+        drop(filter);
+'''
+test = 'batchwright::documents::r28_a_run_is_not_carried_on_with_another_filter'
+
+[[change]]
+rule = 'R26'
+what = 'a source that is read ahead passes for one that is sure of its positions'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '    const SURE: bool = S::SURE;'
+replace = '    const SURE: bool = true;'
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_around_another_one_is_only_as_sure_as_that_one'
+
+[[change]]
+rule = 'R26'
+what = 'a source whose items are computed passes for one that is sure of its positions'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '    const SURE: bool = S::SURE;'
+replace = '    const SURE: bool = true;'
+test = 'batchwright::lib::source::ahead::tests::r26_a_source_around_another_one_is_only_as_sure_as_that_one'
+
+[[change]]
+rule = 'R26'
+what = 'what a thread is still busy with gets lost if nobody waits for it'
+file = 'crates/batchwright/src/source/compute.rs'
+find = '            let soon = match &mut self.soon {'
+replace = '''
+            self.soon = None;
+            let soon = match &mut self.soon {'''
+test = 'batchwright::lib::source::compute::tests::r26_an_item_that_nobody_waits_for_any_more_comes_with_the_next_call'
+
+[[change]]
+rule = 'R17'
+what = 'nobody knows that a task reads on by itself'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '    const AHEAD: bool = true;'
+replace = '    const AHEAD: bool = S::AHEAD;'
+test = 'batchwright::lib::source::ahead::tests::r17_a_source_around_another_one_says_what_goes_on_in_it'
+
+[[change]]
+rule = 'R17'
+what = 'nobody knows that there is a function that computes while a source is read ahead'
+file = 'crates/batchwright/src/source/ahead.rs'
+find = '    const WORKS: bool = S::WORKS;'
+replace = '    const WORKS: bool = false;'
+test = 'batchwright::lib::source::ahead::tests::r17_a_source_around_another_one_says_what_goes_on_in_it'
+
+[[change]]
+rule = 'R35'
+what = 'a last page that could not be looked at passes for the end'
+file = 'crates/batchwright/src/source/ordered.rs'
+find = '        let is_over = rows.len() <= self.page;'
+replace = '''
+        self.is_over = rows.len() <= self.page;
+        let is_over = self.is_over;'''
+test = 'batchwright::lib::source::ordered::tests::r35_no_row_gets_lost_if_nobody_waits_for_its_page'
+
+[[change]]
+rule = 'R27'
+what = 'a page that could not be looked at passes for the last one'
+file = 'crates/batchwright/src/source.rs'
+find = '''
+        self.is_over = page.items.is_empty();
+'''
+replace = '''
+        self.is_over = page.items.len() < 2;
+'''
+test = 'batchwright::lib::source::tests::r27_no_item_gets_lost_if_nobody_waits_for_its_page'
+
+[[change]]
+rule = 'R35'
+what = 'every page of a query reads the rows before it once more'
+file = 'crates/batchwright/src/postgres/rows.rs'
+find = 'format!("where ({columns}) > ({})", list(last))'
+replace = 'format!("where not (({columns}) <= ({}))", list(last))'
+test = 'batchwright::rows::r35_every_page_begins_with_a_look_into_the_index'
+
+[[change]]
+rule = 'R35'
+what = 'every page of a collection reads the documents before it once more'
+file = 'crates/batchwright/src/mongodb/documents.rs'
+find = 'doc! { "$expr": { "$or": ways.collect::<Vec<_>>() } }'
+replace = 'doc! { "$expr": { "$not": [{ "$not": [{ "$or": ways.collect::<Vec<_>>() }] }] } }'
+test = 'batchwright::documents::r35_every_page_begins_with_a_look_into_the_index'

@@ -36,10 +36,12 @@ NEEDS = {
     "batchwright::postgres": "BATCHWRIGHT_PG",
     "batchwright::spawn": "BATCHWRIGHT_PG",
     "batchwright::ends": "BATCHWRIGHT_PG",
+    "batchwright::rows": "BATCHWRIGHT_PG",
     "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
+    "batchwright::documents": "BATCHWRIGHT_MONGODB",
 }
 # The features these tests need. The other database is left out, because everything is built again for each change.
-FEATURES = {"postgres": "postgres", "spawn": "postgres", "mongodb": "mongodb"}
+FEATURES = {"postgres": "postgres", "spawn": "postgres", "rows": "postgres", "mongodb": "mongodb", "documents": "mongodb"}
 # Longer than any test takes. A change that makes one hang is noticed, too.
 LIMIT = 180
 

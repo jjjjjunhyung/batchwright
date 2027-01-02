@@ -22,6 +22,7 @@
 
 mod connections;
 mod errors;
+mod rows;
 mod statements;
 
 use crate::progress::Times;
@@ -36,6 +37,7 @@ use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{CONNECT, Connections, Lent, Process};
 pub(crate) use errors::cause;
 use errors::{code, error, of_the_engine, severity};
+pub use rows::{RowKey, Rows, RowsReader, rows};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSeverity};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
@@ -123,7 +125,7 @@ const IMPATIENT: &str = "set local lock_timeout = '500ms'; set local statement_t
 ///     let pool = pool.clone();
 ///     async move {
 ///         let page = sqlx::query_as("select id, text from orders where id > $1 order by id limit 500")
-///             .bind(after.unwrap_or(0))
+///             .bind(after.unwrap_or(i64::MIN))
 ///             .fetch_all(&pool);
 ///         Ok(timeout(Duration::from_secs(60), page).await.map_err(passing)??)
 ///     }

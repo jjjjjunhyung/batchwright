@@ -478,19 +478,40 @@ whether a row begins there. If it is a comment behind some rows, the step ends t
 settings is a bad one. The function for `decode` can say that somebody else is to blame, as any other (R19, R21).
 Whoever goes on needs the same settings, and nobody notices others.
 
-**R27. Keys of pages are unique and ascending.** `pages` compares each key with the one before, also
-across two pages. A number that does not grow, or a text that is the same as the last one, ends the step
-with an error. A key of several fields is a tuple, and is compared field by field. Texts are not put in order
-here, because a database may sort them differently. Instead the page behind the first one is fetched before
-an item of the first one is used, also if there is only one, and a key that is in both ends the step. The
-same is done for the pages 2, 4, 8 and so on, and for every other key that is no number and no id of MongoDB.
+Reading can go on in a task of its own while a chunk is worked on or saved (`ahead`), and a function that only computes can
+work on the records on several threads (`compute`). Both belong to reading, so they do not wait until a chunk is saved
+(R17). The records come in the same order and with the same positions, and no more of them are read ahead than set. An error
+or a panic comes at its place, after everything that was read before it. Only the source itself can say that it is at its end:
+if the task is gone without having said how it ended, that is an error. What the function of `compute` returns as an error is
+about the item (R21). The source hears of what is saved between two records, as it does without this. Who waits for the next
+record can give up, and it comes with the next call, so nobody has to wait for a source that is busy. Nothing of all this is
+stored, so the next start can read in another way.
+
+**R27. Keys of pages are unique and ascending.** `pages` looks at a whole page before it gives out an item of it. A number
+that does not grow, or a key that is there twice, ends the step with an error of the kind `Misuse`. A key of several fields
+is a tuple, and is compared field by field. What was read before the page is saved, and nothing of the page is. So every
+later start and every other process that gets the part come to the same page and end with the same error, whatever was
+saved before.
+
+The last item of a page is only given out once the next page is there. That one is fetched after the item before the last, so
+it begins with the last one again, and two items with the same key are found on both sides of a border as well. If an item
+is not there again, because somebody has deleted it meanwhile, it is given out all the same.
+
+Texts are not put in order here, because a database may sort them differently, and neither is any other key that is no
+number and no id of MongoDB. For these the next page is fetched before an item of the page is given out at all. What the
+database gives after a key cannot have that key, nor one that came before it in the page. If it does, the step ends.
+
+A query that does not look at the key, such as one for what is not done yet, gives items again that were given out before. This
+is no mistake as long as they are not saved. So nothing more is read until they are, and the chunk ends there, with fewer
+items than set. An item that comes again after that ends the step, such as one that was set aside and is not done either.
 
 **R28. A part remembers what it reads from.** The source describes itself: the name of the key, or the
 size and a fingerprint of the file, or its size and its time if that was asked for with `by_time`. The
 description is saved with the first chunk. If it is another one when the part is carried on, the step fails
 and shows both, before it reads or writes. It is compared once more at the end of the source and whenever
 reading begins again. For a file its size and time are enough, unless they have changed or are only seconds
-old.
+old. A `list` says its name, how many items it has and a fingerprint of them, in which the order of the fields of an
+item does not count.
 
 A source can also say how it reads that (`settings`): the delimiter of a file, or what a query asks for. This is saved beside the
 description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
@@ -510,6 +531,24 @@ A step also fails if it does something else now, and so does a part. One that ha
 cannot become a `.tx` or `.run`. One that has items on their way out cannot write them. And one that has begun
 with steps inside of it cannot do the work itself: what those have done would be done once more, and nobody
 would do the rest.
+
+**R35. `rows` and `documents` write the order themselves.** `postgres::rows` gets a query and `mongodb::documents` a
+filter, and the engine adds the order, where each page begins, and how many rows it has. So the order cannot be missing, and
+the rows are compared by the same rules as they are sorted: by those of the collation of a text, and across all types that
+the values of a key have in MongoDB.
+
+Each row needs a key that no other one has, of one or several columns. The database says which keys are the same. Two rows
+with the same key, in a page or on both sides of a border between two, and a row without a value in its key end the step with
+an error of the kind `Misuse`, before a row of the page is given out. Every later start ends like this. For rows without a
+value the engine looks before it gives out the first row, and once more at the end, because no page would show them. In MongoDB
+a list as a key counts as none, because the documents are not sorted by all of it.
+
+A position is the value of each key as a text, so that no digit gets lost, and a time looks the same whatever the settings of
+a session are. In MongoDB it also has the type. The source describes itself with the query or the filter, the names of the keys,
+and a fingerprint of the values that are bound or in the filter, but not with these values, because they can be personal data.
+Spaces and comments in a query do not count, and neither does the size of a page. A row that does not fit the type of the
+program is a record that cannot be read (R26). A query without a `key`, one with several statements, and pages without a row
+(`page(0)`) are refused.
 
 ## Stopping
 
@@ -564,7 +603,8 @@ transactions.
 A part that comes back without having done anything is an error, and so is one that is used twice, or after its function has
 returned. So is a function that returns another number of results than it got items, with `write_each`, `map_chunk` and
 `send_each`. The job cannot hide this: if it goes on, the start fails all the same. Every setting of a step works the same
-before `.write` and before `.send`.
+before `.write` and before `.send`. To read nothing ahead (`ahead(0)`) and to compute on no thread
+(`compute(0, ..)`) are refused as well.
 
 ## Errors
 
@@ -674,16 +714,23 @@ ended is not written about any more, however late a call arrives.
   give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
   `net.ipv4.tcp_retries2 = 8` Linux gives up in less than two minutes.
 - A value that changes the result but is neither among the parameters nor part of the source's own
-  description, such as a changed `where` clause.
+  description, such as a changed `where` clause of a query for `pages` that does not say what it asks for (`of`, R28).
 - That a quote was forgotten in a file, if a later field has quotes. The first of these closes it, and the rows in
   between are a part of one value.
 - That a column of a file is left out, because the type has no field for it, or because it is a map and two columns have
   the same name.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
+- That a query for pages has no `order by`, as long as the rows still seem to come in order. PostgreSQL gives a row behind all
+  others once it was updated. If the key is further than this row by then, the row is not in the answer, and the run is
+  completed without it. No test shows that, because nothing was updated there. The same goes for texts that are out of order
+  inside of one page (R27): if a process dies in the middle of the page, the next one passes over some of them or does
+  them again. `rows` and `documents` write the order themselves (R35).
+- Two rows with the same key, if a page of `pages` has only one row. And rows that `fetch` leaves out itself, if a page gets
+  empty by that: it counts as the end.
 - A query for pages that sorts texts by other rules than it compares them, such as another collation. The
   rows in between are passed over. The same goes for `{ _id: { $gt: last } }` in MongoDB if the `_id`s have
-  several types.
+  several types. `rows` and `documents` do both by the same rules.
 - Whether the outside acted on a request whose answer was lost. That is what `Doubt` is for.
 - That a step was renamed after it was done, if it does not say so (`.formerly`). Its new name is a new step, and its
   work is done again.

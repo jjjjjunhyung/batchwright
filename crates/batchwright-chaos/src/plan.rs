@@ -89,6 +89,8 @@ pub struct Manner {
     pub pause: u64,
     /// When sending goes wrong by itself, and how.
     pub trouble: Option<(u32, Trouble)>,
+    /// How many records are read ahead, in a task of their own. 0 if they are read when it is their turn.
+    pub ahead: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -151,6 +153,7 @@ impl Case {
                 let trouble = dice.one_of(&[Trouble::NotSent, Trouble::NoAnswer]);
                 (dice.roll(1, 6) as u32, trouble)
             }),
+            ahead: dice.one_of(&[0, 0, 1, 30, 1000]),
         }
     }
 

@@ -16,7 +16,7 @@ use crate::held::Held;
 use crate::json;
 use crate::progress::{Numbers, Phase, Tally};
 use crate::shared::{Patience, Pause, short, stopped};
-use crate::source::{Reader, Record, Source};
+use crate::source::{Reader, Record, SaveFirst, Source};
 use crate::store::{Cause, Reject};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
@@ -38,6 +38,8 @@ pub(super) struct Intake<'a, S: Source, P: Process<S::Item>> {
     keep: Keeps<S>,
     /// Stands behind the last record of the line. Nothing until it is opened, and again after an error of it.
     reader: Option<S::Reader>,
+    /// Whether that one gives nothing more until all is saved that it has given out.
+    waits: bool,
     /// Whether it has come to the end of the source.
     ended: bool,
     /// The error with which the source has ended instead. What was read before it counts.
@@ -83,6 +85,8 @@ enum Halt {
     /// Nothing counts that was not saved before, so that every start ends like this: the source is another one now, it gives a
     /// position twice, or it has fewer records than it should.
     Nothing(Error),
+    /// The source gives nothing more until all is saved that it has given out.
+    Save,
 }
 
 impl From<Error> for Halt {
@@ -106,6 +110,7 @@ impl<'a, S: Source, P: Process<S::Item>> Intake<'a, S, P> {
             process,
             keep,
             reader: None,
+            waits: false,
             ended: false,
             broken: None,
             trouble: None,
@@ -121,7 +126,8 @@ impl<'a, S: Source, P: Process<S::Item>> Intake<'a, S, P> {
 
     /// Whether another record has to be read before the chunk can go out.
     fn needs_more(&self, chunk: &ChunkOf<S, P>, sizes: &Sizes) -> bool {
-        !self.ended && self.broken.is_none() && self.line.needs_more(chunk.places.len(), sizes)
+        let can_read = !self.ended && !self.waits && self.broken.is_none();
+        can_read && self.line.needs_more(chunk.places.len(), sizes)
     }
 
     /// Tells the reader that everything up to this position is saved. If that fails, it is as if the next record could not be
@@ -143,8 +149,11 @@ impl<'a, S: Source, P: Process<S::Item>> Intake<'a, S, P> {
         if !is_done {
             if let Err(e) = told.await {
                 match flow.halt(what, e) {
-                    Halt::Again(error) => (self.reader, self.trouble) = (None, Some(error)),
+                    Halt::Again(error) => {
+                        (self.reader, self.waits, self.trouble) = (None, false, Some(error));
+                    }
                     Halt::End(error) | Halt::Nothing(error) => self.broken = Some(error),
+                    Halt::Save => {}
                 }
             }
             return;
@@ -234,6 +243,9 @@ impl<S: Source, P: Process<S::Item>> Line<S, P> {
 
 impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     fn halt(&self, what: impl fmt::Display, error: BoxError) -> Halt {
+        if has::<SaveFirst>(&*error) {
+            return Halt::Save;
+        }
         match self.held.shared.cause(&error) {
             Cause::Passing => Halt::Again(self.stayed(what, error)),
             _ => Halt::End(self.failed(what, error)),
@@ -441,6 +453,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let mut chunk = Chunk::default();
         match self.gather(&mut chunk, intake, doubt).await {
             Ok(()) => (chunk, None),
+            // It goes out with what it has, and the source can go on after that.
+            Err(Halt::Save) => (chunk, None),
             Err(Halt::Nothing(error)) => (Chunk::default(), Some(error)),
             Err(Halt::End(error) | Halt::Again(error)) => (chunk, Some(error)),
         }
@@ -459,6 +473,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let (held, sizes) = (self.held, self.sizes);
         self.has_enough(intake).await?;
         intake.line.begin(&sizes);
+        // Everything else is saved.
+        intake.waits &= !intake.line.all.is_empty();
         let mut reading = held.patience();
         let mut working = Waiting::new(held);
         // How many records were ready after the last round, and how often the function for the whole chunk has failed.
@@ -482,7 +498,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 Ok(at) => end = at,
                 // What came before it was worked on. Otherwise a source that fails now and then could never fill a chunk.
                 Err(Halt::Again(error)) => {
-                    (intake.reader, intake.trouble) = (None, Some(error));
+                    (intake.reader, intake.waits, intake.trouble) = (None, false, Some(error));
                 }
                 Err(Halt::End(error)) => intake.broken = Some(error),
                 Err(halt) => return Err(halt),
@@ -497,7 +513,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     return Err(Halt::Nothing(error));
                 }
                 let Some(error) = intake.trouble.take() else {
-                    return Err(self.too_few(records, intake.line.least));
+                    return Err(self.too_few(records, intake.line.least, intake.waits));
                 };
                 let pause = reading.next(error).map_err(Halt::Nothing)?;
                 held.rest(pause).await.map_err(Halt::Nothing)?;
@@ -523,6 +539,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             if intake.line.rows == 0 && is_whole {
                 if let Some(error) = intake.broken.take() {
                     return Err(Halt::End(error));
+                }
+                // Nothing is there to be saved, so the source is asked again.
+                if chunk.places.is_empty() && mem::take(&mut intake.waits) {
+                    continue;
                 }
                 chunk.done = intake.ended && intake.line.all.is_empty();
                 return self.may_end(chunk);
@@ -654,7 +674,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     (last, records) = (Some(place), records + 1);
                     patience.reset();
                 }
-                Ok(None) => return Err(self.too_few(records, least)),
+                Ok(None) => return Err(self.too_few(records, least, false)),
+                Err(Halt::Save) => return Err(self.too_few(records, least, true)),
                 Err(Halt::Again(error)) => {
                     reader = None;
                     held.rest(patience.next(error)?).await?;
@@ -666,7 +687,14 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(())
     }
 
-    fn too_few(&self, records: usize, least: usize) -> Halt {
+    fn too_few(&self, records: usize, least: usize, waits: bool) -> Halt {
+        if waits {
+            let what = format!(
+                "nobody can see whether the source has {least} records (`at_least`), because it gives {records} of them and no other one \
+                 until these are saved. This is so if a query does not look at its key, such as one for what is not done yet"
+            );
+            return Halt::Nothing(self.error(ErrorKind::Misuse, what));
+        }
         let what = format!(
             "the source has {records} records, and it has to have {least} at least (`at_least`). Nothing was saved, so the next start \
              reads it from the beginning, also if it is another one by then"
@@ -685,17 +713,39 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         S: Source,
         P: Process<S::Item>,
     {
-        let shared = &self.held.shared;
         let Some(first) = intake.line.rows().position(Row::has_waited) else {
             return Ok(());
         };
-        let last = intake.line.rows().rposition(Row::has_waited);
         let _reads = self.held.tally.measure(Phase::Read);
+        match self.read_from(first, chunk, intake).await {
+            // It wants what is in front of them to be saved, and that is not ready yet. So it begins with that.
+            Err(Halt::Save) if first > 0 && chunk.places.is_empty() => {
+                self.read_from(0, chunk, intake).await
+            }
+            read => read,
+        }
+    }
+
+    /// The same with a reader that begins with this record of the line.
+    async fn read_from<S, P>(
+        &mut self,
+        first: usize,
+        chunk: &ChunkOf<S, P>,
+        intake: &mut Intake<'_, S, P>,
+    ) -> Result<(), Halt>
+    where
+        S: Source,
+        P: Process<S::Item>,
+    {
+        let (shared, judged) = (&self.held.shared, chunk.places.len());
         // If the source was read to its end, this one takes the place of the first reader, and looks whether that is still the end.
         let takes_over = intake.ended && !intake.line.is_over();
         let last = match takes_over {
             true => intake.line.all.len() - 1,
-            false => last.unwrap_or(first),
+            false => {
+                let last = intake.line.rows().rposition(Row::has_waited);
+                last.unwrap_or(first)
+            }
         };
         let before = match first {
             0 => chunk.places.last(),
@@ -703,8 +753,20 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         };
         let mut reader = self.open(intake.source, before).await?;
         for at in first..=last {
-            let next = shared.guard(reader.next()).await;
-            let next = next.map_err(|e| self.halt("cannot read", e))?;
+            let next = loop {
+                let next = shared.guard(reader.next()).await;
+                match next.map_err(|e| self.halt("cannot read", e)) {
+                    // Nothing is in front of it that is not saved.
+                    Err(Halt::Save) if at + judged == 0 => {}
+                    // It does not have the others any more, or it has them after what it has given out. So the chunk goes out without them.
+                    Err(Halt::Save) if at > first => {
+                        intake.line.cut(at, judged);
+                        (intake.reader, intake.waits, intake.ended) = (None, true, false);
+                        return Ok(());
+                    }
+                    next => break next?,
+                }
+            };
             let row = &mut intake.line.all[at];
             match next {
                 Some((item, place)) if place == row.place => {
@@ -715,9 +777,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 }
                 // The source has changed since then. What is known of the records from here on does not count for others.
                 next => {
-                    let judged = chunk.places.len();
                     intake.line.cut(at, judged);
-                    (intake.reader, intake.ended) = (None, false);
+                    (intake.reader, intake.waits, intake.ended) = (None, false, false);
                     if let Some(record) = next {
                         let last = intake.line.last(chunk);
                         let row = self.row::<S, P>(record, last, intake.keep)?;
@@ -730,7 +791,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             }
         }
         if takes_over {
-            (intake.reader, intake.ended) = (Some(reader), false);
+            (intake.reader, intake.waits, intake.ended) = (Some(reader), false, false);
         }
         Ok(())
     }
@@ -768,7 +829,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             doubt,
             judged: chunk.places.len(),
             ready: chunk.places.len(),
-            can_read: intake.trouble.is_none() && !intake.ended && intake.broken.is_none(),
+            can_read: intake.trouble.is_none()
+                && !intake.ended
+                && !intake.waits
+                && intake.broken.is_none(),
             end: Foreseen::new(self.known_limit(), &chunk.bad()),
             in_a_row: 0,
             next: 0,
@@ -843,7 +907,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     }
                 }
                 Some(Ok(None)) => (has_ended, round.can_read) = (true, false),
-                Some(Err(e)) => halted = Err(self.halt("cannot read", e)),
+                Some(Err(e)) => match self.halt("cannot read", e) {
+                    Halt::Save => (intake.waits, round.can_read) = (true, false),
+                    halt => halted = Err(halt),
+                },
                 // The step ends, or the time of the chunk is over. Nobody asks a reader again that was cut off.
                 None => {
                     round.can_read = false;

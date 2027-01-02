@@ -24,8 +24,9 @@ csv = ["dep:csv"]
 signal = ["tokio/signal"]
 # Keeps the runs in PostgreSQL, through sqlx.
 postgres = ["dep:sqlx"]
-# Keeps the runs in MongoDB. If the program turns on `openssl-tls` of the driver, that is used instead of rustls.
-mongodb = ["dep:mongodb"]
+# Keeps the runs in MongoDB. If the program turns on `openssl-tls` of the driver, that is used instead of rustls. A key that is a
+# document is another one if its fields lose their order (R35).
+mongodb = ["dep:mongodb", "serde_json/preserve_order"]
 
 [dependencies]
 csv = { version = "1.3", optional = true }
@@ -55,12 +56,20 @@ name = "spawn"
 required-features = ["postgres"]
 
 [[test]]
+name = "rows"
+required-features = ["postgres"]
+
+[[test]]
 name = "mongodb"
 required-features = ["mongodb"]
 
 [[test]]
 name = "ends"
 required-features = ["postgres", "mongodb"]
+
+[[test]]
+name = "documents"
+required-features = ["mongodb"]
 
 [[example]]
 name = "import_postgres"

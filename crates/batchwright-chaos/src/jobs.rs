@@ -327,6 +327,16 @@ impl<D: Db> Hand<D> {
 
     async fn write<S>(&self, rows: Reading<D::Tx, S, Keep>) -> Result<Counts>
     where
+        S: Source<Item = Row, Position: Clone + 'static, Reader: 'static>,
+    {
+        match self.manner.ahead {
+            0 => self.write_all(rows).await,
+            n => self.write_all(rows.ahead(n).compute(2, Ok)).await,
+        }
+    }
+
+    async fn write_all<S>(&self, rows: Reading<D::Tx, S, Keep>) -> Result<Counts>
+    where
         S: Source<Item = Row>,
     {
         let rows = rows
@@ -392,6 +402,21 @@ impl<D: Db> Hand<D> {
     }
 
     async fn send_all<S>(
+        &self,
+        rows: Reading<D::Tx, S, Keep>,
+        doubt: Doubt,
+        then: bool,
+    ) -> Result<Counts>
+    where
+        S: Source<Item = Row, Position: Clone + 'static, Reader: 'static>,
+    {
+        match self.manner.ahead {
+            0 => self.send_rows(rows, doubt, then).await,
+            n => self.send_rows(rows.ahead(n), doubt, then).await,
+        }
+    }
+
+    async fn send_rows<S>(
         &self,
         rows: Reading<D::Tx, S, Keep>,
         doubt: Doubt,
