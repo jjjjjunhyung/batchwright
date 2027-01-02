@@ -77,6 +77,8 @@ mod json;
 pub mod memory;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod progress;
@@ -93,6 +95,8 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
     let judges: &[fn(&(dyn std::error::Error + 'static)) -> Option<store::Cause>] = &[
         #[cfg(feature = "postgres")]
         postgres::cause,
+        #[cfg(feature = "mysql")]
+        mysql::cause,
         #[cfg(feature = "mongodb")]
         mongodb::cause,
     ];
