@@ -1,0 +1,18 @@
+[package]
+name = "batchwright-orders"
+description = "Runs processes on the store for MongoDB, one request at a time, in orders that hardly ever come by themselves"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+batchwright = { workspace = true, features = ["mongodb"] }
+futures-util.workspace = true
+mongodb = "3.11"
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true
