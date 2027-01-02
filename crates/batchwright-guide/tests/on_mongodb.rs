@@ -14,10 +14,12 @@ use futures_util::TryStreamExt;
 use futures_util::future::try_join;
 use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::{Collection, Database};
-use shop::{Shop, folder, on_mongodb};
+use shop::{Shop, block, folder, on_mongodb};
 use std::fs;
 use std::time::Duration;
 use tokio::time::sleep;
+
+const TABLES: &str = include_str!("../../../docs/tables.md");
 
 /// Runs the function of an example as a job with this key.
 async fn job<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -203,6 +205,97 @@ async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
         };
         try_join(working, looking).await?;
         assert!((8..=24).contains(&most), "{most}");
+        Ok(())
+    })
+    .await
+}
+
+/// An object of JavaScript as it stands in a script, with names and without quotes around them.
+fn from_javascript(script: &str) -> Result<Bson> {
+    let mut json = String::new();
+    let mut is_text = false;
+    let mut letters = script.chars().peekable();
+    while let Some(letter) = letters.next() {
+        is_text ^= letter == '"';
+        // A comma behind the last item is no JSON.
+        let next = letters.clone().find(|next| !next.is_whitespace());
+        if letter == ',' && !is_text && next.is_some_and(|next| "]}".contains(next)) {
+            continue;
+        }
+        if is_text || !(letter.is_alphabetic() || letter == '$') {
+            json.push(letter);
+            continue;
+        }
+        let mut word = letter.to_string();
+        while let Some(more) = letters.next_if(|c| c.is_alphanumeric() || "_$".contains(*c)) {
+            word.push(more);
+        }
+        json += &match &*word {
+            "null" | "true" | "false" => word,
+            name => format!("\"{name}\""),
+        };
+    }
+    let value: serde_json::Value = serde_json::from_str(&json)?;
+    Ok(mongodb::bson::to_bson(&value)?)
+}
+
+/// What the page about the tables shows for a client of MongoDB: the runs that nobody works on, and how to delete old ones by hand.
+#[tokio::test]
+async fn the_queries_for_the_collections_work() -> Result<()> {
+    on_mongodb(&[], async |shop| {
+        let (query, delete) = (block(TABLES, "js", 0), block(TABLES, "js", 1));
+        let (_, query) = query
+            .split_once("db.batchwright_run.aggregate(")
+            .expect("a query");
+        let (query, _) = query.rsplit_once(')').expect("its end");
+        let Bson::Array(stages) = from_javascript(query)? else {
+            panic!("these are no stages: {query}");
+        };
+        let stages: Vec<_> = stages
+            .iter()
+            .filter_map(Bson::as_document)
+            .cloned()
+            .collect();
+        let failed = Job::new("import", "failed").run(&shop.store, async |cx| {
+            Ok(cx
+                .step("load")
+                .run(async |_| Err::<(), _>("there is no file".into()))
+                .await?)
+        });
+        assert!(failed.await.is_err());
+        job(shop, "completed", async |_| Ok(())).await?;
+        let runs: Collection<Document> = database(shop).collection("batchwright_run");
+        let open: Vec<Document> = runs.aggregate(stages).await?.try_collect().await?;
+        let [run] = &open[..] else {
+            panic!("one run is open: {open:?}");
+        };
+        let last = run.get_array("last")?[0]
+            .as_document()
+            .expect("its last start");
+        assert_eq!(
+            (run.get_str("key")?, last.get_str("ending")?),
+            ("failed", "failed")
+        );
+        assert!(last.get_str("failure")?.contains("there is no file"));
+
+        // Nothing stays behind that belongs to a run.
+        let (_, names) = delete
+            .split_once("const name of ")
+            .expect("the collections");
+        let (names, _) = names.split_once(')').expect("its end");
+        let Bson::Array(mut names) = from_javascript(names)? else {
+            panic!("these are no names: {names}");
+        };
+        names.extend(["run", "version"].map(Bson::from));
+        let mut names: Vec<_> = names
+            .iter()
+            .filter_map(Bson::as_str)
+            .map(|name| format!("batchwright_{name}"))
+            .collect();
+        names.sort();
+        let mut all = database(shop).list_collection_names().await?;
+        all.sort();
+        assert_eq!(names, all);
         Ok(())
     })
     .await

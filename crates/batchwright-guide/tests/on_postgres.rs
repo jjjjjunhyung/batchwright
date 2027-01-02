@@ -17,6 +17,7 @@ use std::fs;
 
 const TABLE_TO_TABLE: &str = include_str!("../../batchwright/src/guide/table_to_table.md");
 const SENDING: &str = include_str!("../../batchwright/src/guide/sending.md");
+const PRODUCTION: &str = include_str!("../../../docs/production.md");
 
 /// Runs the function of an example as a job with this key.
 async fn job<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -261,6 +262,29 @@ async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
         let usual = Pg::connect(&address).await?;
         let most = most_connections(shop, &usual, 20).await?;
         assert!((20..=24).contains(&most), "{most}");
+        Ok(())
+    })
+    .await
+}
+
+/// The tables of 0.1.0 get another one. The role of the jobs has the rights for it, if the owner has said before what the page shows.
+#[tokio::test]
+async fn a_role_gets_the_rights_for_what_is_added() -> Result<()> {
+    on_postgres("", async |shop| {
+        let role = format!("{}_role", shop.name);
+        let older = include_str!("../../batchwright/tests/tables-2.sql");
+        let says = block(PRODUCTION, "sql", 0).replace("shop_batch", &role);
+        assert!(says.contains(&role), "{says}");
+        for (schema, says) in [("has_said_it", &*says), ("has_not", "")] {
+            let begin = format!("create schema {schema}; set search_path to {schema}; {older}; {says}");
+            let begin = begin.replace("in schema public", &format!("in schema {schema}"));
+            shop.run_sql(&format!("create role {role}; {begin}; set search_path to default")).await?;
+            shop.store.clone().schema(schema).prepare().await?;
+            let may = format!("select has_table_privilege('{role}', '{schema}.batchwright_work', 'insert, update')");
+            let may: bool = shop.one(&may).await?;
+            shop.run_sql(&format!("drop owned by {role}; drop role {role}")).await?;
+            assert_eq!(may, !says.is_empty(), "{schema}");
+        }
         Ok(())
     })
     .await
