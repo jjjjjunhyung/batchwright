@@ -10,9 +10,7 @@ use axum::{Router, body::Bytes, routing::put, serve};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::time::sleep;
 
 struct Archive {
     folder: PathBuf,
@@ -36,7 +34,6 @@ async fn take(
     let draft = path.with_extension("new");
     let written = std::fs::write(&draft, bytes).and_then(|()| std::fs::rename(draft, path));
     written.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    sleep(Duration::from_secs(1)).await;
     match archive.is_well.swap(true, Relaxed) {
         true => Ok(()),
         false => Err(StatusCode::INTERNAL_SERVER_ERROR),

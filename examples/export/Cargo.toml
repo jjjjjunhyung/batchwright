@@ -19,6 +19,7 @@ tokio = { workspace = true, features = ["fs"] }
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+batchwright = { workspace = true, features = ["testing"] }
 kit.workspace = true
 
 [lints]
