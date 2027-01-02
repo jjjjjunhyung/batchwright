@@ -315,6 +315,10 @@ impl Model for Sends {
         &self.case
     }
 
+    fn tell(&self) -> String {
+        format!("{:?}, {:?}, then {}", self.way, self.doubt, self.then)
+    }
+
     fn change(&self, plan: &mut Plan, random: &mut Random, last: bool) {
         *lock(&self.then_fails.0) = if last {
             0
@@ -356,7 +360,8 @@ impl Model for Sends {
         now: &Seen,
         ended: &Ended,
     ) -> Result<(), Wrong> {
-        self.case.look_at_rejects(plan, before, now)?;
+        let what = |part: usize, item: i64| self.case.parts[part].of(item).what;
+        self.case.look_at_rejects(plan, before, now, what)?;
         let text = match ended {
             Ended::Failed(error) if error.kind() == ErrorKind::Function => format!("{error:?}"),
             _ => String::new(),

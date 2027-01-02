@@ -10,12 +10,14 @@ use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Point, Process};
 use batchwright_testkit::records::{Records, RecordsReader, records};
 use batchwright_testkit::sim::{Sim, SimError, SimTx};
+use futures_util::FutureExt;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::future::{pending, poll_fn, ready};
 use std::net::ToSocketAddrs;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -1718,6 +1720,42 @@ async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks() {
     assert_eq!(sim.keys("rows"), [1], "{text}");
 }
 
+/// The same while the engine goes back to a savepoint, because the function has ended its transaction when a bad item was looked for.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_goes_back() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("back_to_savepoint", 1, Fault::Late(20));
+    let a = a.on("beat", 2, Fault::HangBefore);
+    let a = a.on("beat", 3, Fault::HangBefore);
+    let b = sim.process("b").on("begun", 1, Fault::DieBefore);
+    let program = async |p: Process| {
+        let calls = Cell::new(0);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            p.point("begun").await?;
+            if items.len() == 4 {
+                tx.fail(Cause::Data).await?;
+            }
+            sleep(Duration::from_secs(20)).await;
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await?;
+            Err(bad("one of them is bad"))
+        };
+        let step = async |step: Step<SimTx>| {
+            let items = step.read(records(1..=4)).max_rejects(4);
+            items.write(write).await
+        };
+        one_step(&p, step).await
+    };
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        assert!(b.start(program).await.died());
+    };
+    let (end, ()) = tokio::join!(a.start(program), later);
+    let text = format!("{:?}\n{}", end.error(), sim.log());
+    assert_eq!(sim.keys("rows"), [1], "{text}");
+}
+
 /// What cuts a step off that takes too long.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CutBy {
@@ -1794,7 +1832,8 @@ impl Committing {
             };
             let points = p.points();
             let mut later = points[before..].iter();
-            let question = later.find(|point| ["check", "commit"].contains(&point.name));
+            let asks = ["check", "commit", "back_to_savepoint"];
+            let question = later.find(|point| asks.contains(&point.name));
             if question.is_some_and(|question| is_answered(question) || is_on_its_way(question)) {
                 let what = format!("it is called again after {question:?}");
                 self.wrong.set(Some(what));
@@ -2662,6 +2701,405 @@ async fn r21_a_reason_has_at_most_4000_characters() {
     end.await.completed();
     let reason = &sim.rejects()[0].reason;
     assert!((3900..=4000).contains(&reason.chars().count()));
+}
+
+// ----- looking for bad items with savepoints -----
+
+/// What one call of a writer got, and whether it has written that.
+type Call = (Vec<i64>, bool);
+
+/// Writes 1 to `last` in one chunk, and the database refuses the bad ones. Returns the calls of the writer.
+async fn calls_of(p: Process, last: i64, bad: &[i64]) -> Vec<Call> {
+    let calls = RefCell::new(vec![]);
+    let end = start(p, async |step| {
+        let items = step.read(records(1..=last)).max_rejects(last as u64);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let is_bad = items.iter().any(|n| bad.contains(n));
+            calls.borrow_mut().push((items.to_vec(), !is_bad));
+            insert(tx, items).await?;
+            match is_bad {
+                true => tx.fail(Cause::Data).await,
+                false => Ok(()),
+            }
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    calls.into_inner()
+}
+
+fn points(p: &Process, name: &str) -> usize {
+    p.points().iter().filter(|p| p.name == name).count()
+}
+
+/// The writer is called for the same items in both ways. But with savepoints only the whole chunk costs a transaction when it is refused, and
+/// a bad item, because the last call for that is without one. Everything that was written is saved by itself.
+#[tokio::test(start_paused = true)]
+async fn r21_what_is_refused_costs_no_transaction_with_savepoints() {
+    let mut ways = vec![];
+    for has_savepoints in [true, false] {
+        let sim = Sim::new(1);
+        sim.set_savepoints(has_savepoints);
+        let a = sim.process("a");
+        let bad = [6, 23, 24, 40];
+        let calls = calls_of(a.clone(), 40, &bad).await;
+        let good: Vec<_> = (1..=40).filter(|n| !bad.contains(n)).collect();
+        assert_eq!((sim.keys("rows"), rejected(&sim)), (good, bad.to_vec()));
+        let written = calls.iter().filter(|(_, is_written)| *is_written).count();
+        let refused = calls.len() - written;
+        // The transaction in which a bad item was found ends before the last call for it.
+        let (without, ended) = match has_savepoints {
+            true => (1 + bad.len(), 1 + 2 * bad.len()),
+            false => (refused, refused),
+        };
+        assert!(refused > 15, "{calls:?}");
+        // There is no item to write with the position of 24, which comes right behind another bad one, nor with that of 40.
+        let saves = written + 2;
+        let counts = ["commit", "begin", "back_to_savepoint"].map(|name| points(&a, name));
+        let expected = [saves, saves + ended, refused - without];
+        assert_eq!(counts, expected, "{has_savepoints}: {}", sim.log());
+        ways.push(calls);
+    }
+    assert_eq!(ways[0], ways[1]);
+}
+
+/// Somebody who reads over another connection, or has a table for the transaction, must not find what an earlier call has done and not
+/// saved. So the transaction is as new for each call, and what was written is saved before the next one.
+#[tokio::test(start_paused = true)]
+async fn r21_each_call_finds_its_transaction_as_new() {
+    let sim = Sim::new(1);
+    let (calls, saved) = (RefCell::new(vec![]), RefCell::new(vec![]));
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=30)).max_rejects(30);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let call = calls.borrow().len() as i64;
+            let mut seen = vec![];
+            for before in 0..call {
+                let is_there = tx.get("calls", before).await?.is_some();
+                seen.extend(is_there.then_some(before));
+            }
+            assert_eq!(seen, *saved.borrow(), "before call {call}");
+            let all: Vec<i64> = sim.keys("calls");
+            assert_eq!(all, seen, "somebody else sees the same");
+            calls.borrow_mut().push(items.to_vec());
+            tx.insert("calls", call, "").await?;
+            insert(tx, items).await?;
+            // What the writer finds itself leaves the transaction as it is, with all that was done in it.
+            if items.iter().any(|n| [11, 27].contains(n)) {
+                return Err(bad("nobody has ordered this"));
+            }
+            if items.iter().any(|n| [3, 12].contains(n)) {
+                tx.fail(Cause::Data).await?;
+            }
+            saved.borrow_mut().push(call);
+            Ok(())
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(rejected(&sim), [3, 11, 12, 27]);
+    // Everything of a commit is from one call.
+    let rows = sim.rows("rows");
+    for call in sim.rows("calls") {
+        let its = rows.iter().filter(|row| row.commit == call.commit);
+        let its: Vec<_> = its.map(|row| row.key).collect();
+        assert_eq!(its, calls.borrow()[call.key as usize]);
+    }
+    assert!(rows.iter().all(|row| row.writes == 1));
+}
+
+/// A chunk without bad items is written as ever: in a transaction without a savepoint, and with one call.
+#[tokio::test(start_paused = true)]
+async fn r21_a_chunk_without_bad_items_has_no_savepoint() {
+    let sim = Sim::new(1);
+    let a = sim.process("a");
+    let end = start(a.clone(), async |step| {
+        let items = step.read(records(1..=9)).chunks(3).max_rejects(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            // Only the second chunk can have one.
+            if items[0] < 4 || items[0] > 6 {
+                tx.isolate().await?;
+            }
+            if items.contains(&5) {
+                tx.fail(Cause::Data).await?;
+            }
+            insert(tx, items).await
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!(rejected(&sim), [5]);
+    let all = a.points();
+    let first = all.iter().position(|p| p.name.contains("savepoint"));
+    let before = all[..first.expect("there is a bad item")].iter();
+    assert_eq!(before.filter(|p| p.name == "commit").count(), 1);
+    let last = all.iter().rposition(|p| p.name.contains("savepoint"));
+    let after = all[last.unwrap_or(0)..].iter();
+    assert!(after.filter(|p| p.name == "commit").count() >= 1);
+}
+
+/// What was cut off while a bad item was looked for goes together again, as many items as were written since the last bad one. So a few bad
+/// ones in a large chunk cost few calls.
+#[tokio::test(start_paused = true)]
+async fn r21_pieces_go_together_again_behind_a_bad_item() {
+    let calls = calls_of(Sim::new(1).process("a"), 16, &[2, 9]).await;
+    let refused = |from, to| ((from..=to).collect::<Vec<i64>>(), false);
+    let written = |from, to| ((from..=to).collect::<Vec<i64>>(), true);
+    let expected = [
+        refused(1, 16),
+        refused(1, 8),
+        refused(1, 4),
+        refused(1, 2),
+        written(1, 1),
+        refused(2, 2),
+        refused(2, 2),
+        // One item was written before it, so one piece is enough.
+        written(3, 4),
+        written(5, 8),
+        refused(9, 16),
+        refused(9, 12),
+        refused(9, 10),
+        refused(9, 9),
+        refused(9, 9),
+        // Six were written since 2, and these are three pieces.
+        written(10, 16),
+    ];
+    assert_eq!(calls, expected);
+
+    // In halves alone these would be 159 calls and 65 saves.
+    let a = Sim::new(1).process("a");
+    let bad = [70, 141, 233, 318, 407, 555, 600, 724, 861, 990];
+    let calls = calls_of(a.clone(), 1000, &bad).await;
+    assert!(calls.len() < 150, "{} calls", calls.len());
+    assert!(points(&a, "commit") < 50, "{} saves", points(&a, "commit"));
+}
+
+/// This writer has to come first in its transaction, and that fails behind a savepoint. Whatever it makes of the error, it finds its bad
+/// items as it does without savepoints.
+#[tokio::test(start_paused = true)]
+async fn r21_what_a_writer_says_only_behind_a_savepoint_does_not_count() {
+    type Make = fn(BoxError) -> BoxError;
+    let made: [(_, Make); 5] = [
+        ("as it is", |e| e),
+        ("in an error of the job", |e| ShopError(e).into()),
+        ("fatal", |e| fatal(e)),
+        ("passing", |e| passing(e)),
+        ("bad", |e| bad(e)),
+    ];
+    for (what, make) in made {
+        for chunks in [1, 4, 9] {
+            let sim = Sim::new(1);
+            take_bad_items(&sim);
+            let calls = Cell::new(0);
+            let end = start(sim.process("a"), async |step| {
+                let items = step.read(records(1..=9)).chunks(chunks).max_rejects(3);
+                let write = async |tx: &mut SimTx, items: &[i64]| {
+                    calls.set(calls.get() + 1);
+                    tx.isolate().await.map_err(make)?;
+                    for n in items {
+                        if [2, 5, 8].contains(n) {
+                            tx.insert("taken", *n, "").await?;
+                        }
+                        tx.insert("rows", *n, "").await?;
+                    }
+                    Ok(())
+                };
+                items.write(write).await
+            });
+            end.await.completed();
+            let text = format!("{what}, chunks of {chunks}\n{}", sim.log());
+            assert_eq!(sim.keys("rows"), [1, 3, 4, 6, 7, 9], "{text}");
+            assert_eq!(rejected(&sim), [2, 5, 8], "{text}");
+            let reasons = sim.rejects().into_iter().map(|r| r.reason);
+            let expected = [2, 5, 8].map(|n| Bad::Write.reason(n));
+            assert!(reasons.eq(expected), "{text}");
+            assert!(calls.get() < 40, "{} calls, {text}", calls.get());
+        }
+    }
+}
+
+/// The database refuses 2 only behind a savepoint, for example because a trigger looks at the number of the transaction. Nobody is to blame
+/// for that.
+#[tokio::test(start_paused = true)]
+async fn r21_an_item_that_is_only_refused_behind_a_savepoint_is_written() {
+    let sim = Sim::new(1);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=8)).max_rejects(8);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            if items.contains(&2) {
+                tx.isolate().await.map_err(bad)?;
+            }
+            if items.contains(&5) {
+                tx.fail(Cause::Data).await?;
+            }
+            insert(tx, items).await
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!((sim.keys("rows").len(), rejected(&sim)), (7, vec![5]));
+}
+
+/// An error that is not one of the database cannot come from the savepoint. So it ends the step at once, also in the middle of the search.
+/// What was written before it is saved, and the next start goes on behind that.
+#[tokio::test(start_paused = true)]
+async fn r21_what_a_writer_says_itself_ends_the_search_at_once() {
+    for (what, is_panic) in [("fatal", false), ("a text", false), ("a panic", true)] {
+        let sim = Sim::new(1);
+        let (calls, is_closed) = (RefCell::new(vec![]), Cell::new(true));
+        let work = async |step: Step<SimTx>| {
+            let items = step.read(records(1..=4)).max_rejects(4);
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                calls.borrow_mut().push(items.to_vec());
+                match (items.len(), what) {
+                    _ if !is_closed.get() => {}
+                    (4, _) => tx.fail(Cause::Data).await?,
+                    (_, "fatal") if items.contains(&3) => Err(fatal("the shop is closed"))?,
+                    (_, "a text") if items.contains(&3) => Err("the shop is closed")?,
+                    (_, "a panic") if items.contains(&3) => panic!("the shop is closed"),
+                    _ => {}
+                }
+                insert(tx, items).await
+            };
+            items.write(write).await
+        };
+        let started = AssertUnwindSafe(start(sim.process("a"), work)).catch_unwind();
+        let ended = started.await;
+        assert_eq!(ended.is_err(), is_panic, "{what}");
+        if let Ok(end) = ended {
+            let error = format!("{:?}", end.error());
+            assert!(error.contains("the shop is closed"), "{error}");
+        }
+        let expected = [vec![1, 2, 3, 4], vec![1, 2], vec![3, 4]];
+        assert_eq!(calls.take(), expected, "{what}");
+        assert_eq!(sim.keys("rows"), [1, 2], "{what}");
+
+        is_closed.set(false);
+        start(sim.process("b"), work).await.completed();
+        assert_eq!(calls.take(), [[3, 4]], "{what}");
+        assert_eq!((sim.keys("rows").len(), rejected(&sim)), (4, vec![]));
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+    }
+}
+
+/// The function ends its transaction when it gets fewer items, and says that one of them is bad. The savepoint has ended with it, and what
+/// was committed stays. So nobody calls the function again, also if the part has another owner by now.
+#[tokio::test(start_paused = true)]
+async fn r20_a_writer_that_ends_its_transaction_behind_a_savepoint_is_not_called_again() {
+    for commits in [true, false] {
+        let sim = Sim::new(1);
+        let (calls, errors) = (Cell::new(0), RefCell::new(vec![]));
+        let work = async |cx: Cx<SimTx>| {
+            for _ in 0..2 {
+                let items = cx.step("load").read(records(1..=4)).max_rejects(4);
+                let write = async |tx: &mut SimTx, items: &[i64]| {
+                    calls.set(calls.get() + 1);
+                    if items.len() == 4 {
+                        tx.fail(Cause::Data).await?;
+                    }
+                    insert(tx, items).await?;
+                    match commits {
+                        true => tx.commit().await?,
+                        false => tx.rollback().await?,
+                    }
+                    Err(bad("one of them is bad"))
+                };
+                let error = items.write(write).await.unwrap_err();
+                errors.borrow_mut().push(format!("{error:?}"));
+            }
+            Ok(())
+        };
+        let program = async |p: Process| p.job(Job::new("job", "1"), work).await;
+        sim.process("a").start(program).await.error();
+        let errors = errors.into_inner();
+        let text = format!("{errors:?}\n{}", sim.log());
+        assert!(
+            errors[0].contains("the function has ended the transaction"),
+            "{text}"
+        );
+        assert!(
+            errors[1].contains("does not call its function again"),
+            "{text}"
+        );
+        assert_eq!(calls.get(), 2, "{text}");
+        let rows: &[i64] = if commits { &[1, 2] } else { &[] };
+        assert_eq!((sim.keys("rows"), rejected(&sim)), (rows.to_vec(), vec![]));
+    }
+}
+
+/// The heart of `a` stands still for a while, so the part belongs to `b` by the time `a` hears that its transaction is as new. Nobody
+/// has to ask for room any more then. All the same the function is not called for a part that belongs to somebody else.
+#[tokio::test(start_paused = true)]
+async fn r12_the_search_ends_if_the_part_gets_lost() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("back_to_savepoint", 1, Fault::Late(20));
+    let a = a.on("beat", 2, Fault::HangBefore);
+    let a = a.on("beat", 3, Fault::HangBefore);
+    let calls = RefCell::new(vec![]);
+    let program = async |p: Process, is_slow: bool| {
+        one_step(&p, async |step| {
+            let items = step.read(records(1..=4)).max_rejects(1);
+            let write = async |tx: &mut SimTx, items: &[i64]| {
+                if is_slow {
+                    calls.borrow_mut().push(items.len());
+                }
+                // The database ends a transaction of which it hears nothing for too long.
+                for _ in 0..if is_slow && items.len() == 2 { 3 } else { 0 } {
+                    sleep(Duration::from_secs(10)).await;
+                    tx.get("rows", 0).await?;
+                }
+                if items.contains(&2) {
+                    tx.fail(Cause::Data).await?;
+                }
+                insert(tx, items).await
+            };
+            items.write(write).await
+        })
+        .await
+    };
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        let b = sim.process("b");
+        b.start(async |p| program(p, false).await).await.completed();
+    };
+    let (end, ()) = tokio::join!(a.start(async |p| program(p, true).await), later);
+    end.completed();
+    assert_eq!(*calls.borrow(), [4, 2], "{}", sim.log());
+    assert!(sim.rows("rows").iter().all(|row| row.process == "b"));
+    assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![1, 3, 4], vec![2]));
+}
+
+/// Without an answer nobody knows whether another owner has written the same, so 2 is not to blame (R21). The function is called again with
+/// the same items, in a new transaction and after a pause.
+#[tokio::test(start_paused = true)]
+async fn r21_without_an_answer_from_the_savepoint_no_item_is_to_blame() {
+    for nth in 1..=2 {
+        let sim = Sim::new(1);
+        let lost = Fault::FailBefore(Cause::Passing);
+        let a = sim.process("a").on("back_to_savepoint", nth, lost);
+        let calls = calls_of(a.clone(), 4, &[2]).await;
+        let sizes: Vec<_> = calls.iter().map(|(items, _)| items.len()).collect();
+        let expected = match nth {
+            1 => [4, 2, 2, 1, 1, 1, 2],
+            // 2 is refused on its own, then nobody knows, and then it is refused twice in a row.
+            _ => [4, 2, 1, 1, 1, 1, 2],
+        };
+        assert_eq!(sizes, expected, "{}", sim.log());
+        assert_eq!((sim.keys("rows"), rejected(&sim)), (vec![1, 3, 4], vec![2]));
+    }
+}
+
+/// Nine items in one chunk, of which three are bad, with two processes and any two faults.
+#[test]
+fn r21_exactly_the_bad_items_are_set_aside_whatever_happens() {
+    let load = async |p| with_bad_items(p, Bad::Write, 9, Some(3)).await;
+    let explorer = Explorer::new(load, |sim: &Sim, _: &Case| {
+        assert_eq!(sim.keys("rows"), [1, 3, 4, 6, 7, 9]);
+        assert_eq!(rejected(sim), [2, 5, 8]);
+        assert_eq!(read_written_rejected(sim), (9, 6, 3));
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+    });
+    explorer.setup(take_bad_items).processes(2).pairs(300).run();
 }
 
 // ----- what a job says about its errors, and how often an item is tried -----
@@ -3561,5 +3999,69 @@ async fn r21_an_error_of_another_job_is_not_blamed_on_an_item() {
         let aside = sim.rejects();
         assert!(aside.is_empty(), "{way}: {aside:?}");
         end.error();
+    }
+}
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "chunks.rs":
+        r16_data_position_counts_and_rejects_are_saved_in_one_transaction
+        r16_what_was_read_before_a_failure_is_saved_first
+        r16_every_item_has_its_effect_once_whatever_happens
+        r16_the_items_of_parts_have_their_effect_once_whatever_happens
+        r16_the_items_of_steps_in_parts_have_their_effect_once_whatever_happens
+        r17_the_writer_is_never_called_without_items
+        r19_the_two_minutes_begin_anew_while_a_bad_item_is_looked_for
+        r20_a_function_that_ends_its_transaction_and_fails_is_not_called_again
+        r20_nor_does_the_job_get_it_called_again
+        r20_no_fault_gets_it_called_again_after_an_answer
+        r20_a_writer_that_ends_its_transaction_and_fails_is_not_tried_again
+        r20_such_a_writer_is_refused_also_when_an_item_is_bad
+        r20_a_chunk_does_not_count_as_written_after_a_swallowed_error
+        r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named
+        r21_each_item_set_aside_is_recorded_with_its_position_the_kind_and_the_reason
+        r21_the_limit_counts_over_all_starts
+        r21_the_limit_counts_within_a_chunk
+        r21_the_limit_counts_what_was_found_later_but_read_before
+        r21_the_order_of_reading_counts_for_every_mix_of_bad_items
+        r21_many_bad_items_in_a_chunk_do_not_take_forever
+        r21_the_limit_is_not_passed_whatever_happens
+        r21_the_limit_counts_for_each_part
+        r21_the_limit_is_counted_in_the_order_of_reading
+        r21_exactly_the_items_to_blame_are_set_aside
+        r21_items_that_only_do_not_go_together_are_all_written
+        r21_the_last_change_counts_if_a_row_comes_twice_in_a_chunk
+        r21_an_item_that_needs_one_that_was_set_aside_is_set_aside_as_well
+        r21_an_item_that_is_only_refused_at_the_end_is_found
+        r21_an_item_whose_rival_goes_away_in_time_is_written
+        r21_an_item_is_refused_twice_on_its_own_before_it_is_blamed
+        r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed
+        r21_no_item_is_to_blame_if_its_transaction_does_not_begin
+        r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile
+        r21_a_long_row_of_bad_items_is_saved_on_the_way
+        r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_an_item
+        r21_an_error_of_a_step_is_not_blamed_on_an_item
+        r21_a_refused_row_is_found_inside_of_an_error_of_the_job
+        r21_a_reason_has_at_most_4000_characters
+        r21_an_item_that_was_tried_often_enough_is_to_blame
+        r21_the_job_can_say_who_is_to_blame
+        r21_a_writer_can_say_that_an_item_is_bad
+        r21_all_parts_of_a_step_can_share_a_limit
+        r21_a_step_with_parts_ends_at_once_when_it_is_no_use_to_go_on
+        r21_the_limit_of_all_parts_is_passed_by_one_chunk_for_each_part_at_most
+        r31_the_error_of_an_item_that_was_set_aside_before_stays_as_it_is
+        r21_each_call_finds_its_transaction_as_new
+        r21_pieces_go_together_again_behind_a_bad_item
+        r21_what_a_writer_says_itself_ends_the_search_at_once
+        r21_exactly_the_bad_items_are_set_aside_whatever_happens
+        r21_an_item_is_tried_as_often_as_the_job_says
+        r21_a_function_can_say_which_items_were_not_written
+        r21_what_is_before_the_item_that_ends_the_step_is_saved
+        r21_the_first_one_too_many_counts_whoever_says_so
+        r21_an_error_of_the_function_itself_is_about_all_items
+        r21_the_job_can_blame_an_item_for_any_error_of_the_database
+        r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_items_with_single_results
+        r21_no_use_to_go_on_counts_more_than_an_item_that_is_busy
+        r21_an_error_of_another_job_is_not_blamed_on_an_item
     }
 }

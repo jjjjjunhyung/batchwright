@@ -1146,3 +1146,16 @@ async fn r30_a_step_inside_of_a_part_has_no_share_beside_the_limit_of_all_parts(
         "{error:?}"
     );
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "settings.rs":
+        r21_no_more_than_a_share_of_the_records_is_set_aside
+        r21_every_start_ends_at_the_same_item_whatever_happens
+        r21_the_share_and_the_number_hold_together
+        r21_the_limit_of_all_parts_needs_none_for_each
+        r21_the_text_of_an_item_that_is_set_aside_is_stored
+        r21_an_item_in_doubt_has_its_text_if_it_was_read_again
+        r21_the_text_of_an_item_has_at_most_4000_characters
+    }
+}

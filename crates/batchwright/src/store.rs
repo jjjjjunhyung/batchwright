@@ -1207,15 +1207,30 @@ pub trait Store: Send + Sync + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// Whether a transaction can go back to a place in the middle of it, and go on from there after an error. Then the engine looks for a
-    /// bad item inside of one transaction (R21).
+    /// Whether a transaction can go back to a place in the middle of it, and go on from there after an error. Then a piece of a chunk
+    /// that is refused while the engine looks for a bad item costs no transaction (R21).
     #[doc(hidden)]
     fn has_savepoints(&self) -> bool {
         false
     }
 
+    /// [`begin`](Store::begin), and then [`savepoint`](Store::savepoint). A store that can do both with one message has one of its own.
+    #[doc(hidden)]
+    fn begin_with_savepoint<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<Self::Tx>> {
+        Box::pin(async move {
+            let mut tx = self.begin(claim).await?;
+            match self.savepoint(&mut tx).await {
+                Ok(()) => Ok(tx),
+                Err(CommitError::Refused(e) | CommitError::Unknown(e)) => Err(e),
+                // No function has come to it yet.
+                Err(other) => Err(format!("a new transaction is {other:?}").into()),
+            }
+        })
+    }
+
     /// Marks this place in the transaction for [`back_to_savepoint`](Store::back_to_savepoint). The mark before it is not needed any
-    /// more. If the function has ended the transaction, the answer can say so, as for [`check`](Store::check).
+    /// more. If the function has ended the transaction, the answer can say so, as for [`check`](Store::check). After any answer but `Ok`
+    /// the transaction can only be undone.
     #[doc(hidden)]
     fn savepoint<'a>(&'a self, tx: &'a mut Self::Tx) -> Fut<'a, Result<(), CommitError>> {
         let _ = tx;
@@ -1223,10 +1238,14 @@ pub trait Store: Send + Sync + 'static {
     }
 
     /// Undoes what was done in the transaction since the last mark, also after an error of the database. The mark stays, so that this can
-    /// be done once more.
+    /// be done once more. So the next call of the function finds the transaction as new.
     ///
     /// The function that has worked since then has failed. So the answers are those of [`check`](Store::check), for the same reasons: the
-    /// transaction was [`Ended`](CommitError::Ended), the part has another owner by now, or nobody knows.
+    /// transaction was [`Ended`](CommitError::Ended), the part has another owner by now, as far as the transaction can see that, or nobody
+    /// knows. [`Refused`](CommitError::Refused) says that none of this is so, and that it cannot go back all the same. After any answer but
+    /// `Ok` the transaction can only be undone.
+    ///
+    /// No item is blamed because of these answers alone: its last refusal is always in a transaction without a savepoint (R21).
     #[doc(hidden)]
     fn back_to_savepoint<'a>(
         &'a self,

@@ -110,6 +110,9 @@ pub(crate) trait Model: Sized + Send + Sync + 'static {
 
     fn common(&self) -> &Common;
 
+    /// What else is special about this case.
+    fn tell(&self) -> String;
+
     /// Changes the plan for the next start, if this kind needs another one.
     fn change(&self, _plan: &mut Plan, _random: &mut Random, _last: bool) {}
 
@@ -227,7 +230,7 @@ async fn run_one<M: Model, D: Database>(
     let mut random = Random(seed);
     let case = M::new(&mut random, seed, setting, true);
     if tells {
-        println!("{}", case.common());
+        println!("{}{}", case.common(), case.tell());
     }
     let mut before = Seen::default();
     for number in 1..=60 {
@@ -382,6 +385,23 @@ struct Item {
     left_out_later: bool,
     /// The writer cannot take it in one call with this one.
     not_with: Option<i64>,
+    /// Only one item of the part can have this value, and that is the first one that is written.
+    value: Option<i64>,
+    /// The database does not take it if this one was not written.
+    needs: Option<i64>,
+    /// Who does not want it, if it is a bad one for the writer.
+    refused_by: By,
+}
+
+/// Who refuses an item that is there to be written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum By {
+    /// The function of the job.
+    Writer,
+    /// The database, at once.
+    Database,
+    /// The same, but only at the end of the transaction.
+    Commit,
 }
 
 /// What is special about it.
@@ -403,10 +423,20 @@ impl fmt::Display for Item {
         if self.left_out_later {
             write!(f, ", left out later")?;
         }
-        match self.not_with {
-            Some(other) => write!(f, ", not with {other}"),
-            None => Ok(()),
+        if self.what == What::BadEnd {
+            write!(f, ", by {:?}", self.refused_by)?;
         }
+        let others = [
+            ("not with", self.not_with),
+            ("value", self.value),
+            ("needs", self.needs),
+        ];
+        for (name, other) in others {
+            if let Some(other) = other {
+                write!(f, ", {name} {other}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -461,7 +491,7 @@ impl Script {
                     0
                 })
             };
-            Item {
+            let mut item = Item {
                 what,
                 source: times(20),
                 record: times(25),
@@ -472,7 +502,17 @@ impl Script {
                 fatal: Times::new(u32::from(fatal && random.one_in(60))),
                 left_out_later: random.one_in(25),
                 not_with: (at > 0 && random.one_in(8)).then(|| random.below(at as u64) as i64),
+                value: None,
+                needs: None,
+                refused_by: random.pick(&[By::Writer, By::Database, By::Database, By::Commit]),
+            };
+            // Not both of them, so that the first statement for an item is the one that can be refused, and nothing of it stays.
+            match random.below(4 * density) {
+                0 | 1 => item.value = Some(random.below(3) as i64),
+                2 | 3 if at > 0 => item.needs = Some(random.below(at as u64) as i64),
+                _ => {}
             }
+            item
         };
         let items = (0..items).map(item).collect();
         Script {
@@ -702,17 +742,17 @@ impl Plan {
         is_asked && aside as f64 / number as f64 > share
     }
 
-    /// Whether an item can be set aside like this. `busy` is how it was when the start began.
-    fn allows(&self, kind: &str, item: &Item, busy: Busy, has_prices: bool) -> bool {
+    /// Whether an item can be set aside like this. `what` is the matter with it, and `busy` is how it was when the start began.
+    fn allows(&self, kind: &str, what: What, busy: Busy, has_prices: bool) -> bool {
         let is_tried = |times: u32| self.tries.is_some_and(|tries| times >= tries);
         match kind {
-            "read" => item.what == What::BadRead || is_tried(busy.record),
+            "read" => what == What::BadRead || is_tried(busy.record),
             "work" => {
-                let has_no_price = has_prices && item.what == What::BadPrice;
-                item.what == What::BadWork || has_no_price || is_tried(busy.work)
+                let has_no_price = has_prices && what == What::BadPrice;
+                what == What::BadWork || has_no_price || is_tried(busy.work)
             }
-            "write" => item.what == What::BadEnd,
-            "send" => item.what == What::BadEnd || is_tried(busy.end),
+            "write" => what == What::BadEnd,
+            "send" => what == What::BadEnd || is_tried(busy.end),
             _ => false,
         }
     }
@@ -906,17 +946,22 @@ impl Common {
     }
 
     /// Whether everything that was set aside in the last start could be: each item for a reason, with the right text, and not
-    /// more of them than the plan allows.
-    fn look_at_rejects(&self, plan: &Plan, before: &Seen, now: &Seen) -> Result<(), Wrong> {
+    /// more of them than the plan allows. `what` says what is the matter with an item.
+    fn look_at_rejects(
+        &self,
+        plan: &Plan,
+        before: &Seen,
+        now: &Seen,
+        what: impl Fn(usize, i64) -> What,
+    ) -> Result<(), Wrong> {
         for ((part, item), reject) in &now.gone {
             if before.gone.contains_key(&(*part, *item)) {
                 continue;
             }
             let wrong = |what: &str| Err(format!("({part}, {item}) {what}: {reject:?}"));
-            let its = self.parts[*part].of(*item);
-            let busy = before.busy[*part][*item as usize];
+            let (what, busy) = (what(*part, *item), before.busy[*part][*item as usize]);
             if reject.kind != "doubt" {
-                if !plan.allows(&reject.kind, its, busy, self.has_prices) {
+                if !plan.allows(&reject.kind, what, busy, self.has_prices) {
                     return wrong("was set aside for no reason");
                 }
                 let aside = now.aside(*part, *item);

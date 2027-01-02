@@ -10,7 +10,8 @@
 //!   one gets an error with [`Cause::Passing`]. `settle` waits for the row of the part, and so do
 //!   the calls that end a step or the run. `take` leaves such a part out.
 //! - **After an error** every other statement of the transaction fails, and the commit fails as
-//!   well, also if the function of the job swallowed the error.
+//!   well, also if the function of the job swallowed the error. Only a savepoint of the engine is a way back. A database
+//!   [without them](Sim::set_savepoints) is like MongoDB.
 //! - **A silent transaction** is ended by the database when nothing was heard of it for as long as
 //!   the lease of its part. Its rows are free then.
 //! - **A commit can be in flight.** The caller has an error or no answer, the rows are still
@@ -31,6 +32,7 @@
 //! | [`insert_deferred`](SimTx::insert_deferred) | the same, but only [`Store::check`] and the commit fail |
 //! | [`upsert`](SimTx::upsert), [`delete`](SimTx::delete), [`get`](SimTx::get) | |
 //! | [`fail`](SimTx::fail) | a statement that fails with the chosen [`Cause`]. `let _ = tx.fail(cause).await;` swallows it |
+//! | [`isolate`](SimTx::isolate) | has to be the first statement in the transaction, and fails behind a savepoint |
 //! | [`commit`](SimTx::commit), [`rollback`](SimTx::rollback) | ends the transaction, which a job must not do (R20) |
 //!
 //! # In a test
@@ -51,10 +53,12 @@ use batchwright::store::{
 };
 use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Display};
 use std::future::{pending, ready};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
@@ -85,6 +89,7 @@ struct Db {
     ended: Notify,
     /// If there can only be so many transactions of functions at the same time.
     rooms: Mutex<Option<Rooms>>,
+    has_savepoints: AtomicBool,
     began: Instant,
 }
 
@@ -350,10 +355,19 @@ struct Open {
     waits_for: Option<u64>,
     /// A statement has failed, so nothing else works any more.
     spoiled: bool,
+    savepoint: Option<Savepoint>,
     in_flight: bool,
     /// How long it may be silent.
     lease: Duration,
     heard: Duration,
+}
+
+/// What a transaction had done when its savepoint was set.
+#[derive(Clone)]
+struct Savepoint {
+    writes: usize,
+    deferred: Vec<(RowKey, String)>,
+    locks: BTreeSet<Lock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -374,6 +388,66 @@ pub(crate) struct Flight {
     pub secs: u64,
     pub lands: bool,
     pub error: bool,
+}
+
+thread_local! {
+    /// Whether the databases that are made on this thread have none.
+    static WITHOUT_SAVEPOINTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs a test once more, with databases that have no savepoints, as MongoDB has none.
+pub fn without_savepoints(test: fn()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WITHOUT_SAVEPOINTS.set(false);
+        }
+    }
+    WITHOUT_SAVEPOINTS.set(true);
+    let _back = Back;
+    test();
+}
+
+/// Panics if the text of a file has a test of R21 that is not among these. Those that have savepoints in their name are left out.
+pub fn has_every_test_of_r21(file: &str, tests: &[&str]) {
+    let names = file.split("fn ").skip(1).filter_map(|rest| {
+        let (name, _) = rest.split_once('(')?;
+        let is_wanted = name.starts_with("r21_") && !name.contains("savepoint");
+        is_wanted.then_some(name)
+    });
+    let missing: Vec<_> = names.filter(|name| !tests.contains(name)).collect();
+    assert!(missing.is_empty(), "only run with savepoints: {missing:?}");
+}
+
+/// Makes a test of each of these tests in the module around, with databases that have no savepoints. They are called
+/// `without_savepoints::r21_..` in a module of that name. With the name of the file, every test of R21 in there has to be among them.
+///
+/// ```
+/// # mod tests {
+/// # fn r21_a_bad_item_is_set_aside() {}
+/// mod without_savepoints {
+///     batchwright_testkit::without_savepoints! { r21_a_bad_item_is_set_aside }
+/// }
+/// # }
+/// ```
+#[macro_export]
+macro_rules! without_savepoints {
+    ($file:literal: $($test:ident)*) => {
+        $crate::without_savepoints! { $($test)* }
+
+        #[test]
+        fn every_test_of_r21_is_here_as_well() {
+            $crate::sim::has_every_test_of_r21(include_str!($file), &[$(stringify!($test)),*]);
+        }
+    };
+    ($($test:ident)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $crate::sim::without_savepoints(super::$test);
+            }
+        )*
+    };
 }
 
 impl Sim {
@@ -409,6 +483,7 @@ impl Sim {
             state: Mutex::new(state),
             ended: Notify::new(),
             rooms: Mutex::default(),
+            has_savepoints: AtomicBool::new(!WITHOUT_SAVEPOINTS.get()),
             began,
         };
         Sim {
@@ -561,6 +636,11 @@ impl Sim {
     pub fn set_rooms(&self, rooms: usize) {
         let mut all = self.db.rooms.lock().unwrap_or_else(PoisonError::into_inner);
         *all = Some(Rooms::new(rooms));
+    }
+
+    /// Whether a transaction can go back to a savepoint. It can unless somebody says something else (R21).
+    pub fn set_savepoints(&self, has_savepoints: bool) {
+        self.db.has_savepoints.store(has_savepoints, Relaxed);
     }
 
     /// A replica that was behind takes over: the last commits are lost, at most 32, and so is
@@ -775,6 +855,34 @@ impl Sim {
 
     async fn lock(&self, id: u64, lock: Lock) -> Result<(), SimError> {
         self.when_free(|s| s.try_lock(id, &lock)).await
+    }
+
+    /// Without a number the function of the job has ended the transaction.
+    async fn about_a_savepoint(
+        &self,
+        what: &str,
+        id: Option<u64>,
+        work: impl FnOnce(&mut State, u64) -> Result<(), CommitError>,
+    ) -> Result<(), CommitError> {
+        self.travel().await;
+        let answer = match id {
+            _ if !self.has_savepoints() => {
+                let missing = SimError::new(Cause::Other, "this database has no savepoints");
+                Err(CommitError::Refused(missing.into()))
+            }
+            None => Err(CommitError::Ended),
+            Some(id) => work(&mut self.state(), id),
+        };
+        // What was locked since then is free.
+        self.db.ended.notify_waiters();
+        let outcome = match &answer {
+            Ok(()) => "ok".into(),
+            Err(CommitError::Refused(e) | CommitError::Unknown(e)) => format!("error: {e}"),
+            Err(error) => format!("{error:?}"),
+        };
+        self.note(format!("{what} -> {outcome}"));
+        self.travel().await;
+        answer
     }
 
     /// Looks at the keys of the rows that were inserted as deferred.
@@ -1227,6 +1335,7 @@ impl State {
             locks: BTreeSet::new(),
             waits_for: None,
             spoiled: false,
+            savepoint: None,
             in_flight: false,
             lease,
             heard: self.now(),
@@ -1264,6 +1373,37 @@ impl State {
         }
         tx.heard = now;
         Ok(tx)
+    }
+
+    fn set_savepoint(&mut self, id: u64) -> Result<(), CommitError> {
+        let unknown = |e: SimError| CommitError::Unknown(e.into());
+        self.answers(id).map_err(unknown)?;
+        let tx = self.usable(id);
+        let tx = tx.map_err(|e| CommitError::Refused(e.into()))?;
+        tx.savepoint = Some(Savepoint {
+            writes: tx.writes.len(),
+            deferred: tx.deferred.clone(),
+            locks: tx.locks.clone(),
+        });
+        Ok(())
+    }
+
+    fn back_to_savepoint(&mut self, id: u64, claim: &Claim) -> Result<(), CommitError> {
+        let unknown = |e: SimError| CommitError::Unknown(e.into());
+        self.answers(id).map_err(unknown)?;
+        let now = self.now();
+        let tx = self.open.get_mut(&id).expect("it has answered");
+        let Some(savepoint) = tx.savepoint.clone() else {
+            let missing = SimError::new(Cause::Other, "there is no savepoint");
+            return Err(CommitError::Refused(missing.into()));
+        };
+        tx.writes.truncate(savepoint.writes);
+        (tx.deferred, tx.locks) = (savepoint.deferred, savepoint.locks);
+        (tx.spoiled, tx.waits_for, tx.heard) = (false, None, now);
+        match self.is_owner(claim) {
+            true => Ok(()),
+            false => Err(CommitError::NotOwner),
+        }
     }
 
     fn holder(&self, lock: &Lock) -> Option<u64> {
@@ -2369,6 +2509,25 @@ impl Store for Sim {
         })
     }
 
+    fn has_savepoints(&self) -> bool {
+        self.db.has_savepoints.load(Relaxed)
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+        let id = (!tx.ended).then_some(tx.id);
+        Box::pin(self.about_a_savepoint("savepoint", id, State::set_savepoint))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let id = (!tx.ended).then_some(tx.id);
+        let back = |s: &mut State, id| s.back_to_savepoint(id, claim);
+        Box::pin(self.about_a_savepoint("back to the savepoint", id, back))
+    }
+
     fn check<'a>(
         &'a self,
         tx: &'a mut SimTx,
@@ -2703,6 +2862,20 @@ impl SimTx {
     pub async fn fail(&mut self, cause: Cause) -> Result<()> {
         self.statement("a statement".into(), None, |_, _| {
             Err(SimError::new(cause, "the statement failed"))
+        })
+        .await
+    }
+
+    /// What has to come first in a transaction, as if it chose the isolation level: it fails if anything was written there, and
+    /// behind a savepoint.
+    pub async fn isolate(&mut self) -> Result<()> {
+        self.statement("isolate".into(), None, |s, id| {
+            let tx = s.usable(id)?;
+            if tx.savepoint.is_none() && tx.writes.is_empty() && tx.deferred.is_empty() {
+                return Ok(());
+            }
+            let message = "this has to come before anything else in the transaction";
+            Err(SimError::new(Cause::Other, message))
         })
         .await
     }

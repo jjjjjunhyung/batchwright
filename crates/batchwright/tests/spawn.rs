@@ -1,6 +1,6 @@
 //! A server can run a job with every kind of step beside its other work. This only has to compile.
 
-use batchwright::postgres::{Pg, PgTx};
+use batchwright::postgres::{self, Pg, PgTx};
 use batchwright::{Cx, Doubt, Job, Result, Spawned, csv, pages};
 use sqlx::PgPool;
 
@@ -63,6 +63,11 @@ async fn job(cx: Cx<PgTx>, pool: PgPool) -> Result<i64> {
             Ok(())
         });
     let (files, ranges) = tokio::join!(files, ranges);
+    let late = cx.step("late").read(csv::<Order>("late.csv"));
+    let late = late.max_rejects(10).write_each(async |tx, orders| {
+        postgres::each(tx, orders, async |tx, order| save(tx, &[order.id]).await).await
+    });
+    late.await?;
     let mails = cx.step("mails").read(pages(
         "id",
         |after: Option<i64>| orders(&pool, after),

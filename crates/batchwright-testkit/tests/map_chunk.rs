@@ -488,3 +488,12 @@ async fn r21_a_bad_item_is_looked_for_without_calling_the_function_again() {
     assert_eq!(rejects(&sim), [(13, "write")]);
     assert_eq!(counts(&sim), [20, 19, 1, 0]);
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "map_chunk.rs":
+        r21_an_item_of_a_chunk_has_so_many_tries
+        r21_an_error_for_the_whole_chunk_blames_no_item
+        r21_a_bad_item_is_looked_for_without_calling_the_function_again
+    }
+}

@@ -11,7 +11,7 @@ use batchwright_testkit::records::records;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -22,6 +22,25 @@ type Rows = Arc<Mutex<Vec<i64>>>;
 struct InMemory {
     store: Memory,
     rows: Rows,
+    /// The rows that somebody has put into a transaction, which is at this address. They are gone when the transaction has forgotten them.
+    new: Mutex<Vec<(usize, Weak<i64>)>>,
+}
+
+impl InMemory {
+    /// Whether a row is there for a transaction.
+    fn has(&self, tx: &MemoryTx, row: i64) -> bool {
+        let mut new = self.new.lock().unwrap();
+        new.retain(|(_, row)| row.strong_count() > 0);
+        let at = address(tx);
+        let is_new =
+            |(tx, its): &(usize, Weak<i64>)| *tx == at && its.upgrade().as_deref() == Some(&row);
+        new.iter().any(is_new) || self.rows.lock().unwrap().contains(&row)
+    }
+}
+
+/// Nobody moves a transaction while a writer works in it.
+fn address(tx: &MemoryTx) -> usize {
+    std::ptr::from_ref(tx) as usize
 }
 
 /// In real time: a call takes none, so a clock that only goes on when nobody has anything to do would stand still.
@@ -37,11 +56,22 @@ impl Database for InMemory {
     }
 
     async fn put(&self, tx: &mut MemoryTx, row: i64) -> Result<()> {
-        if self.rows.lock().unwrap().contains(&row) {
+        if self.has(tx, row) {
             return Err(bad(format!("the row {row} is there already")));
         }
-        write(&self.rows, tx, &[row]);
+        let (rows, row) = (Arc::clone(&self.rows), Arc::new(row));
+        let new = (address(tx), Arc::downgrade(&row));
+        self.new.lock().unwrap().push(new);
+        tx.on_commit(move || rows.lock().unwrap().push(*row));
         Ok(())
+    }
+
+    async fn put_behind(&self, tx: &mut MemoryTx, row: i64, other: i64) -> Result<bool> {
+        if !self.has(tx, other) {
+            return Err(bad(format!("the row {other} is missing")));
+        }
+        self.put(tx, row).await?;
+        Ok(true)
     }
 
     async fn put_late(&self, _: &mut MemoryTx) -> Result<bool> {

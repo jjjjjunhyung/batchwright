@@ -160,6 +160,7 @@ impl<S: Store, H: Hook> Store for Around<S, H> {
         release(owner: i64) -> Result<()>;
         room(is_urgent: bool) -> Room;
         begin(claim: &'a Claim) -> Result<Self::Tx>;
+        begin_with_savepoint(claim: &'a Claim) -> Result<Self::Tx>;
         savepoint(tx: &'a mut Self::Tx) -> Result<(), CommitError>;
         back_to_savepoint(tx: &'a mut Self::Tx, claim: &'a Claim) -> Result<(), CommitError>;
         check(tx: &'a mut Self::Tx, claim: &'a Claim) -> Result<(), CommitError>;

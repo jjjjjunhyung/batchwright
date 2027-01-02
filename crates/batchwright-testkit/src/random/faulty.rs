@@ -5,6 +5,7 @@ use crate::conformance::Database;
 use crate::process::{Fault, Process};
 use crate::sim::{Sim, SimTx};
 use batchwright::Result;
+use batchwright::store::Cause;
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -17,7 +18,7 @@ pub struct Faulty {
 }
 
 impl Faulty {
-    /// The seed is for the time that everything takes, and for the faults.
+    /// The seed is for the time that everything takes, and for the faults. Two of four seeds have a database without savepoints.
     pub fn new(seed: u64, can_freeze: bool) -> Self {
         // A failover can take back what was done, and no rule promises anything then. And who is frozen in the middle of
         // sending goes on when it wakes up, although others may have sent the same.
@@ -26,8 +27,10 @@ impl Faulty {
             Fault::FreezeBefore(_) | Fault::FreezeAfter(_) => can_freeze,
             _ => true,
         };
+        let sim = Sim::new(seed);
+        sim.set_savepoints(seed % 4 < 2);
         Faulty {
-            sim: Sim::new(seed),
+            sim,
             random: Mutex::new(Random(seed)),
             faults: Fault::all().into_iter().filter(can_happen).collect(),
         }
@@ -58,8 +61,22 @@ impl Database for Faulty {
         tx.insert("rows", row, "").await
     }
 
-    async fn put_late(&self, _: &mut SimTx) -> Result<bool> {
-        Ok(false)
+    async fn put_late(&self, tx: &mut SimTx) -> Result<bool> {
+        tx.insert_deferred("late", 1, "").await?;
+        tx.insert_deferred("late", 1, "").await?;
+        Ok(true)
+    }
+
+    async fn put_behind(&self, tx: &mut SimTx, row: i64, other: i64) -> Result<bool> {
+        if tx.get("rows", other).await?.is_none() {
+            tx.fail(Cause::Data).await?;
+        }
+        self.put(tx, row).await?;
+        Ok(true)
+    }
+
+    async fn isolate(&self, tx: &mut SimTx) -> Result<()> {
+        tx.isolate().await
     }
 
     async fn end(&self, _: &mut SimTx, _: bool) {

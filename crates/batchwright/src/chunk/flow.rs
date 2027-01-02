@@ -30,6 +30,9 @@ pub(super) struct Flow<'a, Tx: Send + 'static> {
     pub(super) settled: BTreeMap<String, Value>,
     /// Whether a function of the job writes something about the items that were sent.
     pub(super) writes_too: bool,
+    /// Whether the writer is called behind a savepoint while the engine looks for a bad item. Not if the database has none, or once the
+    /// function has said something behind one that it does not say without (R21).
+    pub(super) has_savepoints: bool,
 }
 
 impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
@@ -46,6 +49,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             maybe: BTreeMap::new(),
             settled: BTreeMap::new(),
             writes_too: false,
+            has_savepoints: held.shared.store.has_savepoints(),
         }
     }
 

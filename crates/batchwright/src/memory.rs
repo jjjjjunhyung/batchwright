@@ -58,11 +58,14 @@ pub struct Memory(Arc<Mutex<Tables>>);
 /// A transaction of [`Memory`].
 pub struct MemoryTx {
     at_the_end: Vec<Box<dyn FnOnce() + Send>>,
+    /// How much of this was there at the savepoint, if there is one.
+    savepoint: Option<usize>,
 }
 
 impl MemoryTx {
     /// Does this when the transaction is committed, and never if it is not. It happens together with the save, so nobody
-    /// sees one without the other.
+    /// sees one without the other. What a writer has given it in a call that came to nothing is forgotten, because an item was
+    /// [`bad`](crate::bad) for example.
     ///
     /// It must not take long or panic, and cannot use the [`Memory`].
     pub fn on_commit(&mut self, work: impl FnOnce() + Send + 'static) {
@@ -1227,7 +1230,32 @@ impl Store for Memory {
     }
 
     fn begin<'a>(&'a self, _: &'a Claim) -> Fut<'a, Result<MemoryTx>> {
-        Box::pin(ready(Ok(MemoryTx { at_the_end: vec![] })))
+        Box::pin(ready(Ok(MemoryTx {
+            at_the_end: vec![],
+            savepoint: None,
+        })))
+    }
+
+    fn has_savepoints(&self) -> bool {
+        true
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut MemoryTx) -> Fut<'a, Result<(), CommitError>> {
+        tx.savepoint = Some(tx.at_the_end.len());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut MemoryTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let Some(savepoint) = tx.savepoint else {
+            let what = misuse("the transaction has no savepoint".into());
+            return Box::pin(ready(Err(CommitError::Refused(what.into()))));
+        };
+        tx.at_the_end.truncate(savepoint);
+        self.check(tx, claim)
     }
 
     fn check<'a>(

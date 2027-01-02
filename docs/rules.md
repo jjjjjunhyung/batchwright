@@ -341,9 +341,10 @@ function keeps a thread busy (R11), the start waits for that before it does anyt
 start does call the function again, because the chunk is not saved.
 
 A function that panics has failed like one that returns an error, and the database is asked about its transaction in the same
-way. Without an answer nobody can tell, and the function is called again. This is so if it is cut off, because the job drops
-the step, the part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or
-silent for longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
+way. It is asked as well when the engine goes back to a savepoint (R21), which has ended with its transaction. Without an
+answer nobody can tell, and the function is called again. This is so if it is cut off, because the job drops the step, the
+part gets lost or the `stall_limit` is over. And it is so if the process dies, or if the connection is lost or silent for
+longer than the `lease`. If the answer comes after that, the function is not called any more from then on.
 
 A function that has begun another transaction can be called again as well, if something in that one fails with a
 passing error. The driver of MongoDB does not tell the two apart. PostgreSQL does, unless the function has rolled
@@ -364,14 +365,26 @@ the bad ones. The last record can be saved already when the source says that the
 behind it, and the part is not done. Without `max_rejects` there is no other limit then. If there are several, all of them
 hold.
 
-To blame are: a record that cannot be read, an item whose
-own function returned an error, and an item the database refuses because of its data. For the last kind the engine looks
-for the item, also if the limit is 0, so that the error can name it: it writes the first half of the chunk, then the
-rest, and does the same with a half that is refused. So whatever can be written is saved on the way. An item is only
-blamed if the database refuses it on its own, in a transaction without any other item, after everything before it was
-saved, and twice in a row, because other processes write as well. Two items that only do not go together in one
-statement, such as two changes of the same row in an `insert .. on conflict do update`, are both written. One that needs
-a later item is to blame, because the chunk could have ended between the two.
+To blame are: a record that cannot be read, an item whose own function returned an error, and an item the database refuses
+because of its data. For the last kind the engine looks for the item, also if the limit is 0, so that the error can name it:
+it writes the first half of the chunk, then the rest, and does the same with a half that is refused. So whatever can be
+written is saved on the way. Behind a bad item it puts such pieces together again, up to as many items as it has written since
+the last bad one, so that a few of them in a large chunk cost few calls. An item is only blamed if the database refuses it on
+its own, in a transaction without any other item, after everything before it was saved, and twice in a row, because other
+processes write as well. Two items that only do not go together in one statement, such as two changes of the same row in an
+`insert .. on conflict do update`, are both written. One that needs a later item is to blame, because the chunk could have
+ended between the two.
+
+If the database has savepoints, a piece that is refused during this search costs no transaction. What the function has done is
+taken back, and its next call, with fewer items, finds the transaction as new. But what was written is saved at once, so a
+transaction never has what two calls have done. Otherwise a function could go wrong that is right: one that puts its rows into
+a temporary table first would find those of the call before, and write them twice, and one that looks for them over another
+connection would not find them. What is only checked at the end of a transaction cannot be taken back.
+
+Behind a savepoint the database can say something else than without one, for example if a function wants to choose the
+isolation level of its transaction. So nothing that it only says there counts. The whole chunk is tried without a savepoint
+first, and a bad item is refused without one the last time. An error of the database that would end the step has to come
+without one as well. If it does not, or if the item is written then, the part goes on without savepoints.
 
 A function can say who is to blame. `bad(error)` blames the item, also if the error looks like a passing one.
 `fatal(error)` blames none, and the step ends at once, also if others wait for another try. If it has parts, this start
@@ -380,12 +393,17 @@ has said about its own items, which the function has run, is not about this one.
 blame if its function has returned a passing error five times (R19). That it cannot be read, or cannot be sent, is counted by
 itself. A step in which items have no function of their own, and are not sent one by one, refuses this setting (R30).
 
-A function that writes can find the bad items itself, and return a result for each one (`write_each`). It has to undo
-what it has written for these. They are set aside in the transaction that saves the others. If one is too many or
-its error is `fatal`, the items before it are written on their own, and the step ends. The same goes for one that says
-that the database has failed for another reason than the data. If one of the errors is a passing one, the whole chunk is
-written again, because the database may have undone all of it. If the database has refused an item before that one, or
-has undone everything because of it, the engine looks for the item as it does without such a function.
+A function that writes can find the bad items itself, and return a result for each one (`write_each`). It has to undo what it
+has written for these. They are set aside in the transaction that saves the others. If one is too many or its error is
+`fatal`, the items before it are written on their own, and the step ends. The same goes for one that says that the database
+has failed for another reason than the data. If one of the errors is a passing one, the whole chunk is written again, because
+the database may have undone all of it. If the database has refused an item before that one, or has undone everything because
+of it, the engine looks for the item as it does without such a function.
+
+In PostgreSQL `postgres::each` makes such a function of one that writes a single item. Many items share a savepoint there. If
+one of them fails, all of them are taken back, those in front of it are written again, and then it is tried once more on its
+own. An error that says nothing about its item, such as a lost connection or a wrong statement, ends this, and is one of the
+whole function.
 
 After an error of the data the database is also asked whether the part still belongs to this process. Another
 owner could have written the item already, and a failover could take back both. Without an answer nobody is to
@@ -784,6 +802,8 @@ not say so.
 ## What the engine cannot see
 
 - A writer that uses another connection than the transaction it was given. Its rows are not protected.
+- In PostgreSQL, that a function or a trigger compares the `xmin` of a row with the number of the transaction. Behind a savepoint,
+  while the engine looks for a bad item (R21), the rows have another one.
 - What a function leaves in the session of its transaction, such as a temporary table or a lock that belongs to the
   session. Another function can get the same connection later. In PostgreSQL a connection is not used again if one of
   the usual settings was changed for the whole session.

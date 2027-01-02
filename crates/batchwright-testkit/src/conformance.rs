@@ -58,6 +58,33 @@ pub trait Database: Sized {
     /// database has none.
     fn put_late(&self, tx: &mut Tx<Self>) -> impl Future<Output = Result<bool>>;
 
+    /// Writes a row that the database does not take if another one is not there, as with a foreign key. False, and nothing is written, if
+    /// the database has no such thing.
+    fn put_behind(
+        &self,
+        _tx: &mut Tx<Self>,
+        _row: i64,
+        _other: i64,
+    ) -> impl Future<Output = Result<bool>> {
+        async { Ok(false) }
+    }
+
+    /// Chooses another isolation level for the transaction, which has to come before anything else in it. Does nothing if the database
+    /// does not ask for that.
+    fn isolate(&self, _tx: &mut Tx<Self>) -> impl Future<Output = Result<()>> {
+        async { Ok(()) }
+    }
+
+    /// Writes items one by one for [`write_each`](batchwright::Reading::write_each), with the function that the database has for that.
+    fn each<T>(
+        &self,
+        tx: &mut Tx<Self>,
+        items: &[T],
+        write: impl AsyncFn(&mut Tx<Self>, &T) -> Result<()>,
+    ) -> impl Future<Output = Result<Vec<Result<()>>>> {
+        one_by_one(tx, items, write)
+    }
+
     /// Ends the transaction behind the back of the engine.
     fn end(&self, tx: &mut Tx<Self>, commit: bool) -> impl Future<Output = ()>;
 
@@ -122,6 +149,19 @@ pub trait Remote: Database {
 /// The transaction of a database.
 pub type Tx<D> = <<D as Database>::Store as Store>::Tx;
 
+/// Writes one item after the other, whatever becomes of those before it.
+pub(crate) async fn one_by_one<Tx, T>(
+    tx: &mut Tx,
+    items: &[T],
+    write: impl AsyncFn(&mut Tx, &T) -> Result<()>,
+) -> Result<Vec<Result<()>>> {
+    let mut results = vec![];
+    for item in items {
+        results.push(write(tx, item).await);
+    }
+    Ok(results)
+}
+
 /// Makes a test of every check. `$database` is an async function that makes a new [`Database`],
 /// or returns `None` if there is no server to make it on. A database that is not [`Remote`] leaves
 /// out some checks with `conformance!(database, without a network)`, and one that is only in the memory of the program, so that
@@ -164,6 +204,7 @@ macro_rules! conformance {
             r13_the_order_holds_when_two_come_at_once
             r15_a_process_that_died_is_in_nobodys_way
             r15_a_process_that_is_frozen_is_in_nobodys_way
+            r15_a_transaction_that_was_cut_off_while_it_goes_back_is_not_used_again
             r18_settle_waits_for_a_commit_under_way
             r18_a_commit_that_was_cut_off_is_settled
             r19_a_call_can_be_made_again_wherever_it_was_cut_off
@@ -182,6 +223,7 @@ macro_rules! conformance {
             r20_a_transaction_that_the_user_ended_is_noticed
             r20_check_notices_a_transaction_that_the_user_ended
             r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner
+            r20_such_a_transaction_does_not_go_back_to_a_savepoint
             r21_a_constraint_at_the_end_blames_the_data
             r21_an_error_that_was_swallowed_is_no_success
             r21_check_notices_that_the_part_has_another_owner
@@ -264,6 +306,8 @@ macro_rules! conformance {
             r19_a_call_can_be_made_twice
             r19_a_store_judges_no_errors_but_its_own
             r21_the_items_that_a_step_has_set_aside_are_counted
+            r21_a_transaction_goes_back_to_its_savepoint
+            r21_going_back_notices_that_the_part_has_another_owner
             r22_items_in_doubt_are_recorded_when_their_step_ends
             r28_steps_that_are_not_there_are_unfinished
             r28_what_was_begun_inside_of_a_part_is_found
@@ -3883,6 +3927,150 @@ pub async fn r21_check_notices_that_the_part_has_another_owner<D: Database>(db: 
     }
 }
 
+/// What was done since the savepoint is gone, also after an error, and however often somebody goes back. What was done before that stays. So
+/// the transaction is as good as any other after that. A database without savepoints says that it has none.
+pub async fn r21_a_transaction_goes_back_to_its_savepoint<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let mut claim = start.own_step("step", LONG).await;
+    start.save(&mut claim, 1, chunk()).await;
+    let store = &start.store;
+    if !store.has_savepoints() {
+        let mut tx = store.begin(&claim).await.expect("no transaction");
+        let answers = [
+            store.savepoint(&mut tx).await,
+            store.back_to_savepoint(&mut tx, &claim).await,
+        ];
+        let is_refused = |answer: &_| matches!(answer, Err(CommitError::Refused(_)));
+        assert!(answers.iter().all(is_refused), "{answers:?}");
+        return store.rollback(tx).await;
+    }
+    for first in [10, 20] {
+        let put = async |tx: &mut Tx<D>, row: i64| {
+            let put = db.put(tx, first + row).await;
+            put.unwrap_or_else(|e| panic!("the row {} cannot be written: {e}", first + row));
+        };
+        // The savepoint is there from the beginning, or comes later and takes the place of that one.
+        let mut tx = match first {
+            10 => store.begin(&claim).await.expect("no transaction"),
+            _ => {
+                let begun = store.begin_with_savepoint(&claim).await;
+                let mut tx = begun.expect("no transaction with a savepoint");
+                put(&mut tx, 1).await;
+                let back = store.back_to_savepoint(&mut tx, &claim).await;
+                back.expect("it cannot go back to its beginning");
+                tx
+            }
+        };
+        put(&mut tx, 1).await;
+        let set = store.savepoint(&mut tx).await;
+        set.expect("the savepoint cannot be set");
+        for time in 1..=3 {
+            put(&mut tx, 2).await;
+            let twice = db.put(&mut tx, 1).await;
+            twice.expect_err("there cannot be two rows with the same number");
+            let back = store.back_to_savepoint(&mut tx, &claim).await;
+            back.unwrap_or_else(|e| panic!("it cannot go back for the time number {time}: {e:?}"));
+        }
+        put(&mut tx, 3).await;
+        let moved = store.savepoint(&mut tx).await;
+        moved.expect("the savepoint cannot be set once more");
+        put(&mut tx, 4).await;
+        let back = store.back_to_savepoint(&mut tx, &claim).await;
+        back.expect("it cannot go back to the second savepoint");
+        let save = Save {
+            seq: claim.seq + 1,
+            ..chunk()
+        };
+        let saved = store.commit(tx, &claim, &save).await;
+        saved.expect("the transaction cannot be committed after all that");
+        claim.seq += 1;
+    }
+    assert_eq!(db.rows().await, [1, 11, 13, 21, 23]);
+    assert_eq!(start.reread(&claim).await.seq, 3);
+
+    // It is no save either: with the transaction all of it goes away.
+    for is_dropped in [false, true] {
+        let begun = store.begin_with_savepoint(&claim).await;
+        let mut tx = begun.expect("no transaction with a savepoint");
+        db.put(&mut tx, 31).await.expect("the row is not there");
+        let set = store.savepoint(&mut tx).await;
+        set.expect("the savepoint cannot be set");
+        match is_dropped {
+            true => drop(tx),
+            false => store.rollback(tx).await,
+        }
+    }
+    start.save(&mut claim, 41, chunk()).await;
+    assert_eq!(db.rows().await, [1, 11, 13, 21, 23, 41]);
+}
+
+/// A function has failed when the engine goes back, and what another owner has written can be why. So this tells whoever has lost its part, as
+/// `check` does.
+pub async fn r21_going_back_notices_that_the_part_has_another_owner<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let store = &start.store;
+    if !store.has_savepoints() {
+        return;
+    }
+    let claim = start.own_step("step", LEASE).await;
+    let begun = store.begin_with_savepoint(&claim).await;
+    let mut tx = begun.expect("no transaction with a savepoint");
+    let back = store.back_to_savepoint(&mut tx, &claim).await;
+    back.expect("the part belongs to it");
+    // The database ends a transaction that is silent for as long as a lease.
+    sleep(LEASE / 2).await;
+    let put = db.put(&mut tx, 1).await;
+    put.expect("the transaction has not come to its end");
+    sleep(LEASE / 2 + Duration::from_millis(50)).await;
+    start.own(&claim.at, LONG).await;
+    let back = store.back_to_savepoint(&mut tx, &claim).await;
+    assert!(
+        matches!(back, Err(CommitError::NotOwner)),
+        "the part has another owner, but the answer is {back:?}"
+    );
+    store.rollback(tx).await;
+    assert_eq!(db.rows().await, [0; 0]);
+}
+
+/// What the user has committed stays, and a savepoint ends with its transaction. So nobody goes back to one that is gone, also if the part
+/// has another owner by now.
+pub async fn r20_such_a_transaction_does_not_go_back_to_a_savepoint<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let store = &start.store;
+    if !store.has_savepoints() {
+        return;
+    }
+    let at = start.split("step", 1).await;
+    let cases = [(1, true, false), (2, false, false), (3, true, true)];
+    for (row, commit, is_lost) in cases {
+        let claim = start.own(&at, LEASE).await;
+        let begun = store.begin_with_savepoint(&claim).await;
+        let mut tx = begun.expect("no transaction with a savepoint");
+        let put = db.put(&mut tx, row).await;
+        put.expect("the row is not there");
+        db.end(&mut tx, commit).await;
+        let next = match is_lost {
+            true => {
+                run_out(&claim).await;
+                start.own(&at, LONG).await
+            }
+            false => claim.clone(),
+        };
+        let back = store.back_to_savepoint(&mut tx, &claim).await;
+        assert!(
+            matches!(back, Err(CommitError::Ended)),
+            "the user has ended the transaction (commit: {commit}, lost: {is_lost}), but the answer is {back:?}"
+        );
+        store.rollback(tx).await;
+        start.release(&next).await;
+    }
+    assert_eq!(
+        db.rows().await,
+        [1, 3],
+        "only what the user committed is there"
+    );
+}
+
 /// If a statement of the user failed and the user went on, the chunk is refused. No item is to
 /// blame, because nobody knows which one it was.
 pub async fn r21_an_error_that_was_swallowed_is_no_success<D: Database>(db: &D) {
@@ -4253,6 +4441,41 @@ pub async fn r15_a_transaction_that_was_left_open_is_in_nobodys_way<D: Database>
 pub async fn r15_a_process_that_died_is_in_nobodys_way<D: Remote>(db: &D) {
     let calls = ["finish", "complete", "split"];
     join_all(calls.map(|name| again_after_a_cut(db, name, DIED))).await;
+}
+
+/// A call about a savepoint has no answer yet when nobody waits for it any more. The connection still has the transaction, so it is not for
+/// anybody else.
+pub async fn r15_a_transaction_that_was_cut_off_while_it_goes_back_is_not_used_again<D: Remote>(
+    db: &D,
+) {
+    let (store, line) = db.remote().await;
+    if !store.has_savepoints() {
+        return;
+    }
+    let start = Start::by(db, store, "key").await;
+    let mut claim = start.own_step("step", LONG).await;
+    for (row, goes_back) in [(1, true), (2, false)] {
+        let begun = start.store.begin_with_savepoint(&claim).await;
+        let mut tx = begun.expect("no transaction with a savepoint");
+        let put = db.put(&mut tx, row).await;
+        put.expect("the row is not there");
+        line.silence();
+        let call = async {
+            match goes_back {
+                true => start.store.back_to_savepoint(&mut tx, &claim).await,
+                false => start.store.savepoint(&mut tx).await,
+            }
+        };
+        let cut_off = timeout(SHORT, call).await;
+        cut_off.expect_err("there is an answer although the line is silent");
+        drop(tx);
+        // What was on its way arrives.
+        line.go();
+        for next in [10 * row, 10 * row + 1] {
+            start.save(&mut claim, next, chunk()).await;
+        }
+    }
+    assert_eq!(db.rows().await, [10, 11, 20, 21]);
 }
 
 /// The same if the process is frozen. It keeps its connections, and what it has locked.

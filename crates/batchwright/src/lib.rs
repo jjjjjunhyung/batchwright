@@ -71,6 +71,8 @@
 struct ReadmeExamples;
 
 mod chunk;
+#[cfg(feature = "postgres")]
+mod each;
 mod error;
 mod files;
 mod held;

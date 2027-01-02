@@ -28,6 +28,12 @@ pub(crate) fn code(error: &sqlx::Error) -> Option<String> {
     error.as_database_error()?.code().map(Into::into)
 }
 
+/// Whether there is no savepoint with the name that somebody wants to go back to, or no transaction at all. A savepoint ends with its
+/// transaction.
+pub(crate) fn has_no_savepoint(error: &sqlx::Error) -> bool {
+    matches!(code(error).as_deref(), Some("3B001" | "25P01"))
+}
+
 pub(crate) fn severity(error: &sqlx::Error) -> Option<PgSeverity> {
     let error = error.as_database_error()?;
     Some(error.try_downcast_ref::<PgDatabaseError>()?.severity())
