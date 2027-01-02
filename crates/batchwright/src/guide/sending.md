@@ -89,7 +89,7 @@ async fn run() -> Result<(), Error> {
 
     let (calls, paid) = (bank.calls.into_inner(), bank.paid.into_inner().unwrap());
     println!("{calls} calls for {} payments", paid.len());
-#   assert!(calls > 4 && paid.len() == 4);
+#   assert_eq!((calls, paid.len()), (5, 4), "the guide says other numbers");
     Ok(())
 }
 
@@ -197,7 +197,7 @@ engine notes that the items were sent. So your table and the history of the job 
 # use batchwright::{Cx, Doubt, Result, postgres::{Pg, PgTx, rows}};
 # #[derive(sqlx::FromRow)] struct Invoice { id: i64, customer: String, amount: i64 }
 # /// Sends an invoice, and returns the number of its receipt.
-# async fn post(invoice: &Invoice) -> Result<String> { Ok(String::new()) }
+# async fn post(invoice: &Invoice) -> Result<String> { Ok(format!("receipt of {}", invoice.id)) }
 # async fn job(cx: Cx<PgTx>, store: &Pg) -> Result<()> {
 let invoices = rows::<Invoice>(store, "select id, customer, amount from invoice").key("id");
 let invoices = cx.step("send").read(invoices).at_once(10);

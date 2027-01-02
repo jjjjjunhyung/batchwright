@@ -18,4 +18,5 @@ Reports that matter most here:
 
 ## Supported versions
 
-The latest release.
+The latest release. [docs/stability.md](docs/stability.md#repairs) says what
+holds once there is a 2.0.

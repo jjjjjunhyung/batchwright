@@ -12,6 +12,9 @@ number. `UPGRADES` in `postgres` is for the tables of 0.0.1.
 In PostgreSQL the tables are in the first schema of the `search_path`, or in another one:
 `Pg::connect(address).await?.schema("batch")`. `prepare` makes that one as well.
 
+What else there is to know for whoever looks after the database is in [production.md](production.md): poolers, TLS, connections, backups
+and a failover.
+
 ## Older and newer versions of the crate
 
 Within 1.x nothing is taken away from the tables and nothing gets another meaning. There are only additions: a table, a column, a
@@ -299,7 +302,7 @@ grant delete on batchwright_run to shop_batch;
 ```
 
 What the functions of a job do with other tables comes on top of it. Do not forget the grants after an addition that makes a new
-table: with `alter default privileges` the role gets them by itself. This is what each call needs: to select (S), insert (I), update
+table: with [`alter default privileges`](production.md#the-tables-and-their-rights) the role gets them by itself. This is what each call needs: to select (S), insert (I), update
 (U) and delete (D) rows of `batchwright_version` and the others:
 
 | Call | version | run | start | step | part | lease | reject | work |

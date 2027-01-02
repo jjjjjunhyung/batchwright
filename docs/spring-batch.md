@@ -1,8 +1,8 @@
 # Coming from Spring Batch
 
 What you know from Spring Batch 6.1, and what does the same here. Rules such as R12 are in [rules.md](rules.md). One
-whole job in both, and how to move over, is in the last chapter of [the
-guide](https://docs.rs/batchwright/latest/batchwright/guide/).
+whole job in both, what is different and why, and how to move over are in [the last chapter of the
+guide](https://docs.rs/batchwright/latest/batchwright/guide/from_spring_batch/).
 
 ## Words
 
@@ -159,14 +159,13 @@ after the other, on one core. `.compute(8, ..)` uses more of them, and so do mor
 
 ## Different on purpose
 
-- **The position is saved with the data, always.** In Spring Batch that depends on whether the history and the data
-  share a transaction manager, and no error tells you when they do not. Here `.write` only exists for the database that
-  keeps the history. For everything else there is `.send`, and its name says that it can only promise less.
-- **A run completes only if everything it began is done** (R4). An error that was caught and forgotten cannot end in a
-  green job.
+[The guide](https://docs.rs/batchwright/latest/batchwright/guide/from_spring_batch/#what-is-different-on-purpose)
+explains the large differences: the position is always saved together with the rows, nobody lists the errors that are
+worth another try or can be skipped, the limit for bad items counts over all starts, a second process joins the first
+one, and a run is only completed if everything that it began is done. These come on top:
+
 - **An item that the database refuses is only set aside if it is refused on its own** (R21), twice in a row and after
-  everything before it was written. The limit counts over all starts. In Spring Batch each execution begins to count
-  anew.
+  everything before it was written.
 - **A step that is not finished and gets another name is noticed** (R8). It does not silently run from the beginning. A
   step that is done and gets another name is a new one, and its work is done once more, unless it says
   `.formerly("load")`.

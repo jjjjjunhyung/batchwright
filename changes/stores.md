@@ -14,9 +14,8 @@
 
 ### Changed
 
-- Programs with different versions can work with the same tables at the same time, from 0.1.0 on. A program that misses
-  something in them says so before it does anything. One that finds something that only a newer version can have written
-  leaves the run alone.
+- A program that misses something in the tables says so before it does anything. One that finds something that only a
+  newer version can have written leaves the run alone.
 - `prepare` gives way if somebody else has locked a table that it has to change, and tries again for two minutes. So no
   job waits for it for longer than half a second at a time.
 - `RunInfo::last_start` is a start that is at work, if there is one. Before, a start that came later and was refused at

@@ -37,6 +37,7 @@
 //! #[tokio::test(start_paused = true)]
 //! # */
 //! async fn every_order_is_there_once() {
+//! #   let crashes =
 //!     at_every_crash(async |crash| {
 //!         // Each time with everything new.
 //!         let (store, orders, mails) = (Memory::new(), Fake::new(), Fake::new());
@@ -45,6 +46,7 @@
 //!         assert_eq!(mails.all().len(), 1);
 //!         Ok(())
 //!     }).await;
+//! #   assert_eq!(crashes, 32, "the text below says another number");
 //! }
 //! # #[tokio::main(flavor = "current_thread", start_paused = true)]
 //! # async fn main() { every_order_is_there_once().await }

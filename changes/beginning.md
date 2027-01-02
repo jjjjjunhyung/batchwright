@@ -16,37 +16,43 @@ This is the first version that promises to stay as it is.
 
 ### Coming from 0.1.0
 
-Runs that 0.1.0 has begun go on, and processes with 0.1.0 can work beside new ones. Before the first start with this
-version:
+A run that 0.1.0 has begun goes on with this version, and processes with both can work on it at the same time. So you
+can replace one program after the other, while jobs are at work. Do it in this order:
 
-- Look at the queries that you give to `pages`. Without an `order by` they could lose rows, and the run was completed
-  all the same. Most of these mistakes are an error now, but not all of them can be seen. `postgres::rows`,
-  `mysql::rows` and `mongodb::documents` cannot make them.
-- Call `prepare` once with the new version, also while jobs are at work. If only migrations may change your database,
-  run the statements in `postgres::ADDITIONS`. Until then a start ends with an error of the kind `Tables`, before it
-  does anything.
-- A role of PostgreSQL that does not own the tables needs rights for the new one: `grant select, insert, update on
-  batchwright_work to shop_batch`. Without them the job works, and a warning says that the history cannot be written. In
-  MongoDB the role `readWrite` is enough, as before.
-- If something reads your log, look at its fields: `name` of the span `job` is called `job`, and a time is a number of
-  milliseconds, such as `elapsed_ms` in place of `elapsed`. `docs/rules.md` lists all lines under R32.
+- **Look at the queries that you give to `pages`.** If one has no `order by`, or two rows have the same key, 0.1.0 could
+  lose rows and complete the run all the same. If it noticed the mistake, the first start ended with an error, and the
+  next one went on behind it. So look for completed runs with a start whose `failure` has the words `it has to be
+  unique, and every page sorted by it`. Now every start ends with the error, but not every mistake can be seen.
+  `postgres::rows`, `mysql::rows` and `mongodb::documents` cannot make them.
+- **Change the names** that are below.
+- **Call `prepare` once** with the new version, before the first start with it. The programs with 0.1.0 go on meanwhile.
+  If only migrations may change your database, run the statements in `postgres::ADDITIONS`. Until then a start with the
+  new version ends with an error of the kind `Tables`, before it does anything.
+- **Give rights for the new table** to a role of PostgreSQL that does not own the tables: `grant select, insert, update
+  on batchwright_work to shop_batch`. Without them the job works, and a warning says that the history cannot be written.
+  In MongoDB the role `readWrite` is enough, as before.
+- **Look at what reads your log.** The span `job` has the name of the job in the field `job`, which was called `name`. A
+  time is a number of milliseconds, such as `elapsed_ms` in place of `elapsed`. R32 in `docs/rules.md` has all lines.
 
-These have another name or another form:
+### What has another name or another form
 
 - `Job::time_limit` and `Step::time_limit` are `stall_limit`, and `ErrorKind::TimeLimit` is `ErrorKind::Stalled`. It was
   never a limit for how long a step may take, but for how long a part may go on without saving anything.
 - A database that cannot be reached, or does not answer, is `ErrorKind::Unavailable`. It was `ErrorKind::Database`,
-  which is only left for what the database refuses or has lost. The compiler does not find this one.
+  which is only left for what the database refuses or has lost. **The compiler does not find this one.** So look for
+  `ErrorKind::Database` in your programs.
+- An address of a database that cannot be read is `ErrorKind::Misuse`, because trying again does not help.
 - `Mongo::connect` returns an `Error` of this crate, as `Pg::connect` does.
 - A `match` on `Doubt` needs an arm for others that may come.
-- The position of a `Source` of your own has to be `Sync` as well.
 - The number of a part is a `usize` everywhere, as it is in `Part::number`: in `RejectInfo` and in `StepInfo::given_up`.
   `RunInfo::round` is a `u32`.
-- A function of your own that names the type `Reading<Tx, S, P>` needs `S: Source`.
-- `RunQuery::parts` is gone, and `Store` has more functions. This is only for those who have a `Store` of their own.
-  What is needed for that is not a part of the promise, and not in the documentation any more.
+- If you have a `Source` of your own: its position has to be `Sync` as well.
+- If you have a function that takes any `Reading<Tx, S, P>`: it needs `S: Source`, and also `P: Single` if it calls
+  `map` or `filter_map`. Nobody can implement `Process` any more.
+- If you have a `Store` of your own: it has more functions, and `RunQuery::parts` is gone. What is needed for a store is
+  not in the documentation any more, and can change with every version.
 
-The same job behaves differently here:
+### What the same job does differently
 
 - The pauses between two tries of a function are 0.2, 0.8, 3.2, 12.8 and then 30 seconds. They began with 10
   milliseconds. So `.tries(5)` takes 17 seconds and not 0.15, and a service can be away for ten. Set others with
@@ -65,4 +71,3 @@ The same job behaves differently here:
   run that 0.1.0 has begun does not know its settings, and goes on.
 - A start that is refused, for example because of other parameters, ends as `refused` in `batchwright_start`, and not as
   `failed`.
-- An address of a database that cannot be read is `ErrorKind::Misuse`, because trying again does not help.

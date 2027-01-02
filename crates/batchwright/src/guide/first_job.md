@@ -216,10 +216,29 @@ more lines your program can ask the database. Add `use batchwright::operate::ope
 
 ```rust,no_run
 # use batchwright::postgres::{Pg, PgTx};
-# use batchwright::{Cx, Error, Job, Result};
+# use batchwright::{Cx, Error, Job, Result, csv};
 # use std::process::ExitCode;
 # use batchwright::operate::operate;
-# async fn import(cx: Cx<PgTx>, file: &str) -> Result<i64> { Ok(0) }
+# #[derive(Clone, serde::Deserialize)]
+# struct Order { id: i64, customer: String, amount: i64 }
+# async fn import(cx: Cx<PgTx>, file: &str) -> Result<i64> {
+#     let orders = cx.step("load").read(csv::<Order>(file));
+#     orders.chunks(1000).max_rejects(10).write(save).await?;
+#     Ok(cx.step("total").tx(sum_up).await?)
+# }
+# async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
+#     let ids: Vec<_> = orders.iter().map(|order| order.id).collect();
+#     let customers: Vec<_> = orders.iter().map(|order| &*order.customer).collect();
+#     let amounts: Vec<_> = orders.iter().map(|order| order.amount).collect();
+#     let sql = "insert into orders (id, customer, amount)
+#                select * from unnest($1::bigint[], $2::text[], $3::bigint[])";
+#     sqlx::query(sql).bind(ids).bind(customers).bind(amounts).execute(&mut **tx).await?;
+#     Ok(())
+# }
+# async fn sum_up(tx: &mut PgTx) -> Result<i64> {
+#     let sql = "insert into totals select sum(amount) from orders returning amount";
+#     Ok(sqlx::query_scalar(sql).fetch_one(&mut **tx).await?)
+# }
 async fn run() -> Result<ExitCode, Error> {
     let store = Pg::connect("postgres://postgres:secret@localhost/shop").await?;
     let mut args = std::env::args().skip(1);
@@ -372,6 +391,7 @@ mod tests {
         std::fs::write(&file, "id,customer,amount\n1,kim,500\n2,lee,a lot\n3,park,700\n").unwrap();
         let file = file.to_str().unwrap();
 
+#       let crashes =
         at_every_crash(async |crash| {
             // Everything is new each time.
             let (store, orders, totals) = (Memory::new(), Fake::new(), Fake::new());
@@ -395,6 +415,7 @@ mod tests {
             Ok(())
         })
         .await;
+#       assert_eq!(crashes, 21, "the guide says another number");
     }
 }
 # #[tokio::main(flavor = "current_thread", start_paused = true)]

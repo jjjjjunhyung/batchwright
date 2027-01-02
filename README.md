@@ -30,8 +30,8 @@ struct Order {
 }
 
 async fn import(cx: Cx<PgTx>, file: &str) -> Result<()> {
-    // 1000 rows in one transaction. Up to 10 bad ones are skipped, and a table says which and why.
-    cx.step("load").read(csv::<Order>(file)).max_rejects(10).write(save).await?;
+    // 1000 rows in one transaction. Up to 10 bad ones are set aside, each with its reason.
+    cx.step("load").read(csv::<Order>(file)).chunks(1000).max_rejects(10).write(save).await?;
 
     // Once, however often the job is started.
     cx.step("total").tx(async |tx| {
@@ -53,13 +53,13 @@ async fn run() -> Result<(), Error> {
     let store = Pg::connect("postgres://localhost/shop").await?;
     store.prepare().await?; // makes the tables of batchwright, if they are not there
 
-    // The name of the job, and what this run is for. The same two again carry the run on.
+    // The name of the job, and the key of the run. The same two again go on with the same run.
     let job = Job::new("import-orders", "2026-12-27").stop_on_signals();
     let report = job.run(&store, async |cx| import(cx, "orders.csv").await).await?;
 
-    println!("{report}"); // how much was read, written and skipped, for each step
+    println!("{report}"); // how much was read, written and set aside, for each step
     if !report.is_clean() {
-        eprintln!("some rows were skipped, and somebody has to look at them");
+        eprintln!("some rows were set aside, and somebody has to look at them");
     }
     Ok(())
 }
@@ -104,9 +104,9 @@ tables, sending things outside, choosing the settings, running it, and coming fr
 - **Exactly once** holds for what goes into the database that also keeps the history, and for a file that a step writes.
   Wherever the process dies, no row is missing and none is there twice.
 - **Nothing is lost in silence.** Nobody can promise "exactly once" for a mail or a call to another service. There each
-  crash leaves at most one chunk of a partition in doubt. You say beforehand whether these items go out again, or are
-  left out and recorded.
-- **Completed means done.** A run is only completed once everything that it has begun is done. What was skipped on the
+  crash leaves at most one chunk of a part in doubt. You say beforehand whether these items go out again, or are left
+  out and recorded.
+- **Completed means done.** A run is only completed once everything that it has begun is done. What was left out on the
   way is in a table with its reason.
 
 [docs/rules.md][rules] says in 40 rules what the engine does, and what it cannot see. The tests are written from the
@@ -118,8 +118,8 @@ rules, and not from the code:
   job loads more than 400,000 rows of real data like this, and the tables are compared with the files, row for row.
 - Processes with this version and with 0.1.0 share a run and are killed again and again, because a run that is open has
   to survive an update.
-- [A list of more than a thousand changes][sabotage] breaks the rules in the code, one after the other. Each time a test
-  has to notice.
+- [A list of more than 1,400 changes][sabotage] breaks the rules in the code, one after the other. Each time a test has
+  to notice.
 
 ## When to take it, and when not
 
@@ -151,23 +151,24 @@ Something else is the better choice
 | `.read(..).write_to(..)` | writes items into a file, which gets its name when it is whole | exactly once |
 | `.read(..).send_one(..)` | sends items somewhere else, with a call for each. `.send_each(..)` and `.send(..)` take many at once | once. After a crash those in doubt go out again or are recorded, whichever you have chosen |
 | `.run(..)` | anything else | at least once |
-| `.parts(..).each(..)` | any of these for the partitions of a step, many at the same time | as above |
+| `.parts(..).each(..)` | any of these for the parts of a step, which others call partitions. Many at the same time | as above |
 
 Between reading and writing, `.map(..)` and `.filter_map(..)` change items or leave some out, `.at_once(20)` of them at
 the same time. `.map_chunk(..)` asks a service for a whole chunk, and `.compute(8, ..)` works on 8 threads.
 
-To use more processes, start the same job with the same key more than once. Each partition belongs to one of them at a
-time, and if one dies, the others take over. A job that must not run twice at the same time says so with `Job::alone`. A
+To use more processes, start the same job with the same key more than once. Each part belongs to one of them at a time,
+and if one dies, the others take over. A job that must not run twice at the same time says so with `Job::alone`. A
 server starts a job beside its other work with `Job::spawn`.
 
 ## Skip and retry
 
-A database that is away, a deadlock and a lost connection are tried again without asking. Every other error of a
-function for one item is about this item, unless the function says something else:
+To skip an item is called to set it aside here, because a table keeps its position and the reason, and the item itself
+if you want that. A database that is away, a deadlock and a lost connection are tried again without asking. Every other
+error of a function for one item is about this item, unless the function says something else:
 
 | The function returns | What happens |
 |---|---|
-| `Err(error)` in `.map(..)`, or the database refuses an item | the item is a bad one. It is set aside in a table with its position and the reason, up to `.max_rejects(10)`, and then the step ends |
+| `Err(error)` in `.map(..)`, or the database refuses an item | the item is a bad one. It is set aside, up to `.max_rejects(10)` of them, and then the step ends |
 | `Err(passing(error))` | the same is tried again, with longer and longer pauses, for 2 minutes unless set |
 | `Err(bad(error))` | the item is a bad one, whatever the error looks like |
 | `Err(fatal(error))` | the step ends at once, and no item is to blame |
@@ -182,7 +183,7 @@ step, `cx.go_on_without(error)` says so, and all later starts take the same way.
 | | |
 |---|---|
 | Files | CSV and other delimited files, columns of a fixed width, JSON Lines, a JSON array, lines of text. Also compressed ones with a crate such as `flate2` or `zstd`, several files as one input, and one large file in pieces that are read at the same time |
-| Databases | `postgres::rows`, `mysql::rows` and `mongodb::documents` read page after page, and write the order themselves. `pages` does so with a query of your own, or with anything else that has a unique key |
+| Databases | `postgres::rows`, `mysql::rows` and `mongodb::documents` read page after page, and write the order themselves. `pages` also reads like this, with a query of your own or from anything else that has a unique key |
 | Output | your own SQL or calls of the driver in the transaction of the chunk, files of the same formats, and every service that you can call |
 
 For Kafka, XML and Avro there are [examples] with a source to copy, and one for the messages of a queue, which go
@@ -244,6 +245,7 @@ away.
 ## More
 
 - [Examples][examples]: a nightly job in Kubernetes, Kafka, a queue, XML, Avro, metrics
+- [In production][production]: rights, poolers such as PgBouncer, TLS, connections, backups, a failover, updates
 - [The tables, what to ask them, and which rights a role needs][tables]
 - [Spring Batch and this crate, word by word][spring-batch]
 - [A benchmark][bench] that measures what a job costs beside a loop that was written by hand
@@ -261,6 +263,7 @@ defined in the Apache-2.0 license, shall be dual licensed as above, without any 
 [rules]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
 [nightly]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/nightly.py
 [sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
+[production]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/production.md
 [tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
 [stability]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/stability.md
 [spring-batch]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/spring-batch.md
