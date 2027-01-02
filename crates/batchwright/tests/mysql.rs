@@ -1530,10 +1530,18 @@ async fn data_errors(db: &My) -> Errors {
     ] {
         errors.push((what, db.error(sql).await));
     }
-    let long = "x".repeat(3000);
-    db.run("create table wide (a varchar(3000), b varchar(3000), c varchar(3000)) engine = innodb row_format = compact character set latin1")
+    // The server only looks at the whole row when it has all of it, and with this setting it makes such a table.
+    let columns: Vec<_> = (0..12).map(|n| format!("c{n} varchar(1000)")).collect();
+    db.begin(format!(
+        "set innodb_strict_mode = 0; create table wide ({}) engine = innodb row_format = compact character set latin1",
+        columns.join(", ")
+    ))
+    .await;
+    let values = ["repeat('x', 1000)"; 12].join(", ");
+    let long = db
+        .error(format!("insert into wide values ({values})"))
         .await;
-    let _ = long;
+    errors.push(("a row that is too long", long));
     errors
 }
 
@@ -2418,7 +2426,7 @@ async fn r21_going_back_notices_another_owner_whatever_the_isolation_level(db: &
                         .await
                         .expect("the part is its own");
                     assert_eq!(db.rows().await, [first, first + 2], "{level}");
-                    db.run("truncate `rows`").await;
+                    db.run("delete from `rows`").await;
                     continue;
                 }
                 "taken" => give(db, claim.owner, 1000).await,
@@ -2454,7 +2462,7 @@ async fn r21_going_back_notices_another_owner_whatever_the_isolation_level(db: &
                 _ => panic!("{text}"),
             }
             give(db, 1000, claim.owner).await;
-            db.run("truncate `rows`").await;
+            db.run("delete from `rows`").await;
         }
     }
 }

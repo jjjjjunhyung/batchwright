@@ -356,9 +356,8 @@ impl Mysql {
         }
         let rejects = save.rejects.iter().cloned();
         let rejects = rejects.map(|reject| (at.clone(), claim.part, reject));
-        record(known, tx, most_bytes, rejects)
-            .await
-            .map_err(refused)?;
+        let recorded = record(known, tx, most_bytes, rejects).await;
+        recorded.map_err(|e| CommitError::Refused(of_the_engine(e)))?;
         // After the save, because from there on nobody can split a step inside of this part.
         if let Some(inside) = &save.inside {
             let within = (at.run, &*inside.within);
