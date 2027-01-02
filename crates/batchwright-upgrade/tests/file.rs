@@ -41,39 +41,42 @@ async fn export<S: store::Store + Clone>(
 /// The same step in a program of 0.1.0. Returns its error, and whether it has done anything.
 async fn old_start<S: old::store::Store + Clone>(store: &S, way: &str) -> (old::ErrorKind, bool) {
     let is_called = AtomicBool::new(false);
-    let call = || is_called.store(true, Relaxed);
+    let call = || -> old::Result<()> {
+        is_called.store(true, Relaxed);
+        Ok(())
+    };
     let ended = old::Job::new("job", 1).run(store, async |cx| {
         let step = cx.step("export");
         let page = async |after: Option<i64>| Ok((after.unwrap_or(0) + 1..=7).collect());
         let numbers = old::pages("n", page, |n| *n);
         let results = |all: &[i64]| all.iter().map(|_| Ok(())).collect();
         match way {
-            "tx" => step.tx(async |_| Ok(call())).await?,
-            "run" => step.run(async |_| Ok(call())).await?,
+            "tx" => step.tx(async |_| call()).await?,
+            "run" => step.run(async |_| call()).await?,
             "parts" => {
                 let parts = step.parts(async || Ok(vec![1]));
-                let each = parts.each(1, async |_, _: i64| Ok(call()));
+                let each = parts.each(1, async |_, _: i64| call());
                 each.await.map(drop)?;
             }
             "write" => {
-                let write = async |_: &mut _, _: &[i64]| Ok(call());
+                let write = async |_: &mut _, _: &[i64]| call();
                 step.read(numbers).write(write).await.map(drop)?;
             }
             "write_each" => {
                 let write = async |_: &mut _, all: &[i64]| {
-                    call();
+                    call()?;
                     Ok(results(all))
                 };
                 step.read(numbers).write_each(write).await.map(drop)?;
             }
             "send" => {
-                let send = async |_: &[i64], _| Ok(call());
+                let send = async |_: &[i64], _| call();
                 let sent = step.read(numbers).send(old::Doubt::Resend, send);
                 sent.await.map(drop)?;
             }
             _ => {
                 let send = async |all: &[i64], _| {
-                    call();
+                    call()?;
                     Ok(results(all))
                 };
                 let sent = step.read(numbers).send_each(old::Doubt::Record, send);
@@ -129,7 +132,8 @@ async fn r34_0_1_0_leaves_a_part_alone_that_writes_a_file_in_postgresql() {
     let pool = || sqlx::PgPool::connect_lazy_with(options.clone());
     let new = Pg::new(pool());
     new.prepare().await.unwrap();
-    leaves_alone(new, old::postgres::Pg::new(pool()), "file-postgresql").await;
+    let old = old::postgres::Pg::new(pool());
+    leaves_alone(new, old, &format!("{}_pg", name())).await;
     server.remove(&place).await.unwrap();
 }
 
@@ -145,6 +149,6 @@ async fn r34_0_1_0_leaves_a_part_alone_that_writes_a_file_in_mongodb() {
     let old = old::mongodb::Mongo::connect(&address, &place.database)
         .await
         .unwrap();
-    leaves_alone(new, old, "file-mongodb").await;
+    leaves_alone(new, old, &format!("{}_mongodb", name())).await;
     server.remove(&place).await.unwrap();
 }
