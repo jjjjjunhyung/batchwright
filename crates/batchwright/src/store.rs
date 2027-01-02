@@ -526,6 +526,7 @@ pub enum Cause {
 /// # assert_eq!(last.completed_for(), Some(24 * HOUR));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "it asks nothing until a store gets it with `runs`"]
 pub struct RunQuery {
     job: Option<String>,
     key: Option<String>,

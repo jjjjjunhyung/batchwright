@@ -6,6 +6,8 @@
 - `store.steps(run)` and the command `show` say how far a file is that a step writes, and what it is called until then.
 - The log says once for each step that its functions wait for connections, and which setting lets more of them have one.
   0.1.0 only said so on the level `DEBUG`.
+- The positions in files can be the keys of a map (`Eq`, `Hash`), the name of the key in `pages` can be a `String`, and a
+  test of a function for `watch` can begin with `Progress::default()`.
 
 ### Changed
 

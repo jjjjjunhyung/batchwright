@@ -239,6 +239,7 @@ impl Mysql {
     /// which another process could work on. So let [`each`](crate::Parts::each) work on no more of them at once than that.
     ///
     /// Call it before the first use. The connections that were opened before are left to the clones made before.
+    #[must_use = "it returns the store that has this"]
     pub fn max_transactions(self, most: usize) -> Self {
         let pool = self.pool().clone();
         Mysql {

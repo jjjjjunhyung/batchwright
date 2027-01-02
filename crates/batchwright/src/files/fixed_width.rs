@@ -85,6 +85,7 @@ impl<N: Into<String>> From<(N, usize)> for Column {
 }
 
 /// Made by [`fixed_width`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct FixedWidth<T> {
     settings: Settings,
     columns: Arc<[Column]>,

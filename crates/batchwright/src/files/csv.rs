@@ -82,6 +82,7 @@ pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
 }
 
 /// Made by [`csv()`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Csv<T> {
     settings: Settings,
     row: PhantomData<fn() -> T>,
@@ -253,7 +254,7 @@ impl<T> fmt::Debug for Csv<T> {
 }
 
 /// The line a row begins on, and where the next row is. Lines are counted by their `\n`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CsvPosition {
     line: u64,
     next: Place,
@@ -267,7 +268,7 @@ impl CsvPosition {
 }
 
 /// The way the `csv` crate counts: bytes and records from 0, lines from 1.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Place {
     byte: u64,
     line: u64,

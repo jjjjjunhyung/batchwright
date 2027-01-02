@@ -119,6 +119,7 @@ pub fn rows<T>(db: impl Into<MySqlPool>, query: impl SqlSafeStr) -> Rows<T> {
 }
 
 /// Made by [`rows`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Rows<T> {
     pool: MySqlPool,
     query: Arc<str>,

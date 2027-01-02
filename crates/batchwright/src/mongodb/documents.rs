@@ -75,6 +75,7 @@ pub fn documents<T: Send + Sync>(collection: Collection<T>, filter: Document) ->
 }
 
 /// Made by [`documents`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Documents<T> {
     collection: Collection<Document>,
     filter: Document,

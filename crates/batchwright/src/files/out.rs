@@ -85,6 +85,7 @@ use tokio::time::timeout;
 ///   start only has to give the file its name.
 #[doc(alias("FlatFileItemWriter", "JsonFileItemWriter", "export"))]
 #[derive(Clone)]
+#[must_use = "nothing is written until a step gets it with `write_to`"]
 pub struct OutFile {
     path: PathBuf,
     header: Vec<u8>,

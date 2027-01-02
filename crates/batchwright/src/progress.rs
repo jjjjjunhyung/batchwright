@@ -52,8 +52,9 @@ impl std::ops::AddAssign for Times {
 
 /// How far a start has come, for somebody who watches it.
 ///
-/// The numbers are what is new since the last time. So whoever adds them up has all that the start has done.
-#[derive(Debug, Clone, PartialEq)]
+/// The numbers are what is new since the last time. So whoever adds them up has all that the start has done. A test of a function for
+/// [`watch`](crate::Job::watch) can begin with an empty one (`Progress::default()`).
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Progress {
     /// The name of the job.

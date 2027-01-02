@@ -2,8 +2,8 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    Csv, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, bad, csv,
-    fatal, pages, passing,
+    Csv, CsvPosition, Cx, Doubt, Error, ErrorKind, FilesPosition, Job, JsonArrayPosition,
+    LinePosition, Part, Reader, Record, Report, Result, Source, bad, csv, fatal, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
@@ -16,6 +16,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs::{self, File};
+use std::hash::Hash;
 use std::io;
 #[cfg(unix)]
 use std::io::Write as _;
@@ -70,6 +71,25 @@ type Row = (i64, String);
 
 /// Settings of a file.
 type Set = fn(Csv<Row>) -> Csv<Row>;
+
+/// Somebody who gets positions can keep what he knows about a record by them.
+#[test]
+fn r27_every_position_can_be_the_key_of_a_map() {
+    fn can_be_a_key<P: Clone + Debug + Eq + Hash + Serialize + DeserializeOwned>() {}
+    can_be_a_key::<CsvPosition>();
+    can_be_a_key::<JsonArrayPosition>();
+    can_be_a_key::<LinePosition>();
+    can_be_a_key::<FilesPosition<LinePosition>>();
+}
+
+/// It can also come from the settings of the program.
+#[tokio::test]
+async fn r28_the_name_of_a_key_can_be_any_text() {
+    let column = ["order", "id"].join("_");
+    let orders = pages(column, |_| async { Ok(Vec::<i64>::new()) }, |order| *order);
+    let said = orders.describe().await.unwrap();
+    assert_eq!(said, json!({ "key": "order_id" }));
+}
 
 /// The functions get the position that the tables have. A run that was begun without it goes on with it.
 #[tokio::test(start_paused = true)]

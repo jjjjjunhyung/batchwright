@@ -69,6 +69,7 @@ pub fn lines(path: impl AsRef<Path>) -> Lines {
 
 /// Made by [`lines`].
 #[derive(Clone)]
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Lines {
     settings: Settings,
 }
@@ -164,7 +165,7 @@ impl Settings {
 /// }).await?;
 /// # Ok(()) }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LinePosition {
     line: u64,
     next: Place,
@@ -178,7 +179,7 @@ impl LinePosition {
 }
 
 /// Bytes are counted from 0, and lines from 1.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Place {
     byte: u64,
     line: u64,

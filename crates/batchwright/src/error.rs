@@ -445,6 +445,7 @@ pub(crate) fn chain(
 /// }
 /// ```
 #[doc(alias("retry", "retryable", "temporary", "transient"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn passing(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Passing, error)
 }
@@ -472,6 +473,7 @@ pub fn passing(error: impl Into<BoxError>) -> BoxError {
 /// }
 /// ```
 #[doc(alias("permanent", "reject", "skip"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn bad(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Data, error)
 }
@@ -492,6 +494,7 @@ pub fn bad(error: impl Into<BoxError>) -> BoxError {
 /// }
 /// ```
 #[doc(alias("abort", "no_skip", "unrecoverable"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn fatal(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Other, error)
 }
@@ -531,6 +534,7 @@ impl StdError for Said {
 /// let error = parse("a lot").unwrap_err();
 /// assert_eq!(error.to_string(), "invalid digit found in string");
 /// ```
+#[must_use = "it says nothing until the function returns it"]
 pub fn raw(text: impl Into<String>, error: impl Into<BoxError>) -> BoxError {
     let (text, error) = (text.into(), error.into());
     Box::new(Raw { text, error })
@@ -640,6 +644,7 @@ pub(crate) fn has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bo
 ///     Ok(())
 /// }
 /// ```
+#[must_use = "it says nothing until the function returns it"]
 pub fn not_sent(error: impl Into<BoxError>) -> BoxError {
     Box::new(NotSent(error.into()))
 }
