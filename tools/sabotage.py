@@ -39,18 +39,26 @@ DATABASES = {
     "mariadb": ("BATCHWRIGHT_MARIADB", "mysql"),
     "mongodb": ("BATCHWRIGHT_MONGODB", "mongodb"),
 }
-# The files in crates/batchwright/tests that need a database. It is this one, unless the name of a test has another one in it, as in
+# The files with tests that need a database, by their crates. It is this one, unless the name of a test has another one in it, as in
 # `on_mariadb::r16_..`.
 NEEDS = {
-    "postgres": "postgres",
-    "rows": "postgres",
-    "cli": "postgres",
-    "crashes": "postgres",
-    "ends": "postgres",
-    "mysql": "mysql",
-    "mysql_rows": "mysql",
-    "mongodb": "mongodb",
-    "documents": "mongodb",
+    "batchwright": {
+        "postgres": "postgres",
+        "rows": "postgres",
+        "cli": "postgres",
+        "crashes": "postgres",
+        "ends": "postgres",
+        "mysql": "mysql",
+        "mysql_rows": "mysql",
+        "mongodb": "mongodb",
+        "documents": "mongodb",
+    },
+    "batchwright-guide": {
+        "programs": "postgres",
+        "on_postgres": "postgres",
+        "on_mysql": "mysql",
+        "on_mongodb": "mongodb",
+    },
 }
 # The tests that are beside the code, and not in a file of their own.
 BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
@@ -80,8 +88,8 @@ def features(place, crate, target, names):
     needed = [file["required-features"] for file in manifest.get("test", []) if file["name"] == target]
     if not needed:
         return ["--all-features"]
-    databases = [DATABASES[database(f"{crate}::{target}::{name}")][1] for name in names if target in NEEDS]
-    return ["--features", ",".join(dict.fromkeys(needed[0] + databases))]
+    databases = filter(None, [database(f"{crate}::{target}::{name}") for name in names])
+    return ["--features", ",".join(dict.fromkeys(needed[0] + [DATABASES[one][1] for one in databases]))]
 
 
 def test(place, crate, target, names):
@@ -103,10 +111,9 @@ def test(place, crate, target, names):
 def database(test):
     """The database that a test needs, if it needs one."""
     crate, target, name = test.split("::", 2)
-    if crate != "batchwright" or target not in NEEDS:
-        return None
-    named = re.search("|".join(DATABASES), name)
-    return named[0] if named else NEEDS[target]
+    usual = NEEDS.get(crate, {}).get(target)
+    named = usual and re.search("|".join(DATABASES), name)
+    return named[0] if named else usual
 
 
 def need(change):

@@ -5,19 +5,24 @@ import unittest
 
 from sabotage import NEEDS, ROOT, features, need, read_changes
 
-TESTS = ROOT / "crates/batchwright/tests"
 
 
 def asks_for_a_server(path):
-    """Whether tests in this file ask for an address, perhaps through the module that two of them share."""
+    """Whether tests in this file ask for an address, perhaps through a module that several of them share."""
     code = path.read_text(encoding="utf-8")
-    return "\nmod my;" in code or re.search(r'(server|var|new)\("BATCHWRIGHT_', code) is not None
+    shared = [path.parent / name / "mod.rs" for name in re.findall(r"^mod (\w+);", code, re.M)]
+    code += "".join(module.read_text(encoding="utf-8") for module in shared if module.is_file())
+    return re.search(r'"BATCHWRIGHT_(PG|MYSQL|MARIADB|MONGODB)"', code) is not None
 
 
 class Sabotage(unittest.TestCase):
     def test_all_files_that_need_a_database_are_known(self):
-        files = {path.stem for path in TESTS.glob("*.rs") if asks_for_a_server(path)}
-        self.assertEqual(files, set(NEEDS))
+        # Those of the other crates are not among the changes.
+        for crate in NEEDS:
+            folder = ROOT / "crates" / crate / "tests"
+            if folder.is_dir():
+                files = {path.stem for path in folder.glob("*.rs") if asks_for_a_server(path)}
+                self.assertEqual(files, set(NEEDS[crate]), crate)
 
     def test_the_name_of_a_test_goes_before_that_of_its_file(self):
         for test, variable in [
@@ -27,6 +32,7 @@ class Sabotage(unittest.TestCase):
             ("batchwright::mysql::several::r16_one_on_mariadb", "BATCHWRIGHT_MARIADB"),
             ("batchwright::ends::on_mongodb::r16_one", "BATCHWRIGHT_MONGODB"),
             ("batchwright::cli::r40_one_in_postgresql", "BATCHWRIGHT_PG"),
+            ("batchwright-guide::on_mongodb::one", "BATCHWRIGHT_MONGODB"),
             ("batchwright::testing::r39_one", None),
             ("batchwright::lib::mongodb::tests::r16_one", None),
             ("batchwright-testkit::memory::r16_one", None),
