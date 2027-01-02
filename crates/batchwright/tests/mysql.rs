@@ -36,8 +36,6 @@ mod conformance {
 }
 
 on_both! {
-    r16_random_jobs_write_every_item_once
-    r22_random_jobs_send_every_item_as_they_say
     r15_a_call_does_not_wait_long_for_connections_that_went_silent
     r15_a_call_that_was_cut_off_does_not_keep_its_place
     r15_a_call_with_little_time_does_not_try_all_connections_that_went_silent
@@ -112,6 +110,26 @@ on_both! {
 mod several {
     use crate::my;
     use batchwright_testkit::random;
+
+    #[tokio::test]
+    async fn r16_random_jobs_write_every_item_once_on_mysql() {
+        crate::random_jobs_that_write(my::mysql).await;
+    }
+
+    #[tokio::test]
+    async fn r16_random_jobs_write_every_item_once_on_mariadb() {
+        crate::random_jobs_that_write(my::mariadb).await;
+    }
+
+    #[tokio::test]
+    async fn r22_random_jobs_send_every_item_as_they_say_on_mysql() {
+        crate::random_jobs_that_send(my::mysql).await;
+    }
+
+    #[tokio::test]
+    async fn r22_random_jobs_send_every_item_as_they_say_on_mariadb() {
+        crate::random_jobs_that_send(my::mariadb).await;
+    }
 
     #[test]
     fn r11_random_jobs_are_done_by_several_processes_on_mysql() {
@@ -203,23 +221,15 @@ async fn all_sessions(store: &Mysql, transactions: usize) -> Vec<i64> {
 }
 
 /// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
-async fn r16_random_jobs_write_every_item_once(db: &My) {
-    let database = async |_| again(db).await;
+async fn random_jobs_that_write(database: impl AsyncFn() -> Option<My>) {
+    let database = async |_| database().await;
     random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
 }
 
 /// The same for jobs that send, with a receiver that remembers what it got.
-async fn r22_random_jobs_send_every_item_as_they_say(db: &My) {
-    let database = async |_| again(db).await;
+async fn random_jobs_that_send(database: impl AsyncFn() -> Option<My>) {
+    let database = async |_| database().await;
     random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
-}
-
-/// One more database on the same server.
-async fn again(db: &My) -> Option<My> {
-    match db.is_maria {
-        true => my::mariadb().await,
-        false => my::mysql().await,
-    }
 }
 
 /// A server has vanished, and another one is in its place. All connections of the engine are silent. The next
