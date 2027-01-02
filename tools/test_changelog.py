@@ -120,9 +120,9 @@ class Changelog(unittest.TestCase):
         self.assertIn(links, text)
         self.assertEqual(changelog.files(self.root), [])
         # Nothing else has changed.
-        rest = text.replace(f"## [1.1.0] - 2027-03-01\n\n{want}\n\n", "").replace(links, "")
-        old = CHANGELOG.replace(links.replace("v1.1.0...HEAD\n[1.1.0]: https://example.org/compare/v1.0.0...v1.1.0", "v1.0.0...HEAD"), "")
-        self.assertEqual(rest, old)
+        new_link = "[1.1.0]: https://example.org/compare/v1.0.0...v1.1.0\n"
+        rest = text.replace(f"## [1.1.0] - 2027-03-01\n\n{want}\n\n", "").replace(new_link, "")
+        self.assertEqual(rest.replace("v1.1.0...HEAD", "v1.0.0...HEAD"), CHANGELOG)
 
         self.version("1.1.0", "1.1.0")
         notes = self.says(release_notes, "v1.1.0")
