@@ -1,12 +1,20 @@
-//! How a start ends on a real database: after a panic, after the wish to stop, and while nobody answers. Every test runs on PostgreSQL and on
-//! MongoDB, in a database of its own.
+//! How a start ends on a real database: after a panic, after the wish to stop, and while nobody answers. Every test runs on PostgreSQL, on
+//! MongoDB, and with the feature `mysql` on MySQL and MariaDB, in a database of its own.
 //!
-//! `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB` are the addresses of the servers. Without one of them its tests are skipped.
+//! `BATCHWRIGHT_PG`, `BATCHWRIGHT_MONGODB`, `BATCHWRIGHT_MYSQL` and `BATCHWRIGHT_MARIADB` are the addresses of the servers. Without one of
+//! them its tests are skipped.
+
+#[cfg(feature = "mysql")]
+mod my;
 
 use batchwright::mongodb::{Mongo, MongoTx};
+#[cfg(feature = "mysql")]
+use batchwright::mysql::{Mysql, MysqlTx};
 use batchwright::postgres::{Pg, PgTx};
 use batchwright::store::{RunQuery, StartInfo, Store};
 use batchwright::{Cx, ErrorKind, Job, Part, Report, Result, pages};
+#[cfg(feature = "mysql")]
+use batchwright_testkit::conformance::Database;
 use batchwright_testkit::conformance::{End, Line, new_name, server};
 use batchwright_testkit::events::Events;
 use futures_util::{FutureExt, TryStreamExt};
@@ -193,6 +201,46 @@ impl Server for MongoDb {
     }
 }
 
+/// A server of MySQL, and one of MariaDB.
+#[cfg(feature = "mysql")]
+struct MySql<const IS_MARIA: bool>(my::My);
+
+#[cfg(feature = "mysql")]
+impl<const IS_MARIA: bool> Server for MySql<IS_MARIA> {
+    type Store = Mysql;
+
+    async fn new() -> Option<Self> {
+        let made = match IS_MARIA {
+            true => my::mariadb().await,
+            false => my::mysql().await,
+        };
+        made.map(MySql)
+    }
+
+    async fn process(&self) -> (Mysql, Line) {
+        let (pool, line) = self.0.line(batchwright::mysql::pool_options());
+        (Mysql::new(pool), line)
+    }
+
+    async fn put(&self, tx: &mut MysqlTx, row: i64) -> Result<()> {
+        Database::put(&self.0, tx, row).await
+    }
+
+    async fn hang(&self, tx: &mut MysqlTx) -> Result<()> {
+        let sleeps = sqlx::query("select sleep(60)");
+        sleeps.execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    async fn rows(&self) -> Vec<i64> {
+        Database::rows(&self.0).await
+    }
+
+    async fn remove(self) {
+        Database::remove(self.0).await;
+    }
+}
+
 /// Runs a test, and removes its database, also if the test has failed.
 fn run<D: Server>(test: impl AsyncFnOnce(&D)) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -211,7 +259,7 @@ fn run<D: Server>(test: impl AsyncFnOnce(&D)) {
     });
 }
 
-macro_rules! on_both {
+macro_rules! on_all {
     ($($(#[$is:meta])* $test:ident)*) => {
         mod on_postgres {
             $(#[test] $(#[$is])* fn $test() { super::run(super::$test::<super::Postgres>); })*
@@ -219,10 +267,18 @@ macro_rules! on_both {
         mod on_mongodb {
             $(#[test] fn $test() { super::run(super::$test::<super::MongoDb>); })*
         }
+        #[cfg(feature = "mysql")]
+        mod on_mysql {
+            $(#[test] fn $test() { super::run(super::$test::<super::MySql<false>>); })*
+        }
+        #[cfg(feature = "mysql")]
+        mod on_mariadb {
+            $(#[test] fn $test() { super::run(super::$test::<super::MySql<true>>); })*
+        }
     };
 }
 
-on_both! {
+on_all! {
     r14_the_other_parts_are_done_although_one_panics
     r32_a_start_says_soon_that_nobody_answers
     r29_a_transaction_that_hangs_is_cut_off

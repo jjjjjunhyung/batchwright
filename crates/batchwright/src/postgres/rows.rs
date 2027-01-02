@@ -16,8 +16,10 @@ use std::sync::Arc;
 
 const SYNTAX: Syntax = Syntax {
     backslashes: false,
+    in_double_quotes: false,
     dollars: true,
     nested_comments: true,
+    as_in_mysql: false,
 };
 
 impl From<&Pg> for PgPool {

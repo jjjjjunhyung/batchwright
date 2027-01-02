@@ -445,8 +445,8 @@ test = 'batchwright::rows::r35_a_query_can_be_written_in_any_way'
 rule = 'R35'
 what = 'a semicolon in a text ends the query'
 file = 'crates/batchwright/src/source/sql.rs'
-find = "        '\"' | '`' => until(end_of_quote(rest, false)),"
-replace = "        '`' => until(end_of_quote(rest, false)),"
+find = "        '\"' => until(end_of_quote(rest, syntax.in_double_quotes)),\n"
+replace = ""
 test = 'batchwright::lib::source::sql::tests::r35_a_query_is_the_same_however_it_is_written'
 
 [[change]]

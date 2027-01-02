@@ -1,6 +1,6 @@
 [package]
 name = "batchwright"
-description = "Batch processing for async Rust, as Spring Batch does it for Java: chunk-oriented batch jobs that carry on where they were killed, with skip limits, parallel partitions and exactly-once writes to PostgreSQL or MongoDB"
+description = "Batch processing for async Rust, as Spring Batch does it for Java: chunk-oriented batch jobs that carry on where they were killed, with skip limits, parallel partitions and exactly-once writes to PostgreSQL, MySQL, MariaDB or MongoDB"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 readme = "README.md"
 # The tests need the test kit, which is not published.
 exclude = ["tests"]
-# With `postgres` or `mongodb` it is what the driver needs: 1.94 and 1.94.1.
+# With `postgres`, `mysql` or `mongodb` it is what the driver needs: 1.94, and 1.94.1 for the last one.
 rust-version = "1.85"
 keywords = ["batch", "batch-processing", "spring-batch", "etl", "job"]
 categories = ["asynchronous", "database"]
@@ -23,13 +23,15 @@ csv = ["dep:csv"]
 # Stops a job when the system asks the program to end.
 signal = ["tokio/signal"]
 # Keeps the runs in PostgreSQL, through sqlx.
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "sqlx/postgres"]
+# Keeps the runs in MySQL or MariaDB, through sqlx.
+mysql = ["dep:sqlx", "sqlx/mysql"]
 # Keeps the runs in MongoDB. If the program turns on `openssl-tls` of the driver, that is used instead of rustls. A key that is a
 # document is another one if its fields lose their order (R35).
 mongodb = ["dep:mongodb", "serde_json/preserve_order"]
 # The program `batchwright`, for whoever operates jobs: all databases, and TLS for them. PostgreSQL has the same library for that as the
 # driver of MongoDB, and the certificates that the system trusts.
-cli = ["mongodb", "postgres", "sqlx?/tls-rustls-aws-lc-rs-native-roots"]
+cli = ["mongodb", "mysql", "postgres", "sqlx?/tls-rustls-aws-lc-rs-native-roots"]
 # Lets the process of a job die at every moment of a test. For the `dev-dependencies` of a program.
 testing = []
 
@@ -40,7 +42,7 @@ getrandom = "0.3.3"
 mongodb = { version = "3.11", default-features = false, features = ["compat-3-0-0", "dns-resolver", "rustls-tls"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
@@ -77,6 +79,18 @@ name = "rows"
 required-features = ["postgres"]
 
 [[test]]
+name = "mysql"
+required-features = ["mysql"]
+
+[[test]]
+name = "mysql_rows"
+required-features = ["mysql"]
+
+[[test]]
+name = "mysql_spawn"
+required-features = ["mysql"]
+
+[[test]]
 name = "mongodb"
 required-features = ["mongodb"]
 
@@ -103,6 +117,10 @@ required-features = ["csv", "postgres"]
 [[example]]
 name = "operate_postgres"
 required-features = ["postgres"]
+
+[[example]]
+name = "import_mysql"
+required-features = ["csv", "mysql"]
 
 [[example]]
 name = "import_mongodb"

@@ -935,7 +935,10 @@ fn the_queries_in_the_documentation_work() {
     run(database(), async |db: &Postgres| {
         let store = db.process().await;
         run_for_calls(&store, "2026-12-27").await.expect("no run");
-        let blocks = TABLES.split("```sql").skip(1);
+        let (page, _) = TABLES
+            .split_once("## In MySQL and MariaDB")
+            .expect("these have queries of their own");
+        let blocks = page.split("```sql").skip(1);
         let blocks = blocks.map(|block| block.split("```").next().unwrap_or(block).trim());
         let queries: Vec<_> = blocks
             .filter(|sql| !sql.starts_with("create role"))

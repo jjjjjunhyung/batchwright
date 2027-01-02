@@ -8,13 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-batchwright = { workspace = true, features = ["mongodb", "postgres"] }
+batchwright = { workspace = true, features = ["mongodb", "mysql", "postgres"] }
 flate2 = "1.1"
 futures-util.workspace = true
 mongodb = "3.11"
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "postgres", "runtime-tokio"] }
 tokio = { workspace = true, features = ["full"] }
 
 [lints]

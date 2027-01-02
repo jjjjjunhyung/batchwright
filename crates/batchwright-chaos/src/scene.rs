@@ -5,7 +5,7 @@ use crate::db::{Db, insist};
 use crate::jobs::{Told, Work, text_of};
 use crate::plan::{Case, Cut, Kind, Life, Plan, What, When, number};
 use crate::receiver::Receiver;
-use crate::relay::Relay;
+use crate::relay::{Protocol, Relay};
 use batchwright::Result;
 use batchwright::store::Store;
 use futures_util::future::join_all;
@@ -346,8 +346,7 @@ impl<D: Db> Scene<'_, D> {
         let mut relay = None;
         if self.plan.relayed() {
             let server = server(self.url);
-            let mongodb = self.url.starts_with("mongodb");
-            let new = Relay::open(server, mongodb, life.cuts).await;
+            let new = Relay::open(server, Protocol::of(self.url), life.cuts).await;
             let new = new.expect("there is a free port");
             url = url.replacen(server, &format!("127.0.0.1:{}", new.port), 1);
             let mut relays = self.relays.lock().unwrap();

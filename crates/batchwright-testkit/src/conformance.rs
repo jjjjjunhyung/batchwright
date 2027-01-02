@@ -132,6 +132,11 @@ pub trait Database: Sized {
         false
     }
 
+    /// Whether a transaction is over once one of its statements has failed. In MySQL and MariaDB only the statement is undone.
+    fn an_error_ends_the_transaction(&self) -> bool {
+        true
+    }
+
     /// Removes the database.
     fn remove(self) -> impl Future<Output = ()>;
 }
@@ -4073,7 +4078,7 @@ pub async fn r20_such_a_transaction_does_not_go_back_to_a_savepoint<D: Database>
 }
 
 /// If a statement of the user failed and the user went on, the chunk is refused. No item is to
-/// blame, because nobody knows which one it was.
+/// blame, because nobody knows which one it was. A database in which only the statement is undone saves everything else.
 pub async fn r21_an_error_that_was_swallowed_is_no_success<D: Database>(db: &D) {
     let start = Start::new(db, "key").await;
     let mut claim = start.own_step("step", LONG).await;
@@ -4083,7 +4088,14 @@ pub async fn r21_an_error_that_was_swallowed_is_no_success<D: Database>(db: &D) 
     let twice = twice.expect_err("there cannot be two rows with the same number");
     assert_eq!(start.store.cause(&*twice), Some(Cause::Data), "{twice}");
     let save = Save { seq: 2, ..chunk() };
-    match start.store.commit(begun, &claim, &save).await {
+    let saved = start.store.commit(begun, &claim, &save).await;
+    if !db.an_error_ends_the_transaction() {
+        saved.expect("the transaction goes on");
+        assert_eq!(db.rows().await, [1, 2], "only the statement is undone");
+        assert_eq!(start.reread(&claim).await.seq, 2);
+        return;
+    }
+    match saved {
         Err(CommitError::Refused(e)) => {
             let cause = start.store.cause(&*e);
             let cause = cause.expect("the database has refused it");

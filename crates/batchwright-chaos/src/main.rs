@@ -5,7 +5,7 @@
 //! ```
 //!
 //! The address names a database that is only for this, such as
-//! `postgres://postgres:secret@127.0.0.1:5432/chaos` or
+//! `postgres://postgres:secret@127.0.0.1:5432/chaos`, `mysql://root@127.0.0.1:3306/chaos` (also for MariaDB) or
 //! `mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs`. The seed also decides about
 //! the kind of job and of harm, see `Plan::new`: a step of 28 stays with the same ones. With `files` only those cases are played
 //! whose jobs write files.
@@ -20,6 +20,7 @@ mod db;
 mod found;
 mod jobs;
 mod mongo;
+mod mysql;
 mod plan;
 mod postgres;
 mod receiver;
@@ -31,6 +32,7 @@ use batchwright::Result;
 use db::{Db, insist};
 use futures_util::stream::{self, StreamExt};
 use plan::{Cut, Into, Plan};
+use relay::Protocol;
 use scene::{Failed, Signals, Story, Tools, play};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -78,9 +80,10 @@ async fn parent(args: &[String]) -> Result<bool> {
         side_by_side: side_by_side as usize,
         only_files,
     };
-    match url.starts_with("mongodb") {
-        true => all_cases::<mongo::Mongodb>(url, seeds).await,
-        false => all_cases::<postgres::Postgres>(url, seeds).await,
+    match Protocol::of(url) {
+        Protocol::Mongodb => all_cases::<mongo::Mongodb>(url, seeds).await,
+        Protocol::Mysql => all_cases::<mysql::MySql>(url, seeds).await,
+        Protocol::Postgres => all_cases::<postgres::Postgres>(url, seeds).await,
     }
 }
 

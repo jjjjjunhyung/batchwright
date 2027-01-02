@@ -9,8 +9,9 @@ Usage:
     python3 tools/sabotage.py [--jobs N] [R12 R16 ...]
     python3 tools/sabotage.py --fits
 
-With rules, only their changes are tried. Changes that need a database are left out unless
-BATCHWRIGHT_PG or BATCHWRIGHT_MONGODB is set, and listed at the end.
+With rules, only their changes are tried. Changes that need a database are left out unless the variable
+with its address is set (BATCHWRIGHT_PG, BATCHWRIGHT_MYSQL, BATCHWRIGHT_MARIADB or BATCHWRIGHT_MONGODB),
+and listed at the end.
 
 All of this takes long. `--fits` tries nothing, and only checks that the texts to change and the tests are
 still there.
@@ -37,15 +38,23 @@ NEEDS = {
     "batchwright::spawn": "BATCHWRIGHT_PG",
     "batchwright::ends": "BATCHWRIGHT_PG",
     "batchwright::rows": "BATCHWRIGHT_PG",
+    "batchwright::mysql": "BATCHWRIGHT_MYSQL",
+    "batchwright::mysql_rows": "BATCHWRIGHT_MYSQL",
     "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
     "batchwright::documents": "BATCHWRIGHT_MONGODB",
     "batchwright::cli": "BATCHWRIGHT_PG",
 }
 # The tests that are beside the code, and not in a file of their own.
 BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
-# The features these tests need. The other database is left out, because everything is built again for each change.
+# The features these tests need. The other databases are left out, because everything is built again for each change.
 FEATURES = {
-    "postgres": "postgres", "spawn": "postgres", "rows": "postgres", "mongodb": "mongodb", "documents": "mongodb",
+    "postgres": "postgres",
+    "spawn": "postgres",
+    "rows": "postgres",
+    "mysql": "mysql",
+    "mysql_rows": "mysql",
+    "mongodb": "mongodb",
+    "documents": "mongodb",
     "testing": "testing",
 }
 # Longer than any test takes. A change that makes one hang is noticed, too.
@@ -81,6 +90,13 @@ def test(place, crate, target, names):
     if not re.search(rf"^running {len(names)} tests?$", output, re.M):
         return None, f"not all of these tests are there: {', '.join(names)}\n{output}"
     return code == 0, output
+
+
+def need(change):
+    """The variable with the address of the database that the test needs, if it needs one."""
+    if "::on_mariadb::" in change["test"]:
+        return "BATCHWRIGHT_MARIADB"
+    return NEEDS.get("::".join(change["test"].split("::")[:2]))
 
 
 def read_changes():
@@ -156,7 +172,7 @@ def main():
         return
     if options.rules:
         changes = [change for change in changes if change["rule"] in options.rules]
-    left_out = [c for c in changes if (need := NEEDS.get("::".join(c["test"].split("::")[:2]))) and need not in os.environ]
+    left_out = [change for change in changes if (name := need(change)) and name not in os.environ]
     changes = [change for change in changes if change not in left_out]
 
     # Each copy has a build of its own.

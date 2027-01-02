@@ -1,9 +1,10 @@
 //! The program `batchwright`, as somebody calls it: the rule R40.
 //!
-//! `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB` are the addresses of servers on which the tests make databases of their own. Without one of them its
-//! tests are skipped.
+//! `BATCHWRIGHT_PG`, `BATCHWRIGHT_MYSQL`, `BATCHWRIGHT_MARIADB` and `BATCHWRIGHT_MONGODB` are the addresses of servers on which the tests make
+//! databases of their own. Without one of them its tests are skipped.
 
 use batchwright::mongodb::Mongo;
+use batchwright::mysql::Mysql;
 use batchwright::postgres::Pg;
 use batchwright::store::Store;
 use batchwright::{Cx, Job, list};
@@ -11,7 +12,7 @@ use batchwright_testkit::conformance::{new_name, server};
 use mongodb::Client;
 use serde_json::Value;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, MySqlConnection, PgConnection};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 
@@ -63,7 +64,7 @@ async fn two_runs(store: &(impl Store + Clone)) {
     }
 }
 
-/// What both databases have to say then.
+/// What every database has to say then.
 fn shows_both(address: &str) {
     let (code, out, errors) = said(address, &["runs", "import"]);
     assert_eq!((code, &*errors), (0, ""), "{out}");
@@ -140,6 +141,16 @@ fn r40_wrong_arguments_need_no_database() {
             "`--schema` is there twice",
         ),
         (there, &["runs", "--schema", "batch"], "sslmode=verify-full"),
+        (
+            "mysql://db.example.org/shop",
+            &["runs"],
+            "ssl-mode=VERIFY_IDENTITY",
+        ),
+        (
+            "mysql://localhost/shop",
+            &["runs", "--schema", "batch"],
+            "only PostgreSQL",
+        ),
         ("mongodb://localhost", &["runs"], "in which database"),
         (
             "mongodb://localhost/shop",
@@ -158,6 +169,11 @@ fn r40_wrong_arguments_need_no_database() {
         ),
         (
             "postgres://app:s3cr/et@localhost/shop",
+            &["runs"],
+            "cannot be read",
+        ),
+        (
+            "mariadb://app:s3cr/et@localhost/shop",
             &["runs"],
             "cannot be read",
         ),
@@ -187,6 +203,7 @@ fn r40_wrong_arguments_need_no_database() {
 fn r40_an_error_of_the_server_does_not_show_the_password() {
     for address in [
         "postgres://app:s3cr%40t@127.0.0.1:1/shop",
+        "mysql://app:s3cr%40t@127.0.0.1:1/shop",
         "mongodb://app:s3cr%40t@127.0.0.1:1/shop?serverSelectionTimeoutMS=300",
     ] {
         let (code, out, errors) = said(address, &["runs"]);
@@ -277,6 +294,49 @@ async fn r40_the_program_shows_runs_in_postgresql() {
         .await
         .expect("it is there");
     server.close().await.expect("no answer");
+}
+
+/// The same program for both servers, whatever the address begins with.
+#[tokio::test]
+async fn r40_the_program_shows_runs_in_mysql_and_mariadb() {
+    for (variable, scheme) in [
+        ("BATCHWRIGHT_MYSQL", "mysql"),
+        ("BATCHWRIGHT_MARIADB", "mariadb"),
+    ] {
+        let Some(address) = server(variable) else {
+            continue;
+        };
+        let mut server = MySqlConnection::connect(&address).await.expect("no server");
+        let name = new_name();
+        let create = AssertSqlSafe(format!("create database {name}"));
+        sqlx::query(create)
+            .execute(&mut server)
+            .await
+            .expect("no database");
+        let (_, rest) = address.split_once("://").expect("it is an address");
+        let (host, _) = rest.split_once('/').expect("it names a database");
+        let here = format!("{scheme}://{host}/{name}?ssl-mode=DISABLED");
+        let (code, _, errors) = said(&here, &["runs"]);
+        assert!(
+            code == 1 && errors.contains("the command `prepare`"),
+            "{errors}"
+        );
+        for _ in 0..2 {
+            let (code, out, errors) = said(&here, &["prepare"]);
+            assert_eq!((code, &*errors), (0, ""), "{out}");
+        }
+        let store = Mysql::connect(&here).await.expect("no server");
+        two_runs(&store).await;
+        shows_both(&here);
+        store.pool().close().await;
+        drop(store);
+        let remove = AssertSqlSafe(format!("drop database {name}"));
+        sqlx::query(remove)
+            .execute(&mut server)
+            .await
+            .expect("it is there");
+        server.close().await.expect("no answer");
+    }
 }
 
 /// The name of the database is in the address.

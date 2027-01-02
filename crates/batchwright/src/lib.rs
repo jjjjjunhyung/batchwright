@@ -56,6 +56,7 @@
 //! # Features
 //!
 //! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
+//! - `mysql`: the same in MySQL or MariaDB, also through sqlx. Needs Rust 1.94.
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
 //! - `csv`, on by default: reads files with delimiters, and those whose columns have a fixed width. The other formats need no
 //!   feature.
@@ -74,7 +75,7 @@
 struct ReadmeExamples;
 
 mod chunk;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "mysql", feature = "postgres"))]
 mod each;
 mod error;
 mod files;
@@ -84,6 +85,8 @@ mod json;
 pub mod memory;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 pub mod operate;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -95,9 +98,9 @@ mod source;
 mod step;
 mod steps;
 pub mod store;
-mod words;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod words;
 
 /// Whether the driver of one of the databases says that its error passes (R19). A function can use both, and only one of them
 /// keeps the history.
@@ -105,6 +108,8 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
     let judges: &[fn(&(dyn std::error::Error + 'static)) -> Option<store::Cause>] = &[
         #[cfg(feature = "postgres")]
         postgres::cause,
+        #[cfg(feature = "mysql")]
+        mysql::cause,
         #[cfg(feature = "mongodb")]
         mongodb::cause,
     ];

@@ -5,8 +5,9 @@ use super::case::Goes;
 use super::process::{Leases, Process};
 use crate::shared::{OfTheEngine, Shared, lock};
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store, Take,
+    Unfinished, Work,
 };
 use crate::{BoxError, Error, Result};
 use serde_json::Value;
@@ -15,7 +16,7 @@ use std::error::Error as StdError;
 use std::future::ready;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::timeout;
 
 pub(super) struct Watched<Tx: Send + 'static> {
@@ -133,12 +134,13 @@ impl<Tx: Send + 'static> Store for Watched<Tx> {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         let finish = self.store.finish(run, start, ending, begun);
         let act = Act::ended(&self.job, ending);
-        let is_noted = |undone: &Vec<String>| {
-            self.has_ended.fetch_or(undone.is_empty(), Relaxed);
-            undone.is_empty()
+        let is_noted = |finished: &Finished| {
+            let has_ended = !matches!(finished, Finished::Undone(_));
+            self.has_ended.fetch_or(has_ended, Relaxed);
+            has_ended
         };
         Box::pin(self.process.does(act, finish, is_noted))
     }
@@ -344,6 +346,14 @@ impl<Tx: Send + 'static> Store for Watched<Tx> {
 
     fn words(&self, error: &(dyn StdError + 'static)) -> Option<String> {
         self.store.words(error)
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        self.store.prepare()
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        self.store.now()
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {

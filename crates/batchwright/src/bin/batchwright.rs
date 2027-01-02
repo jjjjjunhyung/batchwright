@@ -7,10 +7,12 @@
 
 use batchwright::memory::Memory;
 use batchwright::mongodb::Mongo;
+use batchwright::mysql::Mysql;
 use batchwright::operate::{asks_a_database, in_one_line, operate, operate_into, usage};
 use batchwright::postgres::Pg;
 use batchwright::store::Store;
 use mongodb::options::ConnectionString;
+use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
 use std::fmt::Display;
 use std::io::{Write, stderr, stdout};
@@ -20,8 +22,9 @@ use std::process::ExitCode;
 const OWN_USAGE: &str = "\
 batchwright [--database <address>] [--schema <name>] <command>
 
---database <address>          postgres://user@host/name or mongodb://user@host/name. Without it the
-                              one in DATABASE_URL, where nobody else sees the password
+--database <address>          postgres://user@host/name, mysql://user@host/name, which is also for
+                              MariaDB, or mongodb://user@host/name. Without it the one in
+                              DATABASE_URL, where nobody else sees the password
 --schema <name>               the schema of PostgreSQL that has the tables, if it is another one
                               than the first of the search_path
 --version
@@ -132,9 +135,7 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
         Some("postgres" | "postgresql") => {
             let options = read(address, address.parse::<PgConnectOptions>())?;
             if !is_on_this_computer(address, &options) && !says_whether_tls(address) {
-                let what = "the address does not say whether the way to the server has to be encrypted. Add `?sslmode=verify-full` for TLS \
-                            to a server with the right certificate, `?sslmode=require` for TLS to any server, or `?sslmode=disable`";
-                return Err(Trouble::Wrong(what.into()));
+                return Err(wants_tls("sslmode", ["verify-full", "require", "disable"]));
             }
             let store = Pg::connect(address).await.map_err(failed)?;
             let store = match schema {
@@ -151,13 +152,29 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
             let store = Mongo::connect(address, &name).await.map_err(failed)?;
             Ok(operates(&store, args, address).await)
         }
-        // Another database comes here, such as `mysql`. If its driver goes on without TLS when the server has none, the address has to say
-        // what it wants, as above.
+        Some("mysql" | "mariadb") => {
+            let options = read(address, address.parse::<MySqlConnectOptions>())?;
+            let is_here = options.get_socket().is_some() || is_this_computer(options.get_host());
+            if !is_here && !has_setting(address, &["sslmode", "ssl-mode"]) {
+                let ways = ["VERIFY_IDENTITY", "REQUIRED", "DISABLED"];
+                return Err(wants_tls("ssl-mode", ways));
+            }
+            let store = Mysql::connect(address).await.map_err(failed)?;
+            Ok(operates(&store, args, address).await)
+        }
         _ => {
-            let what = "the address has to begin with `postgres://` or `mongodb://`, which says what database it is";
+            let what = "the address has to begin with `postgres://`, `mysql://`, `mariadb://` or `mongodb://`, which says what database it is";
             Err(Trouble::Wrong(what.into()))
         }
     }
+}
+
+/// Without this setting the driver goes on without TLS if the server does not have it, and says nothing.
+fn wants_tls(name: &str, [checked, any, none]: [&str; 3]) -> Trouble {
+    Trouble::Wrong(format!(
+        "the address does not say whether the way to the server has to be encrypted. Add `?{name}={checked}` for TLS to a server with the \
+         right certificate, `?{name}={any}` for TLS to any server, or `?{name}={none}`"
+    ))
 }
 
 /// The same as [`operate`], but no error has the password in it.
@@ -185,15 +202,20 @@ fn is_on_this_computer(address: &str, options: &PgConnectOptions) -> bool {
         return false;
     }
     let host = options.get_host();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let is_loopback = || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
-    options.get_socket().is_some() || host.starts_with('/') || host == "localhost" || is_loopback()
+    options.get_socket().is_some() || host.starts_with('/') || is_this_computer(host)
 }
 
-/// Without this sqlx goes on without TLS if the server does not have it, and says nothing.
+fn is_this_computer(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
+}
+
+fn has_setting(address: &str, names: &[&str]) -> bool {
+    settings(address).any(|(name, _)| names.contains(&name))
+}
+
 fn says_whether_tls(address: &str) -> bool {
-    settings(address).any(|(name, _)| ["sslmode", "ssl-mode"].contains(&name))
-        || std::env::var_os("PGSSLMODE").is_some()
+    has_setting(address, &["sslmode", "ssl-mode"]) || std::env::var_os("PGSSLMODE").is_some()
 }
 
 /// What the driver has made of the address. If it cannot read it, its error can have a piece of the password in it, because that has a
@@ -287,6 +309,22 @@ mod tests {
         assert!(!says_whether_tls(
             "postgres://sslmode=x@db.example.org/sslmode=require"
         ));
+    }
+
+    #[test]
+    fn r40_an_address_of_mysql_says_so_as_well() {
+        for (host, is_here) in [
+            ("localhost", true),
+            ("127.0.0.1", true),
+            ("[::1]", true),
+            ("10.0.0.7", false),
+            ("localhost.example.org", false),
+        ] {
+            assert_eq!(is_this_computer(host), is_here, "{host}");
+        }
+        let has = |address| has_setting(address, &["sslmode", "ssl-mode"]);
+        assert!(has("mysql://db.example.org/shop?ssl-mode=REQUIRED"));
+        assert!(!has("mysql://db.example.org/shop?ssl-ca=ssl-mode"));
     }
 
     #[test]
