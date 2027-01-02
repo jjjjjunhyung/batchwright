@@ -252,7 +252,7 @@ async fn r34_a_whole_file_that_is_another_one_now_gets_no_name() {
         for start in ["b", "c"] {
             let error = sim.process(start).start(program).await.error();
             assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
-            assert_eq!(disk.names(), [name.clone()]);
+            assert_eq!(disk.names(), [&*name]);
         }
     }
     disk.put(&name, bytes);
@@ -813,11 +813,10 @@ async fn r28_a_part_cannot_change_between_a_file_and_something_else() {
                 Ok(())
             };
             let calls = async || p.point("called").await;
-            if [Tx, Run].contains(&does) {
-                return Ok(match does {
-                    Tx => step.tx(async |_| calls().await).await?,
-                    _ => step.run(async |_| calls().await).await?,
-                });
+            match does {
+                Tx => return Ok(step.tx(async |_| calls().await).await?),
+                Run => return Ok(step.run(async |_| calls().await).await?),
+                _ => {}
             }
             let lines = step.read(p.numbers(1..=7)).chunks(3);
             let lines = lines.map(async |n| Ok(format!("{n}\n")));

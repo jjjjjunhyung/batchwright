@@ -460,7 +460,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     "it began to write a file called {}, and now that is called {}. Give it back the first name, or give the run up with \
                      `abandon` and begin it anew with `again`",
                     Names::of(&first.name),
-                    name.display()
+                    name.to_string_lossy()
                 );
                 return Err(self.error(ErrorKind::Changed, what));
             }
