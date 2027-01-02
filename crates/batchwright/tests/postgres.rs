@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::future::ready;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -2270,6 +2271,49 @@ fn r21_bad_rows_are_found_at_every_isolation_level() {
     });
 }
 
+/// What is refused while a bad row is looked for is taken back, and the next call has the same transaction. Only what is written, and the
+/// last call before a row is blamed, have one of their own.
+#[test]
+fn r21_what_is_refused_costs_no_transaction() {
+    run(database(), async |db: &Postgres| {
+        db.run("insert into rows values (5)").await;
+        let store = db.store(PgPoolOptions::new());
+        let calls = RefCell::new(vec![]);
+        let work = async |cx: Cx<PgTx>| {
+            let write = async |tx: &mut PgTx, ids: &[i64]| {
+                let number = sqlx::query_scalar("select txid_current()");
+                let number: i64 = number.fetch_one(&mut **tx).await?;
+                let insert = sqlx::query("insert into rows select unnest($1::bigint[])");
+                let written = insert.bind(ids).execute(&mut **tx).await;
+                let call = (number, ids.to_vec(), written.is_ok());
+                calls.borrow_mut().push(call);
+                written?;
+                Ok(())
+            };
+            let items = cx.step("load").read(up_to(8)).max_rejects(1);
+            Ok(items.write(write).await?)
+        };
+        let done = Job::new("job", 1).run(&store, work).await;
+        assert_eq!(done.expect("the job failed").value.rejected, 1);
+        let calls = calls.into_inner();
+        let what: Vec<_> = calls.iter().map(|(_, ids, ok)| (&**ids, *ok)).collect();
+        let expected: [(&[i64], bool); 7] = [
+            (&[1, 2, 3, 4, 5, 6, 7, 8], false),
+            (&[1, 2, 3, 4], true),
+            (&[5, 6, 7, 8], false),
+            (&[5, 6], false),
+            (&[5], false),
+            (&[5], false),
+            (&[6, 7, 8], true),
+        ];
+        assert_eq!(what, expected);
+        let of = |call: usize| calls[call].0;
+        assert!(of(2) == of(3) && of(3) == of(4), "{calls:?}");
+        let others = HashSet::from([0, 1, 2, 5, 6].map(of));
+        assert_eq!(others.len(), 5, "{calls:?}");
+    });
+}
+
 /// A writer has savepoints of its own, by hand and with sqlx, and leaves some of them open. That of the engine is in front of all of them,
 /// so what is refused goes away as a whole.
 #[test]
@@ -2375,8 +2419,8 @@ fn r21_one_statement_says_which_rows_were_written() {
 }
 
 /// What becomes of the rows from 1 on if the function has two statements for each, and the second one is refused for some. So there is
-/// something to undo of each bad row. Returns how often the function was called.
-async fn write_with_each(db: &Postgres, last: i64, chunks: usize, bad: &[i64]) -> i64 {
+/// something to undo of each bad row. Returns how often the function was called, and how many savepoints have rows.
+async fn write_with_each(db: &Postgres, last: i64, chunks: usize, bad: &[i64]) -> (i64, i64) {
     db.run("delete from rows; insert into rows values (-1)")
         .await;
     let store = db.store(PgPoolOptions::new());
@@ -2413,7 +2457,10 @@ async fn write_with_each(db: &Postgres, last: i64, chunks: usize, bad: &[i64]) -
         .chain(second)
         .collect();
     assert_eq!(db.rows().await, expected, "{text}");
-    calls.into_inner()
+    // Each of them has its own number for what it writes.
+    let savepoints = "select count(distinct xmin::text) from rows where id > 0";
+    let savepoints = sqlx::query_scalar(savepoints).fetch_one(&db.pool);
+    (calls.into_inner(), savepoints.await.expect("no rows"))
 }
 
 /// Each item is written as a whole or not at all, wherever the bad ones are, and each chunk is saved once. A good item is written twice at
@@ -2434,8 +2481,11 @@ fn r21_each_item_is_written_or_undone_by_itself() {
             (120, 120, &all, 120),
             (1, 1, &[1], 1),
         ] {
-            let calls = write_with_each(db, last, chunks, bad).await;
-            assert!(calls <= most, "{calls} calls for {last}, bad {bad:?}");
+            let (calls, savepoints) = write_with_each(db, last, chunks, bad).await;
+            let text = format!("{last} in chunks of {chunks}, bad {bad:?}");
+            assert!(calls <= most, "{calls} calls, {text}");
+            let most = (last + 99) / 100 + 2 * bad.len() as i64;
+            assert!(savepoints <= most, "{savepoints} savepoints, {text}");
         }
         for seq in db.table("part").await.iter().map(|part| &part["seq"]) {
             assert!(seq.as_i64().is_some_and(|seq| seq <= 3), "{seq} saves");
@@ -2555,7 +2605,7 @@ fn r21_each_ends_with_an_error_that_is_not_about_an_item() {
 }
 
 /// Also in a step without items, and inside of itself: an order with its lines. The bad line goes away alone, and the order of which the
-/// customer is not there goes away with all its lines.
+/// customer is not there goes away with all its lines. So does the one for which the lines end with an error that is about all of them.
 #[test]
 fn r21_each_can_be_inside_of_another_one() {
     run(database(), async |db: &Postgres| {
@@ -2564,11 +2614,18 @@ fn r21_each_can_be_inside_of_another_one() {
         let work = async |cx: Cx<PgTx>| {
             let work = async |tx: &mut PgTx| {
                 let mut bad = vec![];
-                let orders = postgres::each(tx, &[10, 20, 30, 40], async |tx, order| {
+                let orders = postgres::each(tx, &[10, 20, 30, 40, 50], async |tx, order| {
+                    db.put(tx, order + 5).await?;
                     let lines = [order + 1, order + 2, order + 3];
-                    let lines =
-                        postgres::each(tx, &lines, async |tx, line| db.put(tx, *line).await);
-                    let lines = lines.await?.iter().filter(|line| line.is_err()).count();
+                    let lines = postgres::each(tx, &lines, async |tx, line| {
+                        db.put(tx, *line).await?;
+                        if *order == 50 {
+                            return Err(fatal("the book of prices is closed"));
+                        }
+                        Ok(())
+                    });
+                    let lines = lines.await.map_err(|e| format!("no lines: {e}"))?;
+                    let lines = lines.iter().filter(|line| line.is_err()).count();
                     db.put(tx, *order).await?;
                     sqlx::query("insert into late values ($1)")
                         .bind(lines as i64 + order)
@@ -2576,7 +2633,7 @@ fn r21_each_can_be_inside_of_another_one() {
                         .await?;
                     Ok(())
                 });
-                for (order, written) in [10, 20, 30, 40].into_iter().zip(orders.await?) {
+                for (order, written) in [10, 20, 30, 40, 50].into_iter().zip(orders.await?) {
                     bad.extend(written.is_err().then_some(order));
                 }
                 db.put(tx, 99).await?;
@@ -2586,8 +2643,10 @@ fn r21_each_can_be_inside_of_another_one() {
         };
         let done = Job::new("job", 1).run(&store, work).await;
         let bad: Vec<i64> = done.expect("the job failed").value;
-        assert_eq!(bad, [30]);
-        let expected = [10, 11, 12, 13, 20, 21, 22, 23, 30, 40, 41, 42, 43, 99];
+        assert_eq!(bad, [30, 50]);
+        let expected = [
+            10, 11, 12, 13, 15, 20, 21, 22, 23, 25, 30, 40, 41, 42, 43, 45, 99,
+        ];
         assert_eq!(db.rows().await, expected);
         let late: Vec<i64> = sqlx::query_scalar("select id from late order by id")
             .fetch_all(&db.pool)
