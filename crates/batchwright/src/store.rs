@@ -340,28 +340,49 @@ pub struct Work {
     pub times: Times,
 }
 
-/// What the [note](Claim::sending) of a part can have in it.
-const NOTED: [&str; 2] = ["maybe", "settled"];
+/// What the [note](Claim::sending) of a part can have in it. A part sends items, or it writes a file (R34).
+const NOTED: [&str; 3] = ["maybe", "settled", "file"];
+
+/// What can be there about the file.
+const OF_A_FILE: [&str; 5] = ["name", "bytes", "fingerprint", "whole", "same_as"];
 
 /// Refuses a [note](Claim::sending) with something in it that this version does not know. A newer one has written that, and whoever
 /// passes over it does something twice, or not at all (R6).
 #[doc(hidden)]
 pub fn check_note(note: &Value) -> Result<(), Error> {
-    let mut fields = note
-        .as_object()
-        .into_iter()
-        .flat_map(|fields| fields.keys());
     // Without what is in it, because positions can be data.
-    match fields.find(|field| !NOTED.contains(&&***field)) {
+    match unknown(note, &NOTED) {
         Some(field) => Err(too_old(&format!("a note about sent items with `{field}`"))),
+        None if note.get("file").is_some() => check_file(note),
         None if note["maybe"].is_array() => Ok(()),
         None => Err(too_old("a note about sent items without `maybe`")),
     }
 }
 
+fn check_file(note: &Value) -> Result<(), Error> {
+    let file = &note["file"];
+    match unknown(file, &OF_A_FILE) {
+        Some(field) => Err(too_old(&format!("a note about a file with `{field}`"))),
+        None if !file["name"].is_string() => Err(too_old("a note about a file without `name`")),
+        None if note.as_object().is_some_and(|note| note.len() > 1) => {
+            Err(too_old("a note about a file together with sent items"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The first field that is none of these.
+fn unknown<'a>(of: &'a Value, known: &[&str]) -> Option<&'a String> {
+    let mut fields = of.as_object().into_iter().flat_map(|fields| fields.keys());
+    fields.find(|field| !known.contains(&&***field))
+}
+
 /// The items that may have been sent, by the [note](Claim::sending) of a part that is not done. A store asks for them when
 /// it ends the step without a result, see [`Store::fail`]. No later start comes to them, so they are recorded then, each
 /// once, and count as in doubt (R22). The note goes away together with that.
+///
+/// There are none if the part writes a file. Nobody goes on with that, so it never gets its name, and what was written of it
+/// stays beside the place where it should have been (R34).
 #[doc(hidden)]
 pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {
     check_note(note)?;
@@ -1376,11 +1397,13 @@ mod tests {
     /// A newer version can write more into a note, and into the state of a run.
     #[test]
     fn r6_what_only_a_newer_version_can_have_written_is_refused() {
-        for known in [
-            json!({ "maybe": [] }),
-            json!({ "maybe": [1], "settled": [2] }),
+        for (known, in_doubt) in [
+            (json!({ "maybe": [] }), 0),
+            (json!({ "maybe": [1], "settled": [2] }), 1),
+            (json!({ "file": { "name": "kim", "bytes": 7 } }), 0),
         ] {
-            assert!(check_note(&known).is_ok(), "{known}");
+            let left = left_in_doubt(&known).expect("it is known");
+            assert_eq!(left.len(), in_doubt, "{known}");
         }
         for (unknown, what) in [
             (json!({ "maybe": ["kim"], "later": 1 }), "with `later`"),
@@ -1388,6 +1411,16 @@ mod tests {
             (json!({ "maybe": "kim" }), "without `maybe`"),
             (json!(["kim"]), "without `maybe`"),
             (Value::Null, "without `maybe`"),
+            (
+                json!({ "file": { "name": "kim", "later": 1 } }),
+                "with `later`",
+            ),
+            (json!({ "file": { "bytes": 1 } }), "without `name`"),
+            (json!({ "file": "kim" }), "without `name`"),
+            (
+                json!({ "file": { "name": "kim" }, "maybe": [] }),
+                "together with sent items",
+            ),
         ] {
             let refused = left_in_doubt(&unknown).expect_err("nobody knows it");
             assert_eq!(refused.kind(), ErrorKind::Tables, "{unknown}");
