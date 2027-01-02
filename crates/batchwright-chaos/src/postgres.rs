@@ -6,7 +6,7 @@ use crate::trace::Traced;
 use batchwright::Result;
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use sqlx::AssertSqlSafe as Sql;
-use sqlx::postgres::{PgConnectOptions, PgPool};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -38,6 +38,8 @@ impl Db for Postgres {
 
     async fn connect(url: &str, name: &str) -> Result<Self> {
         let options = url.parse::<PgConnectOptions>()?.application_name(name);
+        // With all features the driver would ask the server for TLS first, and the relay has to read what is said after that.
+        let options = options.ssl_mode(PgSslMode::Disable);
         let pool = pool_options().max_connections(5).connect_lazy_with(options);
         Ok(Postgres {
             store: Traced(Pg::new(pool.clone())),
