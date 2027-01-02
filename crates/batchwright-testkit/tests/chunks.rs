@@ -1720,6 +1720,42 @@ async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks() {
     assert_eq!(sim.keys("rows"), [1], "{text}");
 }
 
+/// The same while the engine goes back to a savepoint, because the function has ended its transaction when a bad item was looked for.
+#[tokio::test(start_paused = true)]
+async fn r20_nor_is_it_if_the_part_gets_lost_while_the_engine_goes_back() {
+    let sim = Sim::new(1);
+    let a = sim.process("a").on("back_to_savepoint", 1, Fault::Late(20));
+    let a = a.on("beat", 2, Fault::HangBefore);
+    let a = a.on("beat", 3, Fault::HangBefore);
+    let b = sim.process("b").on("begun", 1, Fault::DieBefore);
+    let program = async |p: Process| {
+        let calls = Cell::new(0);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            p.point("begun").await?;
+            if items.len() == 4 {
+                tx.fail(Cause::Data).await?;
+            }
+            sleep(Duration::from_secs(20)).await;
+            calls.set(calls.get() + 1);
+            tx.insert("rows", calls.get(), "").await?;
+            tx.commit().await?;
+            Err(bad("one of them is bad"))
+        };
+        let step = async |step: Step<SimTx>| {
+            let items = step.read(records(1..=4)).max_rejects(4);
+            items.write(write).await
+        };
+        one_step(&p, step).await
+    };
+    let later = async {
+        sleep(Duration::from_secs(1)).await;
+        assert!(b.start(program).await.died());
+    };
+    let (end, ()) = tokio::join!(a.start(program), later);
+    let text = format!("{:?}\n{}", end.error(), sim.log());
+    assert_eq!(sim.keys("rows"), [1], "{text}");
+}
+
 /// What cuts a step off that takes too long.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CutBy {
@@ -2901,16 +2937,18 @@ async fn r21_an_item_that_is_only_refused_behind_a_savepoint_is_written() {
 }
 
 /// An error that is not one of the database cannot come from the savepoint. So it ends the step at once, also in the middle of the search.
+/// What was written before it is saved, and the next start goes on behind that.
 #[tokio::test(start_paused = true)]
 async fn r21_what_a_writer_says_itself_ends_the_search_at_once() {
     for (what, is_panic) in [("fatal", false), ("a text", false), ("a panic", true)] {
         let sim = Sim::new(1);
-        let calls = RefCell::new(vec![]);
+        let (calls, is_closed) = (RefCell::new(vec![]), Cell::new(true));
         let work = async |step: Step<SimTx>| {
             let items = step.read(records(1..=4)).max_rejects(4);
             let write = async |tx: &mut SimTx, items: &[i64]| {
                 calls.borrow_mut().push(items.to_vec());
                 match (items.len(), what) {
+                    _ if !is_closed.get() => {}
                     (4, _) => tx.fail(Cause::Data).await?,
                     (_, "fatal") if items.contains(&3) => Err(fatal("the shop is closed"))?,
                     (_, "a text") if items.contains(&3) => Err("the shop is closed")?,
@@ -2929,8 +2967,14 @@ async fn r21_what_a_writer_says_itself_ends_the_search_at_once() {
             assert!(error.contains("the shop is closed"), "{error}");
         }
         let expected = [vec![1, 2, 3, 4], vec![1, 2], vec![3, 4]];
-        assert_eq!(*calls.borrow(), expected, "{what}");
+        assert_eq!(calls.take(), expected, "{what}");
         assert_eq!(sim.keys("rows"), [1, 2], "{what}");
+
+        is_closed.set(false);
+        start(sim.process("b"), work).await.completed();
+        assert_eq!(calls.take(), [[3, 4]], "{what}");
+        assert_eq!((sim.keys("rows").len(), rejected(&sim)), (4, vec![]));
+        assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
     }
 }
 
