@@ -93,9 +93,9 @@ impl Rows {
         connection: &mut MySqlConnection,
         row: String,
         values: Vec<Option<String>>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<()> {
         let bytes = row.len() + values.iter().flatten().map(String::len).sum::<usize>();
-        can_be_sent(bytes, self.most_bytes).map_err(sqlx::Error::Encode)?;
+        can_be_sent(bytes, self.most_bytes)?;
         let bound: usize = self.rows.iter().map(|(_, values)| values.len()).sum();
         // The statement has more in it than the values.
         let is_full = self.rows.len() >= Self::MOST
@@ -109,7 +109,7 @@ impl Rows {
         Ok(())
     }
 
-    async fn write(&mut self, connection: &mut MySqlConnection) -> Result<(), sqlx::Error> {
+    async fn write(&mut self, connection: &mut MySqlConnection) -> Result<()> {
         let rows = std::mem::take(&mut self.rows);
         self.bytes = 0;
         if rows.is_empty() {
@@ -122,7 +122,8 @@ impl Rows {
         for value in values.into_iter().flatten() {
             query = query.bind(value);
         }
-        query.execute(connection).await.map(drop)
+        query.execute(connection).await?;
+        Ok(())
     }
 }
 
@@ -148,7 +149,7 @@ pub(super) async fn record(
     connection: &mut MySqlConnection,
     most_bytes: usize,
     rejects: impl Iterator<Item = (StepId, i32, Reject)>,
-) -> Result<(), sqlx::Error> {
+) -> Result<()> {
     let head = "insert into batchwright_reject (run, step, part, position, kind, reason, created_at, item)";
     let mut rows = Rows::new(known.sql(head), most_bytes);
     for (at, part, reject) in rejects {

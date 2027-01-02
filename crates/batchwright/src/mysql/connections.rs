@@ -245,7 +245,7 @@ impl Connections {
         // The transactions of the engine are begun and ended without sqlx, which only hands out those of its
         // pool. From now on it takes the connection for one with a transaction, and makes a savepoint
         // of another one that a function of the job begins.
-        std::mem::forget(connection.begin().await?);
+        std::mem::forget(connection.begin_with("start transaction").await?);
         ask(&mut connection, format!("{ROLLBACK}; {}", made.restore)).await?;
         self.end_left(&mut connection).await;
         let answers = match first {
