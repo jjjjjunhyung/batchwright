@@ -866,8 +866,8 @@ Keys, errors and positions can come from outside. No character of them reaches a
 its end, as with `| head`, the command ends and nothing is wrong.
 
 The program `batchwright` shows the password of an address nowhere, also not in the error about an address that it cannot read. It refuses an
-address of PostgreSQL on another computer that does not say whether to use TLS (`sslmode`), because the driver would go on without it and
-not say so.
+address of PostgreSQL, MySQL or MariaDB on another computer that does not say whether to use TLS (`sslmode`, `ssl-mode`), because the
+driver would go on without it and not say so.
 
 ## Testing a job
 
