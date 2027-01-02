@@ -231,6 +231,8 @@ pub struct PgTx {
     lease: Duration,
     /// Whether the savepoint of the engine was set in it.
     has_savepoint: bool,
+    /// Whether it was undone already, and its connection is ready for the next one.
+    is_over: bool,
 }
 
 /// The savepoint of the engine. Those of sqlx have other names, and a function can have some of its own.
@@ -287,30 +289,30 @@ impl PgTx {
     ///
     /// After a statement has failed PostgreSQL answers nothing more in a transaction, and that could be another one that
     /// the function has begun since. So this ends it, whatever it is. What a transaction has set for the whole session
-    /// only stays if it was committed.
-    async fn has_ended(&mut self) -> Result<bool, sqlx::Error> {
-        match self.setting("", "tx").await {
-            // The new one is there to be rolled back like any other.
-            Err(sqlx::Error::Database(_)) => {
-                let mark = self.setting("rollback; begin;", "mark").await?;
-                Ok(mark.as_ref() == Some(&self.mark))
+    /// only stays if it was committed. `is_aborted` is whether the server has said already that this is so.
+    async fn has_ended(&mut self, is_aborted: bool) -> Result<bool, sqlx::Error> {
+        if !is_aborted {
+            match self.setting("", "tx").await {
+                Err(sqlx::Error::Database(_)) => {}
+                open => return Ok(open?.as_deref() != Some("open")),
             }
-            open => Ok(open?.as_deref() != Some("open")),
         }
+        // The new one is there to be rolled back like any other.
+        let mark = self.setting("rollback; begin;", "mark").await?;
+        Ok(mark.as_ref() == Some(&self.mark))
     }
 
     /// Goes back to our savepoint, whatever the database has said since then, and asks what there is to know.
     async fn go_back(&mut self, known: &Known, claim: &Claim) -> Result<(), CommitError> {
         let refused = match self.ask(known, BACK, claim).await {
-            Ok(asked) if !asked.is_open => return Err(CommitError::Ended),
+            Ok(asked) if asked.is_owned => return Ok(()),
             // With a higher isolation level nobody sees the next owner in here. Then a later answer says so.
-            Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
-            Ok(_) => return Ok(()),
+            Ok(_) => return Err(CommitError::NotOwner),
             // This is another transaction, which the function has begun, or there is none.
             Err(e) if errors::has_no_savepoint(&e) => return Err(CommitError::Ended),
             Err(e) => e,
         };
-        match self.why(known, claim).await {
+        match self.why(known, claim, false).await {
             Ok(Some(why)) => Err(why),
             Ok(None) => Err(CommitError::Refused(refused.into())),
             Err(e) => Err(CommitError::Unknown(e.into())),
@@ -318,16 +320,18 @@ impl PgTx {
     }
 
     /// What there is to say about a transaction that will be undone, whatever the database has said to it: the function has
-    /// ended it, or the part has another owner by now (R21). There is another one after this.
+    /// ended it, or the part has another owner by now (R21). Nothing can be done in it after this.
     async fn why(
         &mut self,
         known: &Known,
         claim: &Claim,
+        is_aborted: bool,
     ) -> Result<Option<CommitError>, sqlx::Error> {
-        if self.has_ended().await? {
+        if self.has_ended(is_aborted).await? {
             return Ok(Some(CommitError::Ended));
         }
-        let asked = self.ask(known, "rollback; begin", claim).await?;
+        let asked = self.ask(known, "rollback", claim).await?;
+        self.is_over = true;
         Ok((!asked.is_owned).then_some(CommitError::NotOwner))
     }
 }
@@ -569,6 +573,7 @@ impl Pg {
             mark,
             lease: claim.lease,
             has_savepoint,
+            is_over: false,
         })
     }
 
@@ -1827,7 +1832,7 @@ impl Store for Pg {
                 Ok(_) => return Err(CommitError::Ended),
                 Err(e) => e,
             };
-            match tx.has_ended().await {
+            match tx.has_ended(false).await {
                 Ok(true) => Err(CommitError::Ended),
                 Ok(false) => Err(CommitError::Refused(refused.into())),
                 Err(e) => Err(CommitError::Unknown(e.into())),
@@ -1850,15 +1855,19 @@ impl Store for Pg {
         Box::pin(async move {
             let known = self.known().await.map_err(CommitError::Unknown)?;
             let all = "set constraints all immediate";
+            let mut is_aborted = false;
             let checked = match tx.ask(known, all, claim).await {
                 Ok(asked) if !asked.is_open => return Err(CommitError::Ended),
                 Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
                 Ok(asked) if asked.is_now => return Ok(()),
                 // What it sees can be from before the next owner.
                 Ok(_) => Ok(()),
-                Err(e) => Err(CommitError::Refused(e.into())),
+                Err(e) => {
+                    is_aborted = errors::is_aborted(&e);
+                    Err(CommitError::Refused(e.into()))
+                }
             };
-            match tx.why(known, claim).await {
+            match tx.why(known, claim, is_aborted).await {
                 Ok(Some(why)) => Err(why),
                 Ok(None) => checked,
                 Err(e) => Err(CommitError::Unknown(e.into())),
@@ -1878,7 +1887,7 @@ impl Store for Pg {
             if let Err(mut e) = saved {
                 if matches!(e, CommitError::Refused(_))
                     && let Some(known) = self.known.get()
-                    && let Ok(Some(why)) = tx.why(known, claim).await
+                    && let Ok(Some(why)) = tx.why(known, claim, false).await
                 {
                     e = why;
                 }
@@ -1908,7 +1917,12 @@ impl Store for Pg {
     }
 
     fn rollback<'a>(&'a self, tx: PgTx) -> Fut<'a, ()> {
-        Box::pin(tx.connection.rollback())
+        Box::pin(async move {
+            match tx.is_over {
+                true => tx.connection.back(),
+                false => tx.connection.rollback().await,
+            }
+        })
     }
 
     fn settle<'a>(&'a self, claim: &'a Claim, seq: i64) -> Fut<'a, Result<Settled>> {

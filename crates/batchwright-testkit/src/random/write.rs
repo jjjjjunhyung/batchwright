@@ -32,18 +32,43 @@ enum Way {
     OneByOne,
 }
 
+/// What the function that writes does about the isolation level of its transaction. Behind a savepoint this fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Level {
+    /// Nothing.
+    Any,
+    /// It chooses one.
+    Own,
+    /// The same, and if that fails it says that one of its items is bad.
+    OwnOrBad,
+}
+
 /// A step that writes its items.
 #[derive(Debug)]
 pub(crate) struct Writes {
     case: Common,
     way: Way,
-    /// Whether the function chooses the isolation level of its transaction.
-    isolates: bool,
+    level: Level,
     /// Whether the database can refuse a row because another one is missing. It says so when it is asked to write the first of these.
     can_miss: AtomicBool,
 }
 
 impl Writes {
+    /// Has somebody refuse an item, at once or at the end of the transaction.
+    async fn refuse<D: Database>(
+        &self,
+        database: &D,
+        tx: &mut Tx<D>,
+        item: i64,
+        by: By,
+    ) -> Result<()> {
+        match by {
+            By::Writer => Err(bad(format!("the writer does not want {item}"))),
+            By::Commit if database.put_late(tx).await? => Ok(()),
+            _ => database.put(tx, TAKEN).await,
+        }
+    }
+
     /// Writes an item. If the database refuses something of it, that is the first thing.
     async fn put<D: Database>(
         &self,
@@ -54,11 +79,7 @@ impl Writes {
         let its = self.case.parts[part].of(item);
         let row = self.case.row(part, item, false);
         if its.what == What::BadEnd {
-            match its.refused_by {
-                By::Writer => return Err(bad(format!("the writer does not want {item}"))),
-                By::Commit if database.put_late(tx).await? => {}
-                _ => return database.put(tx, TAKEN).await,
-            }
+            self.refuse(database, tx, item, its.refused_by).await?;
         }
         if let Some(value) = its.value {
             database.put(tx, self.case.row(part, value, true)).await?;
@@ -85,12 +106,17 @@ impl Writes {
         P: Process<i64, Out = i64>,
     {
         let script: &Script = &self.case.parts[part];
-        let begin = async |tx: &mut Tx<D>| {
+        let begin = async |tx: &mut Tx<D>, items: &[i64]| -> Result<()> {
             script.moment().await;
             self.case.called(plan);
-            match self.isolates {
-                true => database.isolate(tx).await,
-                false => Ok(()),
+            match self.level {
+                Level::Any => {}
+                Level::Own => database.isolate(tx).await?,
+                Level::OwnOrBad => database.isolate(tx).await.map_err(bad)?,
+            }
+            match items.iter().find(|item| script.of(**item).mistake.take()) {
+                Some(item) => Err(format!("the writer makes a mistake with {item}").into()),
+                None => Ok(()),
             }
         };
         if self.way != Way::Chunk {
@@ -99,7 +125,7 @@ impl Writes {
                 false => self.put(database, tx, (part, *item)).await,
             };
             let write = async |tx: &mut Tx<D>, items: &[i64]| {
-                begin(tx).await?;
+                begin(tx, items).await?;
                 match self.way {
                     Way::OneByOne => database.each(tx, items, one).await,
                     _ => one_by_one(tx, items, one).await,
@@ -108,9 +134,15 @@ impl Writes {
             return Ok(items.write_each(write).await?);
         }
         let write = async |tx: &mut Tx<D>, items: &[i64]| {
-            begin(tx).await?;
+            begin(tx, items).await?;
             if let Some(item) = items.iter().find(|item| script.of(**item).end.take()) {
                 return Err(passing(format!("the writer is busy at {item}")));
+            }
+            if let [item] = items
+                && script.of(*item).rival.take()
+            {
+                self.refuse(database, tx, *item, script.of(*item).refused_by)
+                    .await?;
             }
             for item in items {
                 self.put(database, tx, (part, *item)).await?;
@@ -190,11 +222,15 @@ impl Writes {
 }
 
 impl Model for Writes {
-    fn new(random: &mut Random, seed: u64, setting: &Setting, fatal: bool) -> Self {
+    fn new(random: &mut Random, seed: u64, _: &Setting, fatal: bool) -> Self {
         Writes {
-            case: Common::new(random, seed, setting, fatal),
+            case: Common::new(random, seed, fatal),
             way: random.pick(&[Way::Chunk, Way::Chunk, Way::Each, Way::OneByOne]),
-            isolates: random.one_in(6),
+            level: match random.below(12) {
+                0 => Level::Own,
+                1 => Level::OwnOrBad,
+                _ => Level::Any,
+            },
             can_miss: AtomicBool::new(true),
         }
     }
@@ -204,7 +240,7 @@ impl Model for Writes {
     }
 
     fn tell(&self) -> String {
-        format!("{:?}, isolates {}", self.way, self.isolates)
+        format!("{:?}, level {:?}", self.way, self.level)
     }
 
     async fn part<D: Database, S: Source<Item = i64>>(
@@ -231,7 +267,7 @@ impl Model for Writes {
         plan: &Plan,
         before: &Seen,
         now: &Seen,
-        ended: &Ended,
+        (ended, had_luck): (&Ended, bool),
     ) -> Result<(), Wrong> {
         let what = |part: usize, item: i64| self.what(now, part, item);
         self.case.look_at_rejects(plan, before, now, what)?;
@@ -273,7 +309,7 @@ impl Model for Writes {
                 }
             }
             let is_function = matches!(ended, Ended::Failed(e) if e.kind() == ErrorKind::Function);
-            let is_clear = !self.case.is_split && !self.case.has_faults;
+            let is_clear = !self.case.is_split && had_luck;
             if is_function && is_clear && !self.can_end(plan, before, now, last) {
                 return Err(format!("there is no reason to end behind {last} records"));
             }
@@ -333,9 +369,11 @@ impl Writes {
             {
                 return true;
             }
-            // Nobody waits for the items in front of one with which it is no use to go on.
+            // Nobody waits for the items in front of one with which it is no use to go on. And a mistake of the writer ends the step
+            // whichever items it has got.
             let chunk = plan.chunks.unwrap_or(1000);
-            if busy[at..count.min(at + chunk)].iter().any(|its| its.fatal) {
+            let mut next = busy[at..count.min(at + chunk)].iter();
+            if next.any(|its| its.fatal || its.mistake) {
                 return true;
             }
             // Nothing shows whether one that is left out was passed.

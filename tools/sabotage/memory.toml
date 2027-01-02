@@ -159,3 +159,11 @@ file = 'crates/batchwright/src/memory.rs'
 find = 'ended.at.elapsed() <= time'
 replace = 'ended.at.elapsed() <= time.max(Duration::from_secs(900))'
 test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R21'
+what = 'Memory: what a refused call has left for the commit happens all the same'
+file = 'crates/batchwright/src/memory.rs'
+find = 'tx.at_the_end.truncate(savepoint);'
+replace = 'let _ = savepoint;'
+test = 'batchwright-testkit::memory::r21_a_transaction_goes_back_to_its_savepoint'

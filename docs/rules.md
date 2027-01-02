@@ -382,11 +382,11 @@ To blame are: a record that cannot be read, an item whose own function returned 
 because of its data. For the last kind the engine looks for the item, also if the limit is 0, so that the error can name it:
 it writes the first half of the chunk, then the rest, and does the same with a half that is refused. So whatever can be
 written is saved on the way. Behind a bad item it puts such pieces together again, up to as many items as it has written since
-the last bad one, so that a few of them in a large chunk cost few calls. An item is only blamed if the database refuses it on
-its own, in a transaction without any other item, after everything before it was saved, and twice in a row, because other
-processes write as well. Two items that only do not go together in one statement, such as two changes of the same row in an
-`insert .. on conflict do update`, are both written. One that needs a later item is to blame, because the chunk could have
-ended between the two.
+the last bad one, so that a few of them in a large chunk cost few calls. And once there was one in a chunk, a rest that has to
+be refused is not tried as a whole. An item is only blamed if the database refuses it on its own, in a transaction without any
+other item, after everything before it was saved, and twice in a row, because other processes write as well. Two items that
+only do not go together in one statement, such as two changes of the same row in an `insert .. on conflict do update`, are
+both written. One that needs a later item is to blame, because the chunk could have ended between the two.
 
 If the database has savepoints, a piece that is refused during this search costs no transaction. What the function has done is
 taken back, and its next call, with fewer items, finds the transaction as new. But what was written is saved at once, so a
@@ -396,8 +396,9 @@ connection would not find them. What is only checked at the end of a transaction
 
 Behind a savepoint the database can say something else than without one, for example if a function wants to choose the
 isolation level of its transaction. So nothing that it only says there counts. The whole chunk is tried without a savepoint
-first, and a bad item is refused without one the last time. An error of the database that would end the step has to come
-without one as well. If it does not, or if the item is written then, the part goes on without savepoints.
+first, and a bad item is refused without one before it is blamed. As long as the function has written nothing behind a
+savepoint, it has to be refused twice without one. An error of the database that would end the step has to come without one as
+well. If it does not, or if such an item is written then, the part goes on without savepoints.
 
 A function can say who is to blame. `bad(error)` blames the item, also if the error looks like a passing one.
 `fatal(error)` blames none, and the step ends at once, also if others wait for another try. If it has parts, this start

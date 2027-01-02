@@ -42,6 +42,11 @@ pub trait Database: Sized {
         self.process()
     }
 
+    /// Whether nothing bad has happened to this process so far. Then it has to do everything right at the first try.
+    fn had_luck(&self, _: &Self::Store) -> bool {
+        true
+    }
+
     /// Lets a process work until it returns, or until it dies.
     fn live<T>(
         &self,

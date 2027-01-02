@@ -157,13 +157,14 @@ pub(crate) trait Model: Sized + Send + Sync + 'static {
         Ok(parts.each(plan.workers, each).await?)
     }
 
-    /// Looks at what a start has done that nobody else has worked beside. `before` is how everything was in front of it.
+    /// Looks at what a start has done that nobody else has worked beside. `before` is how everything was in front of it. Without luck
+    /// there can be reasons for its end that are not in the items.
     fn look_at_start(
         &self,
         plan: &Plan,
         before: &Seen,
         now: &Seen,
-        ended: &Ended,
+        ended: (&Ended, bool),
     ) -> Result<(), Wrong>;
 
     /// Looks at what a completed run has done.
@@ -266,16 +267,20 @@ async fn run_one<M: Model, D: Database>(
         if let Some(wrong) = case.wrong() {
             return Err(wrong);
         }
+        let had_luck = database.had_luck(&store);
         if let Ended::Failed(error) = &ended {
-            let is_usual = [ErrorKind::Function, ErrorKind::Stopped].contains(&error.kind());
-            if !is_usual && !setting.has_faults {
+            let is_usual = match error.kind() {
+                ErrorKind::Function | ErrorKind::Stopped => true,
+                // Those before it can have died on the same part.
+                ErrorKind::GivenUp => setting.has_faults,
+                _ => false,
+            };
+            if had_luck && !is_usual {
                 return Err(format!("no start should end like this: {error:?}"));
             }
-        }
-        if let Ended::Failed(error) = &ended {
             unblock(database, case.common(), error).await?;
         }
-        case.look_at_start(&plan, &before, &now, &ended)?;
+        case.look_at_start(&plan, &before, &now, (&ended, had_luck))?;
         if let Ended::Completed(counts) = ended {
             case.look_at_end(&now, counts)?;
             return Ok(number);
@@ -391,6 +396,10 @@ struct Item {
     needs: Option<i64>,
     /// Who does not want it, if it is a bad one for the writer.
     refused_by: By,
+    /// The same one refuses it when the writer gets it alone, although it is a good one: somebody else was faster, and gives up then.
+    rival: Times,
+    /// The writer has a mistake, and fails because of it. That says nothing about the item.
+    mistake: Times,
 }
 
 /// Who refuses an item that is there to be written.
@@ -416,6 +425,8 @@ impl fmt::Display for Item {
             ("end", &self.end),
             ("lost", &self.lost),
             ("fatal", &self.fatal),
+            ("rival", &self.rival),
+            ("mistake", &self.mistake),
         ];
         for (name, times) in times.iter().filter(|(_, times)| times.left() > 0) {
             write!(f, ", {name} {}", times.left())?;
@@ -423,7 +434,7 @@ impl fmt::Display for Item {
         if self.left_out_later {
             write!(f, ", left out later")?;
         }
-        if self.what == What::BadEnd {
+        if self.what == What::BadEnd || self.rival.left() > 0 {
             write!(f, ", by {:?}", self.refused_by)?;
         }
         let others = [
@@ -448,7 +459,9 @@ struct Busy {
     work: u32,
     /// Of the receiver, with the times when there is no answer.
     end: u32,
+    /// Whether it is no use to go on with it, or the writer has a mistake.
     fatal: bool,
+    mistake: bool,
 }
 
 impl Item {
@@ -458,6 +471,7 @@ impl Item {
             work: self.work.left() + self.price.left(),
             end: self.end.left() + self.lost.left(),
             fatal: self.fatal.left() > 0,
+            mistake: self.mistake.left() > 0,
         }
     }
 }
@@ -505,6 +519,9 @@ impl Script {
                 value: None,
                 needs: None,
                 refused_by: random.pick(&[By::Writer, By::Database, By::Database, By::Commit]),
+                // Twice in a row, and it would be to blame.
+                rival: Times::new(u32::from(!calm && random.one_in(8))),
+                mistake: Times::new(u32::from(fatal && random.one_in(60))),
             };
             // Not both of them, so that the first statement for an item is the one that can be refused, and nothing of it stays.
             match random.below(4 * density) {
@@ -877,14 +894,12 @@ pub(crate) struct Common {
     has_prices: bool,
     /// Whether the source is like one of the crate.
     ours: bool,
-    /// Whether an error can come from the database, for no reason that is in the items.
-    has_faults: bool,
     calls: AtomicUsize,
     stop: Arc<Notify>,
 }
 
 impl Common {
-    fn new(random: &mut Random, seed: u64, setting: &Setting, fatal: bool) -> Self {
+    fn new(random: &mut Random, seed: u64, fatal: bool) -> Self {
         let is_split = random.one_in(2);
         let parts = if is_split { 1 + random.below(5) } else { 1 };
         let calm = random.one_in(4);
@@ -895,7 +910,6 @@ impl Common {
             is_split,
             has_prices: random.one_in(3),
             ours: random.one_in(2),
-            has_faults: setting.has_faults,
             calls: AtomicUsize::new(0),
             stop: Arc::default(),
         }

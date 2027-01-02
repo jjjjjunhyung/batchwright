@@ -53,6 +53,10 @@ impl Database for Faulty {
         }
     }
 
+    fn had_luck(&self, store: &Process) -> bool {
+        store.points().iter().all(|point| point.fault.is_none())
+    }
+
     async fn live<T>(&self, store: &Process, work: impl Future<Output = T>) -> Option<T> {
         store.live(work).await
     }
