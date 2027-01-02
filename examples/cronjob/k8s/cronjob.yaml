@@ -28,6 +28,9 @@ spec:
           - action: Ignore
             onPodConditions: [{ type: DisruptionTarget, status: "True" }]
       template:
+        metadata:
+          # For whoever looks: kubectl logs -l app=settle --prefix --tail=-1
+          labels: { app: settle }
         spec:
           # Not `OnFailure`: the rules above only hold for pods that are not started again in their place, and the log of each try stays.
           restartPolicy: Never
