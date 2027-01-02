@@ -300,7 +300,7 @@ fn answer(part: usize, item: i64) -> i64 {
 impl Model for Sends {
     fn new(random: &mut Random, seed: u64, setting: &Setting, fatal: bool) -> Self {
         Sends {
-            case: Common::new(random, seed, setting, fatal),
+            case: Common::new(random, seed, fatal),
             way: random.pick(&[Way::Chunk, Way::Each, Way::One]),
             doubt: random.pick(&[Doubt::Record, Doubt::Resend]),
             then: random.one_in(2),
@@ -358,7 +358,7 @@ impl Model for Sends {
         plan: &Plan,
         before: &Seen,
         now: &Seen,
-        ended: &Ended,
+        (ended, _): (&Ended, bool),
     ) -> Result<(), Wrong> {
         let what = |part: usize, item: i64| self.case.parts[part].of(item).what;
         self.case.look_at_rejects(plan, before, now, what)?;
