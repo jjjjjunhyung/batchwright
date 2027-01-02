@@ -1,0 +1,126 @@
+//! Needs PostgreSQL and RabbitMQ: `docker compose up -d --wait postgres rabbitmq`. Other addresses go into `BATCHWRIGHT_PG` and `AMQP`.
+
+use kit::{Db, new_name, run, server, signal};
+use lapin::options::{
+    BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions, QueueDeleteOptions,
+};
+use lapin::types::FieldTable;
+use lapin::{BasicProperties, Channel, Connection, ConnectionProperties};
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::time::sleep;
+
+const ALL: i64 = 20_000;
+
+fn amqp() -> String {
+    server("AMQP", "amqp://guest:guest@127.0.0.1:5672/%2f")
+}
+
+/// Both programs, with their database and their broker.
+fn program(path: &str, db: &Db, arg: &str) -> Command {
+    let mut program = Command::new(path);
+    program
+        .arg(arg)
+        .env("DATABASE_URL", &db.url)
+        .env("AMQP", amqp());
+    program
+}
+
+async fn send(channel: &Channel, queue: &str, id: Option<String>, body: String) {
+    let about = BasicProperties::default().with_delivery_mode(2);
+    let about = match id {
+        Some(id) => about.with_message_id(id.into()),
+        None => about,
+    };
+    let options = BasicPublishOptions::default();
+    let sent = channel.basic_publish("".into(), queue.into(), options, body.as_bytes(), about);
+    drop(sent.await.unwrap());
+}
+
+/// How many messages are there that nobody has at this moment.
+async fn left(channel: &Channel, queue: &str) -> u32 {
+    let options = QueueDeclareOptions {
+        passive: true,
+        ..QueueDeclareOptions::durable()
+    };
+    let queue = channel.queue_declare(queue.into(), options, FieldTable::default());
+    queue.await.unwrap().message_count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_message_counts_once_whoever_is_killed() {
+    let (db, queue) = (
+        Db::new(include_str!("../tables.sql")).await,
+        new_name("payments"),
+    );
+    let connection = Connection::connect(&amqp(), ConnectionProperties::default()).await;
+    let connection = connection.expect("there is no RabbitMQ, see compose.yml");
+    let channel = connection.create_channel().await.unwrap();
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .unwrap();
+    channel
+        .queue_declare(
+            queue.as_str().into(),
+            QueueDeclareOptions::durable(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let body = |n: i64| format!(r#"{{"account": "{}", "amount": {n}}}"#, n % 7);
+    for n in 0..ALL {
+        send(&channel, &queue, Some(format!("m{n}")), body(n)).await;
+        // The sender was not sure.
+        if n % 10 == 0 {
+            send(&channel, &queue, Some(format!("m{n}")), body(n)).await;
+        }
+    }
+    for n in 0..3 {
+        send(
+            &channel,
+            &queue,
+            Some(format!("broken {n}")),
+            "not a payment".into(),
+        )
+        .await;
+        send(&channel, &queue, None, body(1_000_000)).await;
+    }
+    channel.wait_for_confirms().await.unwrap();
+
+    let receive = || program(env!("CARGO_BIN_EXE_receive"), &db, &queue);
+    let work = |key| program(env!("CARGO_BIN_EXE_work"), &db, key);
+    let there = async || db.number("select count(*) from inbox").await;
+    let sum = async || {
+        db.number("select coalesce(sum(balance), 0)::bigint from account")
+            .await
+    };
+    for more in [0, 2_000] {
+        signal("KILL", &mut receive(), async || there().await > more).await;
+    }
+    run(&mut work("1")).await.with(0);
+    let (first, before) = (sum().await, there().await);
+    assert!(before < ALL / 2, "that was too late");
+    let is_empty = async || {
+        sleep(Duration::from_millis(50)).await;
+        there().await == ALL + 6 && left(&channel, &queue).await == 0
+    };
+    signal("KILL", &mut receive(), is_empty).await;
+
+    let all = ALL * (ALL - 1) / 2 + 3 * 1_000_000;
+    signal("KILL", &mut work("2"), async || sum().await > first).await;
+    assert!(sum().await < all, "that was too late");
+    run(&mut work("2")).await.with(0);
+    assert_eq!(sum().await, all);
+    let set_aside = "select count(*) from batchwright_reject where item = 'not a payment'";
+    assert_eq!(db.number(set_aside).await, 3);
+
+    // Those that were not acknowledged would be there again by now.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(left(&channel, &queue).await, 0);
+    channel
+        .queue_delete(queue.as_str().into(), QueueDeleteOptions::default())
+        .await
+        .unwrap();
+    db.remove().await;
+}
