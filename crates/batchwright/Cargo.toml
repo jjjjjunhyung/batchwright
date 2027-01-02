@@ -1,6 +1,6 @@
 [package]
 name = "batchwright"
-description = "Batch processing for async Rust, as Spring Batch does it for Java: chunk-oriented batch jobs that carry on where they were killed, with skip limits, parallel partitions and exactly-once writes to PostgreSQL, MySQL, MariaDB or MongoDB"
+description = "Restartable batch processing for async Rust, as Spring Batch does it for Java: batch jobs for imports, exports and ETL that carry on where they were killed, with chunks, retry, skip limits, parallel partitions and exactly-once writes to PostgreSQL, MySQL, MariaDB or MongoDB"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,8 +13,9 @@ rust-version = "1.85"
 keywords = ["batch", "batch-processing", "spring-batch", "etl", "job"]
 categories = ["asynchronous", "database"]
 
+# Everything that has a page. `cli` has none, and only takes time to build.
 [package.metadata.docs.rs]
-all-features = true
+features = ["mongodb", "mysql", "postgres", "testing"]
 
 [features]
 default = ["csv", "signal"]
