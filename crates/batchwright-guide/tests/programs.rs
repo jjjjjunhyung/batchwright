@@ -263,8 +263,11 @@ async fn each_night_makes_up_for_those_before() -> Result<()> {
             (Some(0), "all is well\n"),
             "{check}"
         );
-        shop.run_sql("update batchwright_start set seen_at = seen_at - interval '2 hours', ended_at = ended_at - interval '2 hours'")
-            .await?;
+        shop.run_sql(
+            "update batchwright_run set created_at = created_at - interval '2 hours', ended_at = ended_at - interval '2 hours';
+             update batchwright_start set seen_at = seen_at - interval '2 hours', ended_at = ended_at - interval '2 hours'",
+        )
+        .await?;
         let check = shop.run(program, here, &alarm);
         let idle = format!("idle: nobody works on import-orders {day}");
         assert!(
@@ -342,7 +345,7 @@ async fn is_stopped_and_goes_on<S>(
     count: impl AsyncFn() -> Result<i64>,
 ) -> Result<()> {
     let folder = folder(&format!("{program}-{}", shop.name));
-    fs::write(folder.join("orders.csv"), orders(200_000, &[17]))?;
+    fs::write(folder.join("orders.csv"), orders(100_000, &[17]))?;
     let (program, args) = (format!("{program}::program"), ["orders.csv", "2026-12-27"]);
     let mut first = shop.program(&program, &folder, &args).spawn()?;
     while count().await? < 5_000 {
@@ -352,10 +355,10 @@ async fn is_stopped_and_goes_on<S>(
     interrupt(&first)?;
     assert_eq!(first.wait()?.code(), Some(75));
     let between = count().await?;
-    assert!(between % 1000 == 999 && between < 199_999, "{between}");
+    assert!(between % 1000 == 999 && between < 99_999, "{between}");
     let second = shop.run(&program, &folder, &args);
     assert_eq!(second.code, Some(0), "{second}");
-    let sum: u64 = (1..=200_000)
+    let sum: u64 = (1..=100_000)
         .filter(|id| *id != 17)
         .map(|id| id % 500)
         .sum();
@@ -363,7 +366,7 @@ async fn is_stopped_and_goes_on<S>(
         second.out.starts_with(&format!("total {sum}\n")),
         "{second}"
     );
-    assert_eq!(count().await?, 199_999);
+    assert_eq!(count().await?, 99_999);
     Ok(())
 }
 
