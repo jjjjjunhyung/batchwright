@@ -1032,6 +1032,21 @@ test = 'batchwright::postgres::r33_a_start_can_meet_the_moment_in_which_its_old_
 
 [[change]]
 rule = 'R33'
+what = 'PostgreSQL: a start fails if the run is deleted before it hears what was done in it'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+            if let Some(totals) = totals {
+                break (run, state, params, value, totals);
+            }
+'''
+replace = '''
+            let totals = totals.ok_or(sqlx::Error::RowNotFound)?;
+            break (run, state, params, value, totals);
+'''
+test = 'batchwright::postgres::r33_a_run_can_be_deleted_before_a_start_hears_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
 what = 'PostgreSQL: a start that was refused hides the one that works'
 file = 'crates/batchwright/src/postgres/statements.rs'
 find = 'order by is_alive desc, case when'
@@ -1186,16 +1201,16 @@ test = 'batchwright::postgres::r38_a_note_that_waits_does_not_hold_up_the_heartb
 rule = 'R33'
 what = 'PostgreSQL: the end of a run does not say what was done in it'
 file = 'crates/batchwright/src/postgres.rs'
-find = 'true => Finished::Completed(Self::totals(known, tx, run).await?),'
-replace = 'true => Finished::Completed(Totals::default()),'
+find = 'Ok(Finished::Completed(totals.expect("the run is locked")))'
+replace = 'Ok(Finished::Completed(totals.map(|_| Totals::default()).unwrap_or_default()))'
 test = 'batchwright::postgres::r33_the_end_of_a_run_says_what_was_done_in_it'
 
 [[change]]
 rule = 'R33'
 what = 'PostgreSQL: whoever opens a run that is completed does not hear what was done in it'
 file = 'crates/batchwright/src/postgres.rs'
-find = 'totals = Self::totals(known, connection, run).await?;'
-replace = 'totals.left_out = 0;'
+find = '"completed" => Self::totals(known, connection, run).await?,'
+replace = '"completed" => Some(Totals::default()),'
 test = 'batchwright::postgres::r33_the_end_of_a_run_says_what_was_done_in_it'
 
 [[change]]

@@ -1073,7 +1073,7 @@ impl Pg {
             Err(e) if code(&e).as_deref() == Some("42P01") => return Err(no_tables()),
             Err(e) => return Err(e.into()),
         }
-        let (run, state, params, value) = loop {
+        let (run, state, params, value, totals) = loop {
             for sql in [
                 "insert into batchwright_run (job, key, params) select $1, $2, $3::json
                     where not exists (select from batchwright_run where job = $1 and key = $2) on conflict do nothing",
@@ -1096,16 +1096,21 @@ impl Pg {
             let found: Option<(i64, String, Option<String>, Option<String>)> =
                 query.fetch_optional(&mut *connection).await?;
             // Somebody can have begun the run anew since the update, or have deleted it. This can have waited for the end of that.
-            if let Some((run, state, Some(params), value)) = found {
-                break (run, state, params, value);
+            let Some((run, state, Some(params), value)) = found else {
+                continue;
+            };
+            let totals = match state.as_str() {
+                "completed" => Self::totals(known, connection, run).await?,
+                _ => Some(Totals::default()),
+            };
+            // It can have been deleted since then as well.
+            if let Some(totals) = totals {
+                break (run, state, params, value, totals);
             }
         };
-        let (mut other, mut totals) = (None, Totals::default());
+        let mut other = None;
         let state = match state.as_str() {
-            "completed" => {
-                totals = Self::totals(known, connection, run).await?;
-                RunState::Completed(json(value)?.unwrap_or_default())
-            }
+            "completed" => RunState::Completed(json(value)?.unwrap_or_default()),
             "abandoned" => RunState::Abandoned,
             "open" => {
                 let sql = if alone { ALONE } else { START };
@@ -1131,13 +1136,21 @@ impl Pg {
         })
     }
 
-    async fn totals(known: &Known, connection: &mut PgConnection, run: i64) -> Result<Totals> {
+    /// What was done in the run, if it is still there.
+    async fn totals(
+        known: &Known,
+        connection: &mut PgConnection,
+        run: i64,
+    ) -> Result<Option<Totals>> {
         let query = sqlx::query(known.sql(&statements::totals())).bind(run);
-        let row = query.fetch_one(connection).await?;
-        Ok(Totals {
-            counts: counts(&row, 0)?,
-            left_out: count(&row, 4)?,
-        })
+        let row = query.fetch_optional(connection).await?;
+        let totals = row.map(|row| {
+            Result::Ok(Totals {
+                counts: counts(&row, 0)?,
+                left_out: count(&row, 4)?,
+            })
+        });
+        totals.transpose()
     }
 
     /// In a transaction that waits. If this returns `false`, nothing of it is to stay.
@@ -1268,10 +1281,11 @@ impl Pg {
             .bind(ending)
             .bind(failure);
         query.execute(&mut *tx).await?;
-        Ok(match is_completed {
-            true => Finished::Completed(Self::totals(known, tx, run).await?),
-            false => Finished::Ended,
-        })
+        if !is_completed {
+            return Ok(Finished::Ended);
+        }
+        let totals = Self::totals(known, tx, run).await?;
+        Ok(Finished::Completed(totals.expect("the run is locked")))
     }
 
     async fn split_on(

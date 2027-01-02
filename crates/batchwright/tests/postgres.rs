@@ -2561,3 +2561,28 @@ fn r33_a_start_can_meet_the_moment_in_which_its_old_run_is_deleted() {
         assert_eq!((next.value, next.already_completed), (2, false));
     });
 }
+
+/// Somebody deletes the old run after the start has found it, and before it has heard what was done in it. So this one begins a new run as
+/// well.
+#[test]
+fn r33_a_run_can_be_deleted_before_a_start_hears_what_was_done_in_it() {
+    run(database(), async |db: &Postgres| {
+        let store = db.process().await;
+        let done = Job::new("job", 1).run(&store, async |_| Ok(1)).await;
+        let _ = done.expect("the first run");
+        // Until this is over everybody finds the run, but nobody can ask what was set aside in it.
+        let mut delete = db.pool.begin().await.expect("no transaction");
+        let lock = sqlx::query("lock table batchwright_reject in access exclusive mode");
+        lock.execute(&mut *delete).await.expect("it is not locked");
+        let ends = async {
+            sleep(Duration::from_millis(300)).await;
+            let deleted = sqlx::query("delete from batchwright_run");
+            deleted.execute(&mut *delete).await.expect("no run");
+            delete.commit().await.expect("it is deleted");
+        };
+        let next = Job::new("job", 1).run(&store, async |_| Ok(2));
+        let (next, ()) = tokio::join!(next, ends);
+        let next = next.expect("the next run");
+        assert_eq!((next.value, next.already_completed), (2, false));
+    });
+}
