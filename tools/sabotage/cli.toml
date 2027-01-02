@@ -36,8 +36,8 @@ test = 'batchwright::bins::tests::r40_nobody_sees_the_password'
 rule = 'R40'
 what = 'nobody hears that the way to another computer is open to everybody'
 file = 'crates/batchwright/src/bin/batchwright.rs'
-find = 'if !is_on_this_computer(address, &options) && !says_whether_tls(address) {'
-replace = 'if address.is_empty() && !is_on_this_computer(address, &options) && !says_whether_tls(address) {'
+find = 'if !says && !is_on_this_computer(address, &options) {'
+replace = 'if !says && address.is_empty() && !is_on_this_computer(address, &options) {'
 test = 'batchwright::cli::r40_wrong_arguments_need_no_database'
 
 [[change]]

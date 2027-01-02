@@ -131,7 +131,8 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
     match scheme {
         Some("postgres" | "postgresql") => {
             let options = read(address, address.parse::<PgConnectOptions>())?;
-            if !is_on_this_computer(address, &options) && !says_whether_tls(address) {
+            let says = says_whether_tls(address) || std::env::var_os("PGSSLMODE").is_some();
+            if !says && !is_on_this_computer(address, &options) {
                 let what = "the address does not say whether the way to the server has to be encrypted. Add `?sslmode=verify-full` for TLS \
                             to a server with the right certificate, `?sslmode=require` for TLS to any server, or `?sslmode=disable`";
                 return Err(Trouble::Wrong(what.into()));
@@ -151,8 +152,8 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
             let store = Mongo::connect(address, &name).await.map_err(failed)?;
             Ok(operates(&store, args, address).await)
         }
-        // Another database comes here, such as `mysql`. If its driver goes on without TLS when the server has none, the address has to say
-        // what it wants, as above.
+        // Another database comes here, such as `mysql`. If its driver goes on without TLS when the server has none, and says nothing, the address
+        // has to say what it wants, as above. `is_this_computer` and `says_whether_tls` are for this one as well.
         _ => {
             let what = "the address has to begin with `postgres://` or `mongodb://`, which says what database it is";
             Err(Trouble::Wrong(what.into()))
@@ -176,7 +177,7 @@ fn settings(address: &str) -> impl Iterator<Item = (&str, &str)> {
     settings.map(|setting| setting.split_once('=').unwrap_or((setting, "")))
 }
 
-/// Whether nobody can listen on the way to the server.
+/// Whether nobody can listen on the way to this server of PostgreSQL.
 fn is_on_this_computer(address: &str, options: &PgConnectOptions) -> bool {
     // This goes before the name of the host.
     if settings(address).any(|(name, _)| name == "hostaddr")
@@ -185,15 +186,17 @@ fn is_on_this_computer(address: &str, options: &PgConnectOptions) -> bool {
         return false;
     }
     let host = options.get_host();
+    options.get_socket().is_some() || host.starts_with('/') || is_this_computer(host)
+}
+
+fn is_this_computer(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let is_loopback = || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
-    options.get_socket().is_some() || host.starts_with('/') || host == "localhost" || is_loopback()
+    host == "localhost" || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
 }
 
 /// Without this sqlx goes on without TLS if the server does not have it, and says nothing.
 fn says_whether_tls(address: &str) -> bool {
     settings(address).any(|(name, _)| ["sslmode", "ssl-mode"].contains(&name))
-        || std::env::var_os("PGSSLMODE").is_some()
 }
 
 /// What the driver has made of the address. If it cannot read it, its error can have a piece of the password in it, because that has a
