@@ -260,7 +260,10 @@ async fn run_one<M: Model, D: Database>(
             sleep(Duration::from_secs(60)).await;
         }
         let looker = database.process().await;
-        let now = Seen::look(database, &looker, case.common()).await?;
+        let now = match ended {
+            Ended::Dropped => Seen::settled(database, &looker, case.common()).await?,
+            _ => Seen::look(database, &looker, case.common()).await?,
+        };
         if tells {
             println!("    {ended:?}\n    {now}");
         }
@@ -837,6 +840,24 @@ impl Seen {
         seen.counts = steps.first().map(|step| step.counts).unwrap_or_default();
         seen.state = info.state;
         Ok(seen)
+    }
+
+    /// The same after a start that was dropped. Its last commit can be on its way to a real database, and come in the middle of a look: then
+    /// the rows would be those from before, and the rejects not. So this looks until nothing changes any more.
+    async fn settled<D: Database>(
+        database: &D,
+        store: &D::Store,
+        case: &Common,
+    ) -> Result<Seen, Wrong> {
+        let mut seen = Seen::look(database, store, case).await?;
+        loop {
+            sleep(Duration::from_millis(30)).await;
+            let now = Seen::look(database, store, case).await?;
+            if now.to_string() == seen.to_string() {
+                return Ok(now);
+            }
+            seen = now;
+        }
     }
 
     fn kind(&self, part: usize, item: i64) -> Option<&str> {
