@@ -114,6 +114,24 @@ jobs:
       # Processes with both versions share their runs and are killed, in the same 150 cases on each database.
       - run: cargo test -- --nocapture
 
+  public-functions:
+    name: public functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Every version of it knows the newest Rust of its time, and dependabot brings in a newer one each month.
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-semver-checks
+          fallback: none
+      # Nothing that programs use goes away between 1.0.0 and 2.0.0. Before that this only shows what does.
+      - run: python3 tools/public_functions.py
+
   msrv:
     name: ${{ matrix.features }} on Rust ${{ matrix.rust }}
     strategy:
