@@ -114,7 +114,8 @@ rules, and not from the code:
 
 - Small jobs are run with a fault at every single call to the database, and with pairs of faults: the process dies,
   freezes, loses the answer or loses its connection, or the database loses its last commits.
-- Real processes are killed, frozen and cut off in the middle of a COMMIT, on real databases.
+- Real processes are killed, frozen and cut off in the middle of a COMMIT, on real databases. [Every night][nightly] a
+  job loads more than 400,000 rows of real data like this, and the tables are compared with the files, row for row.
 - Processes with this version and with 0.1.0 share a run and are killed again and again, because a run that is open has
   to survive an update.
 - [A list of more than a thousand changes][sabotage] breaks the rules in the code, one after the other. Each time a test
@@ -137,8 +138,7 @@ Something else is the better choice
   row goes through a function of yours.
 - for starting programs at a certain time. That is the work of a scheduler, such as cron or a CronJob of Kubernetes. The
   two go together well: the scheduler starts the job, and the job does the rest.
-- for processes that wait for days until a person or another company has answered. That is the work of a workflow
-  engine.
+- for work that waits for days until a person or another company has answered. That is the work of a workflow engine.
 - if the rows have to go into another database than those below. A step can read from there with a source of yours, and
   can write a file for its loader, but "exactly once" only holds where the history is.
 
@@ -149,7 +149,7 @@ Something else is the better choice
 | `.read(..).write(..)` | writes items into the database, in chunks | exactly once |
 | `.tx(..)` | does something in one transaction | exactly once |
 | `.read(..).write_to(..)` | writes items into a file, which gets its name when it is whole | exactly once |
-| `.read(..).send_one(..)` | sends items somewhere else, with a call for each. `.send_each(..)` and `.send(..)` take many at once | once. After a crash those in doubt go out again or are recorded, as you say |
+| `.read(..).send_one(..)` | sends items somewhere else, with a call for each. `.send_each(..)` and `.send(..)` take many at once | once. After a crash those in doubt go out again or are recorded, whichever you have chosen |
 | `.run(..)` | anything else | at least once |
 | `.parts(..).each(..)` | any of these for the partitions of a step, many at the same time | as above |
 
@@ -163,7 +163,7 @@ server starts a job beside its other work with `Job::spawn`.
 ## Skip and retry
 
 A database that is away, a deadlock and a lost connection are tried again without asking. Every other error of a
-function is about the item it was called for, unless the function says something else:
+function for one item is about this item, unless the function says something else:
 
 | The function returns | What happens |
 |---|---|
@@ -208,7 +208,7 @@ Every start says through [tracing](https://crates.io/crates/tracing) what it doe
 was set aside and why it tries something again. `Job::watch` gives the numbers to your metrics, and there is an example
 for Prometheus and one for OpenTelemetry.
 
-The database has the same for later. `operate(&store, args)` gives your program the commands to ask for it, with one
+The database keeps the same for later. `operate(&store, args)` gives your program the commands to ask for it, with one
 line, and `cargo install batchwright --features cli` installs them as a program:
 
 ```text
@@ -246,6 +246,7 @@ away.
 - [Examples][examples]: a nightly job in Kubernetes, Kafka, a queue, XML, Avro, metrics
 - [The tables, what to ask them, and which rights a role needs][tables]
 - [Spring Batch and this crate, word by word][spring-batch]
+- [A benchmark][bench] that measures what a job costs beside a loop that was written by hand
 - [The changelog][changelog], and [how to help][contributing]
 
 ## License
@@ -258,11 +259,13 @@ defined in the Apache-2.0 license, shall be dual licensed as above, without any 
 [overview]: https://raw.githubusercontent.com/jjjjjunhyung/batchwright/main/assets/overview.svg
 [guide]: https://docs.rs/batchwright/latest/batchwright/guide/
 [rules]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
+[nightly]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/nightly.py
 [sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
 [tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
 [stability]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/stability.md
 [spring-batch]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/spring-batch.md
 [examples]: https://github.com/jjjjjunhyung/batchwright/tree/main/examples
+[bench]: https://github.com/jjjjjunhyung/batchwright/tree/main/crates/batchwright-bench
 [contributing]: https://github.com/jjjjjunhyung/batchwright/blob/main/CONTRIBUTING.md
 [changelog]: https://github.com/jjjjjunhyung/batchwright/blob/main/CHANGELOG.md
 [apache]: https://github.com/jjjjjunhyung/batchwright/blob/main/LICENSE-APACHE
