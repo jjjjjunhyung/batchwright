@@ -83,15 +83,19 @@
 //!
 //! | The mistake | What to do |
 //! |---|---|
-//! | something is changed outside of steps, such as a table that is emptied first | that is a step as well. What is outside is done by every start |
+//! | something is changed outside of steps, such as a table that is emptied first | do it in a step. Every start does what is outside |
 //! | `run(async \|_again\| ..)` for something that must not be done twice | look whether it was done, or send a key by which the receiver knows it |
-//! | `if again { return Ok(()) }` | `again` says that it may have been done, and it can be half done |
-//! | something is sent by the function of a `write` or a `tx` | a step of its own that sends |
+//! | `if again { return Ok(()) }` | `again` says that it may have been done. It can also be half done, or not at all |
+//! | the function of a `write` or a `tx` sends something | send it in a step of its own |
 //! | rows are written over another connection than `tx`, or into a file | use `tx`. Nothing takes back what is written elsewhere |
 //! | a number is counted in a variable, or a step leaves something in one | let the step return it, or read it from the database |
 //! | a clock or a random number in the key, in the parameters or in the name of a step | take them from outside, or let a step make them |
-//! | the job goes on after an error that it has not looked at | `?`, or [`go_on_without`](Cx::go_on_without) |
-//! | a function of a `tx` or a `write` takes something away that it needs the second time | let it copy that |
+//! | the job goes on after an error that it has not looked at | use `?`, or [`go_on_without`](Cx::go_on_without) |
+//! | the function of a `tx` or a `write` takes something away that it needs the second time | let it copy that |
+//!
+//! A step that sends can only promise one of two things, and the test has to ask for the right one. With [`Doubt::Resend`](crate::Doubt::Resend)
+//! each item arrives once or more often. With [`Doubt::Record`](crate::Doubt::Record) it arrives once or is in doubt, and then it is among the
+//! [`rejects`](Store::rejects) of the run.
 #![cfg_attr(feature = "postgres", doc = include_str!("testing/postgres.md"))]
 #![cfg_attr(feature = "mongodb", doc = include_str!("testing/mongodb.md"))]
 //!
@@ -142,7 +146,7 @@
 //!   program. A connection of a pool that the program does not make itself keeps its session, with the locks that belong to that.
 //! - What a `Drop` of the program does. The functions are dropped when the process dies, and a file that is deleted by that stays after a real
 //!   crash.
-//! - Tasks that the program has made itself with `tokio::spawn`. They go on.
+//! - Tasks and threads that the program has made itself, such as with `tokio::spawn`. They go on.
 //! - A crash in the middle of a function that does not wait for anything. So let what stands for the outside wait for a moment after each
 //!   thing that it does, as [`Fake::send`] does.
 //! - A process that was only frozen and goes on, while another one has taken over. What a [`run`](crate::Step::run) does then can be done by both at

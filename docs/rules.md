@@ -751,8 +751,9 @@ goes wrong:
 - The start is asked to stop (R29): once it has a part, and in front of each save.
 
 After that the program is started again until it returns without an error, and then the test looks at what is there. A program that is not
-done after ten starts fails the test. So does a start that takes longer than a minute and twenty times as long as the one without a crash, or
-longer than ten seconds if the clock of the test is paused. And so does a test in which no job has done anything, because that says nothing.
+done after ten starts fails the test, and so does a start that does not come to its end. It has a minute for that, or ten seconds if the clock of
+the test is paused, and in any case twenty times as long as the longest one without a crash. A test in which no job has done anything fails as
+well, because it says nothing.
 
 What dies does not clean up. Its functions are dropped where they are. Its transactions go away with them and not with a call, so the
 database undoes them. Its parts are not given back, and its start has no end. But nobody waits for a lease: those of the dead process are made so

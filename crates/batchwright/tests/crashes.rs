@@ -121,6 +121,35 @@ async fn r39_postgresql_undoes_what_the_dead_has_not_saved() -> Result<()> {
     .await
 }
 
+/// As `main` does it. Then nothing at all is left of a dead process, also not its connections.
+#[tokio::test]
+async fn r39_a_program_can_connect_by_itself() -> Result<()> {
+    on_postgres(async |store| {
+        let options = store.pool().connect_options();
+        let crashes = at_every_crash(async |crash| {
+            sqlx::query("truncate rows").execute(store.pool()).await?;
+            let program = async || {
+                let store = Pg::new(PgPool::connect_lazy_with((*options).clone()));
+                let job = async |cx: Cx<PgTx>| {
+                    let new = cx.step("load").read(list("rows", vec![1, 2, 3]));
+                    new.write(async |tx, rows| insert(tx, rows).await).await?;
+                    Ok(())
+                };
+                let job = Job::new("import", crash.number()).run(&store, job);
+                job.await.map(drop)
+            };
+            crash.run(program).await?;
+            let rows = sqlx::query_scalar("select count(*) from rows");
+            let rows: i64 = rows.fetch_one(store.pool()).await?;
+            assert_eq!(rows, 3);
+            Ok(())
+        });
+        assert!(crashes.await > 10);
+        Ok(())
+    })
+    .await
+}
+
 /// A writer that does not use its transaction. Without a crash nobody sees that.
 #[tokio::test]
 async fn r39_finds_rows_over_another_connection_to_postgresql() -> Result<()> {

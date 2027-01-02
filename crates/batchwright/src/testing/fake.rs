@@ -56,7 +56,8 @@ impl<T: Clone + Send + 'static> Fake<T> {
         Self::default()
     }
 
-    /// Adds rows as a part of the transaction. They are there once that is committed, and never if it is not.
+    /// Adds rows as a part of the transaction. They are there once that is committed, and never if it is not. This has the form of a function
+    /// for [`write`](crate::Reading::write), which could also fail.
     pub async fn write(&self, tx: &mut MemoryTx, rows: &[T]) -> Result<()> {
         let (all, rows) = (Arc::clone(&self.0), rows.to_vec());
         tx.on_commit(move || lock(&all).extend(rows));
@@ -64,7 +65,7 @@ impl<T: Clone + Send + 'static> Fake<T> {
     }
 
     /// Adds items one after the other. Each is there at once, and nothing takes it back. After each of them this waits for a moment, in
-    /// which the process can die.
+    /// which the process can die. So it is like a mail for each of them, or a line in a file.
     pub async fn send(&self, items: &[T]) -> Result<()> {
         for item in items {
             lock(&self.0).push(item.clone());
