@@ -8,5 +8,3 @@
   and as many rows in a transaction. Each week it looks whether something has become slower.
 - From 1.0.0 on every change is compared with the last published version: no function may be gone, and none may need or return another
   type. So nothing that a program uses goes away within 1.x.
-- A version with a hyphen, such as 1.1.0-rc.1, is a candidate for those who want to try it. Cargo only takes it if a program names it, and
-  GitHub shows it as a prerelease.
