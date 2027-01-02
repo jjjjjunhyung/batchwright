@@ -2,15 +2,14 @@
 //!
 //! What goes wrong if this is left out:
 //!
-//! - **The end.** Others write into the topic all the time, so a step without an end of its own never ends. Each part has the offset up to
-//!   which it reads, from before the first start.
-//! - **Offsets without a message.** The marks at the end of a transaction have one, and so has what was aborted or compacted. If the last
-//!   one of a part is among them, whoever waits for its message waits for ever. So the client has to say that it has come to the end of
-//!   the partition.
-//! - **Messages that expire** before the next start. Unless the client is told otherwise it goes on with the newest one then, and
-//!   nobody hears of those in between.
-//! - **A topic that is made anew** under the same name. Its offsets begin at 0 again, so a saved one means something else. So the source
-//!   describes itself with the id of the topic.
+//! - **An end of its own.** Others write into the topic all the time, so a step that reads to the end of the partition never ends. Each
+//!   part has the offset up to which it reads, from the moment at which the messages were given to the run.
+//! - **Offsets without a message.** The marks at the end of a transaction have one each, and what was aborted or compacted leaves gaps. If the
+//!   last offset of a part has no message, whoever waits for it waits for ever. So the client has to say that it is at the end.
+//! - **Messages that expire** before the next start. Unless the client is told otherwise it goes on with the newest one then, and nobody
+//!   hears of those in between.
+//! - **A topic that is made anew** under the same name. Its offsets begin at 0 again, so a saved one means another message. So the source
+//!   knows the topic by its id.
 
 use crate::topic_id::topic_id;
 use batchwright::{Error, ErrorKind, Reader, Record, Result, Source, passing};
@@ -61,7 +60,8 @@ impl Kafka {
         // The client wants the name of a group that it may use, although nothing is kept for it.
         config.set("group.id", "batchwright");
         config.set("enable.auto.commit", "false");
-        // What was aborted is left out, and a partition ends in front of the first transaction that is still open.
+        // What was aborted is left out, and a partition ends in front of the first transaction that is still open. Its messages and those
+        // behind it are for a later run.
         config.set("isolation.level", "read_committed");
         config.set("enable.partition.eof", "true");
         config.set("auto.offset.reset", "error");
@@ -183,9 +183,7 @@ impl Reader for MessagesReader {
         if self.next >= self.to {
             return Ok(None);
         }
-        // A client whose topic was deleted says nothing for a long time. After this one the engine asks the source anew what it is.
-        let next = tokio::time::timeout(2 * ANSWER, self.consumer.recv());
-        match next.await? {
+        match self.consumer.recv().await {
             Ok(message) if message.offset() < self.to => {
                 let offset = message.offset();
                 self.next = offset + 1;
@@ -195,6 +193,7 @@ impl Reader for MessagesReader {
                 self.next = self.to;
                 Ok(None)
             }
+            // The engine opens the source anew then, and hears that the topic was deleted or what has expired.
             Err(error) => Err(passing(error)),
         }
     }

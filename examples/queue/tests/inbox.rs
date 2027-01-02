@@ -10,19 +10,16 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-const ALL: i64 = 20_000;
+const ALL: i64 = 60_000;
 
 fn amqp() -> String {
     server("AMQP", "amqp://guest:guest@127.0.0.1:5672/%2f")
 }
 
-/// Both programs, with their database and their broker.
-fn program(path: &str, db: &Db, arg: &str) -> Command {
+/// One of the two programs, with its database and its broker.
+fn program(path: &str, db: &Db) -> Command {
     let mut program = Command::new(path);
-    program
-        .arg(arg)
-        .env("DATABASE_URL", &db.url)
-        .env("AMQP", amqp());
+    program.env("DATABASE_URL", &db.url).env("AMQP", amqp());
     program
 }
 
@@ -88,8 +85,12 @@ async fn each_message_counts_once_whoever_is_killed() {
     }
     channel.wait_for_confirms().await.unwrap();
 
-    let receive = || program(env!("CARGO_BIN_EXE_receive"), &db, &queue);
-    let work = |key| program(env!("CARGO_BIN_EXE_work"), &db, key);
+    let receive = || {
+        let mut program = program(env!("CARGO_BIN_EXE_receive"), &db);
+        program.arg(&queue);
+        program
+    };
+    let work = || program(env!("CARGO_BIN_EXE_work"), &db);
     let there = async || db.number("select count(*) from inbox").await;
     let sum = async || {
         db.number("select coalesce(sum(balance), 0)::bigint from account")
@@ -98,7 +99,7 @@ async fn each_message_counts_once_whoever_is_killed() {
     for more in [0, 2_000] {
         signal("KILL", &mut receive(), async || there().await > more).await;
     }
-    run(&mut work("1")).await.with(0);
+    run(&mut work()).await.with(0);
     let (first, before) = (sum().await, there().await);
     assert!(before < ALL / 2, "that was too late");
     let is_empty = async || {
@@ -108,12 +109,20 @@ async fn each_message_counts_once_whoever_is_killed() {
     signal("KILL", &mut receive(), is_empty).await;
 
     let all = ALL * (ALL - 1) / 2 + 3 * 1_000_000;
-    signal("KILL", &mut work("2"), async || sum().await > first).await;
+    signal("KILL", &mut work(), async || sum().await > first).await;
     assert!(sum().await < all, "that was too late");
-    run(&mut work("2")).await.with(0);
+    // It goes on with the messages of the one that was killed.
+    run(&mut work()).await.with(0);
     assert_eq!(sum().await, all);
     let set_aside = "select count(*) from batchwright_reject where item = 'not a payment'";
     assert_eq!(db.number(set_aside).await, 3);
+
+    // Somebody has repaired one of these.
+    let payment = r#"{ "account": "1", "amount": 1000000 }"#;
+    let repaired = format!("update inbox set body = '{payment}', run = null where id = 'broken 1'");
+    db.run(&repaired).await;
+    run(&mut work()).await.with(0);
+    assert_eq!(sum().await, all + 1_000_000);
 
     // Those that were not acknowledged would be there again by now.
     sleep(Duration::from_millis(500)).await;

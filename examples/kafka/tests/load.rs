@@ -111,9 +111,9 @@ const DIFFERENT: &str = "select count(distinct body) from message";
 async fn a_killed_run_goes_on_and_each_message_is_there_once() {
     let (db, topic) = (Db::new(TABLES).await, Topic::new(3).await);
     let (producer, is_over) = (topic.producer(), AtomicBool::new(false));
-    topic.fill(&producer, 0..60_000, 3).await;
+    topic.fill(&producer, 0..150_000, 3).await;
     let others = async {
-        let mut next = 60_000;
+        let mut next = 150_000;
         while !is_over.load(Relaxed) {
             topic.fill(&producer, next..next + 10, 3).await;
             next += 10;
@@ -121,24 +121,24 @@ async fn a_killed_run_goes_on_and_each_message_is_there_once() {
         i64::from(next)
     };
     let job = async {
-        let some = async || db.number(ALL).await > 5_000;
+        let some = async || db.number(ALL).await > 0;
         let killed = signal("KILL", &mut load(&db, &topic, "1"), some).await;
         assert_eq!(killed.code, None);
         let before = db.number(ALL).await;
-        assert!(before < 60_000, "that was too late");
+        assert!(before < 150_000, "that was too late");
 
-        // Two processes, which share the partitions.
-        let (mut one, mut other) = (load(&db, &topic, "1"), load(&db, &topic, "1"));
+        // Two processes for the next run. They go on with this one first, and share its partitions.
+        let (mut one, mut other) = (load(&db, &topic, "2"), load(&db, &topic, "2"));
         let (one, other) = tokio::join!(run(&mut one), run(&mut other));
         one.with(0);
         other.with(0);
-        assert!(db.number(ALL).await >= 60_000);
+        assert!(db.number(ALL).await >= 150_000);
         is_over.store(true, Relaxed);
     };
     let (written, ()) = tokio::join!(others, job);
     assert!(db.number(ALL).await < written, "nothing has come meanwhile");
 
-    run(&mut load(&db, &topic, "2")).await.with(0);
+    run(&mut load(&db, &topic, "3")).await.with(0);
     assert_eq!(
         (db.number(ALL).await, db.number(DIFFERENT).await),
         (written, written)
@@ -190,30 +190,31 @@ async fn transactions_leave_gaps() {
 async fn messages_that_have_expired_are_missed() {
     let (db, topic) = (Db::new(TABLES).await, Topic::new(1).await);
     let producer = topic.producer();
-    topic.fill(&producer, 0..60_000, 1).await;
-    let some = async || db.number(ALL).await > 5_000;
+    topic.fill(&producer, 0..200_000, 1).await;
+    let some = async || db.number(ALL).await > 0;
     signal("TERM", &mut load(&db, &topic, "1"), some)
         .await
         .with(75);
     let before = db.number(ALL).await;
-    assert!(before < 50_000, "that was too late");
+    assert!(before < 190_000, "that was too late");
 
-    topic.expire(50_000).await;
+    topic.expire(190_000).await;
     // Every start ends like this, and nobody takes the rest for all there was.
     for _ in 0..2 {
         let text = run(&mut load(&db, &topic, "1")).await.with(1);
         assert!(
             text.contains(&format!(
-                "the run still has to read from {before} to 60000 of partition 0"
+                "the run still has to read from {before} to 200000 of partition 0"
             )),
             "{text}"
         );
     }
     assert_eq!(db.number(ALL).await, before);
 
-    // The same between two runs.
-    topic.fill(&producer, 60_000..60_100, 1).await;
-    topic.expire(60_050).await;
+    // The same between two runs. The next one would go on with the first one before, so somebody has to give that up.
+    topic.fill(&producer, 200_000..200_100, 1).await;
+    topic.expire(200_050).await;
+    db.give_up(&format!("load {}", topic.name), "1").await;
     let text = run(&mut load(&db, &topic, "2")).await.with(1);
     let (_, sql) = text
         .rsplit_once("To go on with those that are there: ")
@@ -228,11 +229,11 @@ async fn messages_that_have_expired_are_missed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_topic_that_was_made_anew_is_another_one() {
     let (db, topic) = (Db::new(TABLES).await, Topic::new(1).await);
-    topic.fill(&topic.producer(), 10_000..90_000, 1).await;
-    // In the middle of a start, which would wait for ever for the next message.
+    topic.fill(&topic.producer(), 100_000..400_000, 1).await;
+    // In the middle of a start. The client hears nothing any more, and says so after half a minute.
     let mut first = load(&db, &topic, "1");
     let delete = async {
-        while db.number(ALL).await < 5_000 {
+        while db.number(ALL).await == 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         topic.delete().await;
@@ -241,20 +242,21 @@ async fn a_topic_that_was_made_anew_is_another_one() {
     let text = ended.with(1);
     assert!(text.contains("Unknown topic"), "{text}");
     let before = db.number(ALL).await;
-    assert!(before < 80_000, "that was too late");
+    assert!(before < 300_000, "that was too late");
 
     topic.make(1).await;
     // It has more messages than the old one, so the offsets alone would not show it.
-    topic.fill(&topic.producer(), 100_000..190_000, 1).await;
+    topic.fill(&topic.producer(), 500_000..850_000, 1).await;
     for _ in 0..2 {
         let text = run(&mut load(&db, &topic, "1")).await.with(78);
         assert!(text.contains("was deleted and made anew"), "{text}");
     }
     assert_eq!(db.number(ALL).await, before);
 
+    db.give_up(&format!("load {}", topic.name), "1").await;
     run(&mut load(&db, &topic, "2")).await.with(0);
-    let new = "select count(*) from message where body >= lpad('100000', 200, '0')::bytea";
-    assert_eq!(db.number(new).await, 90_000);
+    let new = "select count(*) from message where body >= lpad('500000', 200, '0')::bytea";
+    assert_eq!(db.number(new).await, 350_000);
     topic.delete().await;
     db.remove().await;
 }

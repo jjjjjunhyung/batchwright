@@ -5,15 +5,15 @@
 //!
 //! # What an alarm looks at
 //!
-//! At `batch.starts` with `batch.ending = completed`: if there was none in the last 26 hours, a job that runs every night has failed, hangs
-//! or was never started. Nobody keeps the last value of a number once the program is gone, as a Pushgateway does for Prometheus. So
-//! an alarm that only compares a value is silent when nothing comes, and that is what it is for. In PromQL:
-//! `absent_over_time(batch_starts_total{batch_job="load-orders", batch_ending="completed"}[26h])`.
+//! At whether anything comes. `batch.starts` with `batch.ending = completed` counts the starts that have completed a run. If there was none in
+//! the last 26 hours, a job that runs every night has failed, hangs or was never started. An alarm that compares a value with a limit
+//! does not find that: once the program is gone there is no value, and then most alarms are silent. So it has to ask for the missing one:
+//! `absent_over_time(batch_starts_total{batch_job="load-orders", batch_ending="completed"}[26h])` in PromQL.
 //!
 //! # Spans
 //!
-//! Each start is a span `job` with the key of the run, and each part of a step a span `part` inside of it. What the engine logs becomes an event of
-//! its span. A span is sent when it ends. So of a process that was killed there are the parts that were done, without the `job` around them.
+//! Each start is a span `job` with the key of the run, and each part of a step is a span `part` inside of it. What the engine logs becomes an
+//! event of its span. A span is sent when it ends. So of a process that was killed there are only the parts that were done.
 
 use batchwright::{Progress, Result};
 use opentelemetry::KeyValue;
@@ -36,8 +36,9 @@ pub struct Telemetry {
 impl Telemetry {
     pub fn start(service: &'static str) -> Result<Self> {
         let about = Resource::builder().with_service_name(service).build();
-        // Each start tells what it has done itself, and the sum over all of them is what was done. With sums that grow, which is the usual
-        // way, every start would need a name of its own, and would be a time series of its own.
+        // Each start says what it has done itself, and all of them together have done the sum of it. The usual way are sums that grow, and then
+        // each start would have to be a time series of its own. Prometheus takes this one with `--web.enable-otlp-receiver` and
+        // `--enable-feature=otlp-native-delta-ingestion`.
         let exporter = MetricExporter::builder()
             .with_http()
             .with_temporality(Temporality::Delta);

@@ -101,3 +101,45 @@ async fn what_is_no_record_ends_the_step() {
         ended.unwrap_err();
     }
 }
+
+/// No value changes without a word, but for a field that the type does not know.
+#[tokio::test]
+async fn what_the_parser_makes_of_a_text() {
+    for (text, expected) in [
+        (
+            "<b id='1'><text>  two  words </text></b>",
+            Ok("  two  words "),
+        ),
+        (
+            "<x:b id='1'><x:text>a prefix</x:text></x:b>",
+            Ok("a prefix"),
+        ),
+        ("<b id='1'><text>a<!-- no -->b</text></b>", Ok("ab")),
+        ("<b id='1'><text/></b>", Ok("")),
+        (
+            "<b id='1'><text>&c;</text></b>",
+            Err("unrecognized entity `c`"),
+        ),
+        (
+            "<b id='1'><text>one</text><text>two</text></b>",
+            Err("duplicate field"),
+        ),
+        ("<b id='1'><text>a <i>tag</i></text></b>", Err("<i>")),
+    ] {
+        let path = file(format!(
+            "<!DOCTYPE a [<!ENTITY c 'Kim'>]><a xmlns:x='urn:x'>{text}</a>"
+        ));
+        let mut reader = elements::<Order>(&path).open(None).await.unwrap();
+        let (order, _) = reader.next().await.unwrap().expect(text);
+        match (order, expected) {
+            (Ok(order), Ok(expected)) => assert_eq!(order.text.as_deref(), Some(expected)),
+            (Err(error), Err(part)) => {
+                let why = Error::new(ErrorKind::Function, "").because(error);
+                assert!(format!("{why:?}").contains(part), "{why:?}");
+            }
+            (order, expected) => panic!("{text}: {order:?}, and not {expected:?}"),
+        }
+        assert!(reader.next().await.unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+}

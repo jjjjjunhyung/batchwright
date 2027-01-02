@@ -4,9 +4,12 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "kafka-partitions"
 
 [dependencies]
 batchwright.workspace = true
+# For `fill`.
+futures-util = "0.3"
 # Builds librdkafka, for which it needs a C compiler and make.
 rdkafka = "0.40"
 serde.workspace = true

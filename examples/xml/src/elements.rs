@@ -10,7 +10,7 @@
 #[cfg(test)]
 mod tests;
 
-use batchwright::{Lines, Reader, Record, Result, Source, lines, raw};
+use batchwright::{BoxError, Error, ErrorKind, Lines, Reader, Record, Result, Source, lines, raw};
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -43,7 +43,7 @@ pub struct Elements<T> {
     record: PhantomData<fn() -> T>,
 }
 
-/// The number of an element, and the byte behind it.
+/// The number of an element, and the byte behind it. The first one is 1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     element: u64,
@@ -127,12 +127,24 @@ impl<T: DeserializeOwned + Send> Reader for ElementsReader<T> {
             tag.clear();
             self.xml.get_mut().set_limit(LONGEST);
             let at = self.from + self.xml.buffer_position();
-            let text = match self.xml.read_event_into(&mut tag)? {
+            let broken = |error: BoxError| {
+                let what = format!("cannot read on at byte {at} of the file");
+                Error::new(ErrorKind::Function, what).because(error)
+            };
+            let text = match self
+                .xml
+                .read_event_into(&mut tag)
+                .map_err(|e| broken(e.into()))?
+            {
                 Event::Start(start) if self.root.is_some() => {
                     let name = start.to_end();
                     let content = self.xml.read_text_into(name.name(), &mut content);
-                    let content = content.map_err(|e| format!("the element at byte {at}: {e}"))?;
-                    format!("<{}>{}</{}>", &*start, &*content, &*name)
+                    format!(
+                        "<{}>{}</{}>",
+                        &*start,
+                        &*content.map_err(|e| broken(e.into()))?,
+                        &*name
+                    )
                 }
                 Event::Empty(only) if self.root.is_some() => format!("<{}/>", &*only),
                 Event::End(end) if self.root.as_deref() == Some(end.name().as_ref()) => {
@@ -142,17 +154,8 @@ impl<T: DeserializeOwned + Send> Reader for ElementsReader<T> {
                 Event::Comment(_) | Event::PI(_) => continue,
                 Event::Text(text) if text.trim().is_empty() => continue,
                 Event::Eof if self.root.is_none() => return Ok(None),
-                Event::Eof => {
-                    return Err(
-                        "the file ends before its root does, so it was most likely cut off".into(),
-                    );
-                }
-                _ => {
-                    return Err(format!(
-                        "at byte {at} is something that is no element of the root"
-                    )
-                    .into());
-                }
+                Event::Eof => return Err(broken("it was most likely cut off".into()).into()),
+                _ => return Err(broken("here is no element of the root".into()).into()),
             };
             self.element += 1;
             let place = Place {

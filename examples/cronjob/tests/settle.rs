@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-const CUSTOMERS: i64 = 400;
+const CUSTOMERS: i64 = 2_000;
 
 struct Scene {
     db: Db,
@@ -156,9 +156,9 @@ async fn a_night_without_a_file_is_made_up_for() {
         2 * CUSTOMERS
     );
 
-    // Tables that are too old or are not there are for somebody to look at.
+    // Without tables somebody has to look at it first.
     scene.db.run("drop table batchwright_version").await;
-    run(scene.settle().arg(&scene.days[0])).await.with(78);
+    run(&mut scene.settle()).await.with(78);
     std::fs::remove_dir_all(&scene.folder).unwrap();
     scene.db.remove().await;
 }

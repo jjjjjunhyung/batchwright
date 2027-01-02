@@ -32,14 +32,14 @@ async fn take(
     let mut all = all.lock().unwrap();
     all.calls += 1;
     let calls = all.calls;
-    if calls % 50 == 0 {
+    if calls % 300 == 0 {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     // One that it has already is not taken again, and has the same receipt.
     all.amounts
         .entry(key.into())
         .or_insert_with(|| invoice["amount"].clone());
-    if calls % 70 == 0 {
+    if calls % 400 == 0 {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     Ok(format!("receipt of {key}"))

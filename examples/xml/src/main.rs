@@ -52,18 +52,13 @@ async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
 
 async fn run(file: &str, key: &str) -> Result<(), Error> {
     let address = var("DATABASE_URL");
-    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/postgres".into());
+    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/xml".into());
     let store = Pg::connect(&address).await?;
     store.prepare().await?;
-    let report = Job::new("load-orders", key)
-        .stop_on_signals()
-        .stop_within(Duration::from_secs(25))
-        .run(&store, async |cx| load(cx, file).await)
-        .await?;
-    for step in report.steps {
-        println!("{step:?}");
-    }
-    Ok(())
+    let job = Job::new("load-orders", key).stop_on_signals();
+    let job = job.stop_within(Duration::from_secs(25));
+    let ended = job.run(&store, async |cx| load(cx, file).await);
+    ended.await.map(drop)
 }
 
 #[tokio::main]
