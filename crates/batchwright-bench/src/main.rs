@@ -2,21 +2,24 @@
 //! a transaction. The loops can go on after a crash as well, so they save how far they have come.
 //!
 //! ```sh
-//! batchwright-bench <address> [--times 9] [--only load,copy] [--json <file>] [--check]
+//! batchwright-bench <address> [--times 9] [--only load,copy] [--json <file>] [--history <file>]
 //! ```
 //!
 //! The address is that of any database, such as `postgres://postgres:secret@127.0.0.1:5432/postgres`,
 //! `mysql://root@127.0.0.1:3306/mysql` (also for MariaDB) or `mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs`. This
-//! makes the schema `bench` there, and in the others the database `batchwright_bench`. The server should wait for the disk at each commit,
-//! as servers do unless told otherwise.
+//! makes the schema `bench` there, and in the others the database `batchwright_bench`. For numbers that somebody reads the server has to
+//! wait for the disk at each commit, as servers do unless told otherwise: `WAIT_FOR_DISK=1 tools/databases.sh` starts such ones.
 //!
 //! The job and the loop take turns, so that whatever else the computer does holds up both. This prints a table for the README, with
 //! the middle one of the times, and between which two the middle half of them lies. With `--json` all single times go to a file. With
-//! `--check` it fails if a job takes longer than `limits.rs` allows, compared with the loop beside it.
+//! `--history` it fails if a job takes much longer than in the runs before, which are in that file, compared with the loop beside it.
+//! Then it adds this run. With fewer than three before it nothing is too slow.
+//!
+//! On a quiet computer all cases with one database take some minutes, and some times as long on one whose disk is slow.
 
 mod cases;
 mod db;
-mod limits;
+mod history;
 mod mongo;
 mod mysql;
 mod numbers;
@@ -25,6 +28,7 @@ mod postgres;
 use batchwright::Result;
 use cases::{Bench, Case, Sizes};
 use db::Db;
+use history::{History, TOO_MUCH};
 use mongo::Mongodb;
 use mysql::MySql;
 use numbers::Spread;
@@ -42,7 +46,8 @@ struct Measured {
     job: Vec<f64>,
     /// How many times as long the job took as the loop right beside it.
     times_as_long: Spread,
-    limit: f64,
+    /// The same in the runs before, if there were enough of them.
+    usual: Option<f64>,
     /// How much longer a transaction with its rows takes.
     more_per_chunk: f64,
 }
@@ -58,11 +63,11 @@ struct Options {
     times: usize,
     only: Vec<Case>,
     json: Option<PathBuf>,
-    checks: bool,
+    history: Option<PathBuf>,
 }
 
 const USAGE: &str =
-    "batchwright-bench <address> [--times 9] [--only load,copy] [--json <file>] [--check]";
+    "batchwright-bench <address> [--times 9] [--only load,copy] [--json <file>] [--history <file>]";
 
 impl Options {
     fn read(args: impl Iterator<Item = String>) -> Result<Self> {
@@ -72,7 +77,7 @@ impl Options {
             times: 9,
             only: Case::ALL.into(),
             json: None,
-            checks: false,
+            history: None,
         };
         while let Some(name) = args.next() {
             let mut value = || args.next().ok_or(USAGE);
@@ -87,7 +92,7 @@ impl Options {
                     options.only = value()?.split(',').map(case).collect::<Result<_, _>>()?;
                 }
                 "--json" => options.json = Some(value()?.into()),
-                "--check" => options.checks = true,
+                "--history" => options.history = Some(value()?.into()),
                 _ => return Err(USAGE.into()),
             }
         }
@@ -113,7 +118,7 @@ async fn main() -> ExitCode {
 /// Returns whether nothing took longer than it may.
 async fn compare() -> Result<bool> {
     let options = Options::read(std::env::args().skip(1))?;
-    let results = match options.address.split(':').next() {
+    let mut results = match options.address.split(':').next() {
         Some(Postgres::SCHEME | "postgresql") => measure::<Postgres>(&options).await?,
         Some(MySql::SCHEME | "mariadb") => measure::<MySql>(&options).await?,
         Some(Mongodb::SCHEME) => measure::<Mongodb>(&options).await?,
@@ -121,16 +126,24 @@ async fn compare() -> Result<bool> {
             return Err("the address has to begin with postgres://, mysql:// or mongodb://".into());
         }
     };
+    if let Some(path) = &options.history {
+        let history = History::read(path)?;
+        for one in &mut results.cases {
+            one.usual = history.usual(&results.database, one.case);
+        }
+        let times = |one: &Measured| (one.case, one.times_as_long.median);
+        history.add(path, &results.database, results.cases.iter().map(times))?;
+    }
     if let Some(path) = &options.json {
         std::fs::write(path, serde_json::to_string_pretty(&results)?)?;
     }
     results.print();
     let slow = results.too_slow();
-    for one in &slow {
-        let (what, times, limit) = (&one.what, one.times_as_long, one.limit);
-        println!("SLOW: {what}: {times} times as long, and the limit is {limit:.2}");
+    for (one, usual) in &slow {
+        let (what, times) = (&one.what, one.times_as_long);
+        println!("SLOW: {what}: {times} times as long as by hand, and {usual:.2} is usual");
     }
-    Ok(slow.is_empty() || !options.checks)
+    Ok(slow.is_empty())
 }
 
 async fn measure<D: Db>(options: &Options) -> Result<Results> {
@@ -159,7 +172,7 @@ async fn measure<D: Db>(options: &Options) -> Result<Results> {
             case,
             what: sizes.words(case),
             times_as_long: Spread::of(job.iter().zip(&by_hand).map(|(job, by_hand)| job / by_hand)),
-            limit: limits::limit(&database, case),
+            usual: None,
             more_per_chunk: more / sizes.chunks(case) as f64,
             by_hand,
             job,
@@ -171,10 +184,13 @@ async fn measure<D: Db>(options: &Options) -> Result<Results> {
 }
 
 impl Results {
-    /// Those that took longer than they may, compared with the loop beside them.
-    fn too_slow(&self) -> Vec<&Measured> {
-        let is_slow = |one: &&Measured| one.times_as_long.median > one.limit;
-        self.cases.iter().filter(is_slow).collect()
+    /// Those that took much longer than usual, compared with the loop beside them, and what is usual.
+    fn too_slow(&self) -> Vec<(&Measured, f64)> {
+        let cases = self.cases.iter();
+        let known = cases.filter_map(|one| Some((one, one.usual?)));
+        known
+            .filter(|(one, usual)| one.times_as_long.median > usual * TOO_MUCH)
+            .collect()
     }
 
     /// Two tables in Markdown.
@@ -250,49 +266,37 @@ mod tests {
         both_do_the_same::<Mongodb>("BATCHWRIGHT_MONGODB").await;
     }
 
-    /// Every case has a limit in each database, and what takes longer is found.
+    /// Only what takes much longer than usual is found, and only if somebody knows what is usual.
     #[test]
     fn what_is_too_slow() {
-        let measured = |case, database, times| Measured {
+        let measured = |case, times, usual| Measured {
             case,
             what: String::new(),
             by_hand: vec![],
             job: vec![],
             times_as_long: Spread::of([times]),
-            limit: limits::limit(database, case),
+            usual,
             more_per_chunk: 0.0,
         };
-        for database in [
-            "PostgreSQL 17.2",
-            "MySQL 8.4.3",
-            "MariaDB 11.8.2",
-            "MongoDB 6.0.19",
-        ] {
-            let cases = Case::ALL.map(|case| measured(case, database, 1000.0));
-            let results = Results {
-                database: database.into(),
-                cases: cases.into(),
-            };
-            assert_eq!(results.too_slow().len(), Case::ALL.len());
-        }
         let results = Results {
-            database: String::new(),
+            database: "MySQL 8.4.3".into(),
             cases: vec![
-                measured(Case::Load, "PostgreSQL 17.2", 1.79),
-                measured(Case::Watch, "PostgreSQL 17.2", 1.79),
+                measured(Case::Load, 1.79, Some(1.2)),
+                measured(Case::Copy, 1000.0, None),
+                measured(Case::Watch, 1.79, Some(1.0)),
             ],
         };
         let slow = results.too_slow();
         assert_eq!(slow.len(), 1);
-        assert_eq!(slow[0].case, Case::Watch);
+        assert_eq!((slow[0].0.case, slow[0].1), (Case::Watch, 1.0));
     }
 
     #[test]
     fn what_can_be_asked_for() {
         let read = |args: &str| Options::read(args.split_whitespace().map(Into::into));
-        let options = read("postgres://a/b --only load,bad --times 3 --check").unwrap();
+        let options = read("postgres://a/b --only load,bad --times 3 --history h").unwrap();
         assert_eq!(options.only, [Case::Load, Case::Bad]);
-        assert_eq!((options.times, options.checks), (3, true));
+        assert_eq!((options.times, options.history), (3, Some("h".into())));
         assert_eq!(read("postgres://a/b").unwrap().only, Case::ALL);
         for wrong in ["", "a --times", "a --times 0", "a --only loud", "a --quick"] {
             assert!(read(wrong).is_err(), "{wrong}");
