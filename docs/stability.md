@@ -26,7 +26,7 @@ others. The compiler asks for it.
 **Runs that are open.** A run that one version has begun goes on with every later one, also if it was killed in the
 middle of a file. This is so from 0.1.0 on. Your part of it is that the program still fits: the names of its steps, its
 parameters, and the types that its steps return. What you can change while a run is open is in [the
-guide](https://docs.rs/batchwright/latest/batchwright/guide/operation/).
+guide](https://docs.rs/batchwright/latest/batchwright/guide/), in the chapter about running it.
 
 **Several programs with one database.** Programs with different versions 1.x work with the same tables at the same time,
 also on the same run. So you can update one after the other:

@@ -1,8 +1,8 @@
 # Coming from Spring Batch
 
 What you know from Spring Batch 6.1, and what does the same here. Rules such as R12 are in [rules.md](rules.md). One
-whole job in both, and how to move over, is in [a chapter of the
-guide](https://docs.rs/batchwright/latest/batchwright/guide/spring_batch/).
+whole job in both, and how to move over, is in the last chapter of [the
+guide](https://docs.rs/batchwright/latest/batchwright/guide/).
 
 ## Words
 

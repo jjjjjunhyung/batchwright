@@ -99,17 +99,6 @@
 //! Several processes can work on the same run: start the same job with the same key more than
 //! once. Each part belongs to one of them at a time, and if one dies, the others take over.
 //!
-//! # Words
-//!
-//! | Here | Elsewhere |
-//! |---|---|
-//! | run | the name of a job and a key, such as `import-orders` and `2026-12-27`. Spring Batch calls it a job instance |
-//! | start | one process that works on a run, from the beginning of [`Job::run`] to its end: an execution, or an attempt |
-//! | part | a partition of a step, which one process has at a time |
-//! | set aside | skipped, with the reason in the table `batchwright_reject` |
-//! | a passing error | a transient one, after which the same can work the next time |
-//! | in doubt | sent, and nobody knows whether it has arrived |
-//!
 //! # Features
 //!
 //! | Feature | | Needs |
@@ -126,10 +115,8 @@
 //!
 //! # Where to read on
 //!
-//! The [guide](guide/index.html) has six chapters: [the first job](guide/first_job/index.html), [from a table to a
-//! table](guide/tables/index.html), [sending things outside](guide/sending/index.html), [choosing the
-//! settings](guide/settings/index.html), [running it](guide/operation/index.html), and [coming from Spring
-//! Batch](guide/spring_batch/index.html).
+//! The [guide](guide/index.html) begins with the words that have a meaning of their own here. Its chapters are about the first job, reading and
+//! writing tables, sending things outside, choosing the settings, running it, and coming from Spring Batch.
 //!
 //! The repository has the [rules] that the engine follows, each with a number such as R12 and with tests, the [tables] with what to ask them, what
 //! stays the same in [all versions 1.x][stability], and a [comparison with Spring Batch][spring-batch].

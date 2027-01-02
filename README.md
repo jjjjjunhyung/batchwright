@@ -96,9 +96,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 After Ctrl-C or SIGTERM the job finishes its chunk, and the next start goes on at once. After a kill the next start
 waits for up to 30 seconds first, because the other process could still be at work. `Job::lease` sets this time.
 
-The [guide] begins with an empty folder and a job like this one. Its other chapters are about [reading and writing
-tables][guide-tables], [sending things outside][guide-sending], [choosing the settings][guide-settings], [running
-it][guide-operation] and [coming from Spring Batch][guide-spring-batch].
+The [guide] begins with an empty folder and a job like this one. Its other chapters are about reading and writing
+tables, sending things outside, choosing the settings, running it, and coming from Spring Batch.
 
 ## What it promises, and how that is checked
 
@@ -258,11 +257,6 @@ defined in the Apache-2.0 license, shall be dual licensed as above, without any 
 
 [overview]: https://raw.githubusercontent.com/jjjjjunhyung/batchwright/main/assets/overview.svg
 [guide]: https://docs.rs/batchwright/latest/batchwright/guide/
-[guide-tables]: https://docs.rs/batchwright/latest/batchwright/guide/tables/
-[guide-sending]: https://docs.rs/batchwright/latest/batchwright/guide/sending/
-[guide-settings]: https://docs.rs/batchwright/latest/batchwright/guide/settings/
-[guide-operation]: https://docs.rs/batchwright/latest/batchwright/guide/operation/
-[guide-spring-batch]: https://docs.rs/batchwright/latest/batchwright/guide/spring_batch/
 [rules]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md
 [sabotage]: https://github.com/jjjjjunhyung/batchwright/blob/main/tools/sabotage.py
 [tables]: https://github.com/jjjjjunhyung/batchwright/blob/main/docs/tables.md
