@@ -489,6 +489,20 @@ Each call needs these, as [above](#what-a-role-needs). Only `delete(..)` has to 
 | `again(..)` | S | S I U | | | | | | | |
 | `delete(..)` | S | S D | S D | S D | S D | S D | S D | S D | S D |
 
+Somebody who only looks, such as an alarm that calls `batchwright check`, needs no more than to read them:
+
+```sql
+create user shop_watch identified by 'one more password';
+grant select on shop.batchwright_version to shop_watch;
+grant select on shop.batchwright_run to shop_watch;
+grant select on shop.batchwright_start to shop_watch;
+grant select on shop.batchwright_step to shop_watch;
+grant select on shop.batchwright_part to shop_watch;
+grant select on shop.batchwright_lease to shop_watch;
+grant select on shop.batchwright_reject to shop_watch;
+grant select on shop.batchwright_work to shop_watch;
+```
+
 To delete old runs by hand, begin with what belongs to them. The run comes last, so that this can be repeated if it was cut off:
 
 ```sql

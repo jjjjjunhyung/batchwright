@@ -5,6 +5,7 @@
 mod my;
 
 use batchwright::mysql::{self, Mysql, MysqlTx, SCHEMA, pool_options};
+use batchwright::operate::operate_into;
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Ending, Fut, Reject, RunQuery, RunState, Save, StepId,
     Store, Take, Work,
@@ -52,6 +53,7 @@ on_both! {
     the_role_in_the_documentation_has_enough_rights
     r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables
     r11_a_take_that_sees_a_part_in_no_answer_looks_again
+    r11_a_take_hears_that_an_owner_has_woken_up
     r38_a_note_that_waits_does_not_hold_up_the_heartbeat
     r11_the_engine_needs_no_connection_of_the_job
     r11_the_engine_has_two_connections_more_than_the_pool_may_have
@@ -106,6 +108,17 @@ on_both! {
     r20_a_temporary_table_does_not_reach_the_next_function
     r31_a_result_that_is_too_large_for_the_server_says_so
     the_engine_works_whatever_the_modes_of_the_session_are
+    r40_a_user_who_may_only_read_sees_everything
+    r10_a_large_split_reads_few_rows_after_small_ones
+    r19_a_row_that_somebody_keeps_is_waited_for_again
+    r19_sessions_that_somebody_ends_cost_no_row
+    r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done
+    r19_what_another_job_has_given_up_can_work_the_next_time
+    r21_bad_rows_are_found_at_every_isolation_level
+    r21_what_is_refused_costs_no_transaction
+    r21_the_savepoints_of_a_writer_are_its_own
+    r20_a_writer_that_goes_on_in_another_transaction_is_not_called_again
+    r33_a_time_is_the_same_in_every_time_zone
 }
 
 /// These take the time that they need.
@@ -840,6 +853,55 @@ async fn r11_a_take_that_sees_a_part_in_no_answer_looks_again(db: &My) {
             Take::Part(claim) => assert_eq!(claim.part, 1),
             other => panic!("given up: {given_up}, the part is free, but `take` says {other:?}"),
         }
+    }
+}
+
+/// The last of five owners stood still, and its lease is over. So the part is given up when a take begins to ask. Then the owner wakes up: it is
+/// done with the part, has saved a chunk, or renews its lease. What was so before is no reason to say that the step is given up.
+async fn r11_a_take_hears_that_an_owner_has_woken_up(db: &My) {
+    let (pool, line) = db.line_of(MySqlPoolOptions::new(), "select parts from");
+    let (slow, store) = (Mysql::new(pool), db.process().await);
+    for (now, expected) in [("done", "done"), ("saved", "a part"), ("renewed", "wait")] {
+        let (at, start) = start_with(&store, now, "step", 1).await;
+        let owner = NUMBERS.fetch_add(1, Relaxed);
+        let taken = store.take(&at, start, owner, MINUTE, &[], &[]).await;
+        let Take::Part(claim) = taken.expect("nothing was taken") else {
+            panic!("the part is free");
+        };
+        let stood_still = format!(
+            "update batchwright_lease set vanished = 4, until = '2000-01-01' where run = {}",
+            at.run
+        );
+        db.run(stood_still).await;
+        let tx = store.begin(&claim).await.expect("no transaction");
+        line.hold();
+        let wakes_up = async {
+            line.holds().await;
+            if now == "renewed" {
+                store.rollback(tx).await;
+                let beat = store.beat(start, MINUTE, &[(owner, MINUTE)]).await;
+                assert_eq!(beat.expect("no answer").lost, [0; 0]);
+            } else {
+                let save = Save {
+                    seq: 1,
+                    done: now == "done",
+                    ..Save::default()
+                };
+                let saved = store.commit(tx, &claim, &save).await;
+                saved.expect("nobody else has the part");
+            }
+            line.go();
+        };
+        let next = NUMBERS.fetch_add(1, Relaxed);
+        let (taken, ()) = join(slow.take(&at, start, next, MINUTE, &[], &[]), wakes_up).await;
+        let taken = taken.expect("no answer");
+        let hears = match &taken {
+            Take::Done(_) => "done",
+            Take::Wait => "wait",
+            Take::Part(_) => "a part",
+            _ => "something else",
+        };
+        assert_eq!(hears, expected, "{now}: {taken:?}");
     }
 }
 
@@ -3051,5 +3113,516 @@ async fn the_engine_works_whatever_the_modes_of_the_session_are(db: &My) {
             [1, 2, 3, 4, 5, 11, 12, 13, 14, 15],
             "{set}"
         );
+    }
+}
+
+/// An alarm has a user who can read the tables and nothing else. He sees everything, and can change nothing.
+async fn r40_a_user_who_may_only_read_sees_everything(db: &My) {
+    let (_, rights) = on_this_page()
+        .split_once("create user shop_watch")
+        .expect("no user");
+    let (_, rights) = rights.split_once(';').expect("no end");
+    let (rights, _) = rights.split_once("```").expect("no end");
+    let rights = rights
+        .replace("shop_watch", "{user}")
+        .replace("shop.", &format!("{}.", db.name));
+    let role = db.role(&rights).await;
+    let owner = db.process().await;
+    run_for_calls(&owner, "left").await.expect("no run");
+    whole_start(&owner, "done").await.expect("no run");
+    let store = Mysql::new(pool_options().connect_lazy_with(role));
+    let does = async |args: &str| {
+        let args = args.split(' ').map(Into::into).collect();
+        let (mut out, mut errors) = (vec![], vec![]);
+        let code = operate_into(&store, args, &mut out, &mut errors).await;
+        let text = [out, errors].map(|text| String::from_utf8(text).expect("no text"));
+        (code, text)
+    };
+    for (args, ends, says) in [
+        ("runs", 0, "job  left  at work for "),
+        ("runs --json", 0, "\"key\":\"left\""),
+        ("show job left", 0, "left  at work"),
+        ("show job --json", 0, "\"history\":"),
+        ("rejects job done", 0, "it is broken"),
+        ("check --late job=1h", 0, "all is well"),
+        (
+            "check --idle 0s --unclean --late other=1h",
+            2,
+            "unclean: job done",
+        ),
+        ("prepare", 0, "the tables have all"),
+    ] {
+        let (code, [out, errors]) = does(args).await;
+        assert_eq!((code, &*errors), (ends, ""), "{args}");
+        assert!(out.contains(says), "{args}: {out}");
+    }
+    for args in [
+        "stop job left",
+        "unblock job left",
+        "abandon job left --yes",
+        "again job done --yes",
+        "drop-step job left left --yes",
+        "delete 0s --yes",
+    ] {
+        let (code, [out, errors]) = does(args).await;
+        assert_eq!((code, &*out), (1, ""), "{args}");
+        assert!(errors.contains("command denied"), "{args}: {errors}");
+    }
+}
+
+/// The server makes the leases of a split from its parts. It finds these by their key, also if all it knows is that the tables are tiny.
+async fn r10_a_large_split_reads_few_rows_after_small_ones(db: &My) {
+    let store = db.store(one_connection());
+    for step in 0..3 {
+        let small = start_with(&store, "small", &format!("step {step}"), 10).await;
+        take_some(&store, &small, &[], 1).await;
+    }
+    db.run("analyze table batchwright_lease, batchwright_part, batchwright_step")
+        .await;
+    let before = rows_read(&store).await;
+    start_with(&store, "key", "step", 3_000).await;
+    let read = rows_read(&store).await - before;
+    assert!(read < 15_000, "{read} rows were read to make 3,000 parts");
+}
+
+/// Somebody has a row for longer than a session waits for it. The server undoes only the statement that has waited, and what was written before
+/// it is still there. So the chunk is written again as a whole, in whatever way a function writes. Nothing comes twice, and no row is to blame.
+/// A function that passes over the error saves the others, and somebody hears of it.
+async fn r19_a_row_that_somebody_keeps_is_waited_for_again(db: &My) {
+    db.run("create table account (id bigint primary key, balance bigint not null) engine = innodb; insert into account values (1, 0)")
+        .await;
+    db.run("insert into `rows` values (-1)").await;
+    let store = db.store(sessions("set session innodb_lock_wait_timeout = 1"));
+    let events = Events::new();
+    let ways = [
+        "tx",
+        "write",
+        "a bad row",
+        "write_each",
+        "each",
+        "passes over",
+    ];
+    for (key, way) in (1..).zip(ways) {
+        let (calls, has_written) = (AtomicI64::new(0), Notify::new());
+        let first = 100 * key;
+        // The third item needs the row that somebody has.
+        let one = async |tx: &mut MysqlTx, id: i64| {
+            calls.fetch_add(i64::from(id == 1), Relaxed);
+            let row = if way == "a bad row" && id == 6 {
+                -1
+            } else {
+                first + id
+            };
+            db.put(tx, row).await?;
+            if id == 3 {
+                has_written.notify_one();
+                in_tx(tx, "update account set balance = balance + 1 where id = 1").await?;
+            }
+            Ok::<_, batchwright::BoxError>(())
+        };
+        let all = async |tx: &mut MysqlTx, ids: &[i64]| {
+            for id in ids {
+                let done = one(tx, *id).await;
+                if way != "passes over" {
+                    done?;
+                }
+            }
+            Ok(())
+        };
+        let work = async |cx: Cx<MysqlTx>| {
+            let step = cx.step("step");
+            if way == "tx" {
+                step.tx(async |tx| all(tx, &[1, 2, 3, 4, 5, 6, 7, 8]).await)
+                    .await?;
+                return Ok((8, 0));
+            }
+            let items = step.read(records(1..=8)).max_rejects(1);
+            let counts = match way {
+                "write_each" => {
+                    let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+                        let mut results = vec![];
+                        for id in ids {
+                            results.push(one(tx, *id).await);
+                        }
+                        Ok(results)
+                    };
+                    items.write_each(write).await?
+                }
+                "each" => {
+                    let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+                        mysql::each(tx, ids, async |tx, id| one(tx, *id).await).await
+                    };
+                    items.write_each(write).await?
+                }
+                _ => items.write(all).await?,
+            };
+            Ok((counts.written, counts.rejected))
+        };
+        let other = async {
+            let mut other = db
+                .begin("start transaction; select * from account where id = 1 for update")
+                .await;
+            has_written.notified().await;
+            sleep(15 * SHORT).await;
+            let end = sqlx::raw_sql("rollback").execute(&mut other).await;
+            end.expect("it has the row");
+        };
+        // The other one has it first.
+        let job = async {
+            sleep(SHORT).await;
+            Job::new("job", key).run(&store, work).await
+        };
+        let (done, ()) = join(job, other).await;
+        let done = done.unwrap_or_else(|e| panic!("{way}: {e:?}")).value;
+        let bad = u64::from(way == "a bad row");
+        assert_eq!(done, (8 - bad, bad), "{way}");
+        let rows = (1..=8).filter(|id| bad == 0 || *id != 6);
+        let rows: Vec<_> = rows.map(|id| first + id).collect();
+        assert_eq!(db.rows_between(first, first + 100).await, rows, "{way}");
+        let passes = way == "passes over";
+        assert_eq!(calls.into_inner() == 1, passes, "{way}");
+        let balance = db.ask("select balance from account").await;
+        assert_eq!(balance, if passes { key - 1 } else { key }, "{way}");
+        let heard = events.with("a statement has failed, and the function has gone on");
+        assert_eq!(heard.len(), usize::from(passes), "{way}: {heard:?}");
+    }
+}
+
+/// Somebody ends all sessions again and again, as an operator does or a proxy: those in which a function works or commits, those of the engine,
+/// and that of the heartbeat. Every row is there once, and none is to blame.
+async fn r19_sessions_that_somebody_ends_cost_no_row(db: &My) {
+    let processes = [db.process().await, db.process().await];
+    let work = async |cx: Cx<MysqlTx>| {
+        let parts = cx.step("load").parts(async || Ok((0..4).collect()));
+        let each = async |part: Part<MysqlTx>, number: i64| {
+            let rows = part.read(records(100 * number + 1..=100 * number + 60));
+            let rows = rows.chunks(5).max_rejects(60);
+            let write = async |tx: &mut MysqlTx, rows: &[i64]| {
+                insert(tx, rows).await?;
+                in_tx(tx, "select sleep(0.01)").await
+            };
+            rows.write(write).await?;
+            Ok(())
+        };
+        Ok(parts.each(2, each).await?)
+    };
+    let (is_over, ended) = (AtomicI64::new(0), AtomicI64::new(0));
+    let starts = async {
+        let starts = processes
+            .iter()
+            .map(|store| Job::new("job", 1).run(store, work));
+        let done = join_all(starts).await;
+        is_over.store(1, Relaxed);
+        done
+    };
+    let ends = async {
+        for n in 0..25 {
+            sleep(Duration::from_millis(20 + 17 * n % 50)).await;
+            if is_over.load(Relaxed) == 1 {
+                return;
+            }
+            db.end_sessions().await;
+            ended.fetch_add(1, Relaxed);
+        }
+    };
+    let (done, ()) = join(starts, ends).await;
+    for done in done {
+        let counts = done.expect("the same can work the next time").value;
+        assert_eq!((counts.read, counts.written), (240, 240));
+    }
+    let rows = (0..4).flat_map(|number| 100 * number + 1..=100 * number + 60);
+    assert_eq!(db.rows().await, rows.collect::<Vec<_>>());
+    assert_eq!(db.table("reject").await.len(), 0);
+    let ended = ended.into_inner();
+    assert!(ended > 5, "only {ended} times");
+}
+
+/// The store does not know the tables yet, and somebody has the first one that it looks at for longer than a statement may take. Or somebody
+/// has the one in which the work is saved for longer than a start tries again. Then the error is one of the database, although the function has
+/// done its work. In MySQL the limit is only for statements that read, so there the save just waits.
+async fn r19_a_time_limit_for_statements_is_nothing_that_the_job_has_done(db: &My) {
+    let set = match db.is_maria {
+        true => "set session max_statement_time = 0.3",
+        false => "set session max_execution_time = 300",
+    };
+    for (key, table, secs) in [(1, "version", 0.8), (2, "version", 5.0), (3, "part", 5.0)] {
+        let (store, calls) = (db.store(sessions(set)), AtomicI64::new(0));
+        let is_at_work = Notify::new();
+        let locks = async |secs: f64| {
+            let sql = format!(
+                "lock tables batchwright_{table} write; select sleep({secs}); unlock tables"
+            );
+            sqlx::raw_sql(AssertSqlSafe(sql)).execute(&db.pool).await
+        };
+        let work = async |cx: Cx<MysqlTx>| {
+            let work = async |tx: &mut MysqlTx| {
+                calls.fetch_add(1, Relaxed);
+                is_at_work.notify_one();
+                db.put(tx, key).await?;
+                sleep(3 * SHORT).await;
+                Ok(())
+            };
+            Ok(cx.step("step").tx(work).await?)
+        };
+        let is_at_the_end = table == "part";
+        let start = async {
+            if !is_at_the_end {
+                sleep(2 * SHORT).await;
+            }
+            let job = Job::new("job", key).patience(25 * SHORT);
+            job.run(&store, work).await
+        };
+        let lock = async {
+            if is_at_the_end {
+                is_at_work.notified().await;
+            }
+            locks(secs).await
+        };
+        let (done, locked) = join(start, lock).await;
+        locked.expect(table);
+        let kind = done.as_ref().err().map(Error::kind);
+        let is_over = secs > 1.0 && (db.is_maria || !is_at_the_end);
+        let expected = is_over.then_some(ErrorKind::Unavailable);
+        assert_eq!(kind, expected, "{table} for {secs} s: {done:?}");
+        assert_eq!(calls.load(Relaxed) > 0, key != 2, "{table} for {secs} s");
+    }
+    let written: &[i64] = if db.is_maria { &[1] } else { &[1, 3] };
+    assert_eq!(db.rows().await, written);
+}
+
+/// A function runs another job, whose last try is over while somebody still has a table. The function has more time than that job. In MySQL no
+/// time limit ends a statement that writes, but one for the wait does.
+async fn r19_what_another_job_has_given_up_can_work_the_next_time(db: &My) {
+    let (set, secs) = match db.is_maria {
+        true => ("set session max_statement_time = 0.3", 3),
+        false => ("set session lock_wait_timeout = 1", 6),
+    };
+    let (outer, inner) = (db.process().await, db.store(sessions(set)));
+    let (tries, is_at_work) = (AtomicI64::new(0), Notify::new());
+    let work = async |cx: Cx<MysqlTx>| {
+        let run_another = async |_| {
+            tries.fetch_add(1, Relaxed);
+            let work = async |cx: Cx<MysqlTx>| {
+                let work = async |tx: &mut MysqlTx| {
+                    db.put(tx, 1).await?;
+                    is_at_work.notify_one();
+                    sleep(2 * SHORT).await;
+                    Ok(())
+                };
+                Ok(cx.step("step").tx(work).await?)
+            };
+            let job = Job::new("inner", 1).patience(3 * SHORT);
+            Ok(job.run(&inner, work).await.map(drop)?)
+        };
+        Ok(cx.step("step").run(run_another).await?)
+    };
+    let lock = async {
+        is_at_work.notified().await;
+        let sql =
+            format!("lock tables batchwright_part write; select sleep({secs}); unlock tables");
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&db.pool).await
+    };
+    let job = Job::new("outer", 1).patience(100 * SHORT);
+    let (done, locked) = join(job.run(&outer, work), lock).await;
+    locked.expect("it was not locked");
+    let _ = done.expect("the function was not called again");
+    assert!(tries.load(Relaxed) > 1, "the first try was good enough");
+    assert_eq!(db.rows().await, [1]);
+}
+
+/// Above `read committed` a transaction sees everything as it was when it has looked for the first time, and at the highest level nobody can
+/// change what it has seen. The bad rows are found all the same.
+async fn r21_bad_rows_are_found_at_every_isolation_level(db: &My) {
+    db.run("insert into `rows` values (13), (14), (77)").await;
+    for (n, level) in (1..).zip(LEVELS) {
+        let store = db.store(sessions(level));
+        let first = 1000 * n;
+        let work = async |cx: Cx<MysqlTx>| {
+            let items = cx.step("load").read(records(1..=80)).max_rejects(3);
+            let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+                in_tx(tx, "select count(*) from `rows`").await?;
+                for id in ids {
+                    let is_bad = [13, 14, 77].contains(id);
+                    db.put(tx, if is_bad { *id } else { first + id }).await?;
+                }
+                Ok(())
+            };
+            Ok(items.write(write).await?)
+        };
+        let done = Job::new("job", first).run(&store, work).await;
+        let counts = done.expect(level).value;
+        assert_eq!((counts.written, counts.rejected), (77, 3), "{level}");
+        assert_eq!(set_aside(db).await, [13, 14, 77], "{level}");
+        let written = db.rows_between(first, first + 100).await;
+        assert_eq!(written.len(), 77, "{level}");
+    }
+}
+
+/// What is refused while a bad row is looked for is taken back, and the next call has the same transaction. Only what is written, and the
+/// last call before a row is blamed, have one of their own.
+async fn r21_what_is_refused_costs_no_transaction(db: &My) {
+    db.run("insert into `rows` values (5)").await;
+    let store = db.process().await;
+    let calls = Mutex::new(vec![]);
+    let work = async |cx: Cx<MysqlTx>| {
+        let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+            // Each transaction has a row of its own in there, which nobody else can see.
+            let number = of_tx(tx, "select cast(tx as char) from batchwright_mark").await?;
+            let written = insert(tx, ids).await;
+            let call = (number, ids.to_vec(), written.is_ok());
+            calls.lock().unwrap().push(call);
+            written
+        };
+        let items = cx.step("load").read(records(1..=8)).max_rejects(1);
+        Ok(items.write(write).await?)
+    };
+    let done = Job::new("job", 1).run(&store, work).await;
+    assert_eq!(done.expect("the job failed").value.rejected, 1);
+    let calls = calls.into_inner().unwrap();
+    let what: Vec<_> = calls.iter().map(|(_, ids, ok)| (&**ids, *ok)).collect();
+    let expected: [(&[i64], bool); 7] = [
+        (&[1, 2, 3, 4, 5, 6, 7, 8], false),
+        (&[1, 2, 3, 4], true),
+        (&[5, 6, 7, 8], false),
+        (&[5, 6], false),
+        (&[5], false),
+        (&[5], false),
+        (&[6, 7, 8], true),
+    ];
+    assert_eq!(what, expected);
+    let of = |call: usize| &calls[call].0;
+    assert!(of(2) == of(3) && of(3) == of(4), "{calls:?}");
+    let others = HashSet::from([0, 1, 2, 5, 6].map(of));
+    assert_eq!(others.len(), 5, "{calls:?}");
+}
+
+/// A writer has savepoints of its own, by hand and with sqlx, and leaves some of them open. That of the engine is in front of all of them,
+/// so what is refused goes away as a whole.
+async fn r21_the_savepoints_of_a_writer_are_its_own(db: &My) {
+    db.run("insert into `rows` values (5), (30)").await;
+    let store = db.process().await;
+    let add = async |connection: &mut MySqlConnection, ids: &[i64], more: i64| {
+        let mut query = sqlx::QueryBuilder::new("insert into `rows` ");
+        query.push_values(ids, |mut row, id| {
+            row.push_bind(id + more);
+        });
+        query.build().execute(connection).await.map(drop)
+    };
+    let work = async |cx: Cx<MysqlTx>| {
+        let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+            in_tx(tx, "savepoint mine; savepoint _sqlx_savepoint_1").await?;
+            let mut inner = tx.begin().await?;
+            add(&mut inner, ids, 1000).await?;
+            let mut deeper = inner.begin().await?;
+            // If this fails, both are rolled back with the next statement.
+            add(&mut deeper, ids, 0).await?;
+            deeper.commit().await?;
+            inner.commit().await?;
+            in_tx(tx, "savepoint mine").await
+        };
+        let items = cx.step("load").read(records(1..=40)).max_rejects(2);
+        Ok(items.write(write).await?)
+    };
+    let done = Job::new("job", 1).run(&store, work).await;
+    let counts = done.expect("the job failed").value;
+    assert_eq!((counts.written, counts.rejected), (38, 2));
+    assert_eq!(set_aside(db).await, [5, 30]);
+    let good = (1..=40).filter(|n| ![5, 30].contains(n)).map(|n| 1000 + n);
+    assert_eq!(db.rows().await, (1..=40).chain(good).collect::<Vec<_>>());
+}
+
+/// A writer that commits, begins another transaction and fails there: its rows would be written twice by another call. The savepoint has
+/// ended with the first transaction, whatever the second one is like.
+async fn r20_a_writer_that_goes_on_in_another_transaction_is_not_called_again(db: &My) {
+    let fails = "insert into `rows` select 1 union all select 1";
+    for (n, ends) in (1..).zip([
+        "commit",
+        "commit; start transaction",
+        "rollback; start transaction",
+        "rollback",
+        "create table if not exists more (id int)",
+    ]) {
+        let store = db.process().await;
+        let calls = AtomicI64::new(0);
+        let work = async |cx: Cx<MysqlTx>| {
+            let write = async |tx: &mut MysqlTx, ids: &[i64]| {
+                calls.fetch_add(1, Relaxed);
+                if ids.len() == 40 {
+                    return Err(bad("there are too many of them"));
+                }
+                db.put(tx, 100 * n + ids[0]).await?;
+                in_tx(tx, ends).await?;
+                in_tx(tx, fails).await
+            };
+            let items = cx.step("load").read(records(1..=40)).max_rejects(40);
+            Ok(items.write(write).await?)
+        };
+        let done = Job::new("job", n).run(&store, work).await;
+        let error = done.expect_err("the writer has ended the transaction");
+        assert_eq!(error.kind(), ErrorKind::Misuse, "`{ends}`: {error:?}");
+        assert_eq!(calls.into_inner(), 2, "`{ends}`");
+        assert_eq!(set_aside(db).await, [0; 0], "`{ends}`");
+        let written = db.rows_between(100 * n, 100 * n + 100).await.len();
+        assert_eq!(
+            written,
+            usize::from(!ends.starts_with("rollback")),
+            "`{ends}`"
+        );
+    }
+}
+
+/// Each process has sessions of another time zone, and so has whoever looks. For all of them it is the same time: a run is as old, and a lease is
+/// over at the same moment.
+async fn r33_a_time_is_the_same_in_every_time_zone(db: &My) {
+    let stores = [
+        "set session time_zone = '+00:00'",
+        "set session time_zone = '+12:45'",
+        "set session time_zone = '-11:00'",
+    ]
+    .map(|set| db.store(sessions(set)));
+    for (key, store) in (0..).zip(&stores) {
+        let done = Job::new("job", key).run(store, async |cx: Cx<MysqlTx>| {
+            Ok(cx.step("step").tx(async |_| Ok(())).await?)
+        });
+        let _ = done.await.expect("the job failed");
+    }
+    let hour = 60 * MINUTE;
+    let mut seen = vec![];
+    for store in &stores {
+        let mut runs = store.runs(&RunQuery::new()).await.expect("no answer");
+        runs.sort_by_key(|run| run.run);
+        let now = store.now().await.expect("no answer");
+        for run in &runs {
+            let age = now.duration_since(run.created_at).expect("it has begun");
+            let took = run.ended_at.expect("it has ended");
+            let took = took.duration_since(run.created_at);
+            assert!(age < MINUTE && took.is_ok(), "{age:?}, {took:?}");
+        }
+        let times = runs.iter().map(|run| (run.created_at, run.ended_at));
+        seen.push(times.collect::<Vec<_>>());
+        let late = RunQuery::new().ended_before(hour);
+        assert_eq!(store.runs(&late).await.expect("no answer").len(), 0);
+        assert_eq!(store.delete(hour).await.expect("no answer"), 0);
+    }
+    assert!(seen[0].len() == 3 && seen[0] == seen[1] && seen[1] == seen[2]);
+
+    for (owner, lease) in [(1, MINUTE), (2, SHORT)] {
+        let key = format!("lease {owner}");
+        let (at, _) = start_with(&stores[1], &key, "step", 1).await;
+        let start = NUMBERS.fetch_add(1, Relaxed);
+        let opened = stores[1].open("job", &key, &Value::Null, start, lease, false);
+        opened.await.expect("no run");
+        let taken = stores[1].take(&at, start, owner, lease, &[], &[]).await;
+        assert!(matches!(taken, Ok(Take::Part(_))), "{taken:?}");
+        sleep(3 * SHORT).await;
+        for store in [&stores[0], &stores[2]] {
+            let start = NUMBERS.fetch_add(1, Relaxed);
+            let opened = store.open("job", &key, &Value::Null, start, MINUTE, false);
+            opened.await.expect("no run");
+            let taken = store.take(&at, start, start, SHORT, &[], &[]).await;
+            let is_taken = matches!(taken, Ok(Take::Part(_)));
+            assert_eq!(is_taken, lease == SHORT, "{lease:?}: {taken:?}");
+            sleep(3 * SHORT).await;
+        }
     }
 }
