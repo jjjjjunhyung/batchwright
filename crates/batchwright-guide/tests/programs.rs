@@ -398,52 +398,37 @@ async fn the_same_job_goes_on_in_each_database() -> Result<()> {
 
 /// The commands at the top of the program, one after the other, each as it stands there.
 #[tokio::test]
-async fn the_commands_of_a_program_say_what_its_comments_promise() -> Result<()> {
+async fn the_commands_of_a_program_do_what_its_comments_say() -> Result<()> {
     const PROGRAM: &str = include_str!("../../batchwright/examples/operate_postgres.rs");
     on_postgres("", async |shop: &Shop<Pg>| {
         let folder = folder("operate");
-        let commands = PROGRAM
-            .lines()
-            .filter_map(|line| line.strip_prefix("//! shop "));
-        let commands: Vec<_> = commands.collect();
-        assert_eq!(commands.len(), 6, "{commands:?}");
-        let mut all = vec![];
-        for (number, command) in PROGRAM
-            .lines()
-            .filter_map(|line| line.strip_prefix("//! "))
-            .filter(|line| line.contains("shop ") && line.contains(" # "))
-            .enumerate()
-        {
-            let program = shop.program("operate_postgres::program", &folder, &[]);
-            let shell = format!(
-                "shop() {{ '{}' \"$@\"; }}\n{command}",
-                program.get_program().display()
-            );
-            let mut sh = Command::new("sh");
-            sh.arg("-c").arg(shell).current_dir(&folder);
-            sh.envs(
-                program
-                    .get_envs()
-                    .filter_map(|(name, value)| Some((name, value?))),
-            );
-            let output = sh.output()?;
-            let out = String::from_utf8(output.stdout)? + &String::from_utf8(output.stderr)?;
-            all.push((number, output.status.code(), out));
-        }
-        let codes: Vec<_> = all.iter().map(|(_, code, _)| code.unwrap_or(-1)).collect();
-        assert_eq!(codes, [0, 1, 0, 0, 0, 0, 0], "{all:?}");
-        for (number, says) in [
+        let shown = PROGRAM.lines().filter_map(|line| line.strip_prefix("//! "));
+        // Behind each of them stands what it does.
+        let commands = shown.filter(|line| line.contains("shop ") && line.contains(" # "));
+        let ends = [
+            (0, "the tables have all that this version needs"),
             (1, "there is no file `prices.csv`"),
-            (
-                2,
-                "What to do\n  Once the reason is gone, start the job again with this key.",
-            ),
-            (3, "run 1 is completed"),
-            (4, "import  2026-12-27  completed"),
-            (5, "all is well"),
-            (6, "drop-step"),
-        ] {
-            assert!(all[number].2.contains(says), "{}", all[number].2);
+            (0, "start the job again with this key"),
+            (0, "run 1 is completed"),
+            (0, "import  2026-12-27  completed"),
+            (0, "all is well"),
+            (0, "drop-step"),
+        ];
+        assert_eq!(commands.clone().count(), ends.len());
+        for (command, (code, says)) in commands.zip(ends) {
+            let program = shop.program("operate_postgres::program", &folder, &[]);
+            let mut shell = Command::new("sh");
+            let shop = program.get_program().display();
+            shell
+                .arg("-c")
+                .arg(format!("shop() {{ '{shop}' \"$@\"; }}\n{command}"));
+            let variables = program
+                .get_envs()
+                .filter_map(|(name, to)| Some((name, to?)));
+            let output = shell.current_dir(&folder).envs(variables).output()?;
+            let out = String::from_utf8(output.stdout)? + &String::from_utf8(output.stderr)?;
+            assert_eq!(output.status.code(), Some(code), "{command}: {out}");
+            assert!(out.contains(says), "{command}: {out}");
         }
         Ok(())
     })

@@ -43,10 +43,6 @@ NEEDS = {
     "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
     "batchwright::documents": "BATCHWRIGHT_MONGODB",
     "batchwright::cli": "BATCHWRIGHT_PG",
-    "batchwright-guide::programs": "BATCHWRIGHT_PG",
-    "batchwright-guide::on_postgres": "BATCHWRIGHT_PG",
-    "batchwright-guide::on_mysql": "BATCHWRIGHT_MYSQL",
-    "batchwright-guide::on_mongodb": "BATCHWRIGHT_MONGODB",
 }
 # The tests that are beside the code, and not in a file of their own.
 BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
