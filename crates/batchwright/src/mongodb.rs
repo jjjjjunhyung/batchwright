@@ -410,6 +410,9 @@ impl Mongo {
     /// its calls is cut off, the driver (3.11) takes the late answer for that of the next call, the answer to
     /// that one for the next again, and so on, also after the transaction. But every call of the engine has a
     /// time limit.
+    ///
+    /// Both are errors of the kind [`Misuse`](ErrorKind::Misuse), and so is an address that cannot be read. Nobody gets further by
+    /// trying again.
     pub async fn connect(uri: &str, database: &str) -> Result<Self, Error> {
         let connected = Self::connect_to(uri, database).await;
         connected.map_err(|e| error("connect to the database", e))

@@ -325,7 +325,8 @@ impl Pg {
     /// The functions of a job can use the [`pool`](Self::pool), which has the [`pool_options`]. The engine has connections of
     /// its own, see [`new`](Self::new).
     ///
-    /// Fails at once if the server refuses the connection.
+    /// Fails at once if the server refuses the connection, or if the address cannot be read. That is an error of the kind
+    /// [`Misuse`](ErrorKind::Misuse), because nobody gets further by trying again.
     pub async fn connect(address: &str) -> Result<Self, Error> {
         let connected = async {
             let options = address.parse::<PgConnectOptions>().map_err(|e| {

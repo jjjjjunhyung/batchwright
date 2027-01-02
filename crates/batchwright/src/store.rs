@@ -558,6 +558,18 @@ impl RunQuery {
     }
 
     /// Only completed ones, and only if that was no longer ago than this. With [`Duration::MAX`] these are all that were ever completed.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Result, store::{RunQuery, Store}};
+    /// # use std::time::Duration;
+    /// # async fn example(store: impl Store) -> Result<()> {
+    /// let day = Duration::from_secs(24 * 60 * 60);
+    /// let last_night = RunQuery::new().job("import-orders").completed_within(day);
+    /// if store.runs(&last_night).await?.is_empty() {
+    ///     eprintln!("the orders of yesterday are not there yet");
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub fn completed_within(mut self, time: Duration) -> Self {
         self.completed_within = Some(time);
         self
@@ -1287,6 +1299,21 @@ pub trait Store: Send + Sync + 'static {
 
     /// Makes the tables, or adds what is missing in them (R6). Does nothing if nothing is missing, so every program can call it before its
     /// first start, also while jobs are at work. `Pg` and `Mongo` have a function of the same name, which says what rights it needs.
+    ///
+    /// ```
+    /// # use batchwright::{Cx, Job, Result, memory::{Memory, MemoryTx}};
+    /// use batchwright::store::Store;
+    ///
+    /// # async fn import<Tx: Send>(cx: Cx<Tx>) -> Result<()> { Ok(()) }
+    /// /// For any database.
+    /// async fn start<S: Store + Clone>(store: S) -> Result<()> {
+    ///     store.prepare().await?;
+    ///     println!("{}", Job::new("import-orders", "2026-12-27").run(&store, import).await?);
+    ///     Ok(())
+    /// }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<()> { start(Memory::new()).await }
+    /// ```
     fn prepare(&self) -> Fut<'_, Result<(), Error>> {
         Box::pin(ready(Err(cannot("make its tables"))))
     }
