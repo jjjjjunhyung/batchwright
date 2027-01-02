@@ -1,0 +1,24 @@
+name: Everything else
+description: Something does not work, is missing, or is hard to understand.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is it about
+      description: |
+        If something does not work: what you have done, what has happened, and what you have expected, with the whole text of the error
+        (`{error:?}`). If something is missing: what you want to do with it, and how you do it today.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: As little as shows it. A program that somebody else can start is best, for example with `batchwright::memory`.
+      render: rust
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Of batchwright, of Rust and of the database, if it is about something that does not work.
+      placeholder: batchwright 1.0.0, Rust 1.94.1, PostgreSQL 17
