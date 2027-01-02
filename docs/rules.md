@@ -370,9 +370,9 @@ connection would not find them. What is only checked at the end of a transaction
 
 Behind a savepoint the database can say something else than without one, for example if a function wants to choose the
 isolation level of its transaction. So nothing that it only says there counts. The whole chunk is tried without a savepoint
-first, and a bad item is refused without one the last time, and both times as long as the function has written nothing behind
-a savepoint. An error of the database that would end the step has to come without one as well. If it does not, or if such an
-item is written then, the part goes on without savepoints.
+first, and a bad item is refused without one before it is blamed. As long as the function has written nothing behind a
+savepoint, it has to be refused twice without one. An error of the database that would end the step has to come without one as
+well. If it does not, or if such an item is written then, the part goes on without savepoints.
 
 A function can say who is to blame. `bad(error)` blames the item, also if the error looks like a passing one.
 `fatal(error)` blames none, and the step ends at once, also if others wait for another try. If it has parts, this start
