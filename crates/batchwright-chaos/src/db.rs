@@ -47,6 +47,12 @@ pub trait Db: Clone + Send + Sync + 'static {
     async fn end_connections(&self, name: Option<&str>) -> Result<()>;
     /// What the database is doing for a case, for a person to read.
     async fn look(&self, case: &Case) -> Result<String>;
+
+    /// The address of the database that the tests use on this server.
+    #[cfg(test)]
+    async fn for_tests(server: &str) -> Result<String> {
+        Ok(server.to_owned())
+    }
 }
 
 /// What the tables of the engine say about a run.

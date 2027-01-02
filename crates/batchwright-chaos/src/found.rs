@@ -1,12 +1,14 @@
 //! What the chaos has found, each as a small test that does not depend on chance.
 //!
-//! They need the databases of the other tests, in `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB`.
+//! They need the databases of the other tests, in `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB`. Those on MySQL and MariaDB are skipped without
+//! `BATCHWRIGHT_MYSQL` and `BATCHWRIGHT_MARIADB`.
 
 use crate::db::Db;
 use crate::mongo::Mongodb;
+use crate::mysql::MySql;
 use crate::plan::{Case, Cut, Kind};
 use crate::postgres::Postgres;
-use crate::relay::Relay;
+use crate::relay::{Protocol, Relay};
 use crate::scene::server;
 use crate::trace::now;
 use batchwright::{Cx, ErrorKind, Job, Report, Result};
@@ -23,8 +25,8 @@ use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
-/// Runs a test on both databases.
-macro_rules! on_both {
+/// Runs a test on all databases.
+macro_rules! on_all {
     ($($test:ident)*) => { $(
         mod $test {
             use super::*;
@@ -38,11 +40,30 @@ macro_rules! on_both {
             async fn mongodb() {
                 super::$test::<Mongodb>("BATCHWRIGHT_MONGODB").await.unwrap();
             }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mysql() {
+                if has("BATCHWRIGHT_MYSQL") {
+                    super::$test::<MySql>("BATCHWRIGHT_MYSQL").await.unwrap();
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mariadb() {
+                if has("BATCHWRIGHT_MARIADB") {
+                    super::$test::<MySql>("BATCHWRIGHT_MARIADB").await.unwrap();
+                }
+            }
         }
     )* };
 }
 
-on_both! {
+/// Whether there is such a server.
+fn has(variable: &str) -> bool {
+    std::env::var_os(variable).is_some()
+}
+
+on_all! {
     r02_two_starts_at_once_both_end_well
     r13_steps_inside_of_a_part_set_the_count_back
     r14_a_part_that_failed_is_not_taken_again
@@ -72,7 +93,7 @@ impl<D: Db> Place<D> {
     async fn new(variable: &str, name: &str) -> Result<Self> {
         let url = std::env::var(variable).map_err(|_| format!("{variable} is not set"))?;
         // The tests for MongoDB have no database in their address.
-        let url = url.replace("/?", "/chaos?");
+        let url = D::for_tests(&url.replace("/?", "/chaos?")).await?;
         let case = Case {
             name: format!("{name}_{}", now().replace('.', "_")),
             seed: 0,
@@ -86,8 +107,7 @@ impl<D: Db> Place<D> {
         let db = D::connect(&url, "found").await?;
         db.prepare().await?;
         db.make_tables(&case).await?;
-        let mongodb = url.starts_with("mongodb");
-        let relay = Relay::open(server(&url), mongodb, BTreeMap::new()).await?;
+        let relay = Relay::open(server(&url), Protocol::of(&url), BTreeMap::new()).await?;
         let through = url.replacen(server(&url), &format!("127.0.0.1:{}", relay.port), 1);
         let far = D::connect(&through, "found").await?;
         Ok(Place {

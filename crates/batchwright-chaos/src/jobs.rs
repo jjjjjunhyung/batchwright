@@ -2,9 +2,11 @@
 
 use crate::db::Db;
 use crate::mongo::Mongodb;
+use crate::mysql::MySql;
 use crate::plan::{Case, Fate, Kind, Manner, REFUSED, Row, Trouble, Way};
 use crate::postgres::Postgres;
 use crate::receiver;
+use crate::relay::Protocol;
 use crate::trace::{LOG, chain};
 use batchwright::{
     Counts, Cx, Doubt, Error, Job, Keep, Part, Reading, Result, Source, csv, not_sent, pages,
@@ -63,9 +65,10 @@ pub fn main(work: Work) -> ExitCode {
         false => Builder::new_current_thread(),
     };
     let runtime = runtime.enable_all().build().expect("a runtime");
-    let told = match work.url.starts_with("mongodb") {
-        true => runtime.block_on(start::<Mongodb>(work, manner)),
-        false => runtime.block_on(start::<Postgres>(work, manner)),
+    let told = match Protocol::of(&work.url) {
+        Protocol::Mongodb => runtime.block_on(start::<Mongodb>(work, manner)),
+        Protocol::Mysql => runtime.block_on(start::<MySql>(work, manner)),
+        Protocol::Postgres => runtime.block_on(start::<Postgres>(work, manner)),
     };
     let told = told.unwrap_or_else(|error| Told::Failed {
         kind: format!("{:?}", error.downcast_ref::<Error>().map(Error::kind)),

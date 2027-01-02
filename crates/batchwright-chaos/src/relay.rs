@@ -22,9 +22,28 @@ pub struct Relay {
     open: mpsc::Receiver<()>,
 }
 
+/// The language of a database.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Protocol {
+    Postgres,
+    /// Also that of MariaDB.
+    Mysql,
+    Mongodb,
+}
+
+impl Protocol {
+    pub fn of(url: &str) -> Self {
+        match url.split(':').next() {
+            Some("mongodb" | "mongodb+srv") => Protocol::Mongodb,
+            Some("mysql" | "mariadb") => Protocol::Mysql,
+            _ => Protocol::Postgres,
+        }
+    }
+}
+
 struct Line {
     server: String,
-    mongodb: bool,
+    protocol: Protocol,
     /// What happens to which commit, counting from 1.
     cuts: BTreeMap<u32, Cut>,
     commits: Mutex<Commits>,
@@ -61,12 +80,16 @@ struct Silence {
 }
 
 impl Relay {
-    pub async fn open(server: &str, mongodb: bool, cuts: BTreeMap<u32, Cut>) -> io::Result<Self> {
+    pub async fn open(
+        server: &str,
+        protocol: Protocol,
+        cuts: BTreeMap<u32, Cut>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let line = Arc::new(Line {
             server: server.into(),
-            mongodb,
+            protocol,
             cuts,
             commits: Mutex::default(),
             connections: AtomicU64::new(0),
@@ -189,7 +212,7 @@ async fn carry(line: &Arc<Line>, client: TcpStream) -> io::Result<()> {
 
     let mut first = true;
     loop {
-        let message = read(&mut from_client, line.mongodb, first).await?;
+        let message = read(&mut from_client, line.protocol, first).await?;
         first = false;
         #[cfg(test)]
         if line.has_to_wait(&message) {
@@ -205,7 +228,8 @@ async fn carry(line: &Arc<Line>, client: TcpStream) -> io::Result<()> {
             Cut::Before => return Ok(()),
             Cut::Stall => {
                 // The driver of MongoDB first looks for the server, over a connection of its own.
-                let next = line.connections.load(Relaxed) + u64::from(line.mongodb);
+                let looks = u64::from(line.protocol == Protocol::Mongodb);
+                let next = line.connections.load(Relaxed) + looks;
                 let silence = &line.silence;
                 silence.send_modify(|silence| silence.deaf.push(next));
                 return Ok(());
@@ -266,19 +290,21 @@ async fn bring_back(
 }
 
 /// Reads one whole message to the database.
-async fn read(from: &mut OwnedReadHalf, mongodb: bool, first: bool) -> io::Result<Vec<u8>> {
+async fn read(from: &mut OwnedReadHalf, protocol: Protocol, first: bool) -> io::Result<Vec<u8>> {
     // In PostgreSQL there is a letter before the length, except in the first message, and the
     // length does not count it.
-    let letter = usize::from(!mongodb && !first);
+    let letter = usize::from(protocol == Protocol::Postgres && !first);
     let mut message = vec![0; letter + 4];
     from.read_exact(&mut message).await?;
-    let length = message[letter..].try_into().expect("4 bytes");
-    let length = match mongodb {
-        true => i32::from_le_bytes(length),
-        false => i32::from_be_bytes(length),
+    let length: [u8; 4] = message[letter..].try_into().expect("4 bytes");
+    let length = match protocol {
+        Protocol::Mongodb => i32::from_le_bytes(length) as usize,
+        Protocol::Postgres => i32::from_be_bytes(length) as usize,
+        // Three bytes, and then one with a number, which the length does not count either.
+        Protocol::Mysql => (u32::from_le_bytes(length) & 0xff_ffff) as usize + 4,
     };
     let begun = message.len();
-    message.resize((letter + length as usize).max(begun), 0);
+    message.resize((letter + length).max(begun), 0);
     from.read_exact(&mut message[begun..]).await?;
     Ok(message)
 }
@@ -305,9 +331,15 @@ impl Line {
 
     /// What has to happen to this message, if it is a commit whose turn it is.
     fn cut(&self, message: &[u8]) -> Option<Cut> {
-        let transaction = match self.mongodb {
-            true => Some(mongodb_commit(message)?),
-            false => (message == b"Q\0\0\0\x0bCOMMIT\0").then_some(None)?,
+        let transaction = match self.protocol {
+            Protocol::Mongodb => Some(mongodb_commit(message)?),
+            Protocol::Postgres => (message == b"Q\0\0\0\x0bCOMMIT\0").then_some(None)?,
+            // It goes together with the statements before and after it.
+            Protocol::Mysql => {
+                let commit = b"COMMIT and no chain";
+                let mut pieces = message.windows(commit.len());
+                pieces.any(|piece| piece == commit).then_some(None)?
+            }
         };
         let mut commits = self.commits.lock().unwrap();
         if let Some(cut) = transaction.as_ref().and_then(|id| commits.again.remove(id)) {
