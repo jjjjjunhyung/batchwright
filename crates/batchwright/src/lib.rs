@@ -86,6 +86,8 @@ mod source;
 mod step;
 mod steps;
 pub mod store;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 /// Whether the driver of one of the databases says that its error passes (R19). A function can use both, and only one of them
 /// keeps the history.

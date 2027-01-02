@@ -450,6 +450,8 @@ impl Job {
         };
         let store = store.clone();
         let (runtime, span) = (tokio::runtime::Handle::current(), tracing::Span::current());
+        #[cfg(feature = "testing")]
+        let process = crate::testing::Process::here();
         let (send, running) = oneshot::channel();
         // Not one of those that tokio has for this. A job can take hours, and its functions may need them.
         let thread = std::thread::Builder::new().name("batchwright".into());
@@ -468,7 +470,10 @@ impl Job {
                 within,
                 seed,
             };
-            let run = || runtime.block_on(job.run(&store, work).instrument(span));
+            let run = job.run(&store, work).instrument(span);
+            #[cfg(feature = "testing")]
+            let run = crate::testing::belongs_to(process, run);
+            let run = || runtime.block_on(run);
             let _ = send.send(catch_unwind(AssertUnwindSafe(run)));
         });
         thread.expect("the system has no thread left");
@@ -524,6 +529,8 @@ impl Job {
         let mut shared = Shared::new(Arc::new(store.clone()), &name, &key, settings);
         (shared.mask, shared.mask_data, shared.watch) = (mask, mask_data, watch);
         (shared.within, shared.dice) = (within, Dice::new(seed));
+        #[cfg(feature = "testing")]
+        crate::testing::begins(&mut shared);
         let _stop = stop.map(|signal| {
             let stop = Arc::clone(&shared.stop);
             let wait = async move {
