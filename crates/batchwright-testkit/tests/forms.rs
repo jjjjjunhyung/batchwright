@@ -1,20 +1,25 @@
 //! What 0.1.0 has stored as JSON, letter by letter. A run that it has begun goes on with every later version, and its processes can
 //! work beside those of a later one (R6). So each of these forms is read, and is written again in the same way.
 //!
-//! All of them are from the rows that 0.1.0 itself has written, when it did one half of a job for the tests of the crate.
+//! All of them are from the rows that 0.1.0 itself has written, when it did one half of a job for the tests of the crate. What 1.0.0 has
+//! added comes at the end.
 
 use ::batchwright;
 use batchwright::store::{Counts, Save, StepId, Store, Take};
-use batchwright::{Cx, Doubt, ErrorKind, Job, Reader, Result, Source, csv, pages};
+use batchwright::{
+    Csv, Cx, Doubt, ErrorKind, Job, Piece, Reader, Result, Source, csv, files, fixed_width,
+    json_array, json_lines, lines, pages,
+};
 use batchwright_testkit::sim::{Sim, SimTx};
-use job::{Around, RUN, files, job, params};
+use job::{Around, RUN, files as first_files, job, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 #[path = "../../batchwright/tests/run-0.1.0/job.rs"]
@@ -287,7 +292,7 @@ impl Around for Half {
 
 fn folder(name: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    files::write(&folder).unwrap();
+    first_files::write(&folder).unwrap();
     folder
 }
 
@@ -617,4 +622,194 @@ async fn r7_a_result_of_0_1_0_is_read() {
         counts.in_doubt,
     );
     assert_eq!(four, (9, 7, 2, 0));
+}
+
+// ----- What 1.0.0 has added -----
+
+/// How each of the rows of `orders.csv` is read unless something else is set.
+const CSV: &str = r#"{"delimiter":",","quotes":true,"quote":"\"","escape":null,"comment":null,"header":true,"skip_lines":0,"trim":false,"flexible":false,"decode":false,"unpack":false}"#;
+
+/// Checks what a source says about itself, and the position of each of its records.
+async fn has_forms<S: Source>(source: &S, what: &str, settings: &str, positions: &[&str]) {
+    assert_eq!(source.describe().await.unwrap().to_string(), what);
+    assert_eq!(source.settings().to_string(), settings);
+    let mut reader = source.open(None).await.unwrap();
+    let first = reader.next().await.unwrap().unwrap().1;
+    assert_eq!(serde_json::to_string(&first).unwrap(), positions[0]);
+    goes_on_after_each(source, positions).await;
+}
+
+fn written(name: &str, text: &str) -> PathBuf {
+    let path = folder("forms-files").join(name);
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn r6_each_format_of_files_keeps_its_forms() {
+    type Row = (i64, String);
+    let what = |bytes, fingerprint| {
+        format!(r#"{{"file":{{"bytes":{bytes},"fingerprint":"{fingerprint}"}}}}"#)
+    };
+
+    let path = written("words.txt", "one\ntwo\r\nthree");
+    let said = what(14, "bc08574ab6f1c1d6");
+    let positions = [
+        r#"{"line":1,"next":{"byte":4,"line":2}}"#,
+        r#"{"line":2,"next":{"byte":9,"line":3}}"#,
+        r#"{"line":3,"next":{"byte":14,"line":4}}"#,
+    ];
+    let settings = r#"{"format":"lines","skip_lines":0,"decode":false,"unpack":false}"#;
+    has_forms(&lines(&path), &said, settings, &positions).await;
+    let other = lines(&path).skip_lines(1).decode(|_| Ok(String::new()));
+    let settings = r#"{"format":"lines","skip_lines":1,"decode":true,"unpack":false}"#;
+    has_forms(&other, &said, settings, &positions[1..]).await;
+    let packed = lines(&path).unpack(Ok);
+    let settings = r#"{"format":"lines","skip_lines":0,"decode":false,"unpack":true}"#;
+    has_forms(&packed, &said, settings, &positions).await;
+
+    let path = written("rows.jsonl", "[1,\"a\"]\n\n[2,\"b\"]\n");
+    let positions = [
+        r#"{"line":1,"next":{"byte":8,"line":2}}"#,
+        r#"{"line":3,"next":{"byte":17,"line":4}}"#,
+    ];
+    let settings = r#"{"format":"json_lines","skip_lines":0,"decode":false,"unpack":false}"#;
+    has_forms(
+        &json_lines::<Row>(&path),
+        &what(17, "be958f26c1bee5f8"),
+        settings,
+        &positions,
+    )
+    .await;
+
+    let path = written("rows.json", "[[1,\"a\"],\n [2,\"b\"] ]");
+    let positions = [r#"{"element":0,"next":8}"#, r#"{"element":1,"next":18}"#];
+    let settings = r#"{"format":"json_array","decode":false,"unpack":false}"#;
+    has_forms(
+        &json_array::<Row>(&path),
+        &what(20, "a2caae851db8d404"),
+        settings,
+        &positions,
+    )
+    .await;
+
+    let path = written("rows.txt", " 1a \n 2 b\n");
+    let positions = [
+        r#"{"line":1,"next":{"byte":5,"line":2}}"#,
+        r#"{"line":2,"next":{"byte":10,"line":3}}"#,
+    ];
+    let settings = r#"{"format":"fixed_width","columns":[["id",2],["name",2]],"skip_lines":0,"decode":false,"unpack":false}"#;
+    let source = fixed_width::<Row>(&path, [("id", 2), ("name", 2)]);
+    has_forms(&source, &what(10, "4796678bc56bce00"), settings, &positions).await;
+    let changed = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_790_000_000_123_456_789);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(changed).unwrap();
+    let by_time = source.by_time().describe().await.unwrap().to_string();
+    assert_eq!(
+        by_time,
+        r#"{"file":{"bytes":10,"time":"1790000000.123456789"}}"#
+    );
+
+    let paths = ["1,a\n", "2,b\n3,c\n"].into_iter().zip(["1.csv", "2.csv"]);
+    let paths: Vec<_> = paths.map(|(text, name)| written(name, text)).collect();
+    let source = files(&paths, |path| csv::<Row>(path).header(false));
+    let what = r#"{"files":[{"csv":{"bytes":4,"fingerprint":"116c50f97ff9bc5d"}},{"csv":{"bytes":8,"fingerprint":"03da97357becf7d6"}}]}"#;
+    let positions = [
+        r#"{"file":0,"at":{"line":1,"next":{"byte":4,"line":2,"record":1}}}"#,
+        r#"{"file":1,"at":{"line":1,"next":{"byte":4,"line":2,"record":1}}}"#,
+        r#"{"file":1,"at":{"line":2,"next":{"byte":8,"line":3,"record":2}}}"#,
+    ];
+    let settings = CSV.replace(r#""header":true"#, r#""header":false"#);
+    has_forms(&source, what, &settings, &positions).await;
+}
+
+/// Each setting of `csv` has a name of its own, and a byte is the letter with that number.
+#[test]
+fn r6_the_settings_of_csv_keep_their_forms() {
+    type Rows = Csv<(i64, String)>;
+    type Set = fn(Rows) -> Rows;
+    let cases: [(Set, &str); 12] = [
+        (|rows| rows, CSV),
+        (|rows| rows.delimiter(b'\t'), r#""delimiter":"\t""#),
+        (|rows| rows.delimiter(0xff), "\"delimiter\":\"\u{ff}\""),
+        (|rows| rows.quotes(false), r#""quotes":false,"quote":null"#),
+        (|rows| rows.quote(b'\''), r#""quote":"'""#),
+        (|rows| rows.escape(b'\\'), r#""escape":"\\""#),
+        (|rows| rows.comment(b'#'), r##""comment":"#""##),
+        (|rows| rows.header(false), r#""header":false"#),
+        (|rows| rows.skip_lines(3), r#""skip_lines":3"#),
+        (|rows| rows.trim(), r#""trim":true"#),
+        (|rows| rows.flexible(), r#""flexible":true"#),
+        (
+            |rows| rows.decode(|_| Ok(String::new())),
+            r#""decode":true"#,
+        ),
+    ];
+    for (set, part) in cases {
+        let settings = set(csv("orders.csv")).settings().to_string();
+        assert!(settings.contains(part), "{settings}");
+        assert_eq!(settings.matches(':').count(), CSV.matches(':').count());
+    }
+    // These two change nothing about the rows.
+    let other = csv::<(i64, String)>("orders.csv").by_time();
+    assert_eq!(other.settings().to_string(), CSV);
+}
+
+/// A piece of a file is the input of its part. So it is stored before anything of it is read, and read by every later start.
+#[tokio::test(start_paused = true)]
+async fn r6_a_piece_of_a_file_keeps_its_form() {
+    let path = written("pieces.csv", "id,name\n1,a\n2,b\n3,c\n");
+    let source = csv::<(i64, String)>(&path);
+    let what = r#"{"csv":{"bytes":20,"fingerprint":"1449066445e6cbcd"}}"#;
+    let cuts = [
+        "null",
+        r#"{"byte":12,"line":3,"record":2}"#,
+        r#"{"byte":16,"line":4,"record":3}"#,
+        "null",
+    ];
+    let piece = |n: usize| {
+        let (from, to) = (cuts[n], cuts[n + 1]);
+        format!(r#"{{"source":{what},"settings":{CSV},"from":{from},"to":{to}}}"#)
+    };
+    let sim = Sim::new(1);
+    let work = async |cx: Cx<SimTx>| {
+        let parts = cx.step("step").parts(async || source.pieces(3).await);
+        let each = parts.each(1, async |part, piece: Piece| {
+            let rows = part.read(source.piece(&piece));
+            Ok(rows.write(async |_, _| Ok(())).await.map(drop)?)
+        });
+        Ok(each.await.map(drop)?)
+    };
+    let process = sim.process("a");
+    drop(process.job(Job::new("job", "1"), work).await.unwrap());
+    let text = |value: &Option<Value>| value.as_ref().map(Value::to_string);
+    for (n, part) in sim.parts().iter().enumerate() {
+        assert_eq!(part.input.to_string(), piece(n));
+        assert_eq!(text(&part.source).as_deref(), Some(what));
+        assert_eq!(text(&part.settings).as_deref(), Some(CSV));
+        let position = json!({ "line": n + 2, "next": json(&piece(n))["to"] });
+        let last = r#"{"line":4,"next":{"byte":20,"line":5,"record":4}}"#;
+        let position = if n == 2 {
+            last.into()
+        } else {
+            position.to_string()
+        };
+        assert_eq!(text(&part.position), Some(position));
+
+        let read: Piece = serde_json::from_str(&piece(n)).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), piece(n));
+        let mut reader = source.piece(&read).open(None).await.unwrap();
+        let (row, _) = reader.next().await.unwrap().unwrap();
+        assert_eq!(row.unwrap().0, n as i64 + 1);
+        assert!(reader.next().await.unwrap().is_none());
+    }
+    // The lines of other formats have no rows to count.
+    let path = written("pieces.txt", "one\ntwo\n");
+    let pieces = lines(&path).pieces(2).await.unwrap();
+    let from = r#""from":{"byte":4,"line":2},"to":null}"#;
+    let text = serde_json::to_string(&pieces[1]).unwrap();
+    assert!(text.ends_with(from), "{text}");
+    // What a later version knows more about a piece can change what belongs to it.
+    let more = piece(0).replace("\"to\":", "\"step\":2,\"to\":");
+    assert!(serde_json::from_str::<Piece>(&more).is_err());
 }

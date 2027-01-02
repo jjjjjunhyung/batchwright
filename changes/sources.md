@@ -18,6 +18,7 @@
   less than before, and a table costs one query more at its end. Keys that are texts cost fewer queries than before.
 - A query for what is not done yet (`where not done`) works with every size of chunks and pages. What was given out comes again
   with it until it is saved, so a chunk ends with the page. Before, the step failed if a chunk was larger than a page.
+  Rows that others write meanwhile are read as well, whatever their key is. Before, one with a smaller number ended the step.
 
 ### Fixed
 

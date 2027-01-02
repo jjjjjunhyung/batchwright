@@ -79,12 +79,10 @@ rule = 'R27'
 what = 'the last item of a page does not wait for the next page'
 file = 'crates/batchwright/src/source.rs'
 find = '''
-        self.held = items.pop();
-        self.gives(items);
+        self.held = page.items.pop();
 '''
 replace = '''
-        self.held = None;
-        self.gives(std::mem::take(&mut items));
+        page.items.shrink_to_fit();
 '''
 test = 'batchwright-testkit::pages::r27_two_rows_with_the_same_key_end_every_start'
 
@@ -132,16 +130,64 @@ test = 'batchwright-testkit::sources::r27_a_text_that_comes_twice_is_found_befor
 rule = 'R27'
 what = 'a query for what is not done yet counts as a mistake'
 file = 'crates/batchwright/src/source.rs'
-find = '            return self.comes_again(self.pages.unsorted(again, &last));'
-replace = '            return Err(self.pages.unsorted(again, &last));'
+find = 'return self.comes_again(&*seen);'
+replace = 'return Err(seen);'
 test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R27'
+what = 'a row that comes late is taken for one that comes again'
+file = 'crates/batchwright/src/source.rs'
+find = 'if let Some(again) = page.one_of(self.given.iter().chain(&last)) {'
+replace = 'if let Some(again) = last.as_ref().and_then(|last| page.again(last)) {'
+test = 'batchwright-testkit::pages::r27_a_row_that_comes_late_is_read_by_a_query_for_what_is_not_done_yet'
+
+[[change]]
+rule = 'R27'
+what = 'a row that is not marked as done is only known if it was the last one'
+file = 'crates/batchwright/src/source.rs'
+find = 'if let Some(again) = page.one_of(self.given.iter().chain(&last)) {'
+replace = 'if let Some(again) = page.one_of(last.iter()) {'
+test = 'batchwright-testkit::pages::r27_a_row_that_is_set_aside_has_to_be_marked_as_done'
+
+[[change]]
+rule = 'R27'
+what = 'a row that is not marked as done is forgotten if others come in front of it'
+file = 'crates/batchwright/src/source.rs'
+find = 'given.retain(|key| end.is_some_and(|end| order(end, key) == Some(Ordering::Less)));'
+replace = 'given.retain(|key| end.is_some_and(|end| order(end, key) == Some(Ordering::Equal)));'
+test = 'batchwright-testkit::pages::r27_a_row_that_is_not_marked_is_known_behind_one_that_comes_late'
+
+[[change]]
+rule = 'R27'
+what = 'the last row that is saved can come again in the next start'
+file = 'crates/batchwright/src/source.rs'
+find = 'if let Some(again) = page.one_of(self.given.iter().chain(&last)) {'
+replace = 'if let Some(again) = page.one_of(self.given.iter()) {'
+test = 'batchwright-testkit::pages::r27_a_query_that_never_looks_at_the_key_ends_every_start'
+
+[[change]]
+rule = 'R27'
+what = 'rows that were written meanwhile make a query for what is not done yet look like a mistake'
+file = 'crates/batchwright/src/source.rs'
+find = 'if next.place_of(&page.keys[0]).is_none() {'
+replace = 'if next.place_of(&page.keys[0]).is_none() || !page.keys.is_empty() {'
+test = 'batchwright-testkit::pages::r27_a_row_that_comes_late_is_read_by_a_query_for_what_is_not_done_yet'
+
+[[change]]
+rule = 'R27'
+what = 'a query that compares texts by other rules than it sorts them passes for one that does not look at the key'
+file = 'crates/batchwright/src/source.rs'
+find = 'if next.place_of(&page.keys[0]).is_none() {'
+replace = 'if next.place_of(&page.keys[0]).is_none() && page.keys.is_empty() {'
+test = 'batchwright-testkit::sources::r27_texts_that_are_not_sorted_are_refused_before_any_of_them_is_used'
 
 [[change]]
 rule = 'R27'
 what = 'a source that wants everything to be saved first is asked again before it is'
 file = 'crates/batchwright/src/chunk/fill.rs'
-find = 'Err(Halt::Save) => return (chunk, None),'
-replace = 'Err(Halt::Save) => continue,'
+find = 'Halt::Save => (intake.waits, round.can_read) = (true, false),'
+replace = 'Halt::Save => intake.waits = true,'
 test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
 
 [[change]]
@@ -536,8 +582,8 @@ test = 'batchwright::lib::source::compute::tests::r26_an_item_that_nobody_waits_
 rule = 'R17'
 what = 'nobody knows that a task reads on by itself'
 file = 'crates/batchwright/src/source/ahead.rs'
-find = '    const AHEAD: bool = true;'
-replace = '    const AHEAD: bool = S::AHEAD;'
+find = '    const LETS_GO: bool = true;'
+replace = '    const LETS_GO: bool = S::LETS_GO;'
 test = 'batchwright::lib::source::ahead::tests::r17_a_source_around_another_one_says_what_goes_on_in_it'
 
 [[change]]
@@ -563,9 +609,11 @@ rule = 'R27'
 what = 'a page that could not be looked at passes for the last one'
 file = 'crates/batchwright/src/source.rs'
 find = '''
+        let page = self.with_held(page)?;
         self.is_over = page.items.is_empty();
 '''
 replace = '''
+        let page = self.with_held(page)?;
         self.is_over = page.items.len() < 2;
 '''
 test = 'batchwright::lib::source::tests::r27_no_item_gets_lost_if_nobody_waits_for_its_page'

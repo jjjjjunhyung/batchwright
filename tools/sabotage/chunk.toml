@@ -1345,3 +1345,73 @@ file = 'crates/batchwright/src/chunk/write.rs'
 find = 'each: P::SAYS || S::WORKS,'
 replace = 'each: P::SAYS,'
 test = 'batchwright::lib::chunk::tests::the_function_of_a_source_has_its_tries'
+
+[[change]]
+rule = 'R28'
+what = 'an input that was replaced while it was counted passes for a short one'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                if next.is_none() {
+                    self.look_at(intake.source).await?;
+                }
+'''
+replace = ''
+test = 'batchwright-testkit::settings::r28_an_input_that_is_replaced_while_it_is_counted_is_no_short_one'
+
+[[change]]
+rule = 'R28'
+what = 'a query for what is not done yet passes for a short one if it is counted before'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) => return Err(self.too_few(records, least, true)),'
+replace = 'Err(Halt::Save) => return Err(self.too_few(records, least, false)),'
+test = 'batchwright-testkit::settings::r28_a_query_for_what_is_not_done_yet_is_only_counted_up_to_its_first_page'
+
+[[change]]
+rule = 'R28'
+what = 'a query for what is not done yet passes for a short one if it is counted with the first chunk'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'return Err(self.too_few(records, intake.line.least, intake.waits));'
+replace = 'return Err(self.too_few(records, intake.line.least, false));'
+test = 'batchwright-testkit::settings::r28_a_query_for_what_is_not_done_yet_is_only_counted_up_to_its_first_page'
+
+[[change]]
+rule = 'R21'
+what = 'the text of an item gets lost if it is read ahead'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+            source: Ahead::new(source, records),
+            process,
+            sizes,
+            keep,
+'''
+replace = '''
+            source: Ahead::new(source, records),
+            process,
+            sizes,
+            keep: keep.filter(|_| false),
+'''
+test = 'batchwright-testkit::ahead::r21_the_text_of_an_item_is_kept_although_it_is_read_ahead'
+
+[[change]]
+rule = 'R27'
+what = 'an item is read once more behind others that are not saved, which a query for what is not done yet refuses'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) if first > 0 && chunk.places.is_empty() => {'
+replace = 'Err(Halt::Save) if first > 1_000_000 => {'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_can_be_read_again'
+
+[[change]]
+rule = 'R27'
+what = 'a row that somebody else has done is looked for until the step ends'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) if at > first => {'
+replace = 'Err(Halt::Save) if at > 1_000_000 => {'
+test = 'batchwright-testkit::pages::r27_a_row_that_somebody_else_has_done_meanwhile_is_left_out'
+
+[[change]]
+rule = 'R27'
+what = 'the chunk waits for a row that only comes once the others are saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if chunk.places.is_empty() && mem::take(&mut intake.waits) {'
+replace = 'if mem::take(&mut intake.waits) {'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'

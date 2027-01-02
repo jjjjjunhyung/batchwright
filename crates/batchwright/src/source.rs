@@ -193,7 +193,8 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 ///
 /// A query for what is not done yet can leave the key out, such as `where not done order by id limit 1000`. What was given out and is
 /// not saved comes again with it, so a chunk ends with each page. An item that is done by then must not come once more, also one that
-/// was set aside, or the step ends. Such a query does not go together with [`ahead`](crate::Reading::ahead).
+/// was set aside, or the step ends. So mark it as done in the same transaction. Rows that come late are read as well, whatever their
+/// key is. Such a query does not go together with [`ahead`](crate::Reading::ahead).
 pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,
@@ -275,6 +276,8 @@ pub struct PagesReader<T, K, F> {
     blind: Option<String>,
     /// Whether everything that was given out is saved.
     is_saved: bool,
+    /// The keys of the last page, and those of earlier ones that a query without the key can still have behind it.
+    given: Vec<Value>,
 }
 
 /// What `fetch` has returned.
@@ -292,6 +295,12 @@ impl<T> Page<T> {
 
     fn place_of(&self, key: &Value) -> Option<usize> {
         self.keys.iter().position(|its| its == key)
+    }
+
+    /// The first key here that is one of these.
+    fn one_of<'k>(&self, given: impl Iterator<Item = &'k Value>) -> Option<&Value> {
+        let given: HashSet<_> = given.collect();
+        self.keys.iter().find(|key| given.contains(key))
     }
 }
 
@@ -336,6 +345,7 @@ where
             is_over: false,
             blind: None,
             is_saved: false,
+            given: vec![],
         })
     }
 }
@@ -363,6 +373,17 @@ impl<T, K: Serialize, F> Pages<T, K, F> {
         let name = self.name;
         let what = format!(
             "`{name}` {next} came after {last}: it has to be unique, and every page sorted by it, the smallest first"
+        );
+        Error::new(ErrorKind::Misuse, what).into()
+    }
+
+    /// For a query that gives a row again after it was saved.
+    fn once_more(&self, key: &Value) -> BoxError {
+        let name = self.name;
+        let what = format!(
+            "`{name}` {key} came once more after it was saved. The query has to leave out what it has given before. Let it ask for the \
+             rows after the last key, and sort them by it, the smallest first. If it asks for what is not done yet instead, mark each \
+             row as done in the same transaction, also one that is set aside"
         );
         Error::new(ErrorKind::Misuse, what).into()
     }
@@ -405,20 +426,24 @@ where
             None => self.pages.after(self.last.clone()).await?,
         };
         let is_known = self.pages.look_at(&page.keys)?;
+        if self.blind.is_some() {
+            return self.comes_next(page);
+        }
         if let Some(last) = &self.last {
             let last = serde_json::to_value(last)?;
             if let Some(again) = page.again(&last) {
-                return self.comes_again(self.pages.unsorted(again, &last));
+                let seen = self.pages.unsorted(again, &last);
+                return self.comes_again(&*seen);
             }
         }
         let page = self.with_held(page)?;
         self.is_over = page.items.is_empty();
-        if self.blind.is_some() || self.is_over {
-            self.gives(page.items);
+        if self.is_over {
+            self.gives(page);
             return Ok(());
         }
         if is_known && page.items.len() > 1 {
-            self.holds_the_last(page.items);
+            self.holds_the_last(page);
             return Ok(());
         }
         self.look_ahead(page, is_known).await
@@ -426,15 +451,29 @@ where
 
     /// What was given out is in the next page as well. That is fine as long as it is not saved: the query does not look at the key then.
     /// So no page has a border behind which something could get lost.
-    fn comes_again(&mut self, seen: BoxError) -> Result<()> {
-        if self.is_saved {
-            return Err(seen);
-        }
+    fn comes_again(&mut self, seen: &(dyn std::error::Error + 'static)) -> Result<()> {
         self.blind = Some(seen.to_string());
-        match self.held.take() {
-            Some(held) => self.gives(vec![held]),
-            None => return Err(self.save_first()),
+        let Some(held) = self.held.take() else {
+            return Err(self.save_first());
+        };
+        (self.ready, self.is_saved) = (vec![held].into_iter(), false);
+        Ok(())
+    }
+
+    /// The next page of a query that does not look at the key, now that everything is saved that was given out. So none of that is here any
+    /// more. But a row that has come since can have any key, also one in front of the others.
+    fn comes_next(&mut self, page: Page<T>) -> Result<()> {
+        let last = self.last.as_ref().map(serde_json::to_value).transpose()?;
+        if let Some(again) = page.one_of(self.given.iter().chain(&last)) {
+            return Err(self.pages.once_more(again));
         }
+        self.is_over = page.items.is_empty();
+        let mut given = std::mem::take(&mut self.given);
+        // The rows come in order. So one that is not done would be in this page, unless enough others have come in front of it.
+        let end = page.keys.last();
+        given.retain(|key| end.is_some_and(|end| order(end, key) == Some(Ordering::Less)));
+        self.gives(page);
+        self.given.append(&mut given);
         Ok(())
     }
 
@@ -474,40 +513,56 @@ where
                 return Err(seen);
             }
             self.blind = Some(seen.to_string());
-            self.gives(page.items);
+            self.gives(page);
             return Ok(());
         }
         if last == before {
             self.is_over = next.items.is_empty();
-            self.gives(page.items);
+            self.gives(page);
         } else {
             let mut there: HashSet<_> = page.keys[..last].iter().collect();
             if let Some(again) = next.keys.iter().find(|key| there.contains(key)) {
-                return Err(wrong(again, before));
+                let seen = wrong(again, before);
+                return self.blind_or(seen, page).await;
             }
             if next.place_of(&page.keys[last]).is_none() {
                 // Somebody has deleted it meanwhile, or the order is another one.
                 there.insert(&page.keys[last]);
                 let behind = self.pages.after(Some(end)).await?;
                 if let Some(again) = behind.keys.iter().find(|key| there.contains(key)) {
-                    return Err(wrong(again, last));
+                    let seen = wrong(again, last);
+                    return self.blind_or(seen, page).await;
                 }
             }
-            self.holds_the_last(page.items);
+            self.holds_the_last(page);
         }
         self.next = Some(next);
         Ok(())
     }
 
-    fn gives(&mut self, items: Vec<T>) {
-        self.ready = items.into_iter();
+    /// Rows of this page come after a key that is behind them, and that key does not come itself. Either the query compares the keys by
+    /// other rules than it sorts them. Or it does not look at the key, and rows that were written since have taken its place in the page.
+    /// Then it gives the first row again after that one, and no other query does so.
+    async fn blind_or(&mut self, seen: BoxError, page: Page<T>) -> Result<()> {
+        let first = (self.pages.key)(&page.items[0]);
+        let next = self.pages.after(Some(first)).await?;
+        if next.place_of(&page.keys[0]).is_none() {
+            return Err(seen);
+        }
+        self.blind = Some(seen.to_string());
+        self.gives(page);
+        Ok(())
+    }
+
+    fn gives(&mut self, page: Page<T>) {
+        (self.ready, self.given) = (page.items.into_iter(), page.keys);
         self.is_saved = false;
     }
 
     /// The last one waits for the page that is fetched after the one before it.
-    fn holds_the_last(&mut self, mut items: Vec<T>) {
-        self.held = items.pop();
-        self.gives(items);
+    fn holds_the_last(&mut self, mut page: Page<T>) {
+        self.held = page.items.pop();
+        self.gives(page);
     }
 
     fn save_first(&mut self) -> BoxError {

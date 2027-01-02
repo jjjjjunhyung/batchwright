@@ -467,16 +467,42 @@ next record could not be read. After the last save the part is done, so it is on
 longer than a lease. A reader whose place another one has taken hears nothing more, and after a crash the call can be
 missing. So whoever acknowledges messages like this still has to know those that come twice.
 
+Files are protected in the same way in every format: `csv`, `fixed_width`, `lines`, `json_lines`, `json_array`, and several
+of them one after the other (`files`). A record that cannot be read is one bad record, and its error has the text that the
+file has for it. Reading goes on behind it. Where nobody can tell where the next record begins, the step ends. In a JSON
+array that is a quote or a bracket that is never closed, a bracket that is closed by one of another kind, and a missing `]`
+at the end, because the file was most likely cut off. So does anything behind that `]`. A record has up to 64 MiB, so that
+one without an end does not fill the memory. A line ends with `\n`, `\r\n` or `\r`, and the last one needs no end. A byte
+order mark at the beginning of the file belongs to no record. Whoever goes on in the middle of a large file does not read
+what comes before that. A reader that cannot read on says so each time it is asked, and never that it has come to the end.
+
 No value of a file changes silently. A type that asks for any value, as `Decimal` does and what is behind `flatten`,
-gets a number only if that is worth exactly what the field says, and else the text. `007` is a text, too. What the type
-makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text.
+gets a number only if that is worth exactly what the file says, and else the text. `007` in a field is a text, too. What the
+type makes of that is its own matter: `BigDecimal` takes the binary value of an `f64`, and is better read as a text. What
+`csv_line` and `json_line` write for a record is read back as the same values. Only an empty text in an `Option` is no
+value any more in a file of `csv`.
+
+A column of `csv` that the type has no field for is left out. Each start says so once for each file, and names the fields for which there is
+no column as well, because a column with a new name is in both. If only fields are left over this is no warning: they can have
+another name (`alias`) or a default. With `exact_columns` a column without a field ends the step before a row is read. An error
+about a field names its column.
 
 The settings of a file, such as `skip_lines`, `comment` or `decode`, change what its rows are, and not how the lines are
 counted. A file whose lines end with `\r` alone is refused if lines of it are to be left out, because all of it is one
 line then. The same goes for a single line that is left out and has a `\r` in the middle, because nobody can tell
 whether a row begins there. If it is a comment behind some rows, the step ends there. A row that cannot be read with the
 settings is a bad one. The function for `decode` can say that somebody else is to blame, as any other (R19, R21).
-Whoever goes on needs the same settings, and nobody notices others.
+Whoever goes on needs the same settings (R28).
+
+A packed file is read through a function of the job (`unpack`), which makes the text of it. If that function stops in front of
+the end of the file, as one does that only knows the first member of several, the step ends with an error. Nobody can jump to a
+place in there, so a start that goes on unpacks everything before it once more, without looking at it. Within a start the text
+since the last save is kept, up to 64 MiB, so that another try (R19) does not begin at the top.
+
+The parts of a step can each read a piece of one file (`pieces`). All pieces together have the records of the file, each of them
+once and with the same position. Where a record begins is never guessed: the file is read once to find the places at which it
+is cut. There is one piece at least, and no other one without a record. The order of the file (R17) only holds inside of a
+piece, so that a later record can be written before an earlier one.
 
 Reading can go on in a task of its own while a chunk is worked on or saved (`ahead`), and a function that only computes can
 work on the records on several threads (`compute`). Both belong to reading, so they do not wait until a chunk is saved
@@ -503,19 +529,27 @@ database gives after a key cannot have that key, nor one that came before it in 
 
 A query that does not look at the key, such as one for what is not done yet, gives items again that were given out before. This
 is no mistake as long as they are not saved. So nothing more is read until they are, and the chunk ends there, with fewer
-items than set. An item that comes again after that ends the step, such as one that was set aside and is not done either.
+items than set. An item that comes again after that ends the step, such as one that was set aside and is not marked as done
+either. A row that others write meanwhile is no such item, and is read as well, also if its key is smaller than the last one.
+If such rows come before the engine knows what kind of query it is, they can look like the mistake with the texts. So it asks
+for what comes after the first item of the page, and only a query that does not look at the key gives that item again.
 
 **R28. A part remembers what it reads from.** The source describes itself: the name of the key, or the
 size and a fingerprint of the file, or its size and its time if that was asked for with `by_time`. The
 description is saved with the first chunk. If it is another one when the part is carried on, the step fails
 and shows both, before it reads or writes. It is compared once more at the end of the source and whenever
 reading begins again. For a file its size and time are enough, unless they have changed or are only seconds
-old. A `list` says its name, how many items it has and a fingerprint of them, in which the order of the fields of an
-item does not count.
+old. They are also looked at while the file is read, so that a file that is written anew in the middle of the step is noticed
+before more of it is used. For several files the description is the list of what each of them says, in their order and
+without their names. For a packed file it is the one of the packed bytes. A `list` says its name, how many items it has and a
+fingerprint of them, in which the order of the fields of an item does not count.
 
 A source can also say how it reads that (`settings`): the delimiter of a file, or what a query asks for. This is saved beside the
 description, and a start with other settings fails in the same way. Only what both sides say is compared. So a newer version of a
 source can say more about itself, and go on with what an older one has begun.
+
+A piece of a file (R26) has both in it, because the split is stored long before the last piece is read. If the file is another one
+by then, or is read with other settings, the part ends before it reads anything, in every start.
 
 With `at_least` a part has to have so many records. If there are fewer, the step ends with an error, no function is called,
 and nothing is saved, also not what the source is. So the next start can read another one, such as the whole file. The
@@ -595,7 +629,9 @@ result for each item, `tries` that with all pauses between them do not fit into 
 something that makes other items, such as `with_position`, `pauses` that begin with zero, end before they begin or last longer
 than an hour, a lease of less than a second or more than a hundred years, and a `stall_limit` of zero, also of a step. A step
 inside of a part cannot have a longer one than the step around it, which would end first, and no limit or share for bad
-items if that one has a limit for all its parts, which would not know of them. In MongoDB an address with
+items if that one has a limit for all its parts, which would not know of them. Of a file are refused
+`pieces(0)`, `pieces` together with `unpack` or of a piece, `exact_columns` if the type does not name its fields or the file not its
+columns, a byte of `csv` that would mean two things, and `fixed_width` without columns or with one that is 0 bytes wide. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
 transactions.
@@ -717,8 +753,10 @@ ended is not written about any more, however late a call arrives.
   description, such as a changed `where` clause of a query for `pages` that does not say what it asks for (`of`, R28).
 - That a quote was forgotten in a file, if a later field has quotes. The first of these closes it, and the rows in
   between are a part of one value.
-- That a column of a file is left out, because the type has no field for it, or because it is a map and two columns have
-  the same name.
+- That a column of a file is left out, because the type is a tuple with fewer fields, or a map and two columns have the same
+  name. That a field of a JSON object is left out, because the type has none for it.
+- That a file was cut off before the step has begun, if what is left of its last record looks like a whole one. In a JSON array
+  and in a packed file it is noticed.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
 - That a query for pages has no `order by`, as long as the rows still seem to come in order. PostgreSQL gives a row behind all

@@ -665,7 +665,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     closed => closed.insert(self.open(intake.source, last.as_ref()).await?),
                 };
                 let next = held.shared.guard(reader.next()).await;
-                next.map_err(|e| self.halt("cannot read", e))
+                let next = next.map_err(|e| self.halt("cannot read", e))?;
+                // One that was replaced meanwhile is no short one.
+                if next.is_none() {
+                    self.look_at(intake.source).await?;
+                }
+                Ok(next)
             };
             let next = next.await;
             drop(reads);

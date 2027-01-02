@@ -4,7 +4,7 @@
 use batchwright::store::Cause;
 use batchwright::{
     Counts, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, Step,
-    as_json, not_sent, passing, raw,
+    as_json, not_sent, pages, passing, raw,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -397,6 +397,89 @@ async fn r28_each_part_has_to_have_enough_records() {
     sim.process("b").start(load).await.completed();
     assert_eq!(sim.keys("rows"), [1, 2, 3, 10, 11]);
     assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+}
+
+/// Somebody writes the input anew while it is read, and the reader comes to its end before there are enough records. That does not say how
+/// many the new one has.
+#[tokio::test(start_paused = true)]
+async fn r28_an_input_that_is_replaced_while_it_is_counted_is_no_short_one() {
+    /// Three numbers, and another input once they were read for the first time.
+    struct Replaced(AtomicUsize);
+    struct ReplacedReader<'a>(&'a Replaced, i64);
+    impl<'a> Source for &'a Replaced {
+        type Item = i64;
+        type Position = i64;
+        type Reader = ReplacedReader<'a>;
+        async fn describe(&self) -> Result<Value> {
+            Ok(self.0.load(Relaxed).into())
+        }
+        async fn open(&self, after: Option<i64>) -> Result<ReplacedReader<'a>> {
+            Ok(ReplacedReader(self, after.unwrap_or(0)))
+        }
+    }
+    impl Reader for ReplacedReader<'_> {
+        type Item = i64;
+        type Position = i64;
+        async fn next(&mut self) -> Result<Option<Record<i64, i64>>> {
+            let version = self.0.0.load(Relaxed);
+            let last = if version == 0 { 3 } else { 6 };
+            if self.1 == last {
+                self.0.0.store(1, Relaxed);
+                return Ok(None);
+            }
+            self.1 += 1;
+            Ok(Some((Ok(self.1), self.1)))
+        }
+    }
+    for chunks in [1000, 2] {
+        let (sim, source) = (Sim::new(1), Replaced(AtomicUsize::new(0)));
+        let load = async |p: Process| {
+            start(p, async |step| {
+                let items = step.read(&source).chunks(chunks).at_least(5);
+                items.write(insert).await
+            })
+            .await
+        };
+        let error = load(sim.process("a")).await.error();
+        assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+        assert_eq!((sim.parts()[0].seq, sim.keys("rows")), (0, vec![]));
+        load(sim.process("b")).await.completed();
+        assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6]);
+    }
+}
+
+/// Such a query gives its next page only once the one before it is saved, and nothing is to be saved before there are enough records.
+#[tokio::test(start_paused = true)]
+async fn r28_a_query_for_what_is_not_done_yet_is_only_counted_up_to_its_first_page() {
+    for chunks in [1000, 2] {
+        for (least, is_fine) in [(3, true), (4, false)] {
+            let sim = Sim::new(1);
+            let (table, calls) = (sim.clone(), Cell::new(0));
+            let end = start(sim.process("a"), async |step| {
+                let open = move |_: Option<i64>| {
+                    let done = table.keys("rows");
+                    async move { Ok((1..=7).filter(|n| !done.contains(n)).take(3).collect()) }
+                };
+                let items = step.read(pages("n", open, |n: &i64| *n));
+                let items = items.chunks(chunks).at_least(least).map(async |n| {
+                    calls.set(calls.get() + 1);
+                    Ok(n)
+                });
+                items.write(insert).await
+            });
+            if is_fine {
+                end.await.completed();
+                assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+                continue;
+            }
+            let error = end.await.error();
+            let text = format!("{error:?}");
+            assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
+            assert!(text.contains("has 4 records (`at_least`)"), "{text}");
+            assert!(text.contains("gives 3 of them"), "{text}");
+            assert_eq!((calls.get(), sim.parts()[0].seq), (0, 0));
+        }
+    }
 }
 
 /// Numbers whose source fails behind some of them, for so many times.

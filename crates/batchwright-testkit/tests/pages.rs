@@ -51,6 +51,8 @@ struct Table {
     query: Query,
     limit: usize,
     queries: Arc<AtomicUsize>,
+    /// Rows that others write meanwhile, and the number of the first query that sees each of them.
+    late: Arc<BTreeMap<i64, usize>>,
 }
 
 impl Table {
@@ -61,12 +63,20 @@ impl Table {
             query,
             limit,
             queries: Arc::default(),
+            late: Arc::default(),
+        }
+    }
+
+    fn with_late(self, late: impl IntoIterator<Item = (i64, usize)>) -> Self {
+        Table {
+            late: Arc::new(late.into_iter().collect()),
+            ..self
         }
     }
 
     /// The rows after this key. Keys that are equal have the order in which their rows are stored.
     fn page(&self, after: Option<&Value>) -> Vec<Row> {
-        self.queries.fetch_add(1, Relaxed);
+        let query = 1 + self.queries.fetch_add(1, Relaxed);
         let place = |key: &Value| {
             let of = self.rows.iter().find(|(its, _)| its == key);
             of.expect("there is no such key").1
@@ -84,7 +94,9 @@ impl Table {
             Query::NotTheKey => true,
             Query::NotDone => !done.contains(n),
         };
-        let mut rows: Vec<Row> = self.rows.iter().filter(is_wanted).cloned().collect();
+        let is_there = |(_, n): &&Row| self.late.get(n).is_none_or(|first| query >= *first);
+        let rows = self.rows.iter().filter(is_there).filter(is_wanted);
+        let mut rows: Vec<Row> = rows.cloned().collect();
         match self.query {
             Query::NoOrder => {}
             Query::Descending => rows.sort_by_key(|(key, _)| -place(key)),
@@ -341,7 +353,8 @@ async fn r27_a_few_rows_that_are_not_done_yet_are_found() {
 async fn r27_a_query_for_what_is_not_done_yet_can_be_read_again() {
     for kind in KINDS {
         for (limit, chunk) in [(10, 10), (10, 7), (3, 100), (23, 5), (100, 100)] {
-            for at_once in [1, 4] {
+            // With a function for all items of a chunk, those in front of a busy one wait for it, and are not saved.
+            for (at_once, together) in [(1, false), (4, false), (1, true), (4, true)] {
                 let sim = Sim::new(1);
                 let table = Table::new(&sim, rows(1..=23, kind), Query::NotDone, limit);
                 let busy = Cell::new(1);
@@ -358,6 +371,10 @@ async fn r27_a_query_for_what_is_not_done_yet_can_be_read_again() {
                                 false => Ok(row),
                             }
                         });
+                        if together {
+                            let all = async |rows: Vec<Row>| Ok(rows.into_iter().map(Ok).collect());
+                            return Ok(rows.map_chunk(all).write(insert).await.map(drop)?);
+                        }
                         Ok(rows.write(insert).await.map(drop)?)
                     };
                     p.job(Job::new("copy", "1"), work).await
@@ -365,6 +382,42 @@ async fn r27_a_query_for_what_is_not_done_yet_can_be_read_again() {
                 sim.process("a").start(work).await.completed();
                 assert_eq!(sim.keys("rows"), (1..=23).collect::<Vec<_>>());
                 assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+            }
+        }
+    }
+}
+
+/// Two of them are busy, and while the engine waits, somebody else does the second one. So whoever reads them once more does not find it.
+#[tokio::test(start_paused = true)]
+async fn r27_a_row_that_somebody_else_has_done_meanwhile_is_left_out() {
+    for kind in KINDS {
+        for (limit, chunk) in [(10, 10), (3, 100), (10, 4), (7, 7)] {
+            for gone in [6, 7] {
+                let sim = Sim::new(1);
+                let table = Table::new(&sim, rows(1..=7, kind), Query::NotDone, limit);
+                let [fifth, other] = [(); 2].map(|()| Cell::new(true));
+                let work = async |p: Process| {
+                    p.job(Job::new("copy", "1"), async |cx| {
+                        let rows = cx.step("copy").read(table.source()).chunks(chunk);
+                        let rows = rows.at_once(7).map(async |row: Row| {
+                            if row.1 == gone && other.replace(false) {
+                                sim.put("rows", gone, "");
+                                return Err(passing("the service is busy"));
+                            }
+                            match row.1 == 5 && fifth.replace(false) {
+                                true => Err(passing("the service is busy")),
+                                false => Ok(row),
+                            }
+                        });
+                        Ok(rows.write(insert).await.map(drop)?)
+                    })
+                    .await
+                };
+                sim.process("a").start(work).await.completed();
+                let written = sim.rows("rows");
+                let what = format!("pages of {limit}, chunks of {chunk}, without {gone}");
+                assert_eq!(written.len(), 7, "{what}");
+                assert!(written.iter().all(|row| row.writes == 1), "{what}");
             }
         }
     }
@@ -398,6 +451,121 @@ fn r27_a_query_for_what_is_not_done_yet_gives_every_row_once_whatever_happens() 
             assert_eq!((counts.read, counts.written), (7, 7));
         });
         explorer.pairs(200).run();
+    }
+}
+
+/// Other processes write rows while the job runs, also with smaller keys than it has come to: their number was drawn early, and they were
+/// committed late. They are not done either, so they are read as well, also by a start that goes on after another one has died.
+#[tokio::test(start_paused = true)]
+async fn r27_a_row_that_comes_late_is_read_by_a_query_for_what_is_not_done_yet() {
+    let mut random = Random(1);
+    let mut behind = 0;
+    for case in 0..600 {
+        let kind = KINDS[case % KINDS.len()];
+        // Each of them comes with one of the first queries. If whole pages of them come between two queries, nobody can tell what
+        // kind of query it is.
+        let late: BTreeMap<i64, usize> = (0..random.below(9))
+            .map(|_| (1 + random.below(23) as i64, 1 + random.below(9)))
+            .collect();
+        let (limit, chunk) = (1 + late.len() + random.below(4), 1 + random.below(10));
+        let what = format!("case {case}, pages of {limit}, chunks of {chunk}, {late:?}");
+        let sim = Sim::new(1);
+        let table = Table::new(&sim, rows(1..=23, kind), Query::NotDone, limit);
+        let table = table.with_late(late.clone());
+        let fault = match random.below(2) {
+            0 => Fault::DieBefore,
+            _ => Fault::DieAfter,
+        };
+        // If it has come to its end before that, nobody has to go on.
+        let dies = sim.process("a").at(3 + random.below(30), fault);
+        let work = async |p: Process| {
+            p.job(Job::new("copy", "1"), async |cx| {
+                let rows = cx.step("copy").read(table.source()).chunks(chunk);
+                Ok(rows.write(insert).await.map(drop)?)
+            })
+            .await
+        };
+        let _ = dies.live(work(dies.clone())).await;
+        if !sim.completed() {
+            copy(&table, chunk).await.completed();
+        }
+        // The job has ended with the first query that has found nothing, so a few can have come after that.
+        let asked = table.queries.load(Relaxed);
+        let written: BTreeMap<_, _> = sim.rows("rows").iter().map(|r| (r.key, r.writes)).collect();
+        for n in 1..=23 {
+            let writes = written.get(&n).copied().unwrap_or(0);
+            match late.get(&n).is_some_and(|first| *first >= asked) {
+                true => assert!(writes <= 1, "{what}: {n} was written {writes} times"),
+                false => assert_eq!(writes, 1, "{what}: {n}"),
+            }
+        }
+        // Only these show something: another one had been written before they came.
+        let order: Vec<_> = sim.rows("rows").iter().map(|row| row.key).collect();
+        behind += usize::from(!order.is_sorted());
+    }
+    assert!(behind > 100, "only {behind} had a late one");
+}
+
+/// An item that was set aside and is not marked as done comes again, and would be set aside for ever. The error says what to do.
+#[tokio::test(start_paused = true)]
+async fn r27_a_row_that_is_set_aside_has_to_be_marked_as_done() {
+    for kind in KINDS {
+        for (limit, chunk) in [(10, 10), (3, 100), (10, 4), (100, 100)] {
+            let sim = Sim::new(1);
+            let table = Table::new(&sim, rows(1..=23, kind), Query::NotDone, limit);
+            let start = async |p: Process| {
+                p.job(Job::new("copy", "1"), async |cx| {
+                    let rows = cx.step("copy").read(table.source()).chunks(chunk);
+                    let rows = rows.max_rejects(10).map(async |row: Row| match row.1 {
+                        2 => Err("this one is bad".into()),
+                        _ => Ok(row),
+                    });
+                    Ok(rows.write(insert).await.map(drop)?)
+                })
+                .await
+            };
+            for _ in 0..3 {
+                let ended = sim.process("a").start(start).await;
+                let End::Returned(Err(error)) = ended else {
+                    panic!("{ended:?}");
+                };
+                assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
+                let text = format!("{error:?}");
+                assert!(text.contains("came once more after it was saved"), "{text}");
+                assert!(text.contains("also one that is set aside"), "{text}");
+            }
+            assert!(sim.rows("rows").iter().all(|row| row.writes == 1));
+        }
+    }
+}
+
+/// The same if a row comes late, so that a page has no room for the one that is not marked. It is known all the same.
+#[tokio::test(start_paused = true)]
+async fn r27_a_row_that_is_not_marked_is_known_behind_one_that_comes_late() {
+    for (limit, first) in (1..=3).flat_map(|limit| (1..=12).map(move |first| (limit, first))) {
+        let sim = Sim::new(1);
+        let all = rows(1..=9, KINDS[0]);
+        let late = (1..=limit as i64).map(|n| (n, first));
+        let table = Table::new(&sim, all, Query::NotDone, limit).with_late(late);
+        let (bad, calls) = (limit as i64 + 1, Cell::new(0));
+        let start = async |p: Process| {
+            p.job(Job::new("copy", "1"), async |cx| {
+                let rows = cx.step("copy").read(table.source()).chunks(1);
+                let rows = rows.max_rejects(10).map(async |row: Row| {
+                    if row.1 != bad {
+                        return Ok(row);
+                    }
+                    calls.set(calls.get() + 1);
+                    Err("this one is bad".into())
+                });
+                Ok(rows.write(insert).await.map(drop)?)
+            })
+            .await
+        };
+        let ended = sim.process("a").start(start).await;
+        let what = format!("pages of {limit}, late from query {first} on: {ended:?}");
+        assert!(matches!(ended, End::Returned(Err(_))), "{what}");
+        assert_eq!(calls.get(), 1, "{what}");
     }
 }
 

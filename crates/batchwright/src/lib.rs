@@ -56,7 +56,8 @@
 //!
 //! - `postgres`: the module of this name keeps the runs in PostgreSQL, through sqlx. Needs Rust 1.94.
 //! - `mongodb`: the same in MongoDB, through the official driver. Needs Rust 1.94.1.
-//! - `csv`, on by default: reads files with delimiters.
+//! - `csv`, on by default: reads files with delimiters, and those whose columns have a fixed width. The other formats need no
+//!   feature.
 //! - `signal`, on by default: [`Job::stop_on_signals`].
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
@@ -69,7 +70,6 @@ struct ReadmeExamples;
 
 mod chunk;
 mod error;
-#[cfg(feature = "csv")]
 mod files;
 mod held;
 mod job;
@@ -104,7 +104,15 @@ fn is_passing_elsewhere(error: &(dyn std::error::Error + 'static)) -> bool {
 pub use chunk::{Doubt, FilterMap, Keep, Map, MapChunk, Process, Reading, Single};
 pub use error::{BoxError, Error, ErrorKind, Result, bad, fatal, not_sent, passing, raw};
 #[cfg(feature = "csv")]
-pub use files::csv::{Csv, CsvPosition, CsvReader, csv};
+pub use files::csv::{Csv, CsvPosition, CsvReader, csv, csv_line};
+#[cfg(feature = "csv")]
+pub use files::fixed_width::{Column, FixedWidth, FixedWidthReader, fixed_width};
+pub use files::json_array::{JsonArray, JsonArrayPosition, JsonArrayReader, json_array};
+pub use files::json_lines::{JsonLines, JsonLinesReader, json_line, json_lines};
+pub use files::lines::{LinePosition, Lines, LinesReader, lines};
+pub use files::many::{Files, FilesPosition, FilesReader, files};
+pub use files::packed::PackedFile;
+pub use files::pieces::Piece;
 pub use job::{Job, Report, Spawned};
 pub use json::as_json;
 pub use progress::{Progress, Times};

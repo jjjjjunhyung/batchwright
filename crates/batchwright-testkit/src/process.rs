@@ -468,9 +468,8 @@ impl Process {
         plan.unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs a program until it returns, or returns `None` at the instant the process is killed.
-    /// The program is dropped then, and nothing it does in `Drop` reaches the database.
-    pub(crate) async fn live<T>(&self, program: impl Future<Output = T>) -> Option<T> {
+    /// Runs a program in this process until it returns or the process is killed. A fault that was planned does not have to happen.
+    pub async fn live<T>(&self, program: impl Future<Output = T>) -> Option<T> {
         let mut program = Box::pin(program);
         let mut thaw = Box::pin(sleep(Duration::ZERO));
         // Tasks that the engine has spawned are not polled from here. They stop at their next

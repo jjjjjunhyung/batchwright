@@ -24,6 +24,30 @@ async fn insert(tx: &mut SimTx, items: &[i64]) -> Result<()> {
     Ok(())
 }
 
+/// What is kept of an item that is set aside is made of what the source gives, and that is the same with `ahead`.
+#[tokio::test(start_paused = true)]
+async fn r21_the_text_of_an_item_is_kept_although_it_is_read_ahead() {
+    for ahead in [1, 100] {
+        let sim = Sim::new(1);
+        let work = async |p: Process| {
+            p.job(Job::new("job", "1"), async |cx: Cx<SimTx>| {
+                let items = cx.step("load").read(records(1..=9)).max_rejects(1);
+                let items = items.keep_rejected(|n| format!("number {n}")).ahead(ahead);
+                let items = items.map(async |n| match n {
+                    4 => Err("this one is bad".into()),
+                    n => Ok(n),
+                });
+                Ok(items.write(insert).await.map(drop)?)
+            })
+            .await
+        };
+        sim.process("a").start(work).await.completed();
+        let rejects = sim.rejects();
+        assert_eq!(rejects.len(), 1);
+        assert_eq!(rejects[0].item.as_deref(), Some("number 4"));
+    }
+}
+
 /// How a step reads. It can be another way in every start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum How {
