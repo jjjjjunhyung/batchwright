@@ -301,21 +301,18 @@ impl PgTx {
 
     /// Goes back to our savepoint, whatever the database has said since then, and asks what there is to know.
     async fn go_back(&mut self, known: &Known, claim: &Claim) -> Result<(), CommitError> {
-        let why = match self.ask(known, BACK, claim).await {
+        let refused = match self.ask(known, BACK, claim).await {
             Ok(asked) if !asked.is_open => return Err(CommitError::Ended),
+            // With a higher isolation level nobody sees the next owner in here. Then a later answer says so.
             Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
-            Ok(asked) if asked.is_now => return Ok(()),
-            // What it sees can be from before the next owner, and it will not see what others do from now on.
-            Ok(_) => {
-                "a transaction with this isolation level has to begin anew after an error".into()
-            }
+            Ok(_) => return Ok(()),
             // This is another transaction, which the function has begun, or there is none.
             Err(e) if errors::has_no_savepoint(&e) => return Err(CommitError::Ended),
-            Err(e) => BoxError::from(e),
+            Err(e) => e,
         };
         match self.why(known, claim).await {
             Ok(Some(why)) => Err(why),
-            Ok(None) => Err(CommitError::Refused(why)),
+            Ok(None) => Err(CommitError::Refused(refused.into())),
             Err(e) => Err(CommitError::Unknown(e.into())),
         }
     }

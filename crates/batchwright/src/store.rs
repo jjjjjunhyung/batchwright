@@ -1153,13 +1153,14 @@ pub trait Store: Send + Sync + 'static {
     }
 
     /// Undoes what was done in the transaction since the last mark, also after an error of the database. The mark stays, so that this can
-    /// be done once more.
+    /// be done once more. So the next call of the function finds the transaction as new.
     ///
     /// The function that has worked since then has failed. So the answers are those of [`check`](Store::check), for the same reasons: the
-    /// transaction was [`Ended`](CommitError::Ended), the part has another owner by now, or nobody knows. After `Ok` the next call of the
-    /// function finds the transaction as new, and sees in it what others have committed since. If that cannot be, the answer is
-    /// [`Refused`](CommitError::Refused), which also says that none of the others is true. After any answer but `Ok` the transaction can
-    /// only be undone.
+    /// transaction was [`Ended`](CommitError::Ended), the part has another owner by now, as far as the transaction can see that, or nobody
+    /// knows. [`Refused`](CommitError::Refused) says that none of this is so, and that it cannot go back all the same. After any answer but
+    /// `Ok` the transaction can only be undone.
+    ///
+    /// No item is blamed because of these answers alone: its last refusal is always in a transaction without a savepoint (R21).
     #[doc(hidden)]
     fn back_to_savepoint<'a>(
         &'a self,

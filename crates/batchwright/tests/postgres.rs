@@ -2195,7 +2195,7 @@ fn r21_a_writer_with_a_temporary_table_writes_each_row_once() {
 }
 
 /// The level has to be chosen in front of everything else, and not behind a savepoint. So the writer fails there, and is called without one.
-/// The same if the level comes from the database: nobody can see in such a transaction whose the part is by now.
+/// If the level comes from the database, it is in the way of nobody.
 #[test]
 fn r21_bad_rows_are_found_at_every_isolation_level() {
     run(database(), async |db: &Postgres| {
