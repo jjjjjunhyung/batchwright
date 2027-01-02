@@ -4,7 +4,7 @@
 
 use crate::db::Db;
 use crate::mongo::Mongodb;
-use crate::plan::{Case, Cut, Kind};
+use crate::plan::{Case, Cut, Into, Kind};
 use crate::postgres::Postgres;
 use crate::relay::Relay;
 use crate::scene::server;
@@ -81,6 +81,7 @@ impl<D: Db> Place<D> {
             parts: 1,
             unique: true,
             each: false,
+            into: Into::Table,
             lease: 1000,
         };
         let db = D::connect(&url, "found").await?;

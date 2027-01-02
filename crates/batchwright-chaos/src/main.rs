@@ -1,13 +1,14 @@
 //! Kills, freezes and cuts off real processes on real databases, and counts what is left.
 //!
 //! ```sh
-//! batchwright-chaos <address> <first seed> <seconds> [<cases side by side> [<step>]]
+//! batchwright-chaos <address> <first seed> <seconds> [<cases side by side> [<step> [files]]]
 //! ```
 //!
 //! The address names a database that is only for this, such as
 //! `postgres://postgres:secret@127.0.0.1:5432/chaos` or
 //! `mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs`. The seed also decides about
-//! the kind of job and of harm, see `Plan::new`: a step of 28 stays with the same ones.
+//! the kind of job and of harm, see `Plan::new`: a step of 28 stays with the same ones. With `files` only those cases are played
+//! whose jobs write files.
 //!
 //! Files and logs go to the folder for temporary files (`TMPDIR`). Those of a case that went wrong
 //! stay there, and its tables stay in the database. With 0 seconds only the case of the first seed is
@@ -29,7 +30,7 @@ mod trace;
 use batchwright::Result;
 use db::{Db, insist};
 use futures_util::stream::{self, StreamExt};
-use plan::{Cut, Plan};
+use plan::{Cut, Into, Plan};
 use scene::{Failed, Signals, Story, Tools, play};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -56,8 +57,14 @@ fn main() -> ExitCode {
 
 /// Returns whether everything was right.
 async fn parent(args: &[String]) -> Result<bool> {
-    let (Some(url), 3..=5) = (args.first(), args.len()) else {
-        Err("batchwright-chaos <address> <first seed> <seconds> [<cases side by side> [<step>]]")?
+    let only_files = args.get(5).is_some_and(|what| what == "files");
+    let (Some(url), true) = (
+        args.first(),
+        (3..=5).contains(&args.len()) || args.len() == 6 && only_files,
+    ) else {
+        Err(
+            "batchwright-chaos <address> <first seed> <seconds> [<cases side by side> [<step> [files]]]",
+        )?
     };
     let number = |at: usize, unless_given| -> Result<u64> {
         Ok(args.get(at).map_or(Ok(unless_given), |text| text.parse())?)
@@ -69,6 +76,7 @@ async fn parent(args: &[String]) -> Result<bool> {
         step,
         time: Duration::from_secs(seconds),
         side_by_side: side_by_side as usize,
+        only_files,
     };
     match url.starts_with("mongodb") {
         true => all_cases::<mongo::Mongodb>(url, seeds).await,
@@ -82,6 +90,8 @@ struct Seeds {
     /// How long new cases begin.
     time: Duration,
     side_by_side: usize,
+    /// Whether only jobs are played that write files.
+    only_files: bool,
 }
 
 async fn all_cases<D: Db>(url: &str, seeds: Seeds) -> Result<bool> {
@@ -110,7 +120,8 @@ async fn all_cases<D: Db>(url: &str, seeds: Seeds) -> Result<bool> {
     };
     let seeds_in_time = (0..)
         .map(|n| seeds.first + n * seeds.step)
-        .take_while(|seed| *seed == seeds.first || began.elapsed() < seeds.time);
+        .take_while(|seed| *seed == seeds.first || began.elapsed() < seeds.time)
+        .filter(|seed| !seeds.only_files || Plan::new(*seed, "").case.into != Into::Table);
     let mut played = stream::iter(seeds_in_time)
         .map(case)
         .buffer_unordered(seeds.side_by_side);
@@ -175,7 +186,7 @@ struct Total {
 impl Total {
     fn add(&mut self, plan: &Plan, story: Story, took: Duration) {
         println!(
-            "{} seed {} ({:?}, {:?}, {} at once): {} processes, {} kills, {} freezes, {} cut commits, {} ended, \
+            "{} seed {} ({:?} into {:?}, {:?}, {} at once): {} processes, {} kills, {} freezes, {} cut commits, {} ended, \
              {} silent, {} away, {} failed, {:.1} s",
             if story.wrong.is_empty() {
                 "ok   "
@@ -184,6 +195,7 @@ impl Total {
             },
             plan.case.seed,
             plan.case.kind,
+            plan.case.into,
             plan.harm,
             plan.processes,
             story.processes,

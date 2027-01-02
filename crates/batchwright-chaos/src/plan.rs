@@ -61,6 +61,16 @@ pub enum Kind {
     Steps,
 }
 
+/// Where the rows of [`Kind::Load`] and [`Kind::Parts`] go that are written in chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Into {
+    Table,
+    /// Each part has a file of its own.
+    File,
+    /// The same with gzip.
+    Packed,
+}
+
 /// What a process has to know about its case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Case {
@@ -77,6 +87,7 @@ pub struct Case {
     pub lease: u64,
     /// Whether the functions that write and send have a result for each row.
     pub each: bool,
+    pub into: Into,
 }
 
 /// What is different in each process of a case, as after a new release.
@@ -125,6 +136,8 @@ impl Case {
         match id {
             _ if self.kind == (Kind::Load { file: true }) && id % 83 == 2 => Fate::Bad("read"),
             _ if id % 97 == 5 => Fate::Bad("work"),
+            // No file refuses a row.
+            _ if id % 89 == 3 && self.into != Into::Table => Fate::Bad("work"),
             _ if id % 89 == 3 && !sends => Fate::Bad("write"),
             _ if id % 10 == 0 => Fate::LeftOut,
             _ => Fate::Goes(number(id) * 2),
@@ -138,6 +151,17 @@ impl Case {
 
     pub fn table(&self, name: &str) -> String {
         format!("{}_{name}", self.name)
+    }
+
+    /// Whether the rows of this part go into a file.
+    pub fn has_file(&self, part: i64) -> bool {
+        let is_at_once = self.kind == Kind::Parts && matches!(self.way(part), Way::AtOnce);
+        self.into != Into::Table && !is_at_once
+    }
+
+    /// What the file of a part is called, if its rows go into one.
+    pub fn file_of(&self, part: i64) -> String {
+        format!("{}-{part}.rows", self.name)
     }
 
     /// `who` counts the processes in the order they are started.
@@ -306,6 +330,7 @@ impl Plan {
             lease: dice.roll(1000, 2000),
             // With dice of its own, so that the seeds of earlier findings still mean the same.
             each: Dice::new(!seed).percent(50),
+            into: into(seed, kind),
         };
         if kind == Kind::Parts && harm == Harm::Kill && dice.percent(40) {
             return Plan::one_by_one(case, dice);
@@ -347,6 +372,15 @@ impl Plan {
     /// Whether the processes reach the database through a relay.
     pub fn relayed(&self) -> bool {
         matches!(self.harm, Harm::Cut | Harm::Silence | Harm::Everything)
+    }
+}
+
+/// Half of the jobs that could write a file do so. These dice are their own as well.
+fn into(seed: u64, kind: Kind) -> Into {
+    match (kind, Dice::new(seed.rotate_left(32)).roll(1, 4)) {
+        (Kind::Load { .. } | Kind::Parts, 1) => Into::File,
+        (Kind::Load { .. } | Kind::Parts, 2) => Into::Packed,
+        _ => Into::Table,
     }
 }
 
