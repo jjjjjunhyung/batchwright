@@ -17,6 +17,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::ops::RangeInclusive;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -95,6 +96,8 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     pub steps: Arc<Steps>,
     /// The parts this start owns, by owner number.
     pub owned: Mutex<HashMap<i64, Arc<Ownership>>>,
+    /// The files that this start writes, and which step or part writes each (R34).
+    files: Mutex<HashMap<PathBuf, String>>,
     /// Set when the function of the job is over.
     pub over: Flag,
     /// How many parts are being worked on right now.
@@ -488,6 +491,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             misused: Mutex::default(),
             steps: Arc::default(),
             owned: Mutex::default(),
+            files: Mutex::default(),
             over: Flag::default(),
             busy: watch::Sender::new(0),
             is_short: Arc::default(),
@@ -689,6 +693,13 @@ impl<Tx: Send + 'static> Shared<Tx> {
     pub fn misused(&self) -> Option<Error> {
         let what = lock(&self.misused).take()?;
         Some(Error::new(ErrorKind::Misuse, what).placed())
+    }
+
+    /// Notes who writes a file. Returns who does so already, if that is somebody else.
+    pub fn writes(&self, file: PathBuf, who: &str) -> Option<String> {
+        let mut files = lock(&self.files);
+        let first = files.entry(file).or_insert_with(|| who.into());
+        (first != who).then(|| first.clone())
     }
 
     pub fn patience(&self) -> Patience<'_> {

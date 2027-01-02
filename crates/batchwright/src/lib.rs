@@ -111,6 +111,7 @@ pub use files::json_array::{JsonArray, JsonArrayPosition, JsonArrayReader, json_
 pub use files::json_lines::{JsonLines, JsonLinesReader, json_line, json_lines};
 pub use files::lines::{LinePosition, Lines, LinesReader, lines};
 pub use files::many::{Files, FilesPosition, FilesReader, files};
+pub use files::out::OutFile;
 pub use files::packed::PackedFile;
 pub use files::pieces::Piece;
 pub use job::{Job, Report, Spawned};

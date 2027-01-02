@@ -2,6 +2,7 @@
 
 mod fill;
 mod flow;
+mod out;
 mod piece;
 mod send;
 mod send_each;
@@ -11,6 +12,7 @@ mod tries;
 mod write;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::files::out::OutFile;
 use crate::shared::Settings;
 use crate::source::{Ahead, Compute, Source, WithPosition};
 use crate::step::{Target, Work};
@@ -812,6 +814,29 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
             Ok(failed.collect())
         };
         self.write_with(each).await
+    }
+
+    /// Writes the items into a file, chunk by chunk, and goes on with that after a crash. **Every item is in there once**, and
+    /// nobody sees the file under its name before it is whole.
+    ///
+    /// The items are bytes, such as a `String` or a `Vec<u8>`, and are written as they are. [`csv_line`](crate::csv_line) and
+    /// [`json_line`](crate::json_line) make them:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, OutFile, Result, csv, csv_line};
+    /// # #[derive(serde::Serialize, serde::Deserialize)] struct Order { id: i64, amount: i64 }
+    /// # async fn job(cx: Cx<()>, day: &str) -> Result<()> {
+    /// // `day` is the key of the run, so each run has a file of its own.
+    /// let file = OutFile::new(format!("out/orders-{day}.csv")).header("id,amount\n");
+    /// let orders = cx.step("export").read(csv::<Order>("orders.csv")).chunks(10_000);
+    /// orders.map(async |order| csv_line(&order)).write_to(file).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn write_to(self, file: OutFile) -> Result<Counts, Error>
+    where
+        P: Process<S::Item, Out: AsRef<[u8]>>,
+    {
+        self.write_out(file).await
     }
 
     /// Sends the items somewhere else, chunk by chunk: mails, messages, calls.

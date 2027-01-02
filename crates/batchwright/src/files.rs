@@ -15,6 +15,7 @@ pub(crate) mod json_array;
 pub(crate) mod json_lines;
 pub(crate) mod lines;
 pub(crate) mod many;
+pub(crate) mod out;
 pub(crate) mod packed;
 pub(crate) mod pieces;
 

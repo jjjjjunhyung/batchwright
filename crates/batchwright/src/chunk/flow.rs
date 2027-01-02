@@ -269,6 +269,9 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             return Ok(<_>::default());
         };
         check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;
+        if note.get("file").is_some() {
+            return Err(self.error(ErrorKind::Changed, WROTE_A_FILE));
+        }
         let places = |name| {
             let noted = note.get(name).and_then(Value::as_array);
             self.places::<K>(noted.map_or(&[][..], Vec::as_slice))
@@ -366,6 +369,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(())
     }
 }
+
+/// Why a part cannot do anything else with its items.
+pub(super) const WROTE_A_FILE: &str =
+    "an earlier start began to write its items into a file, and now they go somewhere else";
 
 /// How many more items may be set aside after those that are saved (R21).
 #[derive(Debug, Clone, Copy)]
