@@ -1,0 +1,65 @@
+name: Dependencies
+
+# Fails if there is an advisory about something that the crate is built with, or if a version of it was taken back. It looks
+# whenever a lock file changes, and every week, because an advisory can come much later.
+on:
+  push:
+    branches: [main]
+    paths: ["**/Cargo.lock", "**/Cargo.toml", deny.toml, .github/workflows/dependencies.yml]
+  pull_request:
+    paths: ["**/Cargo.lock", "**/Cargo.toml", deny.toml, .github/workflows/dependencies.yml]
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: advisories
+    # Not every week in each copy of the repository.
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-deny
+          fallback: none
+      - name: The lock files
+        run: |
+          git ls-files '*Cargo.lock' | while read -r lock; do
+            echo "$lock"
+            cargo deny --config deny.toml --manifest-path "${lock%lock}toml" --all-features --locked check advisories
+          done
+      # A program with the crate does not get the lock file, but the newest version of everything.
+      - name: What a new program gets
+        run: |
+          cargo update
+          cargo deny --all-features check advisories
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: allow
+
+  tell:
+    needs: advisories
+    # A pull request shows it itself.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/tell.yml
+    with:
+      title: There is an advisory about a dependency
