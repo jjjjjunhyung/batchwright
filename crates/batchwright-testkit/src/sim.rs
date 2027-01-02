@@ -734,7 +734,7 @@ impl Sim {
         let answer = self.call(what, |s| Ok(read(s)), |_, answer| show(answer));
         answer.await.map_err(|e| {
             let cause = self.cause(&*e);
-            failed_call(&name, e, cause)
+            failed_call(&name, e, cause, |_| None)
         })
     }
 
@@ -1355,7 +1355,14 @@ impl State {
 
     /// The same for a call that is not made by the engine, also while the database cannot be reached.
     fn answers_an_operator(&self) -> Result<(), Error> {
-        let away = |e| failed_call("ask the database", Box::new(e), Some(Cause::Passing));
+        let away = |e| {
+            failed_call(
+                "ask the database",
+                Box::new(e),
+                Some(Cause::Passing),
+                |_| None,
+            )
+        };
         self.reach().map_err(away)?;
         self.version()
     }

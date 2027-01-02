@@ -265,6 +265,29 @@ async fn r37_each_process_is_a_start() {
     }
 }
 
+/// Its process was frozen before it had the answer, for so long that it counts as gone itself by then.
+#[tokio::test(start_paused = true)]
+async fn r37_a_start_does_not_count_itself() {
+    let sim = Sim::new(1);
+    let p = sim.process("p").on("starts", 1, Fault::FreezeBefore(60));
+    let works = async |p: Process| p.job(job(1), async |cx| copy(cx, &p).await).await;
+    p.start(works).await.completed();
+    assert_eq!(sim.starts().len(), 1);
+}
+
+/// One with a thread of its own asks like any other. This is in real time.
+#[tokio::test]
+async fn r37_a_job_beside_other_work_is_refused_as_well() {
+    let sim = Sim::new(1);
+    let job = async || {
+        let fails = async |_: Cx<SimTx>| Err::<(), _>("there is no disk".into());
+        let ended = job(1).spawn(&sim.process("p"), fails).await;
+        ended.unwrap_err().kind()
+    };
+    assert_eq!(job().await, ErrorKind::Function);
+    assert_eq!(job().await, ErrorKind::GivenUp);
+}
+
 /// Those of an earlier round have nothing to do with this one.
 #[tokio::test(start_paused = true)]
 async fn r37_a_new_round_begins_the_count_anew() {

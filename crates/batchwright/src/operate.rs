@@ -83,7 +83,8 @@
 //! | `--idle 1h` | a run is open, and nobody has worked on it for an hour |
 //! | `--unclean` | a run was completed although items were set aside or are in doubt, or without a result of one of its steps. Such a run stays like that, so `--since 1d` only looks at those of the last day |
 //!
-//! Every other code is a reason for an alarm as well: 1 if the database did not answer, 64 if the arguments are wrong.
+//! Of the last two it names 100 runs at most. Every other code is a reason for an alarm as well: 1 if the database did not answer, 64 if the
+//! arguments are wrong.
 //!
 //! # For programs
 //!

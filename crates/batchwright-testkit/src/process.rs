@@ -603,7 +603,7 @@ impl Process {
         let result = self.call(name, call).await;
         result.map_err(|error| {
             let cause = self.cause(&*error);
-            failed_call(name, error, cause)
+            failed_call(name, error, cause, |_| None)
         })
     }
 }

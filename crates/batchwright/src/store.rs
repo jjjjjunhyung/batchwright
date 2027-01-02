@@ -961,14 +961,21 @@ pub async fn limited<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
     answer.unwrap_or_else(|_| Err(NoAnswer(limit).into()))
 }
 
-/// The error of such a call. `cause` is what the store makes of it, see [`Store::cause`]. One of the engine's own stays what it is.
+/// The error of such a call. `cause` is what the store makes of it, see [`Store::cause`], and `words` are its words for it, see
+/// [`Store::words`]. One of the engine's own stays what it is.
 #[doc(hidden)]
-pub fn failed_call(what: &str, error: BoxError, cause: Option<Cause>) -> Error {
+pub fn failed_call(
+    what: &str,
+    error: BoxError,
+    cause: Option<Cause>,
+    words: impl Fn(&(dyn StdError + 'static)) -> Option<String>,
+) -> Error {
     let is_over = error.is::<NoAnswer>() || error.is::<OfTheEngine>();
-    match is_over || cause == Some(Cause::Passing) {
+    let error = match is_over || cause == Some(Cause::Passing) {
         true => unavailable(what, error),
         false => refused(what, error),
-    }
+    };
+    error.in_words(words)
 }
 
 /// A database that keeps runs, and what an operator can do with them. See the [module](self) for an example, and for what is promised.

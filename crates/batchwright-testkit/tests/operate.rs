@@ -351,7 +351,7 @@ async fn r40_an_operator_sees_which_part_was_given_up() {
             "{text}"
         );
         let why = under("Why", &text);
-        let given_up = "The part 1 of `files` was given up: every process that has worked on it vanished, five in a row.";
+        let given_up = "The part 1 of `files` was given up: the last five processes that have worked on it vanished.";
         assert!(why.starts_with(given_up), "{why}");
         assert!(why.ends_with(" Nothing was saved for 18 min 0 s."), "{why}");
         let steps = "files  1 of 3 parts done, 1 at work, 1 given up (1), last saved ";
@@ -547,6 +547,32 @@ async fn r40_check_says_whether_all_is_well() {
         1
     );
     assert_eq!(check("--idle 0s --json").await, (0, String::new()));
+}
+
+/// A hundred of them are enough to see what is wrong. But nobody may take them for all.
+#[tokio::test(start_paused = true)]
+async fn r40_check_says_if_there_can_be_more() {
+    let sim = Sim::new(1);
+    for key in 0..100 {
+        let p = sim.process("host");
+        let fails = async |_: Cx<SimTx>| Err::<(), _>("it is broken".into());
+        p.start(async |p| p.job(Job::new("import", key), fails).await)
+            .await
+            .error();
+        let (code, out, _) = said(&sim, "check --idle 0s").await;
+        let lines: Vec<_> = out.lines().skip(key + 1).collect();
+        let more = ["idle: there can be more of them, see `runs --idle 0s --limit 1000`"];
+        assert_eq!((code, &*lines), (2, if key < 99 { &[] } else { &more[..] }));
+    }
+    assert_eq!(
+        said(&sim, "check --idle 0s --json").await.1.lines().count(),
+        100
+    );
+    let out = shown(&sim, "runs").await;
+    let last = out.lines().next_back();
+    assert_eq!(last, Some("There can be more of them, see `--limit`."));
+    let out = shown(&sim, "runs --limit 1000").await;
+    assert_eq!(out.lines().count(), 200);
 }
 
 /// Without `--yes` nothing happens but that somebody hears what would happen.

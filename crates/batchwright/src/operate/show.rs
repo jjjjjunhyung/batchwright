@@ -139,12 +139,12 @@ impl Teller {
         }
         let given_up = whole.steps.iter().filter(|step| !step.given_up.is_empty());
         why.extend(given_up.filter(|_| whole.run.state == "open").map(|step| {
-            let (parts, were) = match step.given_up.len() {
-                1 => ("The part", "was"),
-                _ => ("The parts", "were"),
+            let (parts, were, them) = match step.given_up.len() {
+                1 => ("The part", "was", "it"),
+                _ => ("The parts", "were", "each of them"),
             };
             format!(
-                "{parts} {} of `{}` {were} given up: every process that has worked on it vanished, five in a row.",
+                "{parts} {} of `{}` {were} given up: the last five processes that have worked on {them} vanished.",
                 list(&step.given_up),
                 plain(&step.step)
             )

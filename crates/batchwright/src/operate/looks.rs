@@ -1,6 +1,6 @@
 //! The commands that only look.
 
-use super::args::Key;
+use super::args::{Key, short};
 use super::lines::word;
 use super::show::Whole;
 use super::{NOT_WELL, Operator, Trouble, json, refused};
@@ -12,6 +12,11 @@ const ITEMS: u32 = 1_000;
 
 /// How many starts of a run are read at least. Many of them can have been refused, and say little.
 const STARTS: u32 = 100;
+
+/// Whether there can be more runs than these.
+fn is_full(runs: &[RunInfo], query: &RunQuery) -> bool {
+    runs.len() as u64 == u64::from(query.most())
+}
 
 impl<S: Store> Operator<'_, S> {
     pub(super) async fn runs(&mut self, query: &RunQuery, json: bool) -> Result<(), Trouble> {
@@ -25,7 +30,7 @@ impl<S: Store> Operator<'_, S> {
         }
         let text = self.teller().await?.runs(&runs);
         self.says(&text)?;
-        if runs.len() as u64 == u64::from(query.most()) {
+        if is_full(&runs, query) {
             self.says("There can be more of them, see `--limit`.\n")?;
         }
         Ok(())
@@ -132,21 +137,26 @@ impl<S: Store> Operator<'_, S> {
                 false => teller.is_late(job, *most, last),
             });
         }
-        let mut tell = |problem: &str, run: &RunInfo| {
-            said.push(match json {
+        let idle = idle.map(|time| {
+            let option = format!("--idle {}", short(time));
+            ("idle", RunQuery::new().idle(time), option)
+        });
+        let unclean = unclean.map(|time| {
+            let query = RunQuery::new().unclean().completed_within(time);
+            ("unclean", query, "--unclean".into())
+        });
+        for (problem, query, option) in [idle, unclean].into_iter().flatten() {
+            let runs = self.store.runs(&query).await?;
+            said.extend(runs.iter().map(|run| match json {
                 true => json::line(json::problem(problem, &run.job, Some(run))),
                 false if problem == "idle" => teller.is_idle(run),
                 false => teller.is_unclean(run),
-            });
-        };
-        if let Some(time) = idle {
-            let runs = self.store.runs(&RunQuery::new().idle(time)).await?;
-            runs.iter().for_each(|run| tell("idle", run));
-        }
-        if let Some(time) = unclean {
-            let query = RunQuery::new().unclean().completed_within(time);
-            let runs = self.store.runs(&query).await?;
-            runs.iter().for_each(|run| tell("unclean", run));
+            }));
+            if !json && is_full(&runs, &query) {
+                said.push(format!(
+                    "{problem}: there can be more of them, see `runs {option} --limit 1000`\n"
+                ));
+            }
         }
         if said.is_empty() {
             if !json {
