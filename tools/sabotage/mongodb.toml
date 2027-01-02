@@ -1756,7 +1756,7 @@ find = '''
                 is_unclean.push(doc! { "rejected": null });
 '''
 replace = ''
-test = 'batchwright::mongodb::r30_what_an_operator_asks_for_is_followed'
+test = 'batchwright::mongodb::r33_a_run_says_what_was_left_out_in_it'
 
 [[change]]
 rule = 'R13'
@@ -1771,5 +1771,5 @@ rule = 'R31'
 what = 'MongoDB: an address that is none looks like an error of the database'
 file = 'crates/batchwright/src/mongodb.rs'
 find = 'ErrorKindOf::InvalidArgument { .. } => unreadable(e),'
-replace = 'ErrorKindOf::InvalidArgument { .. } => e.into(),'
+replace = 'ErrorKindOf::InvalidArgument { .. } => BoxError::from(e),'
 test = 'batchwright::mongodb::r31_an_address_that_is_none_is_refused'

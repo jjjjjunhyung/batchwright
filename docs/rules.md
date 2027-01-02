@@ -109,7 +109,8 @@ The last start is looked at first. Those that were stopped or refused say nothin
 that still count as alive: one that died a moment ago counts once its lease is over, and until then others can begin. Each process is a
 start, and one that joins others is asked like any other. Those others go on if it is refused. Whatever is saved counts, by any start and
 also inside of a part, and only that: what a start has written into the history (R38) is no save. A run that is completed is not asked, and
-a new round has no starts yet. Version 0.1.0 does not note when it has unblocked a run, so this does not count.
+a new round has no starts yet. Version 0.1.0 does not note when it has unblocked a run, so this does not count, and it notes a start that it
+refuses as one that has failed, which does.
 
 **R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
 A start refuses tables that are missing, older or newer than it knows.
