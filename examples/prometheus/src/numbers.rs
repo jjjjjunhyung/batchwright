@@ -5,7 +5,8 @@
 //! - **In a file**, if the job always runs on the same machine, with cron or systemd. The node_exporter of this machine shows what is in the
 //!   files `*.prom` of a folder (`--collector.textfile.directory`). Nothing else has to run, and nothing can be away.
 //! - **In a Pushgateway**, if each start can be on another machine, as in Kubernetes. A file would stay where the last start has
-//!   left it, and go on to say that all is well.
+//!   left it, and go on to say that all is well. Without `--persistence.file` it forgets everything when it is started again, and then the
+//!   alarm below rings until the next start of the job.
 //!
 //! # What an alarm looks at
 //!
@@ -108,11 +109,15 @@ impl Numbers {
             .inc_by(times.tries);
     }
 
-    /// Takes note of the last run that was completed. The database knows it best: this start can have failed, and it still has to say when
+    /// Takes note of the run that was completed last. The database knows it best: this start can have failed, and it still has to say when
     /// the last good one was.
     pub async fn look(&self, store: &impl Store) -> Result<()> {
-        let runs = store.runs(&RunQuery::new().job(&*self.batch)).await?;
-        let Some(last) = runs.iter().find(|run| run.state == "completed") else {
+        let completed = RunQuery::new()
+            .job(&*self.batch)
+            .completed_within(Duration::MAX);
+        let runs = store.runs(&completed).await?;
+        // One that began before the others can have been completed after them.
+        let Some(last) = runs.iter().max_by_key(|run| run.ended_at) else {
             return Ok(());
         };
         let at = last
