@@ -34,9 +34,20 @@ jobs:
       matrix:
         include:
           - name: postgresql
+            start: postgres
             container: batchwright-test-pg
             address: postgres://postgres:batch@127.0.0.1:5432/postgres
+          - name: mysql
+            start: mysql
+            container: batchwright-test-mysql
+            address: mysql://root@127.0.0.1:3306/mysql
+          # Its client programs have other names than those of MySQL, and tools/nightly.py goes by the address.
+          - name: mariadb
+            start: mysql
+            container: batchwright-test-mariadb
+            address: mariadb://root@127.0.0.1:3307/mysql
           - name: mongodb
+            start: mongodb
             container: batchwright-test-mongodb
             address: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
     runs-on: ubuntu-latest
@@ -52,7 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: tools/databases.sh
+      - run: tools/databases.sh ${{ matrix.start }}
       # Anybody can have an artifact with this name in a pull request, so it has to come from main of this repository.
       - name: Which night was the last one
         id: last

@@ -66,11 +66,6 @@ jobs:
         rules: ${{ fromJSON(needs.plan.outputs.shares) }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
-    env:
-      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
-      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
-      BATCHWRIGHT_MYSQL: mysql://root@127.0.0.1:3306/mysql
-      BATCHWRIGHT_MARIADB: mysql://root@127.0.0.1:3307/mysql
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,7 +92,7 @@ jobs:
         include:
           - name: PostgreSQL
             address: postgres://postgres:batch@127.0.0.1:5432/chaos
-            start: tools/databases.sh && docker exec batchwright-test-pg createdb -U postgres chaos
+            start: tools/databases.sh postgres && docker exec batchwright-test-pg createdb -U postgres chaos
           - name: MySQL
             address: mysql://root@127.0.0.1:3306/chaos
             start: tools/databases.sh mysql && docker exec batchwright-test-mysql mysqladmin -u root create chaos
@@ -107,7 +102,7 @@ jobs:
           # It makes a database when something is written into it.
           - name: MongoDB
             address: mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs
-            start: tools/databases.sh
+            start: tools/databases.sh mongodb
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -140,10 +135,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
-      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
-      BATCHWRIGHT_MYSQL: mysql://root@127.0.0.1:3306/mysql
-      BATCHWRIGHT_MARIADB: mysql://root@127.0.0.1:3307/mysql
       BATCHWRIGHT_SEED: ${{ needs.plan.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,6 +153,58 @@ jobs:
         env:
           BATCHWRIGHT_CASES: "2000"
 
+  # The databases that are neither the oldest nor the newest ones. ci.yml has those for every pull request.
+  databases:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: PostgreSQL 14, start: postgres 14 }
+          - { name: PostgreSQL 15, start: postgres 15 }
+          - { name: PostgreSQL 16, start: postgres 16 }
+          - { name: PostgreSQL 17, start: postgres 17 }
+          - { name: PostgreSQL 18, start: postgres 18 }
+          - { name: MongoDB 7.0, start: mongodb 7.0 }
+          - { name: MongoDB 8.0, start: mongodb 8.0 }
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: nextest
+          fallback: none
+      - run: tools/databases.sh ${{ matrix.start }}
+      - run: cargo nextest run -p batchwright --all-features --test '*' --no-fail-fast --test-threads 8 --retries 2
+
+  # All tests that need no database, with the lowest version of each dependency that Cargo.toml allows.
+  minimal-versions:
+    name: minimum dependency versions
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo +nightly generate-lockfile -Z direct-minimal-versions
+      - run: cargo +stable test -p batchwright -p batchwright-testkit --locked
+
   # Lets the requests of some processes to MongoDB through in orders that hardly ever come by themselves.
   orders:
     name: orders of requests
@@ -176,12 +219,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: tools/databases.sh
+      - run: tools/databases.sh mongodb
       - run: cargo build -p batchwright-orders
       - env:
-          ADDRESS: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
           SEED: ${{ needs.plan.outputs.seed }}
-        run: target/debug/batchwright-orders "$ADDRESS" "$SEED" 1800 8
+        run: target/debug/batchwright-orders "$BATCHWRIGHT_MONGODB" "$SEED" 1800 8
 
   # As far as they need no database. All others run on Linux.
   systems:
@@ -215,7 +257,7 @@ jobs:
         include:
           - name: PostgreSQL
             address: postgres://postgres:batch@127.0.0.1:5432/postgres
-            start: tools/databases.sh
+            start: tools/databases.sh postgres
           - name: MySQL
             address: mysql://root@127.0.0.1:3306/mysql
             start: tools/databases.sh mysql
@@ -224,7 +266,7 @@ jobs:
             start: tools/databases.sh mysql
           - name: MongoDB
             address: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
-            start: tools/databases.sh
+            start: tools/databases.sh mongodb
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -254,7 +296,7 @@ jobs:
           retention-days: 90
 
   tell:
-    needs: [plan, sabotage, chaos, random, orders, systems, bench]
+    needs: [plan, sabotage, chaos, random, databases, minimal-versions, orders, systems, bench]
     # Whoever has started it by hand looks at it anyway.
     if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:

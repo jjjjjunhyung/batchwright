@@ -30,6 +30,8 @@ defaults:
 jobs:
   test:
     name: test
+    # Not every week in each copy of the repository.
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -43,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: examples
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Once a week with the newest versions, and otherwise with those that are known to work. Never with `--locked`, because this lock file also
       # has what the crate of the repository needs, and that can have changed.
       - if: github.event_name == 'schedule'
@@ -56,6 +59,7 @@ jobs:
 
   alarms:
     name: alarms of Prometheus
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -66,6 +70,8 @@ jobs:
 
   cluster:
     name: CronJob in Kubernetes
+    # It takes longest by far, so no pull request waits for it. It runs as soon as the change is on main.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' && github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -74,3 +80,13 @@ jobs:
           persist-credentials: false
       # It builds the image, and runs it in a cluster whose machine goes away in the middle.
       - run: cronjob/k8s/try.sh
+
+  tell:
+    needs: [test, alarms, cluster]
+    # Nobody looks at what runs by itself once a week, or after a change is on main already.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && contains(needs.*.result, 'failure') }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/tell.yml
+    with:
+      title: The examples do not work any more
