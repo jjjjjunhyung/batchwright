@@ -3632,9 +3632,9 @@ async fn r33_a_time_is_the_same_in_every_time_zone(db: &My) {
     }
 }
 
-/// MariaDB writes a table of its own to the disk if it has to put long texts aside for a question. That takes ten times as long, and once the
-/// server has ended while it threw such a table away. A job needs none, and neither does whoever looks at it. The store uses the same session
-/// for everything here.
+/// MariaDB writes a table of its own to the disk if it has to put long texts aside for a question. That takes ten times as long, and MariaDB
+/// 11.8 ends if the file of such a table is gone, which a second server with the same folder for temporary files does to it. A job needs none,
+/// and neither does whoever looks at it. The store uses the same session for everything here.
 async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
     let store = db.store(one_connection());
     let on_disk = async || {

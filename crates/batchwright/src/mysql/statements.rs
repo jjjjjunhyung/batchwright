@@ -8,7 +8,8 @@
 //! that was split a moment ago.
 //!
 //! No statement lets the server put a long text aside, as with a list that is sorted after a join, or in a `select` inside of another one.
-//! MariaDB makes a table on its disk for that. This takes ten times as long, and the server has ended once while it threw such a table away.
+//! MariaDB makes a table on its disk for that. This takes ten times as long. And MariaDB 11.8 ends if it finds the file of such a table gone,
+//! as happens when a second server starts that has the same folder for temporary files.
 
 use super::connections::COMMIT;
 use crate::store::{HUNDRED_YEARS, RunQuery};
