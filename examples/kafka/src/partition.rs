@@ -7,8 +7,8 @@
 //! - **It waits for a message that does not come.** The marks at the end of a transaction have an offset each, and what was aborted or
 //!   compacted leaves gaps. So the last offset of a part can have no message, and the client has to say that it is at the end.
 //! - **It ends too early.** The client says so as soon as the broker that answers has nothing more. That one can be behind the others for a
-//!   moment: a replica nearby (`client.rack`), or one that has just become the leader. The last messages would be left out, and the run
-//!   completed without them. So the source looks where that end is.
+//!   moment, such as a replica nearby (`client.rack`). Then the last messages are left out, and the run is completed without them. This is
+//!   rare, and nobody hears of it. So the source looks where that end is.
 //! - **It passes over messages that have expired** before the next start. Unless the client is told otherwise it goes on with the newest one
 //!   then, and nobody hears of those in between.
 //! - **It reads another topic** that was made anew under the same name. The offsets of that one begin at 0 again, so a saved one means another
