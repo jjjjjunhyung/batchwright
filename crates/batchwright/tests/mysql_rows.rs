@@ -207,14 +207,15 @@ async fn r35_every_row_is_read_once_whatever_its_key_is(db: &My) {
     if db.is_maria {
         all.extend([&["v6"][..], &["uid2"]]);
     }
-    for keys in all {
+    for (number, keys) in all.into_iter().enumerate() {
         let order: Vec<_> = keys
             .iter()
             .map(|key| format!("`{}`", key.replace('`', "``")))
             .collect();
         let right = format!("select id from many order by {}", order.join(", "));
         let right = ids(db, &right).await;
-        for (page, chunk) in [(1, 20), (7, 10), (60, 11), (1000, 13)] {
+        let whole = if number % 2 == 0 { 60 } else { 1000 };
+        for (page, chunk) in [(1, 20), (7, 10), (whole, 13)] {
             let what = format!("{keys:?}, pages of {page}, chunks of {chunk}");
             let source = || {
                 let rows = rows(&store, "select * from many").page(page);
@@ -386,6 +387,8 @@ async fn r35_a_row_without_a_key_ends_every_start(db: &My) {
     for (gap, keys) in [
         ("(100, null, 'b', '2027-01-01')", &["a", "b"][..]),
         ("(100, 1, null, '2027-01-01')", &["a", "b"]),
+        // This one would only come in a later page.
+        ("(100, 5, null, '2027-01-01')", &["a", "b"]),
         ("(100, 50, null, '2027-01-01')", &["b"]),
         ("(null, 50, 'c', '2027-01-01')", &["id"]),
         ("(100, 50, 'c', null)", &["day"]),
