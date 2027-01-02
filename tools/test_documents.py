@@ -112,25 +112,31 @@ class Documents(unittest.TestCase):
         self.assertLess(there - said, 300, "the README can say more by now")
 
     def test_the_versions_are_those_that_are_tested(self):
-        ci = read(ROOT / ".github/workflows/ci.yml")
+        """What the README names is what the workflows start, from the oldest version to the newest."""
+        images = {"PostgreSQL": "postgres", "MongoDB": "mongo", "MySQL": "mysql", "MariaDB": "mariadb"}
         servers = read(ROOT / "tools/databases.sh")
-        usual = {
-            "PostgreSQL": one(r'"postgres:\$\{1:-([\d.]+)\}', servers),
-            "MongoDB": one(r'"mongo:\$\{2:-([\d.]+)\}"', servers),
-            "MySQL": one(r'"mysql:\$\{2:-([\d.]+)\}"', servers),
-            "MariaDB": one(r'"mariadb:\$\{3:-([\d.]+)\}"', servers),
-        }
-        tested = {name: {version} for name, version in usual.items()}
-        tested["PostgreSQL"] |= set(re.findall(r'postgres: "([\d.]+)"', ci))
-        tested["MongoDB"] |= set(re.findall(r'mongodb: "([\d.]+)"', ci))
+        tested = {name: {one(rf"\b{image}:\$\{{\d:-([\d.]+)\}}", servers)} for name, image in images.items()}
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            workflow = read(path)
+            for name, word in [("PostgreSQL", "postgres"), ("MongoDB", "mongodb")]:
+                tested[name] |= set(re.findall(rf'(?:\b{word}: "|start: {word} )([\d.]+)', workflow))
+            for mysql, mariadb in re.findall(r"start: mysql ([\d.]+) ([\d.]+)", workflow):
+                tested["MySQL"].add(mysql)
+                tested["MariaDB"].add(mariadb)
+        ends = {}
+        for name, versions in tested.items():
+            in_order = sorted(versions, key=lambda version: [int(number) for number in version.split(".")])
+            ends[name] = (in_order[0], in_order[-1])
         for path, text in self.pages.items():
-            for name, versions in tested.items():
-                versions = sorted(versions, key=lambda version: [int(number) for number in version.split(".")])
-                for first, last in re.findall(rf"{name} ([\d.]+\d|\d+) to ([\d.]+\d|\d+)", text):
-                    self.assertEqual((first, last), (versions[0], versions[-1]), path)
+            for name in ["PostgreSQL", "MongoDB"]:
+                for said in re.findall(rf"{name} ([\d.]*\d) to ([\d.]*\d)", text):
+                    self.assertEqual(said, ends[name], path)
             for name in ["MySQL", "MariaDB"]:
                 for version in re.findall(rf"\b{name} (\d+\.\d+)", text):
-                    self.assertEqual(version, usual[name], path)
+                    self.assertIn(version, tested[name], path)
+        for page in [ROOT / "README.md", CRATE / "src/lib.rs"]:
+            row = one(r"(?m)^\| `mysql` \|(.*?)through", self.pages[page])
+            self.assertEqual(set(re.findall(r"\d+\.\d+", row)), tested["MySQL"] | tested["MariaDB"], page)
 
     def test_rust_is_as_old_as_the_readme_says(self):
         ci = read(ROOT / ".github/workflows/ci.yml")
