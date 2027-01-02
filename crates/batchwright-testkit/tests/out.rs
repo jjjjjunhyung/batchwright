@@ -1390,6 +1390,7 @@ async fn r29_a_file_is_gone_on_with_after_a_stop() {
         ("write", 1, 3),
         ("write", 2, 6),
         ("copy what was saved to", 1, 3),
+        ("write", 4, 10),
         ("give the file its name", 1, 10),
     ] {
         let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
