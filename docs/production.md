@@ -33,8 +33,8 @@ have to. So let two users share this:
 
 In MongoDB one user with the role `readWrite` of the database is enough for both.
 
-All processes that work on the same runs need the same user. If one of them dies, the next one ends what it has left
-open in the database, and MySQL, MariaDB and MongoDB let only the same user do that.
+In MySQL, MariaDB and MongoDB all processes that work on the same runs need the same user. If one of them dies, the next
+one ends what it has left open in the database, and these servers let only the same user do that.
 
 Three things about PostgreSQL:
 
@@ -63,7 +63,7 @@ transaction has to go to the server over the same connection:
 |---|---|
 | something that only hands on bytes, such as HAProxy with `mode tcp` | works, if [its limit for silence](#limits-for-silence) is long enough |
 | PgBouncer, `pool_mode = session` | works |
-| PgBouncer, `pool_mode = transaction` | works, if nobody has turned off prepared statements (`max_prepared_statements = 0`) |
+| PgBouncer, `pool_mode = transaction` | works, if it knows prepared statements (`max_prepared_statements`). Since 1.24 it does unless told otherwise, and since 1.21 if it is told so |
 | PgBouncer, `pool_mode = statement` | does not work. The job ends after two minutes: `transaction blocks not allowed in statement pooling mode` |
 | ProxySQL 3.0.2 | does not work. It closes connections in the middle, and the end of a start cannot be noted |
 | MongoDB behind a load balancer (`loadBalanced=true`) | is refused |
@@ -227,7 +227,7 @@ alone. If that is not wanted, give each service tables of its own:
 | | |
 |---|---|
 | PostgreSQL | `Pg::schema("billing")` in the program, and `batchwright --schema billing` |
-| MySQL, MariaDB, MongoDB | a database for each service, which the address names |
+| MySQL, MariaDB, MongoDB | a database for each service |
 
 `prepare` makes the schema as well, if its role may do that. A job can still write into tables of other schemas, and
 into other databases of the same server if that is MySQL, MariaDB or MongoDB.

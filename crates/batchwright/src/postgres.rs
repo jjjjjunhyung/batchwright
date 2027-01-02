@@ -358,6 +358,9 @@ impl Pg {
     /// The functions of a job can use the [`pool`](Self::pool), which has the [`pool_options`]. The engine has connections of
     /// its own, see [`new`](Self::new).
     ///
+    /// With PgBouncer in between, jobs work in its modes `session` and `transaction`. It needs two settings for that, which are [on the
+    /// page for production](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/production.md#pgbouncer).
+    ///
     /// Fails at once if the server refuses the connection, or if the address cannot be read. That is an error of the kind
     /// [`Misuse`](ErrorKind::Misuse), because nobody gets further by trying again.
     pub async fn connect(address: &str) -> Result<Self, Error> {
