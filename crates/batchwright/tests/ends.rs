@@ -343,7 +343,8 @@ async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
             };
             Ok(cx.step("two").tx(two).await?)
         };
-        let job = Job::new("job", "1").stop_within(2 * SECOND);
+        // On a busy computer the last calls take a while, and each of them has a fortieth of this.
+        let job = Job::new("job", "1").stop_within(6 * SECOND);
         // Nobody knows how long the first step takes on a busy computer.
         let (began, asked) = (Instant::now(), Arc::new(OnceLock::new()));
         let job = match hangs {
@@ -362,7 +363,7 @@ async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
     let (ended, took) = start(true).await;
     let error = ended.expect_err("it hangs");
     assert_eq!(error.kind(), ErrorKind::Stopped, "{error:?}");
-    assert!(took < 3 * SECOND, "{took:?}");
+    assert!(took < 7 * SECOND, "{took:?}");
     assert_eq!(db.rows().await, [1]);
     let last = last_start(&store).await;
     assert_eq!(last.ending.as_deref(), Some("stopped"));

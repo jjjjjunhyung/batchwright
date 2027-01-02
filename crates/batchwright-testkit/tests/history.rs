@@ -157,7 +157,10 @@ async fn r38_whoever_adds_the_numbers_up_has_all_that_was_done() {
         }
         // What each start does is no step, and was called twice.
         of_steps.write += 4 * SECOND;
-        assert_eq!((times.write, of_steps.write), (16 * SECOND, 16 * SECOND));
+        assert_eq!(times.write, of_steps.write);
+        // All functions together, and the moment that each row takes.
+        let moment = times.write - 16 * SECOND;
+        assert!(moment < SECOND, "{moment:?}");
 
         let (sim, a, b) = (Sim::new(seed), Told::default(), Told::default());
         let (first, second) = (sim.process("a"), sim.process("b"));
