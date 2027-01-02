@@ -186,7 +186,7 @@ find = '''
 replace = '''
 
         save.sending = Some(written.note());'''
-test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_with_two_processes'
+test = 'batchwright-testkit::out::r34_a_process_that_wakes_up_leaves_no_file_behind'
 
 [[change]]
 rule = 'R34'
@@ -245,7 +245,7 @@ what = 'an owner deletes its own file if it has to begin twice'
 file = 'crates/batchwright/src/chunk/out.rs'
 find = 'left.retain(|name| *name != names.own && Some(name) != noted);'
 replace = 'left.retain(|name| Some(name) != noted);'
-test = 'batchwright-testkit::out::r19_a_disk_that_is_away_for_a_moment_is_asked_again'
+test = 'batchwright-testkit::out::r19_the_file_from_the_first_try_is_not_deleted'
 
 [[change]]
 rule = 'R34'

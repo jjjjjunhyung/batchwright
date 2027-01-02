@@ -520,6 +520,22 @@ async fn r19_a_disk_that_is_away_for_a_moment_is_asked_again() {
     }
 }
 
+/// The file of an owner is there already when it tries again to begin. That is none that somebody else has left, so it does not go away with
+/// the first save.
+#[tokio::test(start_paused = true)]
+async fn r19_the_file_from_the_first_try_is_not_deleted() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    half(&sim, &disk, "a.txt", &called).await;
+    let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+    let died = sim
+        .process("b")
+        .on("look at", 1, Fault::FailBefore(Cause::Passing));
+    let died = died.on("write", 2, Fault::DieBefore);
+    assert!(died.start(program).await.died());
+    sim.process("c").start(program).await.completed();
+    assert_eq!(disk.text("a.txt"), Some(lines_of(1..=10)));
+}
+
 /// The disk does not want to delete a file right now, or does not answer at all. Nobody waits for that for long, and the next save tries it
 /// again.
 #[tokio::test(start_paused = true)]
@@ -1548,6 +1564,25 @@ async fn r5_a_process_of_an_earlier_round_does_not_replace_the_file() {
     assert_eq!(ended.error().kind(), ErrorKind::Abandoned);
     assert!(sim.elapsed() >= Duration::from_secs(200));
     assert_eq!(disk.text("a.txt"), Some(lines_of(11..=20)));
+}
+
+/// It stands still right before it makes its file, so the next owner does not find that. It does not hear at once that the part is not its own
+/// any more. So it asks, before it saves the name of a file that nobody would look after.
+#[tokio::test(start_paused = true)]
+async fn r34_a_process_that_wakes_up_leaves_no_file_behind() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    let frozen = sim.process("a").on("create", 1, Fault::FreezeBefore(200));
+    let frozen = frozen.on("beat", 2, Fault::HangBefore);
+    let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+    let next = async {
+        sleep(Duration::from_secs(1)).await;
+        sim.process("b").start(program).await.completed();
+    };
+    let (frozen, ()) = tokio::join!(frozen.start(program), next);
+    frozen.completed();
+    assert!(sim.elapsed() >= Duration::from_secs(200));
+    assert_eq!(disk.text("a.txt"), Some(lines_of(1..=10)));
+    assert_eq!(disk.names(), ["a.txt"]);
 }
 
 /// Somebody gives the run up while the step is at work. Nothing more is saved, and no file gets the name.
