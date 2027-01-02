@@ -6,6 +6,8 @@ use batchwright::{Error, Result};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
 use batchwright_testkit::process::Process;
+use batchwright_testkit::random::faulty::Faulty;
+use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::sim::{Sim, SimTx};
 use serde_json::{Value, json};
 
@@ -128,3 +130,24 @@ impl Database for Memory {
 }
 
 conformance!(database, without a network);
+
+/// Random jobs, whose processes die or lose an answer somewhere. See `batchwright_testkit::random` for how to run more of them.
+#[tokio::test(start_paused = true)]
+async fn r16_random_jobs_write_every_item_once_whatever_happens() {
+    let database = async |seed| Some(Faulty::new(seed, true));
+    random::write::write(random::seeds(200), &Setting::with_faults(), database).await;
+}
+
+/// The same for jobs that send.
+#[tokio::test(start_paused = true)]
+async fn r22_random_jobs_send_every_item_as_they_say_whatever_happens() {
+    let database = async |seed| Some(Faulty::new(seed, true));
+    random::send::send(random::seeds(200), &Setting::with_faults(), database).await;
+}
+
+/// The same for both, with several processes at the same time.
+#[tokio::test(start_paused = true)]
+async fn r11_random_jobs_are_done_by_processes_beside_each_other() {
+    let database = async |seed| Faulty::new(seed, seed.is_multiple_of(2));
+    random::many::side_by_side(random::seeds(200), &Setting::with_faults(), database).await;
+}

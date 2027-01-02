@@ -382,6 +382,12 @@ impl Steps {
         });
         at_work.collect()
     }
+
+    /// What this start has done for a step.
+    #[cfg(test)]
+    pub fn numbers(&self, step: &str) -> Numbers {
+        lock(&self.0).get(step).expect("it is there").tally.all()
+    }
 }
 
 /// How far a step has come that the program is in.

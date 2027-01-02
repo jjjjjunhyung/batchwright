@@ -4,8 +4,8 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
 use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::shared::{
-    JobAtWork, Mask, Settings, Shared, asks, beat, millis, names, pause, refused, shown, stopped,
-    unavailable,
+    Dice, JobAtWork, Mask, Pauses, Settings, Shared, asks, beat, millis, names, pause, refused,
+    shown, stopped, unavailable,
 };
 use crate::signals::Signals;
 use crate::step::{Cx, INSIDE};
@@ -15,6 +15,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::error::Error as _;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub struct Job {
     stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     signals: Option<Signals>,
     within: Option<Duration>,
+    seed: Option<u64>,
 }
 
 impl fmt::Debug for Job {
@@ -87,6 +89,7 @@ impl Job {
         let settings = Settings {
             lease: Duration::from_secs(30),
             patience: Duration::from_secs(120),
+            pauses: Pauses::USUAL,
             stall_limit: Duration::from_secs(3600),
         };
         Job {
@@ -101,6 +104,7 @@ impl Job {
             stop: None,
             signals: None,
             within: None,
+            seed: None,
         }
     }
 
@@ -215,8 +219,39 @@ impl Job {
     /// How long to try again when the database cannot be reached, when a transaction lost
     /// against another one, or after a [`passing`](crate::passing) error. 2 minutes unless set. A
     /// start whose database stays away for longer ends with an error of the kind [`Unavailable`](ErrorKind::Unavailable).
+    ///
+    /// How long the [`pauses`](Self::pauses) between two tries are is another setting.
     pub fn patience(mut self, patience: Duration) -> Self {
         self.settings.patience = patience;
+        self
+    }
+
+    /// How long to wait before a function of the job is called again that has returned a [`passing`](crate::passing) error. From
+    /// 0.2 seconds on, each pause is four times as long as the one before, up to 30 seconds, unless this says something
+    /// else. A random part comes on top of each, a quarter of it at most, so that not all who wait for the same service come back at the
+    /// same moment.
+    ///
+    /// With these pauses [five tries](crate::Reading::tries) take 17 seconds, so that a service can be away for ten. If a
+    /// service needs longer to come back, begin with longer ones:
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// # use std::time::Duration;
+    /// let pauses = Duration::from_secs(2)..=Duration::from_secs(120);
+    /// let job = Job::new("import", "2026-12-27").pauses(pauses); // 2, 8, 32, 120, 120 and so on
+    /// ```
+    ///
+    /// The first one is not zero, and the longest one is an hour at most. What the database says passes, such as a deadlock, is not
+    /// about this: that is tried again after 10 milliseconds, and after 5 seconds at most.
+    pub fn pauses(mut self, pauses: RangeInclusive<Duration>) -> Self {
+        self.settings.pauses = Pauses::new(pauses);
+        self
+    }
+
+    /// The random numbers of this start begin with this one, so that a test comes out the same way each time.
+    #[doc(hidden)]
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
         self
     }
 
@@ -394,6 +429,7 @@ impl Job {
             stop: signal,
             signals,
             within,
+            seed,
         } = self;
         let (stop, asked) = tokio::sync::watch::channel(false);
         let signal = async move {
@@ -430,6 +466,7 @@ impl Job {
                 stop: Some(Box::pin(signal)),
                 signals,
                 within,
+                seed,
             };
             let run = || runtime.block_on(job.run(&store, work).instrument(span));
             let _ = send.send(catch_unwind(AssertUnwindSafe(run)));
@@ -456,6 +493,7 @@ impl Job {
             stop,
             signals,
             within,
+            seed,
         } = self;
         let shown_key = shown(&mask_data, &key);
         for (what, text, shown) in [("name", &name, &name), ("key", &key, &shown_key)] {
@@ -476,13 +514,16 @@ impl Job {
             let what = "`stop_within(0)` would cut everything off at once";
             return Err(Error::new(ErrorKind::Misuse, what));
         }
+        if let Some(what) = settings.pauses.problem() {
+            return Err(Error::new(ErrorKind::Misuse, what));
+        }
         let unusable =
             |e| Error::new(ErrorKind::Misuse, "the parameters cannot be stored").because(e);
         let params = params.map_err(unusable)?;
 
         let mut shared = Shared::new(Arc::new(store.clone()), &name, &key, settings);
         (shared.mask, shared.mask_data, shared.watch) = (mask, mask_data, watch);
-        shared.within = within;
+        (shared.within, shared.dice) = (within, Dice::new(seed));
         let _stop = stop.map(|signal| {
             let stop = Arc::clone(&shared.stop);
             let wait = async move {

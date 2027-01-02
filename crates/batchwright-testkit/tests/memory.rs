@@ -6,6 +6,7 @@ use batchwright::store::{RunQuery, Store};
 use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, bad, not_sent};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
+use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
 use serde_json::Value;
 use std::cell::Cell;
@@ -255,4 +256,24 @@ fn a_job_beside_others_ends_although_the_clock_is_paused() {
     // Of the real clock.
     let ended = receive.recv_timeout(Duration::from_secs(10));
     ended.expect("the job comes to no end");
+}
+
+/// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
+#[tokio::test(start_paused = true)]
+async fn r16_random_jobs_write_every_item_once() {
+    let database = async |_| database().await;
+    random::write::write(random::seeds(1000), &Setting::in_memory(), database).await;
+}
+
+/// The same for jobs that send, with a receiver that remembers what it got.
+#[tokio::test(start_paused = true)]
+async fn r22_random_jobs_send_every_item_as_they_say() {
+    let database = async |_| database().await;
+    random::send::send(random::seeds(1000), &Setting::in_memory(), database).await;
+}
+
+/// The same for both, with several processes for each, of which some vanish.
+#[test]
+fn r11_random_jobs_are_done_by_several_processes() {
+    random::many::many(random::seeds(40), 400, database);
 }

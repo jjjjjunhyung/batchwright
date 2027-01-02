@@ -337,7 +337,7 @@ pub(crate) fn chain(
 /// Says that an error is nobody's fault, and that the same thing can work the next time.
 ///
 /// The engine then does what it does for a lost connection to the database: it tries again
-/// for as long as the [`patience`](crate::Job::patience) of the job, with growing pauses, and
+/// for as long as the [`patience`](crate::Job::patience) of the job, with growing [`pauses`](crate::Job::pauses), and
 /// no item is blamed. It knows such errors of the database itself, every [`io::Error`] that says that a
 /// connection was refused or lost, that there is no way to a host or that it took too long, and the time limit of
 /// `tokio::time::timeout`. This is for the others: a service that is busy, and the errors of an HTTP client. Many of
@@ -348,11 +348,13 @@ pub(crate) fn chain(
 ///
 /// | Returned by | What is tried again |
 /// |---|---|
-/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, and those after it that were read already |
+/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, together with others of its chunk that have failed |
+/// | [`map_chunk`](crate::Reading::map_chunk) | the chunk, or only the items that have such an error in the list |
 /// | a [`Source`](crate::Source) and its reader | reading, after the last record |
 /// | [`write`](crate::Reading::write), [`tx`](crate::Step::tx) | the function, in a new transaction |
 /// | [`run`](crate::Step::run), and the function given to [`parts`](crate::Step::parts) | the function |
 /// | [`send`](crate::Reading::send) | the chunk, if nothing went out ([`not_sent`]) or with [`Doubt::Resend`](crate::Doubt::Resend) |
+/// | [`send_one`](crate::Reading::send_one) and [`send_each`](crate::Reading::send_each) | the items of which the same is true |
 ///
 /// ```
 /// # use batchwright::{Result, passing};
@@ -459,7 +461,6 @@ pub fn raw(text: impl Into<String>, error: impl Into<BoxError>) -> BoxError {
 /// Made by [`raw`].
 #[derive(Debug)]
 pub(crate) struct Raw {
-    #[expect(dead_code, reason = "nobody stores it yet")]
     pub text: String,
     error: BoxError,
 }
@@ -479,7 +480,6 @@ impl StdError for Raw {
 /// An error of a function that works on an item while it is read, such as the one of `compute`. The engine gets it from the source, but
 /// the record could be read.
 #[derive(Debug)]
-#[expect(dead_code, reason = "no source has such a function yet")]
 pub(crate) struct OfWork(pub BoxError);
 
 impl fmt::Display for OfWork {
@@ -543,13 +543,15 @@ pub(crate) fn has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bo
     find::<E>(error).is_some()
 }
 
-/// Says that nothing went out, for the function given to [`send`](crate::Reading::send).
+/// Says that nothing went out, for the function given to [`send`](crate::Reading::send), [`send_one`](crate::Reading::send_one) or
+/// [`send_each`](crate::Reading::send_each).
 ///
-/// After any other error nobody knows whether the items arrived, and the chunk stays
-/// in doubt. This one takes the chunk back, so the next start sends it as if for the
-/// first time. With [`passing`] around the error this start does so.
+/// After any other error nobody knows whether the items have arrived. So they are in doubt, and [`Doubt`](crate::Doubt) says what becomes
+/// of them. This one takes them back, so the next start sends them as if for the first time. With [`passing`] around the error this start
+/// does so.
 ///
-/// It is about the whole chunk. If some of its items went out, it is the wrong answer.
+/// It is about everything that the function was given, and in the list that `send_each` returns about one item. If some of these items went
+/// out, it is the wrong answer.
 ///
 /// ```
 /// # use batchwright::{Result, not_sent};

@@ -806,9 +806,10 @@ async fn r22_a_chunk_is_not_sent_for_a_part_that_was_given_back() {
 
 // ----- R23 -----
 
-/// The function cannot tell whether anything went out, and this time nothing did.
+/// The function cannot tell whether anything went out, and this time nothing did. If the items may go out twice, the next start sends
+/// them again. If not, they are recorded at once, and nothing is in doubt any more.
 #[tokio::test(start_paused = true)]
-async fn r23_an_error_from_sending_leaves_the_chunk_in_doubt() {
+async fn r23_after_an_error_from_sending_the_chunk_goes_out_again_or_is_recorded_at_once() {
     for doubt in BOTH {
         let sim = Sim::new(1);
         let failed = Fault::FailBefore(Cause::Other);
@@ -820,19 +821,38 @@ async fn r23_an_error_from_sending_leaves_the_chunk_in_doubt() {
         assert!(text.contains("send"), "{text}");
         assert!(text.contains("the call failed"), "{text}");
         assert_eq!(sent_by(&sim, "a"), [(1, false), (2, false), (3, false)]);
-        assert_eq!(sim.parts()[0].position, Some(3.into()));
+        let part = sim.parts()[0].clone();
+        match doubt {
+            Doubt::Resend => {
+                assert_eq!(part.position, Some(3.into()));
+                assert_eq!(part.sending, Some(json!({ "maybe": [4, 5, 6] })));
+                assert!(sim.rejects().is_empty());
+            }
+            _ => {
+                assert_eq!((part.position, part.sending), (Some(6.into()), None));
+                assert_eq!(rejects(&sim), doubts(&[4, 5, 6]));
+                for reject in sim.rejects() {
+                    assert_eq!(
+                        reject.reason,
+                        "it may have been sent: the call failed (Other)"
+                    );
+                }
+                assert_eq!(counts(&sim), [6, 3, 0, 3]);
+            }
+        }
 
         mail.start(sim.process("b")).await.completed();
         match doubt {
             Doubt::Resend => {
                 let expected = [(4, true), (5, true), (6, true), (7, false)];
                 assert_eq!(sent_by(&sim, "b"), expected);
+                assert_eq!(counts(&sim), [7, 7, 0, 0]);
             }
-            Doubt::Record => {
+            _ => {
                 assert_eq!(sent_by(&sim, "b"), [(7, false)]);
                 assert_eq!(rejects(&sim), doubts(&[4, 5, 6]));
+                assert_eq!(counts(&sim), [7, 4, 0, 3]);
             }
-            _ => unreachable!("there are two kinds"),
         }
     }
 }
@@ -1361,9 +1381,15 @@ fn r25_no_item_in_doubt_disappears_whatever_happens() {
                 let is_recorded = recorded.contains(&(*n, kind_of(*n)));
                 assert!(resent != is_recorded, "{n} is lost");
             }
+            // Those that got no answer are recorded at once, and no function has read of them in a note.
+            let at_once = sim.rejects().into_iter();
+            let at_once = at_once.filter(|r| r.reason.starts_with("it may have been sent: "));
+            let at_once: Vec<_> = at_once.map(|r| r.position.as_i64().unwrap()).collect();
+            assert!(at_once.is_empty() || doubt == Doubt::Record, "{at_once:?}");
             for (n, kind) in &recorded {
                 let expected = match n {
                     _ if in_doubt.contains(n) => kind_of(*n),
+                    _ if at_once.contains(n) => "doubt",
                     2 | 5 => "work",
                     _ => panic!("{n} was recorded for no reason"),
                 };
@@ -1401,9 +1427,12 @@ enum Says {
 /// Sends the numbers 1 to 7 in chunks of 4, and writes in the same transaction which ones were sent.
 #[derive(Debug, Clone)]
 struct Post {
+    /// Whether there is a call for each item, all of a chunk at the same time.
+    one: bool,
     doubt: Doubt,
     chunks: usize,
     max_rejects: u64,
+    max_in_doubt: Option<u64>,
     tries: Option<u32>,
     says: Vec<(i64, Says)>,
 }
@@ -1411,12 +1440,22 @@ struct Post {
 impl Post {
     fn new(doubt: Doubt, says: &[(i64, Says)]) -> Self {
         Post {
+            one: false,
             doubt,
             chunks: 4,
             max_rejects: 0,
+            max_in_doubt: None,
             tries: None,
             says: says.to_vec(),
         }
+    }
+
+    /// With one call for the whole chunk, and with one for each item.
+    fn both(doubt: Doubt, says: &[(i64, Says)]) -> [Self; 2] {
+        [false, true].map(|one| Post {
+            one,
+            ..Post::new(doubt, says)
+        })
     }
 
     /// The calls count from the beginning in every process, as those of a service that nobody else uses would not.
@@ -1428,33 +1467,40 @@ impl Post {
             if let Some(tries) = self.tries {
                 items = items.tries(tries);
             }
+            if let Some(items_in_doubt) = self.max_in_doubt {
+                items = items.max_in_doubt(items_in_doubt);
+            }
+            // What the receiver says to an item, and whether that has arrived.
+            let says = |n: &i64| {
+                let mut calls = calls.borrow_mut();
+                let call = *calls.entry(*n).and_modify(|n| *n += 1).or_insert(1);
+                let says = self.says.iter().find(|(m, _)| m == n);
+                let result: Result<String> = match says.map_or(Says::Yes, |(_, says)| *says) {
+                    Says::No => Err(not_sent("no such address")),
+                    Says::Busy(times) if call <= times => Err(passing(not_sent("busy"))),
+                    Says::Nothing(times) if call <= times => Err(passing("no answer")),
+                    Says::Closed => Err(fatal(not_sent("the password is wrong"))),
+                    _ => Ok(format!("number {n}")),
+                };
+                let text = result
+                    .as_ref()
+                    .map_or_else(|e| e.to_string(), String::clone);
+                (result, !text.contains("nothing was sent"))
+            };
             let send = async |items: &[i64], again: bool| {
                 assert!(!items.is_empty());
-                let mut arrived = vec![];
-                let mut results: Vec<Result<String>> = vec![];
-                for n in items {
-                    let call = *calls
-                        .borrow_mut()
-                        .entry(*n)
-                        .and_modify(|n| *n += 1)
-                        .or_insert(1);
-                    let says = self.says.iter().find(|(m, _)| m == n);
-                    results.push(match says.map_or(Says::Yes, |(_, says)| *says) {
-                        Says::No => Err(not_sent("no such address")),
-                        Says::Busy(times) if call <= times => Err(passing(not_sent("busy"))),
-                        Says::Nothing(times) if call <= times => {
-                            arrived.push(*n);
-                            Err(passing("no answer"))
-                        }
-                        Says::Closed => Err(fatal(not_sent("the password is wrong"))),
-                        _ => {
-                            arrived.push(*n);
-                            Ok(format!("number {n}"))
-                        }
-                    });
-                }
+                let (results, has_arrived): (Vec<_>, Vec<_>) = items.iter().map(says).unzip();
+                let arrived = items.iter().zip(has_arrived).filter(|(_, has)| *has);
+                let arrived: Vec<_> = arrived.map(|(n, _)| *n).collect();
                 p.deliver(&arrived, again).await?;
                 Ok(results)
+            };
+            let send_one = async |n: &i64, again: bool| {
+                let (result, has_arrived) = says(n);
+                let arrived: Vec<_> = has_arrived.then_some(*n).into_iter().collect();
+                // An error of the connection says nothing about the item.
+                p.deliver(&arrived, again).await.map_err(passing)?;
+                result
             };
             let then = async |tx: &mut SimTx, items: &[(i64, Option<String>)]| {
                 assert!(!items.is_empty());
@@ -1464,7 +1510,13 @@ impl Post {
                 }
                 Ok(())
             };
-            items.send_each_then(self.doubt, send, then).await
+            match self.one {
+                false => items.send_each_then(self.doubt, send, then).await,
+                true => {
+                    let items = items.at_once(self.chunks);
+                    items.send_one_then(self.doubt, send_one, then).await
+                }
+            }
         })
         .await
     }
@@ -1472,6 +1524,13 @@ impl Post {
     async fn start(&self, p: Process) -> End<Report<()>> {
         p.start(async |p| self.run(p).await).await
     }
+}
+
+/// The same as `sent_by`, in the order of the items. Calls that are under way at the same time can arrive in any order.
+fn arrived_from(sim: &Sim, process: &str) -> Vec<(i64, bool)> {
+    let mut sent = sent_by(sim, process);
+    sent.sort();
+    sent
 }
 
 /// What the job has written about the items, in the order of the items.
@@ -1495,12 +1554,12 @@ fn numbers(items: impl IntoIterator<Item = i64>) -> Vec<(i64, String)> {
 /// One bad item in each chunk. The others are sent once, and the bad ones are set aside.
 #[tokio::test(start_paused = true)]
 async fn r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent() {
-    for doubt in BOTH {
+    let all = BOTH.map(|doubt| Post::both(doubt, &[(2, Says::No), (7, Says::No)]));
+    for mut post in all.concat() {
         let sim = Sim::new(1);
-        let mut post = Post::new(doubt, &[(2, Says::No), (7, Says::No)]);
         post.max_rejects = 2;
         post.start(sim.process("a")).await.completed();
-        assert_eq!(sent_by(&sim, "a"), [1, 3, 4, 5, 6].map(|n| (n, false)));
+        assert_eq!(arrived_from(&sim, "a"), [1, 3, 4, 5, 6].map(|n| (n, false)));
         assert_eq!(noted(&sim), numbers([1, 3, 4, 5, 6]));
         assert_eq!(rejects(&sim), [(2, "send"), (7, "send")]);
         assert_eq!(sim.rejects()[0].reason, "nothing was sent: no such address");
@@ -1512,9 +1571,9 @@ async fn r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent() 
 /// too many. The next start tries that one again, together with two more, and the one after it has nothing else to send.
 #[tokio::test(start_paused = true)]
 async fn r21_what_was_sent_beside_one_too_many_is_not_sent_again() {
-    for doubt in BOTH {
+    let all = BOTH.map(|doubt| Post::both(doubt, &[(1, Says::No), (3, Says::No)]));
+    for mut post in all.concat() {
         let sim = Sim::new(1);
-        let mut post = Post::new(doubt, &[(1, Says::No), (3, Says::No)]);
         post.max_rejects = 1;
         for (name, sent) in [("a", vec![2, 4]), ("b", vec![5, 6]), ("c", vec![])] {
             let error = post.start(sim.process(name)).await.error();
@@ -1525,7 +1584,7 @@ async fn r21_what_was_sent_beside_one_too_many_is_not_sent_again() {
                 "{text}"
             );
             let sent: Vec<_> = sent.into_iter().map(|n| (n, false)).collect();
-            assert_eq!(sent_by(&sim, name), sent);
+            assert_eq!(arrived_from(&sim, name), sent);
             assert_eq!(sim.parts()[0].position, Some(2.into()));
         }
         post.max_rejects = 2;
@@ -1533,57 +1592,69 @@ async fn r21_what_was_sent_beside_one_too_many_is_not_sent_again() {
         assert_eq!(noted(&sim), numbers([2, 4, 5, 6, 7]));
         assert_eq!(rejects(&sim), [(1, "send"), (3, "send")]);
         assert_eq!(counts(&sim), [7, 5, 2, 0]);
-        let sent: Vec<_> = sim
-            .sent()
-            .iter()
-            .map(|sent| (sent.item, sent.again))
-            .collect();
-        assert_eq!(sent, [2, 4, 5, 6, 7].map(|n| (n, false)));
+        let sent = sim.sent().into_iter().map(|sent| (sent.item, sent.again));
+        let sent: BTreeMap<_, _> = sent.collect();
+        assert_eq!(sent, [2, 4, 5, 6, 7].map(|n| (n, false)).into());
+        assert_eq!(sim.sent().len(), 5);
     }
 }
 
 /// The receiver is busy for some. Only those go out again, and none of them was sent before.
 #[tokio::test(start_paused = true)]
 async fn r23_only_the_items_that_did_not_go_out_go_out_again() {
-    for doubt in BOTH {
+    let all = BOTH.map(|doubt| Post::both(doubt, &[(2, Says::Busy(3)), (4, Says::Busy(1))]));
+    for post in all.concat() {
         let sim = Sim::new(1);
-        let post = Post::new(doubt, &[(2, Says::Busy(3)), (4, Says::Busy(1))]);
         post.start(sim.process("a")).await.completed();
+        let sent = sent_by(&sim, "a");
         assert_eq!(
-            sent_by(&sim, "a"),
-            [1, 3, 4, 2, 5, 6, 7].map(|n| (n, false))
+            arrived_from(&sim, "a"),
+            (1..=7).map(|n| (n, false)).collect::<Vec<_>>()
         );
+        // 4 goes out in the second round, and 2 in the fourth. Nothing of the next chunk does before that.
+        assert_eq!(sent[2..4], [(4, false), (2, false)], "{sent:?}");
         assert_eq!(noted(&sim), numbers(1..=7));
         assert_eq!(counts(&sim), [7, 7, 0, 0]);
     }
 }
 
-/// 3 has arrived, but the sender does not know. With `Resend` it goes out again and the function is told. With `Record` the
-/// step ends, and the next start writes down that it is in doubt. The others are sent once.
+/// 3 has arrived, but the sender does not know. With `Resend` it goes out again and the function is told. With `Record` it is written
+/// down at once that it is in doubt, and the step ends. What the others got as an answer counts, and the next start goes on behind them.
 #[tokio::test(start_paused = true)]
 async fn r23_only_the_item_without_an_answer_is_in_doubt() {
-    let sim = Sim::new(1);
-    let post = Post::new(Doubt::Resend, &[(3, Says::Nothing(1))]);
-    post.start(sim.process("a")).await.completed();
-    let expected = [(1, false), (2, false), (3, false), (4, false), (3, true)];
-    assert_eq!(sent_by(&sim, "a")[..5], expected);
-    assert_eq!(noted(&sim), numbers(1..=7));
-    assert_eq!(counts(&sim), [7, 7, 0, 0]);
+    for post in Post::both(Doubt::Resend, &[(3, Says::Nothing(1))]) {
+        let sim = Sim::new(1);
+        post.start(sim.process("a")).await.completed();
+        let sent = sent_by(&sim, "a");
+        let first: BTreeMap<_, _> = sent[..4].iter().copied().collect();
+        assert_eq!(first, [1, 2, 3, 4].map(|n| (n, false)).into());
+        assert_eq!(sent[4], (3, true));
+        assert_eq!(noted(&sim), numbers(1..=7));
+        assert_eq!(counts(&sim), [7, 7, 0, 0]);
+    }
+    for post in Post::both(Doubt::Record, &[(3, Says::Nothing(1))]) {
+        only_3_is_recorded(post).await;
+    }
+}
 
+async fn only_3_is_recorded(post: Post) {
     let sim = Sim::new(1);
-    let post = Post::new(Doubt::Record, &[(3, Says::Nothing(1))]);
     let error = post.start(sim.process("a")).await.error();
     assert!(
         format!("{error:?}").contains("the item at 3 cannot be sent: no answer"),
         "{error:?}"
     );
-    assert_eq!(noted(&sim), numbers([1, 2, 4]));
-    let sending = json!({ "maybe": [3], "settled": [4] });
-    assert_eq!(sim.parts()[0].sending, Some(sending));
-    post.start(sim.process("b")).await.completed();
-    assert_eq!(sent_by(&sim, "b"), [5, 6, 7].map(|n| (n, false)));
     let mut expected = numbers(1..=7);
     expected[2].1 = "in doubt".into();
+    assert_eq!(noted(&sim), expected[..4]);
+    assert_eq!(rejects(&sim), doubts(&[3]));
+    assert_eq!(sim.rejects()[0].reason, "it may have been sent: no answer");
+    assert_eq!(counts(&sim), [4, 3, 0, 1]);
+    let part = sim.parts()[0].clone();
+    assert_eq!((part.position, part.sending), (Some(4.into()), None));
+
+    post.start(sim.process("b")).await.completed();
+    assert_eq!(arrived_from(&sim, "b"), [5, 6, 7].map(|n| (n, false)));
     assert_eq!(noted(&sim), expected);
     assert_eq!(rejects(&sim), doubts(&[3]));
     assert_eq!(counts(&sim), [7, 6, 0, 1]);
@@ -1593,9 +1664,9 @@ async fn r23_only_the_item_without_an_answer_is_in_doubt() {
 /// first time.
 #[tokio::test(start_paused = true)]
 async fn r23_an_error_that_is_not_about_the_item_ends_the_step() {
-    for doubt in BOTH {
+    let all = BOTH.map(|doubt| Post::both(doubt, &[(2, Says::Closed), (3, Says::Closed)]));
+    for mut post in all.concat() {
         let sim = Sim::new(1);
-        let mut post = Post::new(doubt, &[(2, Says::Closed), (3, Says::Closed)]);
         post.max_rejects = 7;
         let error = post.start(sim.process("a")).await.error();
         assert!(
@@ -1606,7 +1677,7 @@ async fn r23_an_error_that_is_not_about_the_item_ends_the_step() {
         assert_eq!(noted(&sim), numbers([1, 4]));
         post.says.clear();
         post.start(sim.process("b")).await.completed();
-        assert_eq!(sent_by(&sim, "b"), [2, 3, 5, 6, 7].map(|n| (n, false)));
+        assert_eq!(arrived_from(&sim, "b"), [2, 3, 5, 6, 7].map(|n| (n, false)));
         assert_eq!(noted(&sim), numbers(1..=7));
         assert_eq!(counts(&sim), [7, 7, 0, 0]);
     }
@@ -1615,11 +1686,14 @@ async fn r23_an_error_that_is_not_about_the_item_ends_the_step() {
 /// The receiver is always busy for 2, and never answers for 6. After three tries each they are bad items.
 #[tokio::test(start_paused = true)]
 async fn r23_an_item_that_was_sent_often_enough_is_to_blame() {
+    let says = [(2, Says::Busy(99)), (6, Says::Nothing(99))];
+    for post in Post::both(Doubt::Resend, &says) {
+        often_enough(post).await;
+    }
+}
+
+async fn often_enough(mut post: Post) {
     let sim = Sim::new(1);
-    let mut post = Post::new(
-        Doubt::Resend,
-        &[(2, Says::Busy(99)), (6, Says::Nothing(99))],
-    );
     (post.max_rejects, post.tries) = (2, Some(3));
     post.start(sim.process("a")).await.completed();
     assert_eq!(noted(&sim), numbers([1, 3, 4, 5, 7]));
@@ -1638,7 +1712,7 @@ async fn r23_an_item_that_was_sent_often_enough_is_to_blame() {
     );
 }
 
-/// The function returns too few results. Nobody knows what they are about, so all items are in doubt.
+/// The function returns too few results. Nobody knows what they are about, so all items are in doubt, and recorded at once.
 #[tokio::test(start_paused = true)]
 async fn r30_a_function_has_to_return_one_result_for_each_item() {
     let sim = Sim::new(1);
@@ -1649,21 +1723,29 @@ async fn r30_a_function_has_to_return_one_result_for_each_item() {
     });
     let error = end.await.error();
     assert_eq!(error.kind(), ErrorKind::Misuse, "{error:?}");
-    assert_eq!(sim.parts()[0].sending, Some(json!({ "maybe": [1, 2, 3] })));
+    assert_eq!(rejects(&sim), doubts(&[1, 2, 3]));
+    let reason = &sim.rejects()[0].reason;
+    assert!(
+        reason.contains("returned 2 results for 3 items"),
+        "{reason}"
+    );
+    assert_eq!(sim.parts()[0].sending, None);
 }
 
 /// Whatever happens, each item is sent at least once with `Resend` and at most once with `Record`, the function is told the
 /// truth, and what the job writes agrees with it.
 #[test]
 fn r22_every_item_has_one_end_whatever_happens() {
-    for doubt in BOTH {
+    for (doubt, one) in BOTH
+        .into_iter()
+        .flat_map(|doubt| [(doubt, false), (doubt, true)])
+    {
         let mut says = vec![(2, Says::No), (3, Says::Busy(1)), (6, Says::Busy(2))];
-        if doubt == Doubt::Resend {
-            // With `Record` this would end a start without any fault.
-            says.push((4, Says::Nothing(1)));
-        }
+        // With `Record` it is in doubt then, and with two more after a fault the start ends.
+        says.push((4, Says::Nothing(1)));
         let mut post = Post::new(doubt, &says);
-        (post.max_rejects, post.chunks) = (1, 5);
+        (post.one, post.max_rejects, post.chunks) = (one, 1, 5);
+        post.max_in_doubt = (doubt == Doubt::Record).then_some(2);
         let post = Rc::new(post);
         let program = move |p| {
             let post = Rc::clone(&post);
@@ -1681,14 +1763,19 @@ fn r22_every_item_has_one_end_whatever_happens() {
             for n in noted {
                 match doubt {
                     Doubt::Resend => assert!(times(n) >= 1, "{n} was not sent"),
-                    Doubt::Record => assert!(times(n) <= 1, "{n} was sent twice"),
-                    _ => unreachable!("there are two kinds"),
+                    _ => assert!(times(n) <= 1, "{n} was sent twice"),
                 }
                 assert!(is(n, "doubt") || times(n) >= 1, "{n} got lost");
             }
             let [read, written, rejected, in_doubt] = counts(sim);
             assert_eq!(rejected, u64::from(is(2, "send")));
             assert_eq!((read, written + rejected + in_doubt), (7, 7));
+            let doubts = rejects(sim)
+                .iter()
+                .filter(|(_, kind)| *kind == "doubt")
+                .count();
+            assert_eq!(in_doubt, doubts as u64);
+            assert_eq!(is(4, "doubt"), doubt == Doubt::Record);
         });
         let explorer = explorer.faults(without_failover());
         explorer.pairs(600).run();
@@ -1914,8 +2001,8 @@ async fn r23_an_item_without_an_answer_goes_out_again_although_another_one_is_bu
     );
 }
 
-/// The service takes five items of each call and is too busy for the others. The pauses between the tries of an item begin with 10
-/// milliseconds and get twice as long each time, so that it is not one that is set aside after a moment.
+/// The service takes five items of each call and is too busy for the others. The pauses between the tries of an item begin with 0.2
+/// seconds and get four times as long each time, so that it is not one that is set aside after a moment.
 #[tokio::test(start_paused = true)]
 async fn r21_the_pauses_between_the_tries_of_an_item_get_longer() {
     let sim = Sim::new(1);
@@ -1938,9 +2025,9 @@ async fn r21_the_pauses_between_the_tries_of_an_item_get_longer() {
     let tried = tried.into_inner();
     assert_eq!(tried.len(), 8);
     let took = *tried.last().unwrap() - tried[0];
-    // 10, 20, 40 and so on up to 640.
+    // 0.2, 0.8, 3.2, 12.8 and three times 30.
     assert!(
-        took >= Duration::from_millis(1270),
+        took >= Duration::from_secs(107),
         "{took:?} for 8 tries, {} set aside",
         sim.rejects().len()
     );

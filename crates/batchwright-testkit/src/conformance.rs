@@ -36,6 +36,20 @@ pub trait Database: Sized {
     /// The store of one more process, with connections of its own.
     fn process(&self) -> impl Future<Output = Self::Store>;
 
+    /// The store of a process that can have bad luck, if this database knows how.
+    fn unlucky(&self) -> impl Future<Output = Self::Store> {
+        self.process()
+    }
+
+    /// Lets a process work until it returns, or until it dies.
+    fn live<T>(
+        &self,
+        _: &Self::Store,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Option<T>> {
+        async { Some(work.await) }
+    }
+
     /// Writes a row of the user. There cannot be two with the same number.
     fn put(&self, tx: &mut Tx<Self>, row: i64) -> impl Future<Output = Result<()>>;
 
@@ -48,6 +62,15 @@ pub trait Database: Sized {
 
     /// The rows of the user that were committed, in order.
     fn rows(&self) -> impl Future<Output = Vec<i64>>;
+
+    /// Those from one number on up to another one, which is not among them. A check that has many of them would read all the others each time.
+    fn rows_between(&self, first: i64, last: i64) -> impl Future<Output = Vec<i64>> {
+        async move {
+            let mut rows = self.rows().await;
+            rows.retain(|row| (first..last).contains(row));
+            rows
+        }
+    }
 
     /// The rows of one of the tables in `docs/tables.md`, with the names of their columns.
     fn table(&self, name: &str) -> impl Future<Output = Vec<Value>>;

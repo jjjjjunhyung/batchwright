@@ -1,8 +1,8 @@
 //! How far the items of a part have come, and what is saved about them.
 
-use super::Sizes;
-use super::piece::Chunk;
-use crate::error::{BoxError, Error, ErrorKind, NotSent, Result, Said, find_own};
+use super::piece::{Bad, Chunk};
+use super::{Share, Sizes};
+use crate::error::{BoxError, Error, ErrorKind, NotSent, Panicked, Result, Said, find_own, has};
 use crate::held::Held;
 use crate::json;
 use crate::shared::{Patience, stopped};
@@ -76,6 +76,26 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         serde_json::to_value(position).map_err(|e| self.unusable(e))
     }
 
+    /// A position as others may see it, for a sentence about it.
+    pub(super) fn shown(&self, position: &impl Serialize) -> Result<Value, Error> {
+        Ok(self.held.shared.shown(&self.json(position)?))
+    }
+
+    /// Where the items of a chunk are, for errors.
+    pub(super) fn name<O, K: Serialize>(&self, chunk: &Chunk<O, K>) -> String {
+        let text = |at: &usize| {
+            let place = self.shown(&chunk.places[*at]);
+            place.map(|place| place.to_string()).unwrap_or_default()
+        };
+        match (chunk.of.first(), chunk.of.last()) {
+            (Some(first), Some(last)) if first < last => {
+                format!("from {} to {}", text(first), text(last))
+            }
+            (Some(only), _) => format!("at {}", text(only)),
+            _ => "without items".into(),
+        }
+    }
+
     /// The same for one that was read just now. With one that JSON cannot bring back nobody could go on
     /// (R26).
     pub(super) fn kept<K>(&self, position: &K) -> Result<Value, Error>
@@ -98,53 +118,56 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    /// How many items may still be set aside after those that are saved, by the limit of the part and by that of the step.
-    pub(super) async fn limit(&self, patience: Patience<'_>) -> Result<Limit, Error> {
-        let already = self.counts.rejected;
-        let part = Limit {
-            more: self.sizes.max_rejects.saturating_sub(already),
-            already,
-            of: "",
+    /// How many items may still be set aside, as far as this part knows. Others may have set some aside as well.
+    pub(super) fn known_limit(&self) -> Limit {
+        let Counts { read, rejected, .. } = self.counts;
+        let Sizes {
+            max_rejects, share, ..
+        } = self.sizes;
+        let most = match (max_rejects, self.held.most_rejects) {
+            (Some(most), _) => most,
+            // The one of the step is enough, and so is a share (R21).
+            (None, Some(_)) => u64::MAX,
+            (None, None) if share.is_some() => u64::MAX,
+            (None, None) => 0,
         };
+        let part = Limit {
+            more: most.saturating_sub(rejected),
+            already: rejected,
+            of: "",
+            // Those that were settled are behind the position, and counted already.
+            passed: read.saturating_sub(self.settled.len() as u64),
+            rejected,
+            share,
+        };
+        match self.held.most_rejects {
+            Some(most) => part.or_of_the_step(most, rejected),
+            None => part,
+        }
+    }
+
+    /// How many items may still be set aside after those that are saved, by the limit of the part, by that of the step and by
+    /// the share.
+    pub(super) async fn limit(&self, patience: Patience<'_>) -> Result<Limit, Error> {
+        let known = self.known_limit();
         let Some(most) = self.held.most_rejects else {
-            return Ok(part);
+            return Ok(known);
         };
         let (shared, at) = (&self.held.shared, &self.held.claim.at);
         let count = || shared.store.rejected(at);
         let what = "count the items set aside";
         let already = shared.insist(patience, what, count).await?;
-        let step = Limit {
-            more: most.saturating_sub(already),
-            already,
-            of: " in all parts of the step",
-        };
-        Ok(if step.more < part.more { step } else { part })
+        Ok(known.or_of_the_step(most, already))
     }
 
-    /// Records a bad item, if there may be one more (R21). It comes after all that is in the chunk.
-    pub(super) async fn set_aside<O, K>(
-        &self,
-        chunk: &mut Chunk<O, K>,
-        kind: &'static str,
-        position: Value,
-        error: BoxError,
-    ) -> Result<(), Error> {
-        let here = chunk.rejects.iter().filter(|bad| bad.reject.kind != DOUBT);
-        let here = here.count() as u64;
-        let limit = self.limit(self.held.shared.asking()).await?;
-        if here >= limit.more {
-            let limit = limit.after(here);
-            return Err(self.one_too_many(kind, &position, limit, chunk.again, error));
-        }
-        let reason = self.reason(chunk.again, &error);
-        let reject = Reject {
-            position,
-            kind,
-            reason,
-            item: None,
-        };
-        chunk.record(reject, Some(error));
-        Ok(())
+    /// How many items of the part are in doubt by what is saved.
+    pub(super) fn in_doubt(&self) -> u64 {
+        self.counts.in_doubt
+    }
+
+    /// Whether more items than allowed are in doubt, with so many that are not saved yet (R23).
+    pub(super) fn is_too_doubtful(&self, more: usize) -> bool {
+        self.counts.in_doubt + more as u64 > self.sizes.max_in_doubt.unwrap_or(0)
     }
 
     /// What is stored about an item that fails.
@@ -157,14 +180,23 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
     }
 
-    pub(super) fn one_too_many(
+    /// The same for one that went out and has got no answer.
+    pub(super) fn lost_reason(&self, error: &(dyn std::error::Error + 'static)) -> String {
+        let shared = &self.held.shared;
+        shared.stored(&format!("it may have been sent: {}", shared.text(error)))
+    }
+
+    /// The end of the step in front of a record, because too many are set aside by then. `bad` is what was wrong with this one,
+    /// if it is one of them.
+    pub(super) fn too_many(
         &self,
-        kind: &str,
-        position: &Value,
-        Limit { already, of, .. }: Limit,
-        again: bool,
-        error: BoxError,
+        why: TooMany,
+        place: &Value,
+        bad: Option<(&str, bool, BoxError)>,
     ) -> Error {
+        let Some((kind, again, error)) = bad else {
+            return self.error(ErrorKind::Function, why.sentence());
+        };
         let action = match kind {
             "read" => "cannot be read",
             "work" => "failed",
@@ -176,12 +208,29 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         } else {
             ""
         };
-        let limit = match already {
-            0 => String::new(),
-            _ => format!(", and {already} were set aside{of} before, which is the limit"),
-        };
-        let what = format!("the item at {position} {action}{sent}{limit}");
+        let place = self.held.shared.shown(place);
+        let what = format!("the item at {place} {action}{sent}{}", why.clause());
         self.failed(what, error)
+    }
+
+    /// The same for the first record of a chunk in front of which the step has to end. What is behind it is not needed any more.
+    pub(super) fn ends_in_front<O, K: Serialize>(
+        &self,
+        chunk: &mut Chunk<O, K>,
+        at: usize,
+        why: TooMany,
+    ) -> Result<Error, Error> {
+        let rest = chunk.split(at);
+        let place = match rest.places.first() {
+            Some(place) => self.json(place)?,
+            None => Value::Null,
+        };
+        let bad = rest.rejects.into_iter().find(|bad| bad.at == 0);
+        let bad = bad.filter(Bad::counts).map(|Bad { reject, error, .. }| {
+            let error = error.unwrap_or_else(|| reject.reason.into());
+            (reject.kind, false, error)
+        });
+        Ok(self.too_many(why, &place, bad))
     }
 
     /// What is saved with a chunk.
@@ -236,6 +285,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             // The reader gives the same item with the same text, or it would be sent as a new one.
             let now = serde_json::from_value::<K>(at.clone()).and_then(serde_json::to_value);
             if now.ok().as_ref() != Some(at) {
+                let at = self.held.shared.shown(at);
                 let what = format!(
                     "the item at {at} may have been sent, and the positions of this source have another form \
                      now. Go on with the version of the program that sent it, or give the run up with `abandon`"
@@ -262,11 +312,20 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         // A part that an older version has begun can have a source without settings.
         let has_settings = claim.settings.is_some() || has_saved;
         let new = |is_known, what: &Option<Value>| if is_known { None } else { what.clone() };
-        Save {
+        let mut save = Save {
             seq: self.seq + 1,
             source: new(is_known, &self.source),
             settings: new(has_settings, &self.settings),
             ..save
+        };
+        self.show(&mut save.rejects);
+        save
+    }
+
+    /// Makes of these positions what others may see. Whoever goes on needs the real ones, which are in the position and in the note.
+    pub(super) fn show(&self, rejects: &mut [Reject]) {
+        for reject in rejects {
+            reject.position = self.held.shared.shown(&reject.position);
         }
     }
 
@@ -291,7 +350,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     pub(super) fn leave_the_rest(&mut self, save: &mut Save) {
         for place in std::mem::take(&mut self.maybe).into_values() {
             let why = "it may have been sent, and the source does not have it any more";
-            save.add_doubt(place, why);
+            save.add_doubt(place, why, None);
         }
         self.settled.clear();
     }
@@ -308,21 +367,198 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     }
 }
 
-/// How many more items may be set aside.
+/// How many more items may be set aside after those that are saved (R21).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limit {
-    pub(super) more: u64,
+    more: u64,
     /// How many there are.
     already: u64,
     /// Where these are, for errors.
     of: &'static str,
+    /// How many records of the part are in front of the chunk, and how many of them were set aside.
+    passed: u64,
+    rejected: u64,
+    share: Option<Share>,
+}
+
+/// Why no more items can be set aside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum TooMany {
+    /// There are so many of them.
+    Number(u64, &'static str),
+    /// So many of so many records, and only this share of them may be.
+    Share(u64, u64, f64),
 }
 
 impl Limit {
-    pub(super) fn after(self, more: u64) -> Self {
-        let already = self.already + more;
-        Limit { already, ..self }
+    /// The one of all parts together, if that leaves less.
+    fn or_of_the_step(self, most: u64, already: u64) -> Self {
+        let more = most.saturating_sub(already);
+        match more < self.more {
+            true => Limit {
+                more,
+                already,
+                of: " in all parts of the step",
+                ..self
+            },
+            false => self,
+        }
     }
+
+    /// Whether the step has to end in front of this record of the chunk, if so many of its records up to there are set aside.
+    /// Others are only looked at if it `is_bad` itself, or the one with which the share begins to count.
+    pub(super) fn is_over(&self, at: usize, aside: usize, is_bad: bool) -> Option<TooMany> {
+        let (number, aside) = (self.passed + at as u64 + 1, aside as u64);
+        if is_bad && aside > self.more {
+            return Some(TooMany::Number(self.already + aside - 1, self.of));
+        }
+        let Share { most, from } = self.share?;
+        let is_asked = number == from || is_bad && number > from;
+        is_asked.then(|| self.share_of(number, aside, most))?
+    }
+
+    fn share_of(&self, number: u64, aside: u64, most: f64) -> Option<TooMany> {
+        let aside = self.rejected + aside;
+        // And not the product, which makes some shares a little smaller than they are.
+        (aside as f64 / number as f64 > most).then_some(TooMany::Share(aside, number, most))
+    }
+
+    /// The same at the end of the part, where the chunk has so many records.
+    pub(super) fn is_over_at_the_end(&self, records: usize, aside: usize) -> Option<TooMany> {
+        let Share { most, .. } = self.share?;
+        let number = self.passed + records as u64;
+        self.share_of(number, aside as u64, most)
+    }
+
+    /// The first record of a chunk in front of which the step has to end. `bad` are those that would be set aside, in the order
+    /// of reading, and the first ones of them were looked at before.
+    pub(super) fn first_over(&self, bad: &[usize], known: usize) -> Option<(usize, TooMany)> {
+        let over = (known..bad.len()).find_map(|nth| {
+            let at = bad[nth];
+            self.is_over(at, nth + 1, true).map(|why| (at, why))
+        });
+        // The one with which the share begins to count can be a good one.
+        let first = self.share.and_then(|share| {
+            let at = share.from.checked_sub(self.passed + 1)?;
+            let at = usize::try_from(at).ok()?;
+            let aside = bad.partition_point(|bad| *bad <= at);
+            self.is_over(at, aside, false).map(|why| (at, why))
+        });
+        match (over, first) {
+            (Some(over), Some(first)) if first.0 < over.0 => Some(first),
+            (over, first) => over.or(first),
+        }
+    }
+
+    /// The same for a whole chunk of so many records, which can be the last one.
+    pub(super) fn first_of(
+        &self,
+        bad: &[usize],
+        records: usize,
+        is_last: bool,
+    ) -> Option<(usize, TooMany)> {
+        let over = self.first_over(bad, 0).filter(|(at, _)| *at < records);
+        over.or_else(|| {
+            let is_any = self.passed + records as u64 > 0;
+            let why = self.is_over_at_the_end(records, bad.len());
+            let why = why.filter(|_| is_last && is_any);
+            why.map(|why| (records.saturating_sub(1), why))
+        })
+    }
+}
+
+/// Where the step ends, as far as this is known before everything in front of it is done. Nothing is begun with a record there,
+/// or behind it.
+pub(super) struct Foreseen {
+    limit: Limit,
+    /// The records of the chunk that are to blame, in the order of reading.
+    bad: Vec<usize>,
+    /// The record in front of which it ends. This can be one that was not read yet, because there the share begins to count.
+    at: usize,
+}
+
+impl Foreseen {
+    /// `bad` are records of the chunk that are known to be to blame.
+    pub(super) fn new(limit: Limit, bad: &[usize]) -> Self {
+        let at = limit.first_over(&[], 0).map_or(usize::MAX, |(at, _)| at);
+        let mut end = Foreseen {
+            limit,
+            bad: vec![],
+            at,
+        };
+        for at in bad {
+            end.sets_aside(*at);
+        }
+        end
+    }
+
+    pub(super) fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Whether the step ends in front of this record of the chunk.
+    pub(super) fn is_behind(&self, at: usize) -> bool {
+        at >= self.at
+    }
+
+    /// Whether nobody needs this record any more, because the one in front of which the step ends was read before it.
+    pub(super) fn is_passed(&self, next: usize) -> bool {
+        next > self.at
+    }
+
+    pub(super) fn is_at(&mut self, at: usize) {
+        self.at = self.at.min(at);
+    }
+
+    /// This record is to blame. That makes one more of all behind it, and those before it stay what they are.
+    pub(super) fn sets_aside(&mut self, at: usize) {
+        let nth = self.bad.partition_point(|bad| *bad < at);
+        self.bad.insert(nth, at);
+        if let Some((over, _)) = self.limit.first_over(&self.bad, nth) {
+            self.is_at(over);
+        }
+    }
+}
+
+impl TooMany {
+    /// What is said about a record that is one of them.
+    fn clause(self) -> String {
+        match self {
+            TooMany::Number(0, _) => String::new(),
+            TooMany::Number(already, of) => {
+                format!(", and {already} were set aside{of} before, which is the limit")
+            }
+            TooMany::Share(aside, of, most) => format!(
+                ", and {aside} of {of} records would be set aside with it, which is more than the share of {most} that may be"
+            ),
+        }
+    }
+
+    /// The same if the record itself is a good one.
+    fn sentence(self) -> String {
+        match self {
+            TooMany::Number(already, of) => {
+                format!("{already} items were set aside{of}, which is the limit")
+            }
+            TooMany::Share(aside, of, most) => {
+                format!(
+                    "{aside} of {of} records were set aside, which is more than the share of {most} that may be"
+                )
+            }
+        }
+    }
+}
+
+impl Bad {
+    /// Whether it counts towards the limit. One that is in doubt does not (R22).
+    pub(super) fn counts(&self) -> bool {
+        self.reject.kind != DOUBT
+    }
+}
+
+/// Whether the step ends with an error, whoever is to blame: it is one of the engine, no use to go on, or the function has panicked.
+pub(super) fn ends_the_step(error: &BoxError) -> bool {
+    has::<Error>(&**error) || is_fatal(error) || has::<Panicked>(&**error)
 }
 
 /// Whether the job says of an error that it is no use to go on.
@@ -353,9 +589,10 @@ pub(super) fn in_doubt(position: Value, reason: &str) -> Reject {
 }
 
 impl Save {
-    pub(super) fn add_doubt(&mut self, position: Value, reason: &str) {
+    pub(super) fn add_doubt(&mut self, position: Value, reason: &str, item: Option<String>) {
         self.counts.in_doubt += 1;
-        self.rejects.push(in_doubt(position, reason));
+        let reject = in_doubt(position, reason);
+        self.rejects.push(Reject { item, ..reject });
     }
 }
 

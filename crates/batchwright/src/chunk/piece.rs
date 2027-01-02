@@ -1,16 +1,17 @@
-//! What is read for one transaction, and what has become of its records so far.
+//! What goes out together, and what has become of the records before that.
 
-use super::flow::Limit;
-use crate::error::{BoxError, Error, Result};
+use super::flow::TooMany;
+use super::tries::{Again, Failures};
+use crate::error::{BoxError, Error};
 use crate::store::Reject;
-use serde::Serialize;
-use std::collections::VecDeque;
 use std::fmt;
 
-/// What is read for one transaction.
+/// What is read for one transaction, or for one call of the sending function.
 pub(super) struct Chunk<O, K> {
     /// The position of each record.
     pub(super) places: Vec<K>,
+    /// What is kept of each record if it is set aside. Nothing at all if the step does not keep them.
+    pub(super) texts: Vec<Option<String>>,
     pub(super) items: Vec<O>,
     /// Which of the records each item was.
     pub(super) of: Vec<usize>,
@@ -20,10 +21,8 @@ pub(super) struct Chunk<O, K> {
     pub(super) done: bool,
     /// Whether the items may have been sent before.
     pub(super) again: bool,
-    /// Its first record is one too many, and this is the error about it. It has nothing else.
+    /// The step ends in front of its first record, and this is the error. It has nothing else.
     pub(super) failed: Option<Error>,
-    /// What became of the records behind these in a try before, in which one had a passing error.
-    pub(super) ahead: VecDeque<(K, Turned<O>)>,
 }
 
 /// A record that is recorded instead of being an item.
@@ -35,21 +34,47 @@ pub(super) struct Bad {
     pub(super) error: Option<BoxError>,
 }
 
-/// How far a function has come with an item.
-pub(super) enum Turned<O> {
-    /// It has returned.
-    Done(Result<Option<O>, (&'static str, BoxError)>),
-    /// It has failed with an error that passes, so many times by now. That is the last one, unless it was not tried again.
-    Again(Failures, Option<(u32, BoxError)>),
+/// A record that was read and has not gone out yet.
+pub(super) struct Row<I, T, O, K> {
+    pub(super) place: K,
+    /// Whether it may have been sent before.
+    pub(super) again: bool,
+    /// What is kept of it if it is set aside.
+    pub(super) text: Option<String>,
+    pub(super) failures: Failures,
+    pub(super) state: State<I, T, O>,
+}
+
+/// How far the functions of the job have come with a record.
+pub(super) enum State<I, T, O> {
+    /// It waits for them.
+    Waits(I),
+    /// They work on it.
+    Works,
+    /// Something has failed with an error that passes, and the item is gone. So it has to be read once more. This is the error, until
+    /// somebody has waited because of it.
+    Failed(Option<Error>, Again),
+    /// Only the function for the whole chunk is left.
+    Turned(T),
+    /// They are done with it. Without an item it was left out.
+    Ready(Option<O>),
+    /// They cannot do anything with it, and it is no use to try again. If the item is to blame, this is the kind of its record.
+    Bad(&'static str, BoxError),
     /// Nothing is to be done with it any more, see [`Flow::settled`](super::flow::Flow::settled).
     Settled,
 }
 
-/// How often an item has failed with an error that passes. It counts by itself whether it cannot be read or its function fails.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Failures {
-    pub(super) read: u32,
-    pub(super) work: u32,
+impl<I, T, O, K> Row<I, T, O, K> {
+    /// Whether the functions still have to do something before it can go out.
+    pub(super) fn is_open(&self) -> bool {
+        use State::{Failed, Waits, Works};
+        matches!(self.state, Waits(_) | Works | Failed(..))
+    }
+
+    /// Whether it has to be read once more, and somebody has waited since it failed.
+    pub(super) fn has_waited(&self) -> bool {
+        matches!(self.state, State::Failed(None, _))
+    }
 }
 
 /// Why a chunk is not saved although its function has returned.
@@ -59,8 +84,8 @@ pub(super) enum Cut {
     Now(Error),
     /// The same once everything before this record is written.
     At(usize, Error),
-    /// The same with the error of a record that was set aside before. With this limit it is one too many.
-    TooMany(usize, Limit),
+    /// The same in front of a record that was set aside before and is too many now, or that is a good one.
+    TooMany(usize, TooMany),
 }
 
 impl fmt::Display for Cut {
@@ -76,13 +101,13 @@ impl<O, K> Default for Chunk<O, K> {
     fn default() -> Self {
         Chunk {
             places: vec![],
+            texts: vec![],
             items: vec![],
             of: vec![],
             rejects: vec![],
             done: false,
             again: false,
             failed: None,
-            ahead: VecDeque::new(),
         }
     }
 }
@@ -95,23 +120,28 @@ impl<O, K> Chunk<O, K> {
         }
     }
 
-    /// How many records there are with which nothing has to be done again.
-    pub(super) fn known(&self) -> usize {
-        let ahead = self.ahead.iter();
-        let done = ahead.filter(|(_, turned)| matches!(turned, Turned::Done(_)));
-        self.places.len() + done.count()
-    }
-
     /// Records the one that is read next, instead of making it an item.
     pub(super) fn record(&mut self, reject: Reject, error: Option<BoxError>) {
         let at = self.places.len();
         self.rejects.push(Bad { at, reject, error });
     }
 
+    /// The records that count towards the limit, in the order of reading.
+    pub(super) fn bad(&self) -> Vec<usize> {
+        let bad = self.rejects.iter().filter(|bad| bad.counts());
+        bad.map(|bad| bad.at).collect()
+    }
+
+    /// What is kept of a record.
+    pub(super) fn text(&self, at: usize) -> Option<String> {
+        self.texts.get(at).cloned().flatten()
+    }
+
     /// Puts what was read next behind it.
     pub(super) fn append(&mut self, next: Self) {
         let before = self.places.len();
         self.places.extend(next.places);
+        self.texts.extend(next.texts);
         self.items.extend(next.items);
         self.of.extend(next.of.iter().map(|at| at + before));
         let mut rejects = next.rejects;
@@ -124,32 +154,19 @@ impl<O, K> Chunk<O, K> {
     pub(super) fn split(&mut self, from: usize) -> Self {
         let items = self.of.partition_point(|at| *at < from);
         let rejects = self.rejects.partition_point(|bad| bad.at < from);
+        let texts = from.min(self.texts.len());
         let mut rest = Chunk {
             places: self.places.split_off(from),
+            texts: self.texts.split_off(texts),
             items: self.items.split_off(items),
             of: self.of.split_off(items),
             rejects: self.rejects.split_off(rejects),
             done: std::mem::take(&mut self.done),
             again: self.again,
             failed: None,
-            ahead: VecDeque::new(),
         };
         rest.of.iter_mut().for_each(|at| *at -= from);
         rest.rejects.iter_mut().for_each(|bad| bad.at -= from);
         rest
-    }
-}
-
-impl<O, K: Serialize> Chunk<O, K> {
-    /// Where its items are, for errors.
-    pub(super) fn name(&self) -> String {
-        let text = |at: &usize| serde_json::to_string(&self.places[*at]).unwrap_or_default();
-        match (self.of.first(), self.of.last()) {
-            (Some(first), Some(last)) if first < last => {
-                format!("from {} to {}", text(first), text(last))
-            }
-            (Some(only), _) => format!("at {}", text(only)),
-            _ => "without items".into(),
-        }
     }
 }

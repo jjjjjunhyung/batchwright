@@ -87,7 +87,7 @@ async fn r32_a_start_says_what_it_does() {
 /// Whoever watches the job hears why nothing happens, but not of errors that pass at once.
 #[tokio::test(start_paused = true)]
 async fn r32_a_start_says_why_it_waits() {
-    for (times, warned) in [(2, false), (9, true)] {
+    for (times, warned) in [(2, false), (5, true)] {
         let events = Events::new();
         let sim = Sim::new(1);
         let busy = Cell::new(times);
@@ -1008,5 +1008,51 @@ async fn r32_busy_items_are_no_reason_for_a_warning() {
         p.start(job).await.completed();
         assert!(!events.with("DEBUG tries again").is_empty());
         assert_eq!(events.with("WARN"), [""; 0], "{at_once} at once");
+    }
+}
+
+/// Of the items that are busy for a moment nobody has to hear. Only once the same thing fails for a second, somebody may want to look.
+#[tokio::test(start_paused = true)]
+async fn r32_a_try_is_worth_a_warning_once_the_same_thing_fails_for_a_second() {
+    for (times, warned) in [(1, false), (2, false), (3, true)] {
+        let (events, sim) = (Events::new(), Sim::new(1));
+        let calls = RefCell::new(BTreeMap::<i64, u32>::new());
+        let work = async |cx: Cx<SimTx>| {
+            let items = cx.step("load").read(records(1..=2000));
+            let items = items.chunks(100).at_once(10);
+            let items = items.map(async |n| {
+                let mut calls = calls.borrow_mut();
+                let call = calls.entry(n).and_modify(|n| *n += 1).or_insert(1);
+                match n % 50 == 0 && *call <= times {
+                    true => Err(passing("busy")),
+                    false => Ok(n),
+                }
+            });
+            items.write(async |_, _| Ok(())).await?;
+            Ok(())
+        };
+        let job = async |p: Process| p.job(Job::new("import", "1"), work).await;
+        sim.process("a").start(job).await.completed();
+        let tries = events.with("tries again");
+        // In each chunk the items that are busy wait together.
+        assert_eq!(tries.len() as u32, 20 * times, "{tries:?}");
+        let warnings: Vec<_> = tries.iter().filter(|l| l.starts_with("WARN")).collect();
+        assert_eq!(!warnings.is_empty(), warned, "{warnings:?}");
+        if let Some(warning) = warnings.first() {
+            assert!(warning.contains("the item at 50 failed: busy"), "{warning}");
+            let number = |name| {
+                let value = warning.split(name).nth(1)?;
+                value.split(' ').next()?.parse::<u64>().ok()
+            };
+            // 0.2 and 0.8 seconds have gone by, and the next one is 3.2 seconds long.
+            assert!(
+                (1000..1300).contains(&number("after_ms=").unwrap()),
+                "{warning}"
+            );
+            assert!(
+                (3200..=4000).contains(&number("pause_ms=").unwrap()),
+                "{warning}"
+            );
+        }
     }
 }

@@ -105,7 +105,6 @@ pub(crate) struct Numbers {
 
 /// What a time is spent on.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code, reason = "reading is not measured yet"))]
 pub(crate) enum Phase {
     Read,
     Work,

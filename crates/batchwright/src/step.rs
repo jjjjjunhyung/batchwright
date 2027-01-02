@@ -5,7 +5,9 @@ use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
 use crate::progress::{Phase, Tally, ending_of};
-use crate::shared::{Clock, GO_ON, Settings, Shared, list, lock, millis, names, pause, stopped};
+use crate::shared::{
+    Clock, GO_ON, Pauses, Settings, Shared, list, lock, millis, names, pause, stopped,
+};
 use crate::source::Source;
 use crate::steps::{Entered, Kind};
 use crate::store::{Claim, Counts, Done, Inside, Save, StepId, Take, Unfinished, VANISHED_LIMIT};
@@ -15,6 +17,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -327,6 +330,13 @@ impl<Tx: Send + 'static> Step<Tx> {
         self
     }
 
+    /// How long to wait before a function of this step is called again that has returned a [`passing`](crate::passing) error. As
+    /// long as in the whole [`job`](crate::Job::pauses) unless set, or as in the step around it.
+    pub fn pauses(mut self, pauses: RangeInclusive<Duration>) -> Self {
+        self.settings.pauses = Pauses::new(pauses);
+        self
+    }
+
     /// Does something and keeps what it returned. **At least once**: a process can die after
     /// the work and before the note about it.
     ///
@@ -414,6 +424,9 @@ impl<Tx: Send + 'static> Step<Tx> {
         if settings.stall_limit.is_zero() {
             let what = format!("step `{within}{name}`: `stall_limit(0)` would end it at once");
             return Err(shared.misuse(what));
+        }
+        if let Some(what) = settings.pauses.problem() {
+            return Err(shared.misuse(format!("step `{within}{name}`: {what}")));
         }
         if let Some(around) = &around {
             let limit = around.settings.stall_limit;
@@ -1145,6 +1158,14 @@ impl<Tx: Send + 'static> Work<Tx> {
         around.is_some_and(|around| around.and_around().any(|held| held.most_rejects.is_some()))
     }
 
+    /// The times that are set for it.
+    pub fn settings(&self) -> Settings {
+        match self {
+            Work::Part(held) => held.settings,
+            Work::Step(begun) => begun.settings,
+        }
+    }
+
     /// The part to work on, or the result if there is nothing left to do.
     pub async fn next(&mut self) -> Result<Next<Tx>, Error> {
         let begun = match self {
@@ -1336,15 +1357,30 @@ where
     I: Serialize + DeserializeOwned,
     F: AsyncFn() -> Result<Vec<I>>,
 {
-    /// How many bad items all parts together may set aside, over all starts, before the step fails. Without this only the
-    /// [`limit of each part`](Reading::max_rejects) counts, which has to be set as well.
+    /// How many bad items all parts together may set aside, over all starts, before the step fails. Each part can have a
+    /// [limit of its own](Reading::max_rejects) as well. Without this one only that counts.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, csv};
+    /// # struct Tx;
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
+    /// # async fn insert(tx: &mut Tx, orders: &[Order]) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<Tx>) -> Result<()> {
+    /// // At most 100 in all files together, and it does not matter in which of them.
+    /// let files = cx.step("load").parts(async || Ok(vec!["a.csv".to_string(), "b.csv".into()]));
+    /// files.max_rejects(100).each(2, async |part, file| {
+    ///     part.read(csv::<Order>(file)).write(async |tx, orders| insert(tx, orders).await).await?;
+    ///     Ok(())
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
     ///
     /// It counts what is read with [`Part::read`]. A [step inside of a part](Part::step) has a count of its own, so with this limit
     /// such a step cannot set anything aside, and is refused if it wants to.
     ///
     /// Parts that are worked on at the same moment only know of each other's items once these are saved. So each of them can pass it
-    /// by the items that it sets aside in one chunk. If you need a share of all items instead, compare the [`Counts`] that the
-    /// step returns.
+    /// by the items that it sets aside in one chunk. For a share of the records of each part there is
+    /// [`max_reject_share`](Reading::max_reject_share). If you need one of all parts, compare the [`Counts`] that the step returns.
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.most_rejects = Some(items);
         self
@@ -1409,7 +1445,11 @@ impl<Tx: Send + 'static> Begun<Tx> {
             Ok(None) => {
                 let inputs = async {
                     let what = || format!("cannot split step `{}`", begun.at.step);
-                    let patience = begun.shared.patience().lasting(begun.settings.patience);
+                    let Settings {
+                        patience, pauses, ..
+                    } = begun.settings;
+                    let patience = begun.shared.patience().lasting(patience);
+                    let patience = patience.with_pauses(pauses);
                     let works = (&*begun.entered.tally, Phase::Work);
                     let inputs = begun.shared.persist(works, patience, what, split).await?;
                     let inputs = async { inputs.iter().map(stored).collect::<Result<_, _>>() };

@@ -19,6 +19,11 @@ pub type Record<T, P> = (Result<T>, P);
 /// give the same items in the same order after the same position. Items that were added
 /// or removed since the last start are fine.
 ///
+/// Each record needs a position of its own. If a service gives its rows page by page, that is the number of the page together with
+/// that of the row on it, and not the page alone: a start that goes on after the first row of a page would pass over the others. If two
+/// records in a row have the same position, the step ends with an error, and nothing is saved with which a later start could go on
+/// (R26).
+///
 /// An error of its functions ends the step. If the same can work the next time, such as a call
 /// that got no answer, say so with [`passing`](crate::passing). Reading then begins again after
 /// the last record.
@@ -39,6 +44,13 @@ pub trait Source: Send + Sync {
     /// other one the engine reads one record more before it saves a chunk, and looks at that one as well (R26).
     #[doc(hidden)]
     const SURE: bool = false;
+    /// Whether nothing gets lost if a call of `next` is cut off while it waits, and the reader can be asked again. Then a chunk can end
+    /// meanwhile, once its time is over (R17). For any other source the engine waits until the call comes back.
+    #[doc(hidden)]
+    const LETS_GO: bool = false;
+    /// Whether a function of the job works on each item while it is read, as with `compute`. Then `tries` is about that one as well (R21).
+    #[doc(hidden)]
+    const WORKS: bool = false;
 
     /// What this reads from, in words that are other words when the input is another one:
     /// the name of the key, the size of a file. They are compared with those of the first start
@@ -71,6 +83,10 @@ pub trait Reader: Send {
 
     /// The next record, or `None` at the end. An error out here is about the source. An error
     /// in the record is about this record only (R26).
+    ///
+    /// It can be called once more before the last records are saved, because the engine also looks at the position of the one behind them.
+    /// So a source that waits for something new, such as one for a queue, holds them up meanwhile. Let it end with `None` if nothing
+    /// comes for a while.
     fn next(
         &mut self,
     ) -> impl Future<Output = Result<Option<Record<Self::Item, Self::Position>>>> + Send;
@@ -95,6 +111,8 @@ impl<S: Source<Position: Clone>> Source for WithPosition<S> {
     type Reader = WithPosition<S::Reader>;
     const EXACT: bool = S::EXACT;
     const SURE: bool = S::SURE;
+    const LETS_GO: bool = S::LETS_GO;
+    const WORKS: bool = S::WORKS;
 
     async fn describe(&self) -> Result<Value> {
         self.0.describe().await
@@ -194,6 +212,7 @@ where
     type Item = T;
     type Position = K;
     type Reader = PagesReader<T, K, F>;
+    const SURE: bool = true;
 
     async fn describe(&self) -> Result<Value> {
         Ok(json!({ "key": self.name }))

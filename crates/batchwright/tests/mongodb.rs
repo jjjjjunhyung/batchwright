@@ -17,6 +17,7 @@ use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, End, Line, Remote, assert_causes, new_name, run, server,
 };
+use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
 use futures_util::TryStreamExt;
 use futures_util::future::{join, join_all};
@@ -337,6 +338,14 @@ impl Database for MongoDb {
         rows.collect::<Result<_, _>>().expect("no number")
     }
 
+    async fn rows_between(&self, first: i64, last: i64) -> Vec<i64> {
+        let rows = doc! { "_id": { "$gte": first, "$lt": last } };
+        let rows = self.of("rows").find(rows).sort(doc! { "_id": 1 }).await;
+        let rows: Vec<_> = rows.expect("no rows").try_collect().await.expect("no rows");
+        let rows = rows.iter().map(|row| row.get_i64("_id"));
+        rows.collect::<Result<_, _>>().expect("no number")
+    }
+
     async fn table(&self, name: &str) -> Vec<Value> {
         self.rows_like(name, doc! {}).await
     }
@@ -453,6 +462,26 @@ impl Remote for MongoDb {
 }
 
 conformance!(database);
+
+/// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
+#[tokio::test]
+async fn r16_random_jobs_write_every_item_once() {
+    let database = async |_| database().await;
+    random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
+}
+
+/// The same for jobs that send, with a receiver that remembers what it got.
+#[tokio::test]
+async fn r22_random_jobs_send_every_item_as_they_say() {
+    let database = async |_| database().await;
+    random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
+}
+
+/// The same for both, with several processes for each, of which some vanish.
+#[test]
+fn r11_random_jobs_are_done_by_several_processes() {
+    random::many::many(random::seeds(8), 8, database);
+}
 
 type Errors = Vec<(&'static str, Error)>;
 
