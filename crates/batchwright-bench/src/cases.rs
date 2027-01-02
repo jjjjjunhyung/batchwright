@@ -115,13 +115,15 @@ impl Sizes {
         }
     }
 
-    /// How often both of them save.
+    /// How many transactions come one after the other. Where several are at work at the same time, each of these has its own.
     pub fn chunks(&self, case: Case) -> i64 {
+        let chunks = self.rows / CHUNK as i64;
         match case {
             Case::Bad => self.with_bad / CHUNK as i64,
             Case::Send => self.calls / NOTED as i64,
-            Case::Parts => self.parts,
-            _ => self.rows / CHUNK as i64,
+            Case::Parts => self.parts / PARTS as i64,
+            Case::Pieces => chunks / PIECES as i64,
+            _ => chunks,
         }
     }
 }
@@ -139,13 +141,15 @@ pub struct Bench<D: Db> {
     called: AtomicI64,
 }
 
-/// Forgets what starts want to write into the history.
+/// Hands on what starts write into the history, or forgets it. Both go around the store, so that this is all in which they differ.
 #[derive(Debug, Clone)]
-struct NoHistory;
+struct History {
+    is_kept: bool,
+}
 
-impl Hook for NoHistory {
+impl Hook for History {
     fn keeps_history(&self) -> bool {
-        false
+        self.is_kept
     }
 
     fn call<'a, T: Send + 'a>(&'a self, _: &'static str, call: Fut<'a, T>) -> Fut<'a, T> {
@@ -247,8 +251,10 @@ impl<D: Db> Bench<D> {
 
     async fn job(&self, case: Case) -> Result<()> {
         let job = Job::new("bench", self.jobs);
-        if case != Case::Watch {
-            return self.start(self.db.store(), job, case).await;
+        match case {
+            Case::Watch => {}
+            Case::History => return self.start(&self.around(true), job, case).await,
+            _ => return self.start(self.db.store(), job, case).await,
         }
         // What a program would do with it: add the numbers to some counters.
         let counters: Arc<[AtomicU64; 4]> = Arc::default();
@@ -270,6 +276,10 @@ impl<D: Db> Bench<D> {
             true => Ok(()),
             false => Err("the job has not told of all its rows".into()),
         }
+    }
+
+    fn around(&self, is_kept: bool) -> Around<D::Store, History> {
+        Around::new(self.db.store().clone(), History { is_kept })
     }
 
     async fn start<S>(&self, store: &S, job: Job, case: Case) -> Result<()>
@@ -329,8 +339,7 @@ impl<D: Db> Bench<D> {
             }
             Case::History => {
                 let job = Job::new("bench", self.jobs);
-                let store = Around::new(self.db.store().clone(), NoHistory);
-                return self.start(&store, job, case).await;
+                return self.start(&self.around(false), job, case).await;
             }
             Case::Pieces => return self.pieces_by_hand().await,
             Case::Parts => return self.parts_by_hand().await,

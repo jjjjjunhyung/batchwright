@@ -5,9 +5,10 @@
 //! batchwright-bench <address> [--times 9] [--only load,copy] [--json <file>] [--check]
 //! ```
 //!
-//! The address is that of any database, such as `postgres://postgres:secret@127.0.0.1:5432/postgres` or
-//! `mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs`. This makes the schema `bench` there, and in MongoDB the database
-//! `batchwright_bench`. The server should wait for the disk at each commit, as servers do unless told otherwise.
+//! The address is that of any database, such as `postgres://postgres:secret@127.0.0.1:5432/postgres`,
+//! `mysql://root@127.0.0.1:3306/mysql` (also for MariaDB) or `mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs`. This
+//! makes the schema `bench` there, and in the others the database `batchwright_bench`. The server should wait for the disk at each commit,
+//! as servers do unless told otherwise.
 //!
 //! The job and the loop take turns, so that whatever else the computer does holds up both. This prints a table for the README, with
 //! the middle one of the times, and between which two the middle half of them lies. With `--json` all single times go to a file. With
@@ -17,6 +18,7 @@ mod cases;
 mod db;
 mod limits;
 mod mongo;
+mod mysql;
 mod numbers;
 mod postgres;
 
@@ -24,6 +26,7 @@ use batchwright::Result;
 use cases::{Bench, Case, Sizes};
 use db::Db;
 use mongo::Mongodb;
+use mysql::MySql;
 use numbers::Spread;
 use postgres::Postgres;
 use serde::Serialize;
@@ -112,8 +115,11 @@ async fn compare() -> Result<bool> {
     let options = Options::read(std::env::args().skip(1))?;
     let results = match options.address.split(':').next() {
         Some(Postgres::SCHEME | "postgresql") => measure::<Postgres>(&options).await?,
+        Some(MySql::SCHEME | "mariadb") => measure::<MySql>(&options).await?,
         Some(Mongodb::SCHEME) => measure::<Mongodb>(&options).await?,
-        _ => return Err("the address has to begin with postgres:// or mongodb://".into()),
+        _ => {
+            return Err("the address has to begin with postgres://, mysql:// or mongodb://".into());
+        }
     };
     if let Some(path) = &options.json {
         std::fs::write(path, serde_json::to_string_pretty(&results)?)?;
@@ -153,7 +159,7 @@ async fn measure<D: Db>(options: &Options) -> Result<Results> {
             case,
             what: sizes.words(case),
             times_as_long: Spread::of(job.iter().zip(&by_hand).map(|(job, by_hand)| job / by_hand)),
-            limit: limits::limit(D::SCHEME, case),
+            limit: limits::limit(&database, case),
             more_per_chunk: more / sizes.chunks(case) as f64,
             by_hand,
             job,
@@ -230,6 +236,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_and_a_loop_do_the_same_in_mysql() {
+        both_do_the_same::<MySql>("BATCHWRIGHT_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn a_job_and_a_loop_do_the_same_in_mariadb() {
+        both_do_the_same::<MySql>("BATCHWRIGHT_MARIADB").await;
+    }
+
+    #[tokio::test]
     async fn a_job_and_a_loop_do_the_same_in_mongodb() {
         both_do_the_same::<Mongodb>("BATCHWRIGHT_MONGODB").await;
     }
@@ -237,19 +253,24 @@ mod tests {
     /// Every case has a limit in each database, and what takes longer is found.
     #[test]
     fn what_is_too_slow() {
-        let measured = |case, scheme, times| Measured {
+        let measured = |case, database, times| Measured {
             case,
             what: String::new(),
             by_hand: vec![],
             job: vec![],
             times_as_long: Spread::of([times]),
-            limit: limits::limit(scheme, case),
+            limit: limits::limit(database, case),
             more_per_chunk: 0.0,
         };
-        for scheme in [Postgres::SCHEME, Mongodb::SCHEME] {
-            let cases = Case::ALL.map(|case| measured(case, scheme, 1000.0));
+        for database in [
+            "PostgreSQL 17.2",
+            "MySQL 8.4.3",
+            "MariaDB 11.8.2",
+            "MongoDB 6.0.19",
+        ] {
+            let cases = Case::ALL.map(|case| measured(case, database, 1000.0));
             let results = Results {
-                database: scheme.into(),
+                database: database.into(),
                 cases: cases.into(),
             };
             assert_eq!(results.too_slow().len(), Case::ALL.len());
@@ -257,8 +278,8 @@ mod tests {
         let results = Results {
             database: String::new(),
             cases: vec![
-                measured(Case::Load, Postgres::SCHEME, 1.79),
-                measured(Case::Watch, Postgres::SCHEME, 1.79),
+                measured(Case::Load, "PostgreSQL 17.2", 1.79),
+                measured(Case::Watch, "PostgreSQL 17.2", 1.79),
             ],
         };
         let slow = results.too_slow();

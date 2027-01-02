@@ -16,7 +16,7 @@ pub struct Row {
 /// The amount that the database refuses.
 pub const REFUSED: i64 = -1;
 
-/// A database. One for MySQL needs a file like `postgres.rs`, limits in `limits.rs` and a line in `main.rs`.
+/// A database. Another one needs a file like `postgres.rs`, limits in `limits.rs` and a line in `main.rs`.
 pub trait Db: Clone + Send + Sync + 'static {
     type Tx: Send + 'static;
     type Store: Store<Tx = Self::Tx> + Clone;

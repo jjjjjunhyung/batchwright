@@ -10,27 +10,28 @@
 //! If the engine gets faster or slower on purpose, the numbers here change with it.
 
 use crate::cases::Case;
-use crate::{db::Db, mongo::Mongodb, postgres::Postgres};
 
 /// So many times the usual is too much.
 const TOO_MUCH: f64 = 1.5;
 
-/// So many times as long as the loop a job may take with this database.
-pub fn limit(scheme: &str, case: Case) -> f64 {
-    let (postgresql, mongodb) = match case {
-        Case::Load => (1.2, 1.1),
-        Case::Copy => (1.3, 1.5),
-        Case::Pieces => (1.3, 1.3),
+/// So many times as long as the loop a job may take with this database, which is called by its name and its version.
+pub fn limit(database: &str, case: Case) -> f64 {
+    let [postgresql, mysql, mariadb, mongodb] = match case {
+        Case::Load => [1.2, 1.2, 1.2, 1.1],
+        Case::Copy => [1.3, 1.3, 1.3, 1.5],
+        Case::Pieces => [1.3, 1.3, 1.3, 1.3],
         // MongoDB says which document it has refused, and the loop leaves that one out. The engine looks for it as in every database.
-        Case::Bad => (2.0, 9.0),
+        Case::Bad => [2.0, 2.0, 2.0, 9.0],
         // The engine takes each part and gives it back. That is more than a row costs, and less than most parts.
-        Case::Parts => (2.5, 6.5),
-        Case::Send | Case::Watch | Case::History => (1.0, 1.0),
+        Case::Parts => [2.5, 2.5, 2.5, 6.5],
+        Case::Send | Case::Watch | Case::History => [1.0; 4],
     };
-    TOO_MUCH
-        * match scheme {
-            Postgres::SCHEME => postgresql,
-            Mongodb::SCHEME => mongodb,
-            _ => f64::INFINITY,
-        }
+    let usual = match database.split(' ').next() {
+        Some("PostgreSQL") => postgresql,
+        Some("MySQL") => mysql,
+        Some("MariaDB") => mariadb,
+        Some("MongoDB") => mongodb,
+        _ => f64::INFINITY,
+    };
+    TOO_MUCH * usual
 }
