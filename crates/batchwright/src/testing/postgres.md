@@ -60,7 +60,7 @@ async fn every_order_is_there_once() -> Result<()> {
 # async fn main() -> Result<()> { every_order_is_there_once().await }
 ```
 
-The clock has to go on here, so there is no `start_paused`. Each crash takes about as long as two starts of the job, and the 23 of this one
+The clock has to go on here, so there is no `start_paused`. Each crash takes about as long as two starts of the job, so all those of a small job
 take a second or two. Nobody waits for the [`lease`](crate::Job::lease) of a dead process, because the test lets it run out at once. With
 `#[sqlx::test]` a test has a database of its own already. Then the store is [`Pg::new`](crate::postgres::Pg::new)`(pool)`, and `prepare` makes
 its tables there.
