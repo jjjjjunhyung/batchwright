@@ -2,7 +2,7 @@
 # none of these ever becomes a dependency of the crate.
 [workspace]
 resolver = "3"
-members = ["kit"]
+members = ["kafka", "kit"]
 
 [workspace.package]
 edition = "2024"
