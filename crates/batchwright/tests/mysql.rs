@@ -12,7 +12,6 @@ use batchwright::store::{
 use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, Times, bad, fatal};
 use batchwright_testkit::conformance::{Database, assert_causes, assert_seen_through, undone};
 use batchwright_testkit::events::Events;
-use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
 use futures_util::future::{join, join_all};
 use my::{MINUTE, My, SECOND, SHORT, begin};
@@ -109,26 +108,32 @@ on_both! {
 /// These take the time that they need.
 mod several {
     use crate::my;
-    use batchwright_testkit::random;
+    use batchwright_testkit::random::{self, Setting};
 
+    /// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
     #[tokio::test]
     async fn r16_random_jobs_write_every_item_once_on_mysql() {
-        crate::random_jobs_that_write(my::mysql).await;
+        let database = async |_| my::mysql().await;
+        random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
     }
 
     #[tokio::test]
     async fn r16_random_jobs_write_every_item_once_on_mariadb() {
-        crate::random_jobs_that_write(my::mariadb).await;
+        let database = async |_| my::mariadb().await;
+        random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
     }
 
+    /// The same for jobs that send, with a receiver that remembers what it got.
     #[tokio::test]
     async fn r22_random_jobs_send_every_item_as_they_say_on_mysql() {
-        crate::random_jobs_that_send(my::mysql).await;
+        let database = async |_| my::mysql().await;
+        random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
     }
 
     #[tokio::test]
     async fn r22_random_jobs_send_every_item_as_they_say_on_mariadb() {
-        crate::random_jobs_that_send(my::mariadb).await;
+        let database = async |_| my::mariadb().await;
+        random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
     }
 
     #[test]
@@ -218,18 +223,6 @@ async fn all_sessions(store: &Mysql, transactions: usize) -> Vec<i64> {
     }
     all.sort_unstable();
     all
-}
-
-/// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
-async fn random_jobs_that_write(database: impl AsyncFn() -> Option<My>) {
-    let database = async |_| database().await;
-    random::write::write(random::seeds(12), &Setting::in_real_time(), database).await;
-}
-
-/// The same for jobs that send, with a receiver that remembers what it got.
-async fn random_jobs_that_send(database: impl AsyncFn() -> Option<My>) {
-    let database = async |_| database().await;
-    random::send::send(random::seeds(12), &Setting::in_real_time(), database).await;
 }
 
 /// A server has vanished, and another one is in its place. All connections of the engine are silent. The next
