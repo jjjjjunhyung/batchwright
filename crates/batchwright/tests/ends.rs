@@ -16,7 +16,9 @@ use mongodb::options::{ClientOptions, ServerAddress};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -325,25 +327,37 @@ async fn r32_a_start_says_soon_that_nobody_answers<D: Server>(db: &D) {
 /// seconds, and neither for a statement that the server still works on.
 async fn r29_a_transaction_that_hangs_is_cut_off<D: Server>(db: &D) {
     let (store, _line) = db.process().await;
+    let hangs_now = Arc::new(Notify::new());
     let start = async |hangs: bool| {
         let work = async |cx: Cx<_>| {
             cx.step("one").tx(async |tx| db.put(tx, 1).await).await?;
             let two = async |tx: &mut _| {
                 db.put(tx, 2).await?;
                 match hangs {
-                    true => db.hang(tx).await,
+                    true => {
+                        hangs_now.notify_one();
+                        db.hang(tx).await
+                    }
                     false => Ok(()),
                 }
             };
             Ok(cx.step("two").tx(two).await?)
         };
         let job = Job::new("job", "1").stop_within(2 * SECOND);
+        // Nobody knows how long the first step takes on a busy computer.
+        let (began, asked) = (Instant::now(), Arc::new(OnceLock::new()));
         let job = match hangs {
-            true => job.stop_on(async { sleep(SECOND / 2).await }),
+            true => {
+                let (hangs_now, asked) = (Arc::clone(&hangs_now), Arc::clone(&asked));
+                job.stop_on(async move {
+                    hangs_now.notified().await;
+                    asked.set(Instant::now()).expect("it is asked once");
+                })
+            }
             false => job,
         };
-        let began = Instant::now();
-        (job.run(&store, work).await, began.elapsed())
+        let ended = job.run(&store, work).await;
+        (ended, asked.get().unwrap_or(&began).elapsed())
     };
     let (ended, took) = start(true).await;
     let error = ended.expect_err("it hangs");

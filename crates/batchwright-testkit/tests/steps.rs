@@ -1229,7 +1229,8 @@ async fn r9_the_work_of_a_tx_and_the_mark_of_its_step_are_saved_together() {
     let a = sim.process("a").on("finish", 1, Fault::DieBefore);
     assert!(start(&a, one).await.died());
     assert_eq!((sim.keys("rows").len(), sim.parts()[0].done), (1, true));
-    sim.failover(1);
+    // The last one is the row of the history.
+    sim.failover(2);
     assert_eq!((sim.keys("rows").len(), sim.parts()[0].done), (0, false));
 }
 
