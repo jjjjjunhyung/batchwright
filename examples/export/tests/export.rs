@@ -8,7 +8,6 @@ use batchwright::testing::at_every_crash;
 use batchwright::{Job, postgres::Pg};
 use flate2::read::MultiGzDecoder;
 use kit::{Db, new_name, run, signal};
-use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::Read;
@@ -64,15 +63,13 @@ impl Scene {
         self.archive.join(format!("orders-{day}.csv.gz"))
     }
 
-    /// The pieces that are in the folder. They have a number in their name, and the whole file has none.
-    fn pieces(&self) -> Vec<OsString> {
+    /// How many pieces are in the folder. They have a number in their name, and the whole file has none.
+    fn pieces(&self) -> usize {
         let names = fs::read_dir(&self.folder).unwrap();
-        let names = names.map(|it| it.unwrap().file_name());
-        let pieces = names.filter(|name| {
-            let name = name.to_string_lossy();
-            name.starts_with("orders") && name.split('.').count() == 4
-        });
-        pieces.collect()
+        let names = names.map(|it| it.unwrap().file_name().into_string().unwrap());
+        let pieces =
+            names.filter(|name| name.starts_with("orders") && name.split('.').count() == 4);
+        pieces.count()
     }
 
     async fn end(self) {
@@ -96,9 +93,9 @@ async fn a_killed_run_goes_on_and_the_file_has_every_order_once() {
     let orders = "insert into orders select id, '2027-01-01', 'C' || id % 99, id % 1000 from generate_series(1, 400000) as id";
     scene.db.run(orders).await;
     // Some of the 16 pieces are whole.
-    let some = async || !scene.pieces().is_empty();
+    let some = async || scene.pieces() > 0;
     signal("KILL", &mut scene.export(DAY), some).await;
-    assert!(scene.pieces().len() < 16, "that was too late");
+    assert!(scene.pieces() < 16, "that was too late");
     run(&mut scene.export(DAY)).await.with(0);
 
     let mut expected = "id,customer,amount\n".to_string();
@@ -107,7 +104,7 @@ async fn a_killed_run_goes_on_and_the_file_has_every_order_once() {
     }
     let arrived = unpacked(&scene.arrived(DAY));
     assert!(arrived == expected, "it is another one");
-    assert_eq!(scene.pieces(), [OsString::new(); 0]);
+    assert_eq!(scene.pieces(), 0);
     scene.end().await;
 }
 
@@ -131,7 +128,7 @@ async fn the_file_arrives_once_wherever_the_process_dies() {
         let _ = crash.run(program).await?;
         let expected = "id,customer,amount\n1,Kim,1\n2,Kim,2\n3,Kim,3\n";
         assert_eq!(unpacked(&arrived), expected);
-        assert_eq!(scene.pieces(), [OsString::new(); 0]);
+        assert_eq!(scene.pieces(), 0);
         Ok(fs::remove_file(&arrived)?)
     });
     println!("{} crashes", crashes.await);

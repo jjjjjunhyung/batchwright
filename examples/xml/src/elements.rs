@@ -128,7 +128,9 @@ impl<T: DeserializeOwned + Send> Reader for ElementsReader<T> {
             self.xml.get_mut().set_limit(LONGEST);
             let at = self.from + self.xml.buffer_position();
             let broken = |error: BoxError| {
-                let what = format!("cannot read on at byte {at} of the file");
+                let what = format!(
+                    "cannot read on at byte {at} of the file, where a record of up to 64 MiB should begin"
+                );
                 Error::new(ErrorKind::Function, what).because(error)
             };
             let text = match self
