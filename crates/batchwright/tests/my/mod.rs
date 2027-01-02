@@ -9,7 +9,7 @@ use batchwright::mysql::{Mysql, MysqlTx, SCHEMA};
 use batchwright::{Error, Result};
 use batchwright_testkit::conformance::{Database, Line, Remote, new_name, server};
 use serde_json::{Value, json};
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::{AssertSqlSafe, Column, MySqlConnection, MySqlPool, Row, TypeInfo};
 use std::any::Any;
 use std::time::Duration;
@@ -61,6 +61,8 @@ macro_rules! on_both {
 impl My {
     async fn new(variable: &str) -> Option<My> {
         let options: MySqlConnectOptions = server(variable)?.parse().expect("not an address");
+        // If another crate turns TLS on, the driver would ask the server for it, and nobody could read what goes over a `Line`.
+        let options = options.ssl_mode(MySqlSslMode::Disabled);
         let few = MySqlPoolOptions::new().max_connections(1);
         let server = few.connect_with(options.clone()).await.expect("no server");
         let name = new_name();

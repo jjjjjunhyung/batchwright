@@ -5,7 +5,7 @@ use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
 use batchwright::mysql::{Mysql, MysqlTx, pool_options};
-use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlSslMode};
 use sqlx::{AssertSqlSafe as Sql, MySqlConnection, QueryBuilder};
 use std::collections::BTreeMap;
 
@@ -64,13 +64,17 @@ impl Db for MySql {
 
     async fn connect(url: &str, name: &str) -> Result<Self> {
         let name = name.to_owned();
+        // With all features the driver would ask the server for TLS first, and the relay has to read what is said after that.
+        let options = url
+            .parse::<MySqlConnectOptions>()?
+            .ssl_mode(MySqlSslMode::Disabled);
         let pool = pool_options()
             .max_connections(5)
             .after_connect(move |connection, _| {
                 let name = name.clone();
                 Box::pin(async move { write_down(connection, &name).await })
             })
-            .connect_lazy_with(url.parse::<MySqlConnectOptions>()?);
+            .connect_lazy_with(options);
         Ok(MySql {
             store: Traced(Mysql::new(pool.clone())),
             pool,
