@@ -1,0 +1,22 @@
+[package]
+name = "batchwright-bench"
+description = "Compares jobs of batchwright with loops that do the same and were written by hand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+batchwright = { workspace = true, features = ["mongodb", "postgres"] }
+batchwright-testkit.workspace = true
+csv = "1.3"
+futures-util.workspace = true
+mongodb = "3.11"
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

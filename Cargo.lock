@@ -136,6 +136,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "batchwright-bench"
+version = "0.1.0"
+dependencies = [
+ "batchwright",
+ "batchwright-testkit",
+ "csv",
+ "futures-util",
+ "mongodb",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "batchwright-chaos"
 version = "0.1.0"
 dependencies = [

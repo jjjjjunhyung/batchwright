@@ -26,6 +26,11 @@ pub trait Hook: Clone + Send + Sync + 'static {
     fn notes(&self, work: &[Work]) {
         let _ = work;
     }
+
+    /// Whether the store gets what starts write down about their steps.
+    fn keeps_history(&self) -> bool {
+        true
+    }
 }
 
 /// A store with its hook.
@@ -115,7 +120,9 @@ impl<S: Store, H: Hook> Store for Around<S, H> {
 
     fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
         let note = Box::pin(async move {
-            self.store.note(run, start, work).await?;
+            if self.hook.keeps_history() {
+                self.store.note(run, start, work).await?;
+            }
             self.hook.notes(work);
             Ok(())
         });
