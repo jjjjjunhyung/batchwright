@@ -11,7 +11,10 @@ use crate::shared::{
 use crate::signals::Signals;
 use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
-use crate::store::{Cause, Ending, Finished, Fut, HUNDRED_YEARS, Opened, RunState, Store, Totals};
+use crate::store::{
+    Cause, Ending, Finished, Fut, HUNDRED_YEARS, Opened, RunState, StartInfo, Store, Totals,
+    in_vain,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::error::Error as _;
@@ -42,6 +45,7 @@ pub struct Job {
     stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     signals: Option<Signals>,
     within: Option<Duration>,
+    max_starts: Option<u32>,
     seed: Option<u64>,
 }
 
@@ -88,6 +92,7 @@ impl Job {
             stop: None,
             signals: None,
             within: None,
+            max_starts: None,
             seed: None,
         }
     }
@@ -336,6 +341,44 @@ impl Job {
         self
     }
 
+    /// Refuses to begin once so many starts in a row have come to nothing: each of them has failed or vanished, and nothing was saved for
+    /// the run since the first of them began. Such a start ends with an error of the kind [`GivenUp`](ErrorKind::GivenUp) before it does
+    /// anything, and the error says why the last one has failed (R37). Without this there is no such limit.
+    ///
+    /// This is for a job that is started again and again by something that does not look, such as a scheduler. If it fails at the same place
+    /// each time, it can cost money or bother others for weeks. So somebody has to look at it then, and lets it begin again:
+    ///
+    /// ```
+    /// # use batchwright::{Cx, ErrorKind, Job, Result, memory::{Memory, MemoryTx}, store::Store};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<()> {
+    /// # let store = Memory::new();
+    /// # let work = async |_: Cx<MemoryTx>| Err::<(), _>("the service is gone".into());
+    /// let job = || Job::new("export", "2026-12-27").max_starts(3);
+    /// # for _ in 0..3 {
+    /// #     assert_eq!(job().run(&store, work).await.unwrap_err().kind(), ErrorKind::Function);
+    /// # }
+    /// // After three that have failed.
+    /// let error = job().run(&store, work).await.unwrap_err();
+    /// assert_eq!(error.kind(), ErrorKind::GivenUp);
+    ///
+    /// // Once the reason is gone.
+    /// store.unblock("export", "2026-12-27").await?;
+    /// # assert_eq!(job().run(&store, work).await.unwrap_err().kind(), ErrorKind::Function);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Whatever is saved for a part, by any start, begins the count anew, and so does [`unblock`](Store::unblock). So a run that gets
+    /// further each time is never given up. Starts that were stopped or refused do not count. Each process is a start, so whoever
+    /// starts five at once needs a limit that is five times as high. One that has died still counts as alive until its
+    /// [`lease`](Self::lease) is over, and until then others can begin.
+    ///
+    /// Only a start with this setting looks at it. An `unblock` by version 0.1.0 does not count.
+    pub fn max_starts(mut self, starts: u32) -> Self {
+        self.max_starts = Some(starts);
+        self
+    }
+
     /// Begins the run, carries it on, or joins the processes that work on it.
     ///
     /// The job function is called in every start that finds the run not completed. Code in
@@ -413,6 +456,7 @@ impl Job {
             stop: signal,
             signals,
             within,
+            max_starts,
             seed,
         } = self;
         let (stop, asked) = tokio::sync::watch::channel(false);
@@ -450,6 +494,7 @@ impl Job {
                 stop: Some(Box::pin(signal)),
                 signals,
                 within,
+                max_starts,
                 seed,
             };
             let run = || runtime.block_on(job.run(&store, work).instrument(span));
@@ -477,6 +522,7 @@ impl Job {
             stop,
             signals,
             within,
+            max_starts,
             seed,
         } = self;
         let shown_key = shown(&mask_data, &key);
@@ -496,6 +542,10 @@ impl Job {
         }
         if within.is_some_and(|within| within.is_zero()) {
             let what = "`stop_within(0)` would cut everything off at once";
+            return Err(Error::new(ErrorKind::Misuse, what));
+        }
+        if max_starts == Some(0) {
+            let what = "`max_starts(0)` would never let the job begin";
             return Err(Error::new(ErrorKind::Misuse, what));
         }
         if let Some(what) = settings.pauses.problem() {
@@ -591,6 +641,11 @@ impl Job {
                 opened.params
             );
             Some(Error::new(ErrorKind::Changed, what))
+        } else if let (Some(most), RunState::Open) = (max_starts, &opened.state) {
+            match shared.asks_in_time(pin!(shared.gives_up(most))).await {
+                Ok(refused) => refused,
+                Err(e) => return shared.over(Err(e)).await,
+            }
         } else {
             None
         };
@@ -714,6 +769,59 @@ impl Drop for Task {
 type Returned<T> = (Result<Value, serde_json::Error>, T);
 
 impl<Tx: Send + 'static> Shared<Tx> {
+    /// Why this start does not begin, if the last starts of the run have come to nothing, `most` of them or more (R37).
+    async fn gives_up(&self, most: u32) -> Result<Option<Error>, Error> {
+        let enough = most as usize;
+        // Many of those that do not count can have come after them: a scheduler goes on although it is refused.
+        let mut some = most.saturating_add(20);
+        let starts: Vec<StartInfo> = loop {
+            let read = || -> Fut<'_, _> {
+                Box::pin(async { Ok(self.store.starts(self.run, some).await?) })
+            };
+            let mut starts = self.call("read the starts of the run", read).await?;
+            let is_all = starts.len() < some as usize;
+            // Its own lease can be over, if the process was frozen since it has begun.
+            starts.retain(|start| start.start != self.start);
+            if in_vain(&starts, None).count() >= enough {
+                break starts;
+            }
+            // Most of the time this is all there is to ask.
+            if is_all {
+                return Ok(None);
+            }
+            some = some.saturating_mul(10);
+        };
+        let find = || -> Fut<'_, _> {
+            Box::pin(async { Ok(self.store.find(&self.job, &self.key).await?) })
+        };
+        let run = self.call("read the run", find).await?;
+        let unblocked = run.filter(|run| run.run == self.run);
+        let unblocked = unblocked.and_then(|run| run.unblocked_at);
+        let steps = self.steps_of_the_run().await?;
+        let saved = steps.iter().filter_map(|step| step.saved_at);
+        let last: Vec<_> = in_vain(&starts, saved.chain(unblocked).max())
+            .take(enough)
+            .collect();
+        if last.len() < enough {
+            return Ok(None);
+        }
+        let why = match &last[0].failure {
+            Some(failure) => format!("the last one has failed: {failure}"),
+            None => format!("the last one has vanished ({})", last[0].host),
+        };
+        let them = match most {
+            1 => "the last start".into(),
+            most => format!("the last {most} starts"),
+        };
+        let what = format!(
+            "{them} of the run `{}` of `{}` came to nothing, and no other one begins (`max_starts`). Once the reason is gone, call \
+             `unblock` and start it again",
+            shown(&self.mask_data, &self.key),
+            self.job
+        );
+        Ok(Some(Error::new(ErrorKind::GivenUp, what).because(why)))
+    }
+
     /// For what a start asks the database before its work. After the wish to stop it does not wait for the answer for longer than for the
     /// work (R29).
     async fn asks_in_time<T>(

@@ -795,6 +795,24 @@ impl Default for WorkInfo {
     }
 }
 
+/// Those of the last starts of a run that have come to nothing in a row, and the last one comes first as in `starts` (R37). They have failed
+/// or vanished, and began after `since`, when something was saved for the run or somebody has unblocked it. Those that were refused or
+/// stopped, and those that still count as alive, are passed over.
+pub(crate) fn in_vain(
+    starts: &[StartInfo],
+    since: Option<SystemTime>,
+) -> impl Iterator<Item = &StartInfo> {
+    let is_over = |start: &&StartInfo| {
+        !start.is_alive && !matches!(start.ending.as_deref(), Some("refused" | "stopped"))
+    };
+    // In an open run there is one that has completed it only if a failover has taken that back. It has done something all the same.
+    let came_to_nothing = move |start: &&StartInfo| {
+        start.ending.as_deref() != Some("completed")
+            && since.is_none_or(|since| start.began_at > since)
+    };
+    starts.iter().filter(is_over).take_while(came_to_nothing)
+}
+
 /// How far a step of a run has come, for somebody who looks at it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

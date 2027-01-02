@@ -9,7 +9,7 @@ use batchwright::store::{
     Other, Reject, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, Store, TAKEN_OUT,
     Take, Totals, Unfinished, VANISHED_LIMIT, Work,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result, Times};
+use batchwright::{BoxError, Cx, Error, ErrorKind, Job, Result, Times};
 use futures_util::FutureExt;
 use futures_util::future::{join, join_all, join3};
 use serde_json::{Value, json};
@@ -277,6 +277,7 @@ macro_rules! conformance {
             r33_the_end_of_a_run_says_what_was_done_in_it
             r33_a_start_that_was_refused_is_no_work_on_a_run
             r33_the_database_says_what_time_it_is
+            r37_a_run_whose_starts_came_to_nothing_is_given_up
             r33_old_runs_are_deleted_and_forgotten
             r33_no_run_has_the_number_of_a_deleted_one
             r38_what_each_start_has_done_is_kept
@@ -6560,6 +6561,51 @@ pub async fn r33_the_database_says_what_time_it_is<D: Database>(db: &D) {
         assert!(ago >= SHORT - Duration::from_millis(10), "{ago:?}");
         assert!(ago < LONG, "{ago:?}");
     }
+}
+
+/// What the store keeps of starts, of saves and of `unblock` decides whether another one begins. One has failed and one has vanished. Those
+/// that are refused after them do not count. After an `unblock` the count begins anew, and so it does after something was saved.
+pub async fn r37_a_run_whose_starts_came_to_nothing_is_given_up<D: Database>(db: &D) {
+    let store = db.process().await;
+    // A start that can begin comes to nothing as well. The clock of a database can have a hundredth of a second between two times.
+    let begins = async |most: u32| {
+        sleep(Duration::from_millis(20)).await;
+        let job = Job::new(JOB, "key").max_starts(most);
+        let work = async |_: Cx<Tx<D>>| Err::<(), _>("it has begun".into());
+        let ended = job.run(&store, work).await;
+        match ended.expect_err("it never completes the run").kind() {
+            ErrorKind::Function => true,
+            ErrorKind::GivenUp => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(begins(1).await, "there was none before it");
+    let vanished = Start::new(db, "key").await;
+    assert!(!begins(1).await);
+    assert!(begins(2).await, "the second one still counts as alive");
+    vanished.beat_for(SHORT, &[]).await;
+    sleep(SHORT * 2).await;
+    for _ in 0..2 {
+        assert!(!begins(3).await);
+    }
+    assert!(begins(4).await);
+    assert!(!begins(4).await);
+
+    store.unblock(JOB, "key").await.expect("it is open");
+    assert!(begins(1).await);
+    assert!(!begins(1).await);
+    let saves = Start::new(db, "key").await;
+    let mut claim = saves.own_step("step", LONG).await;
+    assert!(!begins(1).await, "nothing is saved yet");
+    saves.save(&mut claim, 1, chunk()).await;
+    saves.finish(&Ending::Failed("it is broken".into())).await;
+    assert!(begins(1).await, "the last one has saved something");
+    assert!(!begins(1).await);
+    let starts = store.starts(saves.run, 100).await.expect("no answer");
+    let refused = starts
+        .iter()
+        .filter(|start| start.ending.as_deref() == Some("refused"));
+    assert_eq!((starts.len(), refused.count()), (14, 7));
 }
 
 /// What a start has done for a step that it came to so long ago, with other numbers in every field.
