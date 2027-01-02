@@ -375,7 +375,8 @@ let store = Pg::connect(address).await?.schema("billing");
 # fn main() {}
 ```
 
-In MySQL, MariaDB and MongoDB they can be in a database of their own. The functions of a job can still write into other databases of the same server.
+In MySQL, MariaDB and MongoDB they can be in a database of their own. The functions of a job can still write into other databases of the same
+server.
 
 # Changing a job while a run is open
 

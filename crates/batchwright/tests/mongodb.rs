@@ -1977,16 +1977,20 @@ fn r2_two_that_want_to_be_alone_and_stand_still_never_both_work() {
                 other = &mut two => Some(other),
                 () = two_line.frozen() => None,
             };
+            // If the second one has its answer by now, its lease has begun. The first one can take longer than that.
+            let mut since = Instant::now();
             one_line.thaw();
             let one = one.await;
-            let since = Instant::now();
-            two_line.thaw();
             let stood_still = two_first.is_none();
             let two = match two_first {
                 Some(other) => other,
-                None => two.await,
+                None => {
+                    since = Instant::now();
+                    two_line.thaw();
+                    two.await
+                }
             };
-            // After that the first one would count as dead.
+            // After that the one that came first would count as dead.
             let is_alive = since.elapsed() < lease;
             let both = one.is_none() && two.is_none() && is_alive;
             assert!(!both, "both of them work: {key}");
