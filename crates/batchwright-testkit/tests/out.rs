@@ -1516,6 +1516,51 @@ async fn r29_a_start_stops_in_the_middle_of_a_copy() {
     );
 }
 
+/// The disk takes 25 minutes for each piece of the file. All of them together take longer than the hour in which something has to be saved, and
+/// every start would have to begin with them. A disk that stands still is given up all the same.
+#[tokio::test(start_paused = true)]
+async fn r15_a_large_file_is_copied_for_as_long_as_it_takes() {
+    let (sim, disk) = (Sim::new(1), Disk::new());
+    let program = async |p: Process| {
+        let (path, process) = (disk.folder().join("a.txt"), p.clone());
+        let file = OutFile::new(path).asks(move |what, _| {
+            let process = process.clone();
+            Box::pin(async move {
+                if ["copy what was saved to", "read"].contains(&what) {
+                    sleep(Duration::from_secs(25 * 60)).await;
+                }
+                process.point(what).await
+            })
+        });
+        p.job(Job::new("job", 1), async |cx| {
+            let numbers = cx.step("export").read(p.numbers(1..=4)).chunks(1);
+            let lines = numbers.map(async |n| Ok(vec![b'0' + n as u8; 1 << 20]));
+            Ok(lines.write_to(file.clone()).await?)
+        })
+        .await
+    };
+    let died = sim.process("a").on("commit", 3, Fault::DieAfter);
+    assert!(died.start(program).await.died());
+
+    let before = sim.elapsed();
+    let hangs = sim
+        .process("b")
+        .on("copy what was saved to", 2, Fault::HangBefore);
+    let error = hangs.start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error:?}");
+    let took = (sim.elapsed() - before).as_secs() / 60;
+    assert!((85..=86).contains(&took), "{took}");
+
+    // Three pieces are copied, and then the next owner compares four of them.
+    let died = sim
+        .process("c")
+        .on("give the file its name", 1, Fault::DieBefore);
+    assert!(died.start(program).await.died());
+    sim.process("d").start(program).await.completed();
+    assert!(sim.elapsed() - before > Duration::from_secs(4 * 3600));
+    assert_eq!(disk.bytes("a.txt").map(|bytes| bytes.len()), Some(4 << 20));
+}
+
 /// Giving the run up deletes nothing, and the next round begins with a file of its own. What the first one has left does no harm there.
 #[tokio::test(start_paused = true)]
 async fn r5_a_file_is_written_anew_in_the_next_round() {

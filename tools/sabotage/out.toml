@@ -305,6 +305,19 @@ replace = 'left.unwrap_or_default()'
 test = 'batchwright-testkit::out::r15_nobody_waits_for_a_file_that_cannot_be_deleted'
 
 [[change]]
+rule = 'R15'
+what = 'a large file has to be copied in the time in which something has to be saved'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        self.held.got_further();
+        match'''
+replace = '''
+
+        match'''
+test = 'batchwright-testkit::out::r15_a_large_file_is_copied_for_as_long_as_it_takes'
+
+[[change]]
 rule = 'R34'
 what = 'what was cut off is done after what comes later'
 file = 'crates/batchwright/src/files/out.rs'

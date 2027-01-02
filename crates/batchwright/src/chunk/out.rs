@@ -233,8 +233,9 @@ impl<'a, Tx: Send + 'static> Files<'a, Tx> {
         Error::new(ErrorKind::Changed, what)
     }
 
-    /// Copying and comparing can take long, and nothing is lost if it ends in the middle.
+    /// Before each piece that is copied or compared. This can take long, and nothing is lost if it ends in the middle.
     fn goes_on(&self) -> Result<(), Error> {
+        self.held.got_further();
         match self.held.shared.stop.is_set() {
             true => Err(stopped()),
             false => Ok(()),
@@ -299,7 +300,10 @@ impl<'a, Tx: Send + 'static> Files<'a, Tx> {
                     // The next owner deletes it, and then this one has nothing to write any more. So may anybody who tidies up.
                     self.held.confirm().await?;
                     let file = folder.create(name).await?;
-                    let goes_on = || Ok(());
+                    let goes_on = || {
+                        self.held.got_further();
+                        Ok(())
+                    };
                     folder
                         .copy(&own.file, (name, &file), begin, goes_on)
                         .await?;

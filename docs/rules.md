@@ -210,9 +210,10 @@ since the last save, the last error of that is its cause. The hour
 begins when the engine asks for the save, also if the process stands still after that. A function that does not let go
 of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have the part.
 What is saved for a step inside of the part counts for the part, and such a step has the hour of the step around it,
-unless it sets a shorter one. The function that splits a step has the same hour. A part that is taken from this start
-five times in a row, without anybody saving anything, ends the step with an error. What a dead process has left open
-holds nobody up for longer than its lease. MongoDB only lets the same user end it, so all processes need the same one
+unless it sets a shorter one. Each piece of a half written file that the next owner copies or compares counts as well
+(R34), because all of a large one can take longer than that. The function that splits a step has the same hour. A part
+that is taken from this start five times in a row, without anybody saving anything, ends the step with an error. What a
+dead process has left open holds nobody up for longer than its lease. MongoDB only lets the same user end it, so all processes need the same one
 there, and a client that is not bound to the stable API (`strict`). Otherwise, and in rare cases on a sharded cluster,
 it holds others up for a minute, which is MongoDB's own limit. A request that ends a transaction there can also come
 late, and end the next one for the same part. That one is done again, as after any passing error (R19).
