@@ -1,0 +1,237 @@
+name: Weekly
+
+# The checks that take too long for a pull request. They can also be started by hand: before a release, and after a change to a
+# rule, to the engine or to a store. Their seeds come from the week, so each week has other ones, and a week can be repeated.
+on:
+  schedule:
+    - cron: "37 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      rules:
+        description: Only break these rules, such as R12 R16, and do nothing else.
+        type: string
+      week:
+        description: The week whose seeds to take, such as 202701. This one if it is empty.
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Nothing here is taken from a cache. Nobody waits for it, and the pull requests need the room.
+env:
+  CARGO_TERM_COLOR: always
+  # Everything is built anew, or many times.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # What the others need to know: the rules that each job breaks, and the first seed.
+  plan:
+    name: plan
+    # Not every week in each copy of the repository.
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shares: ${{ steps.plan.outputs.shares }}
+      seed: ${{ steps.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          RULES: ${{ inputs.rules }}
+          WEEK: ${{ inputs.week }}
+        run: |
+          # Several rules are several words.
+          read -ra rules <<< "$RULES"
+          shares="$(python3 tools/shares.py 10 "${rules[@]}")"
+          seed="${WEEK:-$(date +%G%V)}000000"
+          echo "shares=$shares" >> "$GITHUB_OUTPUT"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "The first seed is $seed. These rules are broken beside each other: $shares" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Breaks each rule of docs/rules.md in several ways, and looks whether a test notices.
+  sabotage:
+    name: break ${{ matrix.rules }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        rules: ${{ fromJSON(needs.plan.outputs.shares) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
+      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      - env:
+          RULES: ${{ matrix.rules }}
+        run: |
+          read -ra rules <<< "$RULES"
+          python3 tools/sabotage.py "${rules[@]}"
+
+  # Kills, freezes and cuts off real processes, for half an hour on each database.
+  chaos:
+    name: chaos on ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: PostgreSQL, address: "postgres://postgres:batch@127.0.0.1:5432/chaos" }
+          - { name: MongoDB, address: "mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      - run: docker exec batchwright-test-pg createdb -U postgres chaos
+      - run: cargo build -p batchwright-chaos
+      - env:
+          ADDRESS: ${{ matrix.address }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          # Its logs go there.
+          TMPDIR: ${{ github.workspace }}/logs
+        run: target/debug/batchwright-chaos "$ADDRESS" "$SEED" 1800
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: chaos on ${{ matrix.name }}
+          path: logs
+          retention-days: 30
+
+  # Random jobs with a model of what has to come out, many more of them than in a pull request.
+  random:
+    name: random jobs
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
+      BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+      BATCHWRIGHT_SEED: ${{ needs.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      # In memory the clock goes on by itself, so a case takes a few milliseconds.
+      - run: cargo test --release -p batchwright-testkit --test memory --test conformance random_jobs
+        env:
+          BATCHWRIGHT_CASES: "30000"
+      - run: cargo test --release -p batchwright --all-features --test postgres --test mongodb random_jobs
+        env:
+          BATCHWRIGHT_CASES: "2000"
+
+  # Lets the requests of some processes to MongoDB through in orders that hardly ever come by themselves.
+  orders:
+    name: orders of requests
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      - run: cargo build -p batchwright-orders
+      - env:
+          ADDRESS: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+          SEED: ${{ needs.plan.outputs.seed }}
+        run: target/debug/batchwright-orders "$ADDRESS" "$SEED" 1800 8
+
+  # As far as they need no database. All others run on Linux.
+  systems:
+    name: ${{ matrix.os }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test -p batchwright -p batchwright-testkit
+      - run: cargo check -p batchwright --features postgres
+
+  # Compares jobs with loops that were written by hand, and fails if a job takes much longer than it did.
+  bench:
+    name: speed on ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: PostgreSQL, address: "postgres://postgres:batch@127.0.0.1:5433/postgres" }
+          - { name: MongoDB, address: "mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      # The one for the tests does not wait for the disk, and then a commit costs next to nothing.
+      - run: docker run -d --name bench-pg -e POSTGRES_PASSWORD=batch -p 127.0.0.1:5433:5432 postgres:17-alpine
+      - run: cargo build --release -p batchwright-bench
+      - run: until docker exec bench-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
+      - name: Compare
+        # With this one the step fails if the first of two programs does.
+        shell: bash
+        env:
+          ADDRESS: ${{ matrix.address }}
+        run: target/release/batchwright-bench "$ADDRESS" --check --json bench.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: speed on ${{ matrix.name }}
+          path: bench.json
+          retention-days: 90
+
+  tell:
+    needs: [plan, sabotage, chaos, random, orders, systems, bench]
+    # Whoever has started it by hand looks at it anyway.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/tell.yml
+    with:
+      title: The weekly checks have failed
