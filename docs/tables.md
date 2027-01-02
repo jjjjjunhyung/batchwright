@@ -1,11 +1,13 @@
 # Tables
 
 Version 2, with 1 addition. The names of the tables are the same in every database. In MongoDB they are collections, and
-the few things that are different there are [below](#in-mongodb).
+the few things that are different there are [below](#in-mongodb). So is [what is different in MySQL and MariaDB](#in-mysql-and-mariadb),
+with statements for these.
 
 `prepare` creates the tables, and adds what is missing in those of an older version (R6). Every program can call it before its first
-start, also while others are at work. For a database that is changed by migrations only, the statements are in the module `postgres`:
-`SCHEMA` makes everything, `ADDITIONS` has what came after 0.1.0, one text for each number, and `UPGRADES` is for the tables of 0.0.1.
+start, also while others are at work. For a database that is changed by migrations only, the statements are in the modules `postgres`
+and `mysql`: `SCHEMA` makes everything, and `ADDITIONS` has what came after the first version for this database, one text for each
+number. `UPGRADES` in `postgres` is for the tables of 0.0.1.
 
 In PostgreSQL the tables are in the first schema of the `search_path`, or in another one:
 `Pg::connect(address).await?.schema("batch")`. `prepare` makes that one as well.
@@ -166,8 +168,9 @@ A program asks with the calls of `Store`, which are the same for every database:
 | `steps(run)` | how far each step is, over all starts |
 | `rejects(run, skip, limit)` | the items that were set aside, and why |
 
-The rest is for somebody with a client of the database, here for PostgreSQL. The tables may get more columns with every version, so
-name those that you want instead of asking for `*`.
+The rest is for somebody with a client of the database, here for PostgreSQL. The same for MySQL and MariaDB is
+[at the end](#in-mysql-and-mariadb). The tables may get more columns with every version, so name those that you want instead of asking
+for `*`.
 
 Runs that are open although nobody works on them, and how their last start ended.
 Without an `ending` its process vanished, and without a `host` nobody has started the run since `again`. A
@@ -341,4 +344,148 @@ for (const name of ["start", "step", "part", "lease", "reject", "work"]) {
     db["batchwright_" + name].deleteMany({ run: { $in: old } });
 }
 db.batchwright_run.deleteMany({ _id: { $in: old } });
+```
+
+## In MySQL and MariaDB
+
+The same statements make the tables in both (`mysql::SCHEMA`). They have begun with everything that the others got since 0.1.0, so they
+have 1 addition from the start, and `mysql::ADDITIONS` is empty. `read` and `key` are words of SQL here and need backquotes.
+
+Names are compared byte by byte, also a space at the end. A job and a key are a `varchar(200)`. The name of a step is a `varchar(750)`
+together with the names of everything around it, and a step with a longer one is refused. A value of the type `json` is stored as
+`longtext`, so that it comes back the way it was written: the type `json` of MySQL changes a number with many digits. A time is a
+`datetime(6)` in UTC, so compare it with `utc_timestamp()` and not with `now()`.
+
+This is only there:
+
+| Table | |
+|---|---|
+| `batchwright_mark` | `tx`, a random number, and `run`. A row for each transaction in which a function of a job works. It is written as the first thing in there and deleted as the last one. So nobody ever sees one, unless the function has ended the transaction itself (R20). `delete(..)` takes it away with the run |
+| `batchwright_lease` | `holder`: the same as `owner`, but without a value if nobody has the part. An index makes sure that no two parts have the same one |
+
+No table has a foreign key, because a row with one locks the run that it belongs to. Whoever deletes a run by hand has to delete what
+belongs to it.
+
+Each session of the engine also has a lock with a name (`get_lock`), and one more for the owner of the part while it works in a
+transaction. The names begin with `batchwright.`. By these the next owner finds the session of one that is gone, and ends it: the
+server does not notice that a client is gone as long as it works on a statement or waits for a row. It lets only the same user do
+that. So let all programs that work on the same runs have the same user. Without that a part is taken all the same, but what the last
+owner has locked can stay locked for up to its lease.
+
+Runs that are open although nobody works on them, and how their last start ended:
+
+```sql
+select r.job, r.`key`, s.ending, s.failure, s.host, s.seen_at
+from batchwright_run r
+left join batchwright_start s on s.start = (
+    select b.start from batchwright_start b where b.run = r.run order by b.began_at desc limit 1
+)
+where r.state = 'open' and not exists (
+    select 1 from batchwright_start a
+    where a.run = r.run and a.ending is null and a.until > utc_timestamp()
+)
+order by s.seen_at desc;
+```
+
+How far the open runs are:
+
+```sql
+select r.job, r.`key`, p.step, sum(p.done) as done, count(*) as parts,
+    sum(p.`read`) as `read`, sum(p.written) as written, sum(p.rejected) as rejected, max(p.saved_at) as saved_at
+from batchwright_part p
+join batchwright_run r using (run)
+where r.state = 'open'
+group by p.run, r.job, r.`key`, p.step
+order by p.run, saved_at;
+```
+
+Parts that a living process works on, but for which nothing was saved in the last 10 minutes:
+
+```sql
+select r.job, r.`key`, l.step, l.part, s.host, coalesce(p.saved_at, t.created_at) as last_sign
+from batchwright_lease l
+join batchwright_part p using (run, step, part)
+join batchwright_step t using (run, step)
+join batchwright_run r using (run)
+join batchwright_start s on s.start = l.start
+where l.owner <> 0 and l.until > utc_timestamp() and not p.done
+    and coalesce(p.saved_at, t.created_at) < utc_timestamp() - interval 10 minute;
+```
+
+Runs of the last week that were completed without something, and how much that is:
+
+```sql
+select job, `key`, ended_at, rejected, in_doubt, left_out
+from batchwright_run
+where state = 'completed' and ended_at > utc_timestamp() - interval 7 day and (rejected > 0 or in_doubt > 0 or left_out > 0)
+order by ended_at desc;
+```
+
+How long a step took in each run, and where the time went:
+
+```sql
+select r.`key`, w.began_at, timediff(w.ended_at, w.began_at) as took, w.ending, w.written,
+    round(w.written / greatest(timestampdiff(second, w.began_at, w.seen_at), 1)) as per_second,
+    w.read_ms, w.work_ms, w.write_ms, w.save_ms, w.wait_ms
+from batchwright_work w
+join batchwright_run r using (run)
+where r.job = 'import-orders' and w.step = 'load'
+order by w.began_at desc limit 30;
+```
+
+What was set aside, and why:
+
+```sql
+select r.round, x.step, x.part, x.position, x.kind, x.reason, x.item
+from batchwright_reject x
+join batchwright_run r using (run)
+where r.job = 'import-orders' and r.`key` = '2026-12-27'
+order by r.round, x.created_at;
+```
+
+The user that calls `prepare` needs the right to create tables as long as something is missing. This is enough for a user that only
+runs jobs, here in the database `shop`:
+
+```sql
+create user shop_batch identified by 'another password';
+grant select on shop.batchwright_version to shop_batch;
+grant select, insert, update, delete on shop.batchwright_run to shop_batch;
+grant select, insert, update, delete on shop.batchwright_start to shop_batch;
+grant select, insert, update, delete on shop.batchwright_step to shop_batch;
+grant select, insert, update, delete on shop.batchwright_part to shop_batch;
+grant select, insert, update, delete on shop.batchwright_lease to shop_batch;
+grant select, insert, delete on shop.batchwright_reject to shop_batch;
+grant select, insert, update, delete on shop.batchwright_work to shop_batch;
+grant select, insert, delete on shop.batchwright_mark to shop_batch;
+```
+
+Each call needs these, as [above](#what-a-role-needs). Only `delete(..)` has to delete from most of them. MariaDB lets `stop(..)`,
+`drop_step(..)` and `again(..)` do without the U for the run, because they only lock it:
+
+| Call | version | run | start | step | part | lease | reject | work | mark |
+|---|---|---|---|---|---|---|---|---|---|
+| a start | S | S I U | S I U | S I U | S I U | S I U D | S I | S I U | S I D |
+| `find(..)`, `runs(..)` | S | S | S | S | S | | S | | |
+| `starts(..)` | S | | S | | | | | S | |
+| `steps(..)` | S | | | S | S | S | | | |
+| `rejects(..)` | S | | | | | | S | | |
+| `stop(..)` | S | S U | S U | | | | | | |
+| `unblock(..)` | S | S U | | | | S U | | | |
+| `drop_step(..)` | S | S U | | S U | S U | S D | I | | |
+| `abandon(..)` | S | S U | | | S U | S U | | | |
+| `again(..)` | S | S I U | | | | | | | |
+| `delete(..)` | S | S D | S D | S D | S D | S D | S D | S D | S D |
+
+To delete old runs by hand, begin with what belongs to them. The run comes last, so that this can be repeated if it was cut off:
+
+```sql
+set @old = utc_timestamp() - interval 90 day;
+delete x from batchwright_start x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_step x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_part x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_lease x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_reject x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_work x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete x from batchwright_mark x join batchwright_run r using (run) where r.state <> 'open' and r.ended_at < @old;
+delete from batchwright_run where state <> 'open' and ended_at < @old;
 ```

@@ -111,6 +111,9 @@ also if an operator has called it. More than it knows is no reason to refuse the
 Until all of it is there the tables have the number from before. If `prepare` meets somebody else, it gives way and tries
 again, and not the job that is at work.
 
+MySQL and MariaDB commit each statement that makes a table by itself. There the version comes last, and nobody works with the
+tables before it is there. So if `prepare` was cut off in the middle, the next one makes the rest, wherever that was.
+
 What is stored keeps its form. So a run that an older version has begun, from 0.1.0 on, goes on with every later one, and
 processes with both can work on it at the same time. Whoever finds something that only a newer version can have written
 leaves it alone, with an error of the kind `Tables`: a state of a run, or a note about items on their way out (R22).
@@ -157,8 +160,8 @@ it is done, only its result is looked at (R7).
 
 **R11. A part has one owner at a time.** A process takes a part that is free or whose lease ran out, and gets
 a new random owner number. To find one it looks at a few rows, however many parts the step has, and whatever the database
-knows about its tables. It renews its leases while it lives, over a connection that the job cannot use up. In PostgreSQL
-the engine takes none of its connections from the pool of the job. Only the clock of the
+knows about its tables. It renews its leases while it lives, over a connection that the job cannot use up. In PostgreSQL,
+MySQL and MariaDB the engine takes none of its connections from the pool of the job. Only the clock of the
 database counts. A lease is 30 seconds unless set. A start gives its parts back when it ends, and gets none
 after that. It also gives them back if the job drops a step half way.
 
@@ -217,8 +220,12 @@ there, and a client that is not bound to the stable API (`strict`). Otherwise, a
 it holds others up for a minute, which is MongoDB's own limit. A request that ends a transaction there can also come
 late, and end the next one for the same part. That one is done again, as after any passing error (R19).
 
+MySQL and MariaDB do not notice that a client is gone as long as they work on a statement for it, or let it wait for a row. So
+whoever takes the part ends the session of its last owner, and what a call of the engine has left behind is ended by the next
+one. These servers, too, only let the same user do that, so all processes need the same one there.
+
 Waiting for a connection is no call. Only so many functions of the job work in a transaction at the same time as there
-are connections for them: in PostgreSQL as many as the pool may have, or as `max_transactions` says, and in MongoDB
+are connections for them: in PostgreSQL, MySQL and MariaDB as many as the pool may have, or as `max_transactions` says, and in MongoDB
 two less than the client of `Mongo::connect` may have, which needs three. They can take hours, so the next one waits
 for as long as it takes. This counts for none of the limits, neither for its own part nor for those around it, and it
 says nothing about the database. The engine keeps some connections for itself, so parts are taken, saved and given back
@@ -231,11 +238,11 @@ does not go on if the job comes back to it. Its connection is only free once it 
 
 If the server of the database vanishes, a statement of the job can wait for an answer that never comes. So a
 function that works in a transaction is cut off once another server, or the same one after it has started
-again, says that this transaction is not there any more, and its work is done again. In PostgreSQL the engine
-asks every third of a lease. The driver of MongoDB finds out by itself. As long as no server answers in
-PostgreSQL, the function waits, at most until the hour is over. PostgreSQL also ends a transaction of which it
-has heard nothing for longer than the lease, and MongoDB one that takes longer than a minute. So a function
-that waits for something slow does that before its step.
+again, says that this transaction is not there any more, and its work is done again. In PostgreSQL, MySQL and MariaDB the
+engine asks every third of a lease. The driver of MongoDB finds out by itself. As long as no server answers in the first
+three, the function waits, at most until the hour is over. These three also end a transaction of which they have heard nothing
+for longer than the lease, where MySQL and MariaDB count whole seconds, and MongoDB ends one that takes longer than a minute.
+So a function that waits for something slow does that before its step.
 
 The calls that are made outside of a start, such as `prepare` and `abandon`, fail within two minutes if the
 database does not answer. They can be made again. But look at the run before you repeat `again`: the new
@@ -292,7 +299,7 @@ no answer, whatever it goes to, and what the job marks with `passing`. It does n
 
 That a call got no answer has to be in the error in a way that the engine knows. It knows an `io::Error` that says that
 a connection was refused or lost, that there is no way to a host, that its name was not found or that it took too long,
-the time limit of tokio (`timeout`), what the drivers of both databases say, and two messages of HTTP clients: the one
+the time limit of tokio (`timeout`), what the drivers of the databases say, and two messages of HTTP clients: the one
 of hyper if a server closes the connection before it has answered, and the one of reqwest after its time limit. Every
 other client has errors of its own. So let a function mark all errors of such a call: `.map_err(passing)`. The other way
 round, the call can have failed because of the item, such as a host that only this one names. Then the function returns
@@ -337,6 +344,11 @@ passing error. The driver of MongoDB does not tell the two apart. PostgreSQL doe
 the first one back. Then what it has committed in between is there twice. The same can happen on MongoDB if a function
 sends the command for the commit to the server itself and gives up before the answer.
 
+In MySQL and MariaDB many statements commit the transaction by themselves: those that make, change, empty or lock tables, such as
+`create table`, `alter table`, `truncate` and `lock tables`. The engine notices these like any other commit. After a deadlock such a
+server has undone the whole transaction. If a function passes over that error, what it does next is in a transaction that nobody has
+begun for it. Nothing of that is saved, and the chunk is written again as after any passing error (R19).
+
 **R21. An item is set aside only if it is to blame, and only up to the limit.** The limit (`max_rejects`) is 0 unless
 set. It counts per part over all starts, in the order in which the items were read, whatever is known first. A second
 one can hold for all parts of a step together, and then each part needs none of its own. A part asks for their number before it
@@ -380,6 +392,11 @@ blame, and it is tried again. The error of an item's own function is not checked
 
 MongoDB often uses the same number for a value that does not fit and for a mistake of the program. If it
 refuses to write a document with such a number, this counts as an error of the data.
+
+MySQL and MariaDB undo only the statement that has failed, and the transaction goes on. So the function for `write_each` needs no
+more than a list of results there, if each item is one statement. For items with several of them `mysql::each` undoes what the first
+ones have written. In the transactions of functions these servers are in strict mode, whatever they or the pool are set to: a value
+that does not fit is an error of the data, and is never cut off.
 
 An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
 step inside of the function of an item fails or does not begin any more, this ends the step around it. So does a panic in any
@@ -566,7 +583,7 @@ cannot become a `.tx` or `.run`. One that has items on their way out cannot writ
 with steps inside of it cannot do the work itself: what those have done would be done once more, and nobody
 would do the rest.
 
-**R35. `rows` and `documents` write the order themselves.** `postgres::rows` gets a query and `mongodb::documents` a
+**R35. `rows` and `documents` write the order themselves.** `postgres::rows` and `mysql::rows` get a query and `mongodb::documents` a
 filter, and the engine adds the order, where each page begins, and how many rows it has. So the order cannot be missing, and
 the rows are compared by the same rules as they are sorted: by those of the collation of a text, and across all types that
 the values of a key have in MongoDB.
@@ -576,6 +593,11 @@ with the same key, in a page or on both sides of a border between two, and a row
 an error of the kind `Misuse`, before a row of the page is given out. Every later start ends like this. For rows without a
 value the engine looks before it gives out the first row, and once more at the end, because no page would show them. In MongoDB
 a list as a key counts as none, because the documents are not sorted by all of it.
+
+In MySQL and MariaDB there are keys for which the order is not sure. Before these servers sort, they cut off what is longer than 1024 bytes
+(`max_sort_length`). They sort an `enum` by another rule than they compare it, and MariaDB texts with a collation that looks at accents
+and case. A `float` is not the same any more once it was a text, and neither is a `timestamp` in the hour that comes twice in summer
+time. All of these end the step with an error of the kind `Misuse`.
 
 A position is the value of each key as a text, so that no digit gets lost, and a time looks the same whatever the settings of
 a session are. In MongoDB it also has the type. The source describes itself with the query or the filter, the names of the keys,
@@ -612,7 +634,8 @@ time are for the work, in place of the half lease. What still works after that i
 is undone, and items on their way out are in doubt, as after a crash (R22). But its part is given back, so that the next start goes on at
 once, and the error and the row of the start say what was cut off. The rest of the time is for that, in place of the other half lease. The
 time begins when this process hears of the wish. Only a function that does not let go of its thread can make it longer. PostgreSQL may still
-be working on a statement then. It ends that within two seconds, and with version 13 only once the statement is done.
+be working on a statement then. It ends that within two seconds, and with version 13 only once the statement is done. MySQL and MariaDB
+work on it until the next owner of the part ends the session (R15).
 
 With `Job::stop_on_signals` the wish is SIGTERM or SIGINT, and on Windows Ctrl-C. The first of them stops all starts of this program with
 this setting, also those that begin later. The next one ends the program at once, with the code 143 after SIGTERM and 130 after the others,
@@ -634,7 +657,8 @@ items if that one has a limit for all its parts, which would not know of them. O
 columns, a byte of `csv` that would mean two things, and `fixed_width` without columns or with one that is 0 bytes wide. In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
-transactions.
+transactions. In MySQL and MariaDB are refused connections with another character set than `utf8mb4`, because a text would be stored as
+another one, and a step whose name has more than 750 characters together with the names around it, which is more than an index takes.
 
 A part that comes back without having done anything is an error, and so is one that is used twice, or after its function has
 returned. So is a function that returns another number of results than it got items, with `write_each`, `map_chunk` and
@@ -693,6 +717,7 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `WARN` | `a part has failed`, at that moment, also if others go on for hours | `step`, `part`, `error` |
 | `WARN` | `an item is set aside` | `position`, `kind`, `reason` |
 | `WARN` | `tries again`, why, and after which pause | `error` |
+| `WARN` | `a statement has failed, and the function has gone on. What its other statements have written is saved`, in MySQL and MariaDB, once for each step (R21) | `step`, `part`, `failed` |
 | `WARN` | `the database does not answer`, while the start still waits, after 5 seconds or half of the time that the call has, once for each call, but for the heartbeat only once until it works again. If the call waits for that on purpose, `waits for another transaction to end` | `what`, `after_ms` |
 | `INFO` | `the database answers again` | `after_ms` |
 | `WARN` | `the leases cannot be renewed`, once, and an `INFO` when `the leases are renewed again` | `after_ms`, `error` |
@@ -744,7 +769,15 @@ ended is not written about any more, however late a call arrives.
 - A writer that uses another connection than the transaction it was given. Its rows are not protected.
 - What a function leaves in the session of its transaction, such as a temporary table or a lock that belongs to the
   session. Another function can get the same connection later. In PostgreSQL a connection is not used again if one of
-  the usual settings was changed for the whole session.
+  the usual settings was changed for the whole session. In MySQL and MariaDB it is the same, also if a temporary table is left.
+- In MySQL and MariaDB, that a writer passes over the error of a statement, as with `let _ = ..`. Only this statement is undone. The
+  others are saved, and the step counts all of its items as written. A warning says so (R32), unless the statement has failed before
+  the server came to a table, as one with a wrong name does.
+- In MySQL and MariaDB, that a table has no transactions, such as one of MyISAM. What was written there stays if the chunk is undone,
+  and comes twice when it is written again.
+- That a statement is larger than MySQL or MariaDB takes (`max_allowed_packet`). The server closes the connection while it is still on
+  its way, which looks like any lost one. So the chunk is written again for as long as the step says, and then the step ends with
+  an error that names this as a reason. Write fewer items at once (`chunks`).
 - That the server has vanished to which a function has a connection of its own, for example one from the pool. In
   PostgreSQL the function waits until the operating system gives up, which takes Linux a quarter of an hour. So
   give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
