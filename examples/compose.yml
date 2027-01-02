@@ -17,7 +17,8 @@ services:
     ports: ["127.0.0.1:9092:9092"]
     mem_limit: 500m
     environment:
-      # By itself it is called `localhost`, which a client can take for the address ::1, where nobody listens.
+      # By itself it is called `localhost`, which a client can take for the address ::1, where nobody listens. The broker reaches itself by this
+      # address as well. So if you need another port, change it in every line that has it, or transactions hang.
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
       # Once one thing is set, all of it has to be. This is a single broker that is its own controller.
       KAFKA_NODE_ID: 1

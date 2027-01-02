@@ -1,7 +1,8 @@
 # Examples
 
 Programs that use batchwright together with something else. Each begins with what it shows and why it is built like that, and is short enough
-to be copied. Each has a test that kills it in the middle, starts it again and counts what is there then.
+to be copied. Each has a test that kills it in the middle, starts it again and counts what is there then. Those of `export` and `cronjob` also
+let it die at every other moment, with the module `testing` of the crate.
 
 | | |
 |---|---|
@@ -9,6 +10,7 @@ to be copied. Each has a test that kills it in the middle, starts it again and c
 | [`queue`](queue/src/bin/work.rs) | works on the messages of a RabbitMQ queue, which a [receiver](queue/src/bin/receive.rs) puts into a table before |
 | [`xml`](xml/src/main.rs) | loads a large XML file. Its [source](xml/src/elements.rs) goes on in the middle of it |
 | [`avro`](avro/src/main.rs) | loads an Avro object container file. Its [source](avro/src/objects.rs) goes on at a block |
+| [`export`](export/src/main.rs) | writes a table into one packed file, several pieces at the same time, and [sends it away](export/src/export.rs) once |
 | [`prometheus`](prometheus/src/main.rs) | tells Prometheus [what a job does](prometheus/src/numbers.rs), with the [alarms](prometheus/alerts.yml) for it |
 | [`opentelemetry`](opentelemetry/src/main.rs) | tells OpenTelemetry [the same](opentelemetry/src/telemetry.rs), with the spans of the engine |
 | [`cronjob`](cronjob/src/main.rs) | a nightly job as a team would write it: [files, a database and a service](cronjob/src/settle.rs), and [Kubernetes](cronjob/k8s/cronjob.yaml) |
@@ -35,7 +37,8 @@ cargo test
 cronjob/k8s/try.sh     # the CronJob in a Kubernetes of its own, in a container
 ```
 
-If your servers are somewhere else, their addresses go into `BATCHWRIGHT_PG`, `KAFKA`, `AMQP` and `PUSHGATEWAY`.
+If your servers are somewhere else, their addresses go into `BATCHWRIGHT_PG`, `KAFKA`, `AMQP` and `PUSHGATEWAY`. The programs themselves take
+the one of their database from `DATABASE_URL`.
 
 ## Copy one
 
@@ -46,7 +49,11 @@ repository. Your program takes it from crates.io:
 batchwright = { version = "1", features = ["postgres"] }
 ```
 
-They are checked every week with the newest versions of everything that goes together with these:
+All of them keep their runs in PostgreSQL. With another database a job looks the same, and only the statements in its functions are others. The
+crate itself has one example [for MySQL and MariaDB](../crates/batchwright/examples/import_mysql.rs) and one
+[for MongoDB](../crates/batchwright/examples/import_mongodb.rs).
+
+The examples are checked every week with the newest versions of everything that goes together with these:
 
 | | | |
 |---|---|---|
@@ -54,6 +61,7 @@ They are checked every week with the newest versions of everything that goes tog
 | `queue` | lapin 4.13 | RabbitMQ 4.4 |
 | `xml` | quick-xml 0.43 | |
 | `avro` | apache-avro 0.23 | |
+| `export` | flate2 1.1, reqwest 0.13 | |
 | `prometheus` | prometheus 0.14, reqwest 0.13 | Pushgateway 1.11, Prometheus 3.17 |
 | `opentelemetry` | opentelemetry 0.33, tracing-opentelemetry 0.34 | Collector 0.167 |
 | `cronjob` | reqwest 0.13 | Kubernetes 1.37 |
