@@ -127,7 +127,7 @@ impl Db for MySql {
             .bind(format!("{}-%", case.name))
             .execute(&self.pool)
             .await?;
-        self.run(format!("drop table {names}")).await
+        self.run(format!("drop table if exists {names}")).await
     }
 
     async fn page(&self, after: i64, to: i64) -> Result<Vec<Row>> {

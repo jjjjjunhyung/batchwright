@@ -10,6 +10,9 @@
 //! the kind of job and of harm, see `Plan::new`: a step of 28 stays with the same ones. With `files` only those cases are played
 //! whose jobs write files.
 //!
+//! Somebody can kill the server meanwhile and start it again. For that take the seeds 16 to 19 or 24 to 27 and a step of 28: with their
+//! harm nobody expects the database to be there all the time.
+//!
 //! Files and logs go to the folder for temporary files (`TMPDIR`). Those of a case that went wrong
 //! stay there, and its tables stay in the database. With 0 seconds only the case of the first seed is
 //! played, and everything stays.

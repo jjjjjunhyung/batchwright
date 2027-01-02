@@ -117,10 +117,10 @@ pub fn counts(read: i64, written: i64, rejected: i64, in_doubt: i64) -> Counts {
     counts
 }
 
-/// For the parent, whose own connections can be ended as well.
+/// For the parent, whose own connections can be ended as well. Somebody can also have ended the server, which takes its time until it is back.
 pub async fn insist<T>(mut ask: impl AsyncFnMut() -> Result<T>) -> Result<T> {
     let mut last: Option<BoxError> = None;
-    for _ in 0..40 {
+    for _ in 0..240 {
         match tokio::time::timeout(Duration::from_secs(10), ask()).await {
             Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(e)) => last = Some(e),

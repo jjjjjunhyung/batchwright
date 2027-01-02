@@ -87,7 +87,7 @@ impl Db for Postgres {
 
     async fn drop_tables(&self, case: &Case) -> Result<()> {
         let names = TABLES.map(|name| case.table(name)).join(", ");
-        self.run(format!("drop table {names}")).await
+        self.run(format!("drop table if exists {names}")).await
     }
 
     async fn page(&self, after: i64, to: i64) -> Result<Vec<Row>> {
