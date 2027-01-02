@@ -86,6 +86,7 @@ passed before, and your job has a mistake that nobody has seen until then.
 |---|---|
 | 1.0.1 | repairs, and nothing new |
 | 1.1 | something new, and nothing that keeps a program from compiling |
+| 1.1.0-rc.1 | a candidate for 1.1, for those who want to try it. Cargo only takes it if a program names it |
 | 2.0 | everything else |
 
 ## Repairs
