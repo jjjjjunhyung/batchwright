@@ -850,6 +850,11 @@ impl Store for Process {
         self.sim.cause(error)
     }
 
+    /// No point for a fault. It changes nothing, and a start asks for it every few seconds for as long as it lives.
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        self.sim.sign_of_life()
+    }
+
     fn prepare(&self) -> Fut<'_, Result<(), Error>> {
         Store::prepare(&self.sim)
     }

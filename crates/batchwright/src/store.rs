@@ -654,13 +654,9 @@ impl RunQuery {
     }
 }
 
-/// For what a store does not have.
-fn cannot(what: &str) -> Error {
-    Error::new(ErrorKind::Misuse, format!("this store cannot {what}"))
-}
-
 fn no_savepoints() -> BoxError {
-    cannot("go back to the middle of a transaction").into()
+    let what = "this store cannot go back to the middle of a transaction";
+    Error::new(ErrorKind::Misuse, what).into()
 }
 
 /// A run, for somebody who looks at it.
@@ -1186,17 +1182,12 @@ pub trait Store: Send + Sync + 'static {
     /// Nothing depends on it, so nobody makes the call again if it fails: the next one has more. A store that does not keep this does
     /// nothing.
     #[doc(hidden)]
-    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
-        let _ = (run, start, work);
-        Box::pin(ready(Ok(())))
-    }
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>>;
 
     /// Comes back once the database has given a sign of life. A start asks for it every few seconds, to say soon that there is none (R32).
     /// Must not need a connection that the job can use up. Nobody hears anything of a store that does not do this.
     #[doc(hidden)]
-    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
-        Box::pin(ready(Ok(())))
-    }
+    fn sign_of_life(&self) -> Fut<'_, Result<()>>;
 
     /// Gives back the part that belongs to this owner number, if there is one.
     #[doc(hidden)]
@@ -1361,15 +1352,11 @@ pub trait Store: Send + Sync + 'static {
     /// # async fn main() -> Result<()> { start(Memory::new()).await }
     /// ```
     #[doc(alias("create_tables", "migrate"))]
-    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
-        Box::pin(ready(Err(cannot("make its tables"))))
-    }
+    fn prepare(&self) -> Fut<'_, Result<(), Error>>;
 
     /// What time it is for the database. All times in the tables go by its clock, which can be another one than that of this computer.
     #[doc(hidden)]
-    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
-        Box::pin(ready(Ok(SystemTime::now())))
-    }
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>>;
 
     /// Gives an open run up. Whoever works on it cannot save anything any more (R5). If this fails
     /// half way, it can be done again. [`again`](Store::again) does what is missing, too, and so does the first start in a later round.
@@ -1455,10 +1442,7 @@ pub trait Store: Send + Sync + 'static {
     /// # Ok(()) }
     /// ```
     #[doc(alias("get", "status"))]
-    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
-        let _ = (job, key);
-        Box::pin(ready(Err(cannot("find a run by its key"))))
-    }
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>>;
 
     /// The starts of a run, the one that began last first, and `limit` at most. Each has what it has done for the
     /// [steps](StartInfo::steps) at the top, and where its time went. So this says how long a step has taken, and which start has failed at
@@ -1486,10 +1470,7 @@ pub trait Store: Send + Sync + 'static {
     /// # Ok(()) }
     /// ```
     #[doc(alias("attempts", "executions", "history"))]
-    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
-        let _ = (run, limit);
-        Box::pin(ready(Err(cannot("list the starts of a run"))))
-    }
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>>;
 
     /// The steps of a run in the order they were begun, also those inside of parts. Not what is only another name for one of them
     /// (R8).

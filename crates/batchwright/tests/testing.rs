@@ -5,13 +5,16 @@ use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{RunQuery, Store};
 use batchwright::testing::{Crash, Fake, at_crash, at_every_crash, chunks};
 use batchwright::{
-    Counts, Cx, Error, ErrorKind, Job, Part, Report, Result, list, not_sent, passing,
+    Counts, Cx, Error, ErrorKind, Job, OutFile, Part, Report, Result, list, not_sent, passing,
 };
 use batchwright_testkit::around::{Around, Hook};
+use batchwright_testkit::disk::Disk;
 use futures_util::FutureExt;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -588,6 +591,49 @@ async fn r39_careful_parts_pass() {
         assert_eq!(sorted(&rows), all);
         assert_eq!(sorted(&sums), [33, 63, 93]);
         assert_eq!(sorted(&mails), [10, 20, 30]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Files that the engine writes, two of them at the same time, and that are put together then, as in the documentation of `write_to`.
+#[tokio::test(start_paused = true)]
+async fn r39_careful_files_pass() {
+    let shops = [10, 20, 30];
+    at_every_crash(async |crash| {
+        let (store, disk) = (Memory::new(), Disk::new());
+        let at = |name: &str| disk.folder().join(name);
+        let job = async |cx: In| {
+            let parts = async || Ok(shops.to_vec());
+            let each = async |part: Part<MemoryTx>, first: i64| {
+                let rows = list("rows", vec![first, first + 1, first + 2]);
+                let lines = part.read(rows).map(async |row| Ok(format!("{row}\n")));
+                let file = OutFile::new(at(&format!("{first}.csv")));
+                lines.chunks(2).write_to(file).await?;
+                Ok(())
+            };
+            cx.step("export").parts(parts).each(2, each).await?;
+            let together = async |_again| {
+                let mut all = File::create(at("all.csv.new"))?;
+                for first in shops {
+                    io::copy(&mut File::open(at(&format!("{first}.csv")))?, &mut all)?;
+                }
+                all.sync_all()?;
+                Ok(fs::rename(at("all.csv.new"), at("all.csv"))?)
+            };
+            cx.step("put together").run(together).await?;
+            Ok(())
+        };
+        let _ = crash.run(async || start(&store, job).await).await?;
+        let all = fs::read_to_string(at("all.csv"))?;
+        assert_eq!(all, "10\n11\n12\n20\n21\n22\n30\n31\n32\n");
+        // Nothing stays of what the dead one had begun.
+        let names = fs::read_dir(disk.folder())?.map(|file| Ok(file?.file_name()));
+        let names = names.collect::<Result<BTreeSet<_>>>()?;
+        assert!(
+            names.iter().eq(["10.csv", "20.csv", "30.csv", "all.csv"]),
+            "{names:?}"
+        );
         Ok(())
     })
     .await;

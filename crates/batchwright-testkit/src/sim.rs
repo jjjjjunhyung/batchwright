@@ -2596,6 +2596,10 @@ impl Store for Sim {
         own.map(|e| e.cause)
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(ready(Ok(())))
+    }
+
     fn prepare(&self) -> Fut<'_, Result<(), Error>> {
         Box::pin(ready(Sim::prepare(self)))
     }

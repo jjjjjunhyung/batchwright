@@ -1311,6 +1311,14 @@ impl Store for Memory {
     }
 
     /// There is nothing to make.
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(ready(Ok(())))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(ready(Ok(SystemTime::now())))
+    }
+
     fn prepare(&self) -> Fut<'_, Result<(), Error>> {
         Box::pin(ready(Ok(())))
     }
