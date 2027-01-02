@@ -2940,6 +2940,31 @@ async fn r21_an_item_that_is_only_refused_behind_a_savepoint_is_written() {
     assert_eq!((sim.keys("rows").len(), rejected(&sim)), (7, vec![5]));
 }
 
+/// The writer takes what it is told behind a savepoint for a bad item. Without one 1 is refused once more, because somebody else has the
+/// row for a moment. Neither of these is a reason to blame it, and both together are none.
+#[tokio::test(start_paused = true)]
+async fn r21_a_refusal_that_can_come_from_the_savepoint_is_not_the_first_of_two() {
+    let sim = Sim::new(1);
+    let has_a_rival = Cell::new(true);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=8)).max_rejects(8);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            tx.isolate().await.map_err(bad)?;
+            let is_refused = match items {
+                [1] => has_a_rival.take(),
+                items => items.contains(&6),
+            };
+            if is_refused {
+                tx.fail(Cause::Data).await?;
+            }
+            insert(tx, items).await
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    assert_eq!((sim.keys("rows").len(), rejected(&sim)), (7, vec![6]));
+}
+
 /// An error that is not one of the database cannot come from the savepoint. So it ends the step at once, also in the middle of the search.
 /// What was written before it is saved, and the next start goes on behind that.
 #[tokio::test(start_paused = true)]

@@ -238,12 +238,12 @@ rule = 'R19'
 what = 'all bad items of a chunk share two minutes'
 file = 'crates/batchwright/src/chunk/write.rs'
 find = '''
-                refused = false;
+                refused = Refused::Never;
             }
             patience.reset();
 '''
 replace = '''
-                refused = false;
+                refused = Refused::Never;
             }
 '''
 test = 'batchwright-testkit::chunks::r19_the_two_minutes_begin_anew_while_a_bad_item_is_looked_for'
@@ -431,8 +431,8 @@ test = 'batchwright-testkit::chunks::r21_the_order_of_reading_counts_for_every_m
 rule = 'R21'
 what = 'an item is blamed after it was refused once'
 file = 'crates/batchwright/src/chunk/write.rs'
-find = '} else if !refused {'
-replace = '} else if false {'
+find = 'Refused::Never => false,'
+replace = 'Refused::Never => true,'
 test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_on_its_own_before_it_is_blamed'
 
 [[change]]
@@ -456,7 +456,7 @@ rule = 'R21'
 what = 'an item is blamed although something else came between the two times it was refused'
 file = 'crates/batchwright/src/chunk/write.rs'
 find = '''
-                    refused = false;
+                    refused = Refused::Never;
                     is_plain = true;'''
 replace = '                    is_plain = true;'
 test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed'
@@ -465,9 +465,24 @@ test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_in_a_row_befor
 rule = 'R21'
 what = 'an item is blamed for what the database only says behind a savepoint'
 file = 'crates/batchwright/src/chunk/write.rs'
-find = '(refused, is_plain) = (true, true);'
-replace = '(refused, is_plain) = (true, false);'
+find = '''
+                    is_plain = true;
+                    continue;
+                }
+                self.set_only'''
+replace = '''
+                    continue;
+                }
+                self.set_only'''
 test = 'batchwright-testkit::chunks::r21_an_item_that_is_only_refused_behind_a_savepoint_is_written'
+
+[[change]]
+rule = 'R21'
+what = 'a refusal counts although it can come from the savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Refused::Behind => self.savepoints == Savepoints::Work,'
+replace = 'Refused::Behind => true,'
+test = 'batchwright-testkit::chunks::r21_a_refusal_that_can_come_from_the_savepoint_is_not_the_first_of_two'
 
 [[change]]
 rule = 'R21'
@@ -489,8 +504,8 @@ test = 'batchwright-testkit::chunks::r21_what_a_writer_says_itself_ends_the_sear
 rule = 'R21'
 what = 'every chunk has a savepoint'
 file = 'crates/batchwright/src/chunk/write.rs'
-find = 'let wants_savepoint = search.is_on && self.has_savepoints && !is_plain;'
-replace = 'let wants_savepoint = self.has_savepoints && !is_plain;'
+find = 'let wants_savepoint = search.is_on && self.savepoints != Savepoints::Off && !is_plain;'
+replace = 'let wants_savepoint = self.savepoints != Savepoints::Off && !is_plain;'
 test = 'batchwright-testkit::chunks::r21_a_chunk_without_bad_items_has_no_savepoint'
 
 [[change]]
