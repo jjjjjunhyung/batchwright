@@ -1862,7 +1862,8 @@ fn r8_a_step_that_has_failed_has_failed_under_all_names_or_under_none() {
             let steps = db.of("batchwright_step");
             let begun = undecided(its.run, its.start, other, fails);
             steps.insert_one(begun).await.expect("no step");
-            let (client, decides) = db.line(on!("update", step)).await;
+            // The step is there by then, and now one of the two becomes another name for the other one.
+            let (client, decides) = db.line("$unset").await;
             let late = db.store_of(&client);
             decides.hold();
             let (at, formerly) = (its.at(fails), [other.to_owned()]);
