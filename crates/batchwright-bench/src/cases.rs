@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
@@ -177,8 +177,10 @@ fn write_file(path: &Path, rows: i64, has_bad: bool) -> io::Result<()> {
 
 impl<D: Db> Bench<D> {
     pub async fn new(db: D, sizes: Sizes) -> Result<Self> {
-        // The tests for both databases are one process.
-        let folder = format!("batchwright-bench-{}-{}", D::SCHEME, std::process::id());
+        // The tests for all databases are one process.
+        static FOLDERS: AtomicU32 = AtomicU32::new(0);
+        let (process, number) = (std::process::id(), FOLDERS.fetch_add(1, Relaxed));
+        let folder = format!("batchwright-bench-{process}-{number}");
         let folder = std::env::temp_dir().join(folder);
         std::fs::create_dir_all(&folder)?;
         write_file(&folder.join("rows.csv"), sizes.rows, false)?;
