@@ -6,6 +6,9 @@
 //!
 //! Every statement says by which index it goes. The server would choose by what it knows about the tables, and it knows nothing of a step
 //! that was split a moment ago.
+//!
+//! No statement lets the server put a long text aside, as with a list that is sorted after a join, or in a `select` inside of another one.
+//! MariaDB makes a table on its disk for that. This takes ten times as long, and the server has ended once while it threw such a table away.
 
 use super::connections::COMMIT;
 use crate::store::{HUNDRED_YEARS, RunQuery};
@@ -560,7 +563,7 @@ pub(crate) fn find() -> String {
     with_details("job = ? and `key` = ?", "round desc", 1)
 }
 
-/// The first of these runs, with their starts and what was done in them.
+/// The first of these runs, with their starts and what was done in them. They are found and sorted by their numbers alone.
 fn with_details(these: &str, order: &str, most: u32) -> String {
     let times = [
         "r.created_at",
@@ -587,12 +590,13 @@ fn with_details(these: &str, order: &str, most: u32) -> String {
             (select count(*) from batchwright_start b where b.run = r.run and {IS_ALIVE}),
             (select count(*) from batchwright_start b where b.run = r.run),
             s.start, s.host, {start_began}, {start_seen}, {start_ended}, {is_alive}, s.ending, s.failure, {unblocked}
-        from (select * from batchwright_run r where {these} order by {order} limit {most}) as r
+        from (select run from batchwright_run r where {these} order by {order} limit {most}) as found
+        straight_join batchwright_run r on r.run = found.run
         left join batchwright_start s on s.start = (
             select b.start from batchwright_start b where b.run = r.run
             order by {IS_ALIVE} desc, if({IS_ALIVE}, seen_at, null) desc, began_at desc, start desc limit 1
         )
-        order by r.{order}"
+        order by found.run desc"
     )
 }
 
@@ -640,9 +644,11 @@ on duplicate key update seen_at = values(seen_at), ended_at = values(ended_at), 
 pub(crate) fn done(run: i64, step: &str) -> String {
     let step = text(step);
     format!(
-        "select s.parts, p.parts, p.done, p.output, {SUMMED}, s.failure, s.renamed_to
+        "select s.parts, p.parts, p.done,
+            if(s.parts = 1, (select output from batchwright_part where run = {run} and step = {step} and part = 0), null),
+            {SUMMED}, s.failure, s.renamed_to
         from batchwright_step s left join (
-            select count(*) as parts, cast(coalesce(sum(done), 0) as signed) as done, min(output) as output, {SUMS}
+            select count(*) as parts, cast(coalesce(sum(done), 0) as signed) as done, {SUMS}
             from batchwright_part where run = {run} and step = {step}
         ) p on true
         where s.run = {run} and s.step = {step}"
@@ -654,8 +660,8 @@ const SUMS: &str = "cast(coalesce(sum(`read`), 0) as signed) as `read`, cast(coa
     cast(coalesce(sum(rejected), 0) as signed) as rejected, cast(coalesce(sum(in_doubt), 0) as signed) as in_doubt";
 const SUMMED: &str = "p.`read`, p.written, p.rejected, p.in_doubt";
 
-/// The steps of the run, without what is known about their leases. The parts are added up by themselves, because with some modes of the
-/// session a server takes no column beside a sum.
+/// The steps of the run in any order, without what is known about their leases. The parts are added up by themselves, because with some modes
+/// of the session a server takes no column beside a sum.
 pub(crate) fn steps(run: i64) -> String {
     let [created, saved] = ["s.created_at", "max(saved_at)"].map(since_1970);
     format!(
@@ -663,7 +669,7 @@ pub(crate) fn steps(run: i64) -> String {
         from batchwright_step s left join (
             select step, cast(sum(done) as signed) as done, {SUMS}, {saved} as saved from batchwright_part where run = {run} group by step
         ) p on p.step = s.step
-        where s.run = {run} and s.renamed_to is null order by s.created_at, s.step"
+        where s.run = {run} and s.renamed_to is null"
     )
 }
 

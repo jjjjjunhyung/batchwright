@@ -988,6 +988,22 @@ test = 'batchwright::mysql::on_mariadb::the_engine_works_whatever_the_modes_of_t
 
 [[change]]
 rule = 'R33'
+what = 'MariaDB: a list of runs needs a table on the disk of the server'
+file = 'crates/batchwright/src/mysql/statements.rs'
+find = 'from (select run from batchwright_run r where {these}'
+replace = 'from (select r.* from batchwright_run r where {these}'
+test = 'batchwright::mysql::on_mariadb::r33_no_question_makes_a_table_on_the_disk_of_the_server'
+
+[[change]]
+rule = 'R7'
+what = 'MariaDB: the result of a step needs a table on the disk of the server'
+file = 'crates/batchwright/src/mysql/statements.rs'
+find = '(select output from batchwright_part where run = {run} and step = {step} and part = 0)'
+replace = '(select max(output) from (select output from batchwright_part where run = {run} and step = {step} limit 9) as x)'
+test = 'batchwright::mysql::on_mariadb::r33_no_question_makes_a_table_on_the_disk_of_the_server'
+
+[[change]]
+rule = 'R33'
 what = 'MySQL: what was set aside in a run stays when it is deleted'
 file = 'crates/batchwright/src/mysql/statements.rs'
 find = '"start", "step", "part", "lease", "reject", "work", "mark", "run",'

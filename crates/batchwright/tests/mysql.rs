@@ -116,6 +116,7 @@ on_both! {
     r21_the_savepoints_of_a_writer_are_its_own
     r20_a_writer_that_goes_on_in_another_transaction_is_not_called_again
     r33_a_time_is_the_same_in_every_time_zone
+    r33_no_question_makes_a_table_on_the_disk_of_the_server
 }
 
 /// These take the time that they need.
@@ -3629,4 +3630,63 @@ async fn r33_a_time_is_the_same_in_every_time_zone(db: &My) {
             sleep(3 * SHORT).await;
         }
     }
+}
+
+/// MariaDB writes a table of its own to the disk if it has to put long texts aside for a question. That takes ten times as long, and once the
+/// server has ended while it threw such a table away. A job needs none, and neither does whoever looks at it. The store uses the same session
+/// for everything here.
+async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
+    let store = db.store(one_connection());
+    let on_disk = async || {
+        let mut tx = begin(&store, MINUTE).await;
+        let status = "show session status like 'Created_tmp_disk_tables'";
+        let row = sqlx::raw_sql(status).fetch_one(&mut *tx).await;
+        store.rollback(tx).await;
+        sqlx::Row::get::<String, _>(&row.expect("no answer"), 1)
+    };
+    let job = async |fails: bool| {
+        let work = async |cx: Cx<MysqlTx>| {
+            let text = cx
+                .step("text")
+                .run(async |_| Ok("a text".repeat(1000)))
+                .await?;
+            let parts = cx.step("parts").parts(async || Ok(vec![0, 10]));
+            let each = async |part: Part<MysqlTx>, first: i64| {
+                let rows = part.step("rows").read(records(first + 1..=first + 5));
+                let rows = rows.chunks(2).max_rejects(1).map(async |n| match n % 10 {
+                    3 => Err("it is a bad one".into()),
+                    _ => Ok(n),
+                });
+                rows.write(insert).await?;
+                Ok(())
+            };
+            parts.each(1, each).await?;
+            match fails {
+                true => Err("it is broken".into()),
+                false => Ok(text),
+            }
+        };
+        Job::new("whole", 1).run(&store, work).await
+    };
+    let mut wrong = vec![];
+    for (call, _) in rights_of_calls() {
+        let run = run_for_calls(&store, &call).await.expect(&call);
+        if ["again(..)", "delete(..)"].contains(&&*call) {
+            store.abandon("job", &call).await.expect(&call);
+        }
+        let before = on_disk().await;
+        if call == "a start" {
+            job(true).await.expect_err("it is broken");
+            for _ in 1..=2 {
+                let _ = job(false).await.expect("nothing is broken");
+            }
+        } else {
+            make_call(&store, &call, &call, run).await.expect(&call);
+        }
+        let after = on_disk().await;
+        if after != before {
+            wrong.push(format!("{call}: {before} before, {after} after"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

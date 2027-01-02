@@ -958,7 +958,13 @@ impl Store for Mysql {
                         step,
                     })
                 };
-                answers[0].rows.iter().map(info).collect()
+                let mut steps = answers[0]
+                    .rows
+                    .iter()
+                    .map(info)
+                    .collect::<Result<Vec<_>>>()?;
+                steps.sort_by(|a, b| (a.created_at, &a.step).cmp(&(b.created_at, &b.step)));
+                Ok(steps)
             }))
         })
     }
