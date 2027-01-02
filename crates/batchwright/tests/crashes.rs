@@ -1,19 +1,24 @@
 //! Jobs whose process dies at every moment, on real databases (R39). What such a test finds is in `testing.rs`. This is about what only a
 //! server can do: it undoes the transactions of the dead and lets their leases run out.
 //!
-//! `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB` are the addresses of the servers. Without one of them its tests are skipped.
+//! `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB` are the addresses of the servers, and [`my`] says where those of MySQL and MariaDB are. Without
+//! one of them its tests are skipped.
+
+mod my;
 
 use batchwright::mongodb::{Mongo, MongoTx};
+use batchwright::mysql::MysqlTx;
 use batchwright::postgres::{Pg, PgTx};
 use batchwright::store::Store;
 use batchwright::testing::{Crash, at_every_crash, chunks};
 use batchwright::{Cx, Job, Part, Result, list};
-use batchwright_testkit::conformance::{new_name, server};
+use batchwright_testkit::conformance::{Database, new_name, server};
 use futures_util::FutureExt;
 use mongodb::Client;
 use mongodb::bson::{Document, doc};
+use my::My;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgPool, QueryBuilder};
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
 use tokio::sync::Barrier;
@@ -91,9 +96,8 @@ async fn import<S: Store + Clone>(
     let _ = crash.run(program).await?;
     let run = store.find("import", &crash.number().to_string()).await?;
     let run = run.ok_or("there is no run")?;
-    // In MongoDB the first of the two is from the clock of this computer, and can be a little ahead.
     let ended = run.ended_at.ok_or("it is open")?;
-    let took = ended.duration_since(run.created_at).unwrap_or_default();
+    let took = ended.duration_since(run.created_at)?;
     assert!(took < LEASE, "{took:?}");
     Ok(())
 }
@@ -212,6 +216,74 @@ async fn r39_one_chunk_on_postgresql() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+on_both! {
+    r39_the_server_undoes_what_the_dead_has_not_saved
+    r39_finds_rows_in_a_table_without_transactions
+    r39_one_chunk_is_saved_and_no_other
+}
+
+async fn insert_into(tx: &mut MysqlTx, table: &str, rows: &[i64]) -> Result<()> {
+    let mut insert = QueryBuilder::new(format!("insert into `{table}` (id) "));
+    insert.push_values(rows, |mut row, id| {
+        row.push_bind(*id);
+    });
+    insert.build().execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn r39_the_server_undoes_what_the_dead_has_not_saved(db: &My) {
+    let store = db.process().await;
+    let crashes = at_every_crash(async |crash| {
+        db.run("delete from `rows`").await;
+        let write = async |tx: &mut MysqlTx, new: &[i64]| insert_into(tx, "rows", new).await;
+        import(&store, &crash, write).await?;
+        assert_eq!(db.rows().await, [10, 11, 12, 20, 21, 22]);
+        Ok(())
+    });
+    assert!(crashes.await > 30);
+}
+
+/// The transaction is undone, and the rows stay all the same.
+async fn r39_finds_rows_in_a_table_without_transactions(db: &My) {
+    let store = db.process().await;
+    db.run("create table twins (id bigint not null) engine = myisam")
+        .await;
+    let text = said(async |crash| {
+        db.run("delete from twins").await;
+        let job = async |cx: Cx<MysqlTx>| {
+            let new = cx.step("load").read(list("rows", vec![1_i64, 2, 3]));
+            let write = async |tx: &mut MysqlTx, rows: &[i64]| insert_into(tx, "twins", rows).await;
+            new.chunks(2).write(write).await?;
+            Ok(())
+        };
+        let _ = crash
+            .run(async || Job::new("import", crash.number()).run(&store, job).await)
+            .await?;
+        assert_eq!(db.ask("select count(*) from twins").await, 3);
+        Ok(())
+    })
+    .await;
+    let when = "the process died right before the 1st chunk of `load` was saved.";
+    assert!(text.contains(when) && text.contains("left: 5"), "{text}");
+}
+
+async fn r39_one_chunk_is_saved_and_no_other(db: &My) {
+    let store = db.process().await;
+    for first in [1, 11] {
+        let work = async |cx: Cx<MysqlTx>| {
+            let new = list("rows", vec![first, first + 1, first + 2]);
+            let new = cx.step("load").read(new).chunks(2);
+            new.write(async |tx, rows| insert_into(tx, "rows", rows).await)
+                .await?;
+            Ok(())
+        };
+        let run = chunks(&store, 1, work).await.expect("it has an error");
+        let did = (run.counts.read, run.counts.written, run.at_work);
+        assert_eq!(did, (2, 2, 0));
+    }
+    assert_eq!(db.rows().await, [1, 2, 11, 12]);
 }
 
 #[tokio::test]

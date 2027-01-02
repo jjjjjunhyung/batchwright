@@ -99,6 +99,7 @@
 //! each item arrives once or more often. With [`Doubt::Record`](crate::Doubt::Record) it arrives once or is in doubt, and then it is among the
 //! [`rejects`](Store::rejects) of the run.
 #![cfg_attr(feature = "postgres", doc = include_str!("testing/postgres.md"))]
+#![cfg_attr(feature = "mysql", doc = include_str!("testing/mysql.md"))]
 #![cfg_attr(feature = "mongodb", doc = include_str!("testing/mongodb.md"))]
 //!
 //! # One step, or one chunk
