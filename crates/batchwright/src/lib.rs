@@ -170,7 +170,8 @@ mod chunk;
 mod each;
 mod error;
 mod files;
-#[cfg(any(doc, doctest))]
+// Its chapters can get other names, so tools/public_functions.py compares two versions without it.
+#[cfg(all(any(doc, doctest), not(without_guide)))]
 pub mod guide;
 mod held;
 mod job;
