@@ -23,6 +23,8 @@ struct Scene {
     folder: PathBuf,
     service: String,
     _service: Child,
+    /// It is asked every few milliseconds, and a connection for each question would be too many.
+    client: reqwest::Client,
 }
 
 impl Scene {
@@ -58,6 +60,7 @@ impl Scene {
             folder,
             service: service_address,
             _service: service,
+            client: reqwest::Client::new(),
         };
         let mut prepare = scene.settle();
         prepare.arg("prepare").env("DATABASE_URL", &scene.db.url);
@@ -79,13 +82,8 @@ impl Scene {
 
     /// What the service has taken.
     async fn taken(&self) -> Value {
-        let answer = reqwest::get(&self.service)
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        serde_json::from_str(&answer).unwrap()
+        let answer = self.client.get(&self.service).send().await.unwrap();
+        answer.json().await.unwrap()
     }
 
     async fn is_sending(&self, more: u64) -> bool {
@@ -202,9 +200,11 @@ async fn a_night_without_a_file_is_made_up_for() {
     let batch = async |command: &[&str]| run(scene.settle().arg("batch").args(command)).await;
     let text = batch(&["show", "settle", &scene.days[0]]).await.with(0);
     assert!(text.contains("No such file"), "{text}");
-    batch(&["check", "--late", "settle=1h"]).await.with(0);
-    let text = batch(&["check", "--unclean"]).await.with(2);
-    assert!(text.contains(&scene.days[1]), "{text}");
+    batch(&["check", "--late", "settle=26h"]).await.with(0);
+    let check = "check --late settle=26h --idle 0s --unclean --since 1d";
+    let text = batch(&Vec::from_iter(check.split(' '))).await.with(2);
+    // Nobody works on the first day, and the second one is settled without one order.
+    assert!(scene.days.iter().all(|day| text.contains(day)), "{text}");
 
     // A day that somebody has given up stays as it is, until somebody wants it again.
     let day = &*scene.days[0];

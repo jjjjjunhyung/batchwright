@@ -10,9 +10,13 @@
 //! that has failed, or in which nobody has started anything, is made up for by the next one. So whoever has repaired something starts
 //! the same program again, and there is no command for a single day.
 //!
-//! How it ends tells Kubernetes what to do: 0 is good, 75 means start it again later, and 78 that somebody has to look at it first. But nobody
-//! hears from a job that was never started. So let something else ask now and then, such as every hour:
-//! `settle batch check --late settle=26h --unclean --since 1d`. It ends with 2 if something is not well.
+//! How it ends tells Kubernetes what to do: 0 is good, 75 means start it again later, and 78 that somebody has to look at it first.
+//!
+//! But nobody hears from a job that was never started. So let something else ask every hour, with the same program:
+//!
+//! ```sh
+//! settle batch check --late settle=26h --idle 1h --unclean --since 1d    # ends with 2 if something is not well
+//! ```
 
 mod settle;
 
