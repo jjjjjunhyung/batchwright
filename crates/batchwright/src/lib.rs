@@ -82,7 +82,7 @@
 //! | Write into the database | [`write`](Reading::write), and [`write_each`](Reading::write_each) for input with many bad items |
 //! | Write a file | [`write_to`](Reading::write_to) with an [`OutFile`] |
 //! | Send items to a service or a broker | [`send_one`](Reading::send_one) with a call for each, [`send_each`](Reading::send_each) and [`send`](Reading::send) with one for many. [`Doubt`] says what becomes of those without an answer |
-//! | Skip bad items | [`max_rejects`](Reading::max_rejects) or [`max_reject_share`](Reading::max_reject_share), and [`keep_rejected`](Reading::keep_rejected) for a look at them later. With [`bad`] and [`fatal`] a function says who is to blame |
+//! | Skip bad items, which is called to set them aside here | [`max_rejects`](Reading::max_rejects) or [`max_reject_share`](Reading::max_reject_share), and [`keep_rejected`](Reading::keep_rejected) for a look at them later. With [`bad`] and [`fatal`] a function says who is to blame |
 //! | Retry | The engine does so by itself if the database is away or a connection was lost. For everything else a function says [`passing`]. [`tries`](Reading::tries), [`Job::patience`] and [`Job::pauses`] set how often and for how long |
 //! | Be faster | [`chunks`](Reading::chunks), [`at_once`](Reading::at_once), [`parts`](Step::parts), [`ahead`](Reading::ahead), the [`pieces`](Lines::pieces) of a file, and the same job in more processes |
 //! | End in time | [`Job::stop_on_signals`] and [`Job::stop_within`], and [`Error::exit_code`] for whoever has started the program |

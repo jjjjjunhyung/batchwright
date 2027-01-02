@@ -149,6 +149,16 @@ class Documents(unittest.TestCase):
         first_job = read(GUIDE / "first_job.md")
         self.assertEqual(one(r"You need Rust ([\d.]+\d) or newer", first_job), tested["postgres"])
 
+    def test_the_drivers_are_those_of_the_manifest(self):
+        needed = tomllib.loads(read(CRATE / "Cargo.toml"))["dependencies"]
+        sqlx, mongodb = ([int(number) for number in needed[name]["version"].split(".")] for name in ["sqlx", "mongodb"])
+        for path, text in self.pages.items():
+            # In words, and in a manifest to copy.
+            for said in re.findall(r"\bsqlx\)? 0\.(\d+)", text) + re.findall(r'^sqlx = \{ version = "0\.(\d+)', text, re.MULTILINE):
+                self.assertEqual(int(said), sqlx[1], path)
+            for said in re.findall(r"official driver\S* (\d+)\b", text):
+                self.assertEqual(int(said), mongodb[0], path)
+
     def test_the_tables_have_the_version_on_their_page(self):
         version, additions = re.search(r"^Version (\d+), with (\d+) addition", read(ROOT / "docs/tables.md"), re.MULTILINE).groups()
         for store in ["postgres", "mysql", "mongodb"]:
