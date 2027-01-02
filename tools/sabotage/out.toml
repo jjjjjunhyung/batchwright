@@ -563,9 +563,25 @@ test = 'batchwright-testkit::out::r34_a_panic_of_a_function_of_the_file_ends_the
 rule = 'R6'
 what = 'what only a newer version can have noted about a file is passed over'
 file = 'crates/batchwright/src/store.rs'
-find = 'Some(field) => Err(too_old(&format!("a note about a file with `{field}`"))),'
-replace = 'Some(field) if field.is_empty() => Err(too_old("a note about a file")),'
+find = 'match unknown(file, &OF_A_FILE) {'
+replace = 'match unknown(file, &OF_A_FILE).filter(|_| false) {'
 test = 'batchwright-testkit::out::r6_a_file_of_a_newer_version_is_left_alone'
+
+[[change]]
+rule = 'R6'
+what = 'a note about a file without its name is one'
+file = 'crates/batchwright/src/store.rs'
+find = 'None if !file["name"].is_string() =>'
+replace = 'None if file["name"].is_object() =>'
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
+
+[[change]]
+rule = 'R6'
+what = 'a note can be about a file and about sent items'
+file = 'crates/batchwright/src/store.rs'
+find = 'note.len() > 1'
+replace = 'note.len() > 9'
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
 
 [[change]]
 rule = 'R4'
@@ -573,7 +589,7 @@ what = 'a step that writes a file cannot be left out'
 file = 'crates/batchwright/src/store.rs'
 find = 'None if note.get("file").is_some() => check_file(note),'
 replace = 'None if note.get("file").is_some() => Err(too_old("a note about a file")),'
-test = 'batchwright-testkit::conformance::in_memory::r34_a_file_that_was_begun_leaves_no_item_in_doubt'
+test = 'batchwright-testkit::conformance::r34_a_file_that_was_begun_leaves_no_item_in_doubt'
 
 [[change]]
 rule = 'R26'
