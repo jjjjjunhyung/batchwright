@@ -1,0 +1,25 @@
+[package]
+name = "batchwright-guide"
+description = "Runs the examples of the documentation on real databases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# What the examples use, by the names that they have in a program of somebody else.
+[dependencies]
+batchwright = { workspace = true, features = ["mongodb", "mysql", "postgres", "testing"] }
+futures-util.workspace = true
+mongodb = "3.11"
+serde.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "mysql", "postgres", "runtime-tokio"] }
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+batchwright-testkit.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

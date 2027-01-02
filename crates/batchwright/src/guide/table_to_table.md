@@ -359,9 +359,23 @@ several parts at the same time, and each part has its own rows, its own position
 ```rust,no_run
 # use batchwright::{Cx, Result, postgres::{Pg, PgTx, rows}};
 # #[derive(sqlx::FromRow)] struct Order { id: i64, product: i64, pieces: i64 }
-# struct Sale;
-# async fn with_prices(store: &Pg, orders: Vec<Order>) -> Result<Vec<Result<Sale>>> { Ok(vec![]) }
-# async fn save(tx: &mut PgTx, sales: &[Sale]) -> Result<()> { Ok(()) }
+# struct Sale { order_id: i64, amount: i64 }
+# async fn with_prices(store: &Pg, orders: Vec<Order>) -> Result<Vec<Result<Sale>>> {
+#     let products: Vec<_> = orders.iter().map(|order| order.product).collect();
+#     let prices = sqlx::query_as("select id, price from product where id = any($1)").bind(products);
+#     let prices: std::collections::HashMap<i64, i64> = prices.fetch_all(store.pool()).await?.into_iter().collect();
+#     let sales = orders.iter().map(|order| {
+#         let price = prices.get(&order.product).ok_or("there is no such product")?;
+#         Ok(Sale { order_id: order.id, amount: price * order.pieces })
+#     });
+#     Ok(sales.collect())
+# }
+# async fn save(tx: &mut PgTx, sales: &[Sale]) -> Result<()> {
+#     let (orders, amounts): (Vec<_>, Vec<_>) = sales.iter().map(|sale| (sale.order_id, sale.amount)).unzip();
+#     let sql = "insert into sale (order_id, amount) select * from unnest($1::bigint[], $2::bigint[])";
+#     sqlx::query(sql).bind(orders).bind(amounts).execute(&mut **tx).await?;
+#     Ok(())
+# }
 # async fn job(cx: Cx<PgTx>, store: &Pg) -> Result<()> {
 # let run = cx.run();
 // A hundred ranges of `id`s with about as many orders in each.
@@ -410,8 +424,13 @@ time:
 ```rust,no_run
 # use batchwright::{Cx, Result, postgres::{Pg, PgTx, rows}};
 # #[derive(sqlx::FromRow)] struct Order { id: i64, product: i64, pieces: i64 }
-# async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> { Ok(()) }
-# async fn job(cx: Cx<PgTx>, store: &Pg, day: &str) -> Result<()> {
+# async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
+#     let (orders, pieces): (Vec<_>, Vec<_>) = orders.iter().map(|order| (order.id, order.pieces)).unzip();
+#     let sql = "insert into sale (order_id, amount) select * from unnest($1::bigint[], $2::bigint[])";
+#     sqlx::query(sql).bind(orders).bind(pieces).execute(&mut **tx).await?;
+#     Ok(())
+# }
+# async fn job(cx: Cx<PgTx>, store: &Pg) -> Result<()> {
 # let orders = rows::<Order>(store, "select id, product, pieces from orders").key("id");
 // It stands right behind `read`. At most 2000 rows wait for their chunk.
 cx.step("sales").read(orders).ahead(2000).chunks(1000).write(save).await?;
