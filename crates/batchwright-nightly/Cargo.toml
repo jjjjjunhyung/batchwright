@@ -1,0 +1,27 @@
+[package]
+name = "batchwright-nightly"
+description = "Loads the downloads of a day from crates.io, every night, while tools/nightly.py kills it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["mysql"]
+# The folder `last` builds the same program with the version that is published, which has this from 1.0.0 on. Apart from it nothing can be
+# used here that only one of the two has.
+mysql = ["batchwright/mysql", "sqlx/mysql"]
+
+[dependencies]
+batchwright = { workspace = true, features = ["mongodb", "postgres"] }
+futures-util.workspace = true
+mongodb = "3.11"
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

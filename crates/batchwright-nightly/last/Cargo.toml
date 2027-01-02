@@ -1,0 +1,37 @@
+[package]
+name = "batchwright-nightly-last"
+description = "The program that loads the downloads of a day, with the batchwright that is published"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jjjjjunhyung/batchwright"
+publish = false
+
+# A workspace of its own, because the other one has the batchwright of this repository.
+[workspace]
+
+[[bin]]
+name = "batchwright-nightly-last"
+path = "../src/main.rs"
+
+[features]
+# That of the crate has to be turned on with it, and it has one from 1.0.0 on. tools/nightly.py does so if the version in the lock file is
+# new enough.
+mysql = ["sqlx/mysql"]
+
+[dependencies]
+# The last one that is no candidate. `cargo update batchwright` brings it in when there is a newer one, as nightly.yml does.
+batchwright = { version = "*", features = ["mongodb", "postgres"] }
+futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
+mongodb = "3.11"
+serde = { version = "1.0.221", features = ["derive"] }
+serde_json = { version = "1.0.142", features = ["float_roundtrip"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.47", features = ["full"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"

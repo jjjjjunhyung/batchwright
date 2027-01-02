@@ -1,0 +1,325 @@
+# Changes to operate.rs, operate/*.rs and words.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R40'
+what = 'an alarm hears that all is well although something is not'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'Ok(()) | Err(Trouble::NobodyReads) => Ok(NOT_WELL),'
+replace = 'Ok(()) | Err(Trouble::NobodyReads) => Ok(0),'
+test = 'batchwright-testkit::operate::r40_check_says_whether_all_is_well'
+
+[[change]]
+rule = 'R40'
+what = 'a job that nobody has ever started is not late'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = '''
+            if !in_time.is_empty() {
+'''
+replace = '''
+            let all = self.store.runs(&RunQuery::new().job(&**job)).await?;
+            if !in_time.is_empty() || all.is_empty() {
+'''
+test = 'batchwright-testkit::operate::r40_check_says_whether_all_is_well'
+
+[[change]]
+rule = 'R40'
+what = 'the run that was completed last is the one that began last'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'before.iter().max_by_key(|run| run.ended_at)'
+replace = 'before.first()'
+test = 'batchwright-testkit::operate::r40_check_says_whether_all_is_well'
+
+[[change]]
+rule = 'R40'
+what = 'an alarm hears for ever of a run that was completed long ago'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'RunQuery::new().unclean().completed_within(time);'
+replace = 'RunQuery::new().unclean().completed_within(time.max(Duration::MAX));'
+test = 'batchwright-testkit::operate::r40_check_says_whether_all_is_well'
+
+[[change]]
+rule = 'R40'
+what = 'a hundred runs look like all of them'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'if !json && is_full(&runs, &query) {'
+replace = 'if !json && runs.len() > 100 {'
+test = 'batchwright-testkit::operate::r40_check_says_if_there_can_be_more'
+
+[[change]]
+rule = 'R40'
+what = 'only the first thousand items are listed'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'if left == 0 || count < u64::from(some) {'
+replace = 'if left == 0 || count <= u64::from(some) {'
+test = 'batchwright-testkit::operate::r40_every_item_that_was_set_aside_is_listed'
+
+[[change]]
+rule = 'R40'
+what = 'starts that were refused hide the one that has failed'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'if starts.len() < some as usize || starts.iter().any(has_begun) {'
+replace = 'if starts.len() <= some as usize || starts.iter().any(has_begun) {'
+test = 'batchwright-testkit::operate::r40_an_operator_is_told_what_to_do'
+
+[[change]]
+rule = 'R40'
+what = 'what cannot be undone is done without a yes'
+file = 'crates/batchwright/src/operate/changes.rs'
+find = 'if yes {'
+replace = 'if yes || what.len() > 1 {'
+test = 'batchwright-testkit::operate::r40_what_cannot_be_undone_wants_a_yes'
+
+[[change]]
+rule = 'R40'
+what = 'runs are deleted without a yes'
+file = 'crates/batchwright/src/operate/changes.rs'
+find = 'if !yes {'
+replace = 'if !yes && age.is_zero() {'
+test = 'batchwright-testkit::operate::r40_what_cannot_be_undone_wants_a_yes'
+
+[[change]]
+rule = 'R40'
+what = 'a command that has done nothing looks as if it had'
+file = 'crates/batchwright/src/operate.rs'
+find = 'Err(Trouble::Wrong(_) | Trouble::NotSure(_)) => WRONG,'
+replace = '''
+Err(Trouble::Wrong(_)) => WRONG,
+        Err(Trouble::NotSure(_)) => 0,'''
+test = 'batchwright-testkit::operate::r40_what_cannot_be_undone_wants_a_yes'
+
+[[change]]
+rule = 'R40'
+what = 'an error of the database looks like wrong arguments'
+file = 'crates/batchwright/src/operate.rs'
+find = 'Err(Trouble::Error(_) | Trouble::Output(_)) => 1,'
+replace = 'Err(Trouble::Error(_) | Trouble::Output(_)) => WRONG,'
+test = 'batchwright-testkit::operate::r40_an_error_of_the_database_is_told_from_a_wrong_command'
+
+[[change]]
+rule = 'R40'
+what = 'a command fails if nobody reads all of its output'
+file = 'crates/batchwright/src/operate.rs'
+find = 'IoErrorKind::BrokenPipe => Trouble::NobodyReads,'
+replace = 'IoErrorKind::BrokenPipe => Trouble::Output(error),'
+test = 'batchwright-testkit::operate::r40_nobody_has_to_read_all_of_the_output'
+
+[[change]]
+rule = 'R40'
+what = 'an error can change what a terminal shows'
+file = 'crates/batchwright/src/operate.rs'
+find = 'let text = plain(&chain(error, |error| store.words(error)));'
+replace = 'let text = chain(error, |error| store.words(error));'
+test = 'batchwright-testkit::operate::r40_nothing_in_the_output_fools_a_terminal'
+
+[[change]]
+rule = 'R40'
+what = 'a check that looks for nothing says that all is well'
+file = 'crates/batchwright/src/operate/args.rs'
+find = 'if late.is_empty() && idle.is_none() && !unclean {'
+replace = 'if late.is_empty() && idle.is_none() && !unclean && since.is_some() {'
+test = 'batchwright-testkit::operate::r40_an_error_of_the_database_is_told_from_a_wrong_command'
+
+[[change]]
+rule = 'R40'
+what = 'an option that a command does not know is passed over'
+file = 'crates/batchwright/src/operate/args.rs'
+find = 'Some((option, _)) => Err(format!("{command} has no option `--{option}`")),'
+replace = 'Some(_) => Ok(()),'
+test = 'batchwright::lib::operate::args::tests::what_cannot_be_followed_is_refused'
+
+[[change]]
+rule = 'R40'
+what = 'a name that is copied into a shell is a command of its own'
+file = 'crates/batchwright/src/operate/lines.rs'
+find = '"_./:@%+=,-".contains(c)'
+replace = '"_./:@%+=,-$();` ".contains(c)'
+test = 'batchwright::lib::operate::lines::tests::r40_a_name_is_one_word_for_a_shell'
+
+[[change]]
+rule = 'R40'
+what = 'a key can change what a terminal shows'
+file = 'crates/batchwright/src/words.rs'
+find = '''
+c.is_control()
+        || matches!'''
+replace = '''
+c == '\0'
+        || matches!'''
+test = 'batchwright-testkit::operate::r40_nothing_in_the_output_fools_a_terminal'
+
+[[change]]
+rule = 'R40'
+what = 'a key can have itself read backwards'
+file = 'crates/batchwright/src/words.rs'
+find = '''
+| '\u{2028}'..='\u{202e}' |'''
+replace = '''
+| '\u{2028}'..='\u{2029}' |'''
+test = 'batchwright-testkit::operate::r40_nothing_in_the_output_fools_a_terminal'
+
+[[change]]
+rule = 'R40'
+what = 'JSON can change what a terminal shows'
+file = 'crates/batchwright/src/operate/json.rs'
+find = 'match is_trick(c) {'
+replace = '''
+match is_trick(c) && c == '\0' {'''
+test = 'batchwright-testkit::operate::r40_nothing_in_the_output_fools_a_terminal'
+
+[[change]]
+rule = 'R40'
+what = 'programs read another number of a run than the one in the tables'
+file = 'crates/batchwright/src/operate/json.rs'
+find = 'number.to_string().into()'
+replace = 'number.into()'
+test = 'batchwright-testkit::operate::r40_the_fields_for_programs_stay'
+
+[[change]]
+rule = 'R40'
+what = 'a field that programs read has another name'
+file = 'crates/batchwright/src/operate/json.rs'
+find = '"left_out": run.left_out'
+replace = '"without_result": run.left_out'
+test = 'batchwright-testkit::operate::r40_the_fields_for_programs_stay'
+
+[[change]]
+rule = 'R40'
+what = 'a run whose process is gone looks as if somebody worked on it'
+file = 'crates/batchwright/src/operate/text.rs'
+find = 'Some(last) if last.is_alive => Standing::AtWork(last),'
+replace = 'Some(last) if last.ending.is_none() => Standing::AtWork(last),'
+test = 'batchwright-testkit::operate::r40_an_operator_is_told_what_to_do'
+
+[[change]]
+rule = 'R40'
+what = 'a run is late by the clock of the computer that asks'
+file = 'crates/batchwright/src/operate.rs'
+find = 'let now = self.store.now().await?;'
+replace = 'let now = std::time::SystemTime::now();'
+test = 'batchwright-testkit::operate::r40_one_command_says_what_has_failed_in_the_night'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears that a part was given up'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'given_up.filter(|_| whole.run.state == "open")'
+replace = 'given_up.filter(|_| whole.run.state == "abandoned")'
+test = 'batchwright-testkit::operate::r40_an_operator_sees_which_part_was_given_up'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears that a run has to be unblocked'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'why.is_some_and(|why| why.contains("`unblock`"))'
+replace = 'why.is_some_and(|why| why.is_empty())'
+test = 'batchwright-testkit::operate::r40_an_operator_is_told_what_to_do'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears that nothing was saved for a long time'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'quiet.filter(|quiet| *quiet >= QUIET)'
+replace = 'quiet.filter(|quiet| *quiet >= QUIET * 99)'
+test = 'batchwright-testkit::operate::r40_an_operator_sees_which_part_was_given_up'
+
+[[change]]
+rule = 'R40'
+what = 'a step that has failed is lost among many that are done'
+file = 'crates/batchwright/src/operate/show.rs'
+find = '''
+            shown.retain(|step| step.done < step.parts || is_wrong(step));
+'''
+replace = ''
+test = 'batchwright-testkit::operate::r40_what_is_wrong_is_seen_among_many_steps'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears in which step a process has died'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'start.steps.iter().filter(|step| step.ending.is_none())'
+replace = 'start.steps.iter().filter(|step| step.ending.is_some())'
+test = 'batchwright-testkit::operate::r40_an_operator_is_told_what_to_do'
+
+[[change]]
+rule = 'R40'
+what = 'the time that a start took for a step is not shown'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'joined([done, where_time_went(work)], ". ")'
+replace = 'joined([done], ". ")'
+test = 'batchwright-testkit::operate::r40_one_command_says_what_has_failed_in_the_night'
+
+[[change]]
+rule = 'R40'
+what = 'a process that has saved something for an hour is shown as one that vanished at its first heartbeat'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'count_saves_as_heard(&mut run, &steps, &mut starts);'
+replace = 'let _ = count_saves_as_heard;'
+test = 'batchwright-testkit::operate::r40_a_process_was_alive_when_it_saved_something'
+
+[[change]]
+rule = 'R40'
+what = 'what one process has saved counts as a sign of life of another one that began later'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'were_there.max_by_key(|start| end_of(start))'
+replace = 'were_there.max_by_key(|start| start.began_at)'
+test = 'batchwright-testkit::operate::r40_what_others_save_is_no_sign_of_life'
+
+[[change]]
+rule = 'R40'
+what = 'a process of which nobody has heard is said to have vanished after some milliseconds'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'Ok(time) if time >= HARDLY_ANY =>'
+replace = 'Ok(time) =>'
+test = 'batchwright-testkit::operate::r40_a_process_was_alive_when_it_saved_something'
+
+[[change]]
+rule = 'R40'
+what = 'nobody sees how far a file is'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'joined([stands, counts(step.counts), in_files(step), saved], ", ")'
+replace = 'joined([stands, counts(step.counts), saved], ", ")'
+test = 'batchwright-testkit::operate::r40_an_operator_sees_how_far_a_file_is'
+
+[[change]]
+rule = 'R40'
+what = 'nobody sees that only the name of a file is missing'
+file = 'crates/batchwright/src/operate/show.rs'
+find = 'let whole = step.files.iter().filter(|file| file.whole).count();'
+replace = 'let whole = 0;'
+test = 'batchwright-testkit::operate::r40_an_operator_sees_how_far_a_file_is'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears what is left in the folder of a run that was given up'
+file = 'crates/batchwright/src/operate/show.rs'
+find = '''
+if !left.is_empty() {
+                what.push('''
+replace = '''
+if left.len() > 99 {
+                what.push('''
+test = 'batchwright-testkit::operate::r40_an_operator_sees_how_far_a_file_is'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears what it means to be in doubt'
+file = 'crates/batchwright/src/operate/looks.rs'
+find = 'are_in_doubt |= items.iter().any(|item| item.kind == "doubt");'
+replace = 'are_in_doubt |= items.iter().any(|item| item.kind == "doubtful");'
+test = 'batchwright-testkit::operate::r40_an_item_that_may_have_been_sent_is_told_from_one_that_was_not'
+
+[[change]]
+rule = 'R40'
+what = 'the kind and the reason of an item say the same'
+file = 'crates/batchwright/src/operate/text.rs'
+find = 'match ["send", "doubt"].contains(&kind) && reason.starts_with("it may have been sent") {'
+replace = 'match false {'
+test = 'batchwright-testkit::operate::r40_an_item_that_may_have_been_sent_is_told_from_one_that_was_not'
+
+[[change]]
+rule = 'R40'
+what = 'what 0.1.0 has recorded says twice that an item was not sent'
+file = 'crates/batchwright/src/operate/text.rs'
+find = 'let reason = reason.strip_prefix("nothing was sent: ").unwrap_or(reason);'
+replace = ''
+test = 'batchwright::lib::operate::text::tests::r40_a_reason_says_nothing_twice'

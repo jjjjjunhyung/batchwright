@@ -1,0 +1,9 @@
+{
+    "type": "record",
+    "name": "Order",
+    "fields": [
+        { "name": "id", "type": "long" },
+        { "name": "customer", "type": "string" },
+        { "name": "amount", "type": "long" }
+    ]
+}

@@ -1,0 +1,93 @@
+# Changes to store.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R13'
+what = 'a part is tried for ever'
+file = 'crates/batchwright/src/store.rs'
+find = 'pub const VANISHED_LIMIT: i32 = 5;'
+replace = 'pub const VANISHED_LIMIT: i32 = 30;'
+test = 'batchwright-testkit::parts::r13_a_part_that_kills_every_process_is_given_up_after_5_and_the_others_are_done'
+
+[[change]]
+rule = 'R15'
+what = 'a call of an operator may wait for longer than two minutes'
+file = 'crates/batchwright/src/store.rs'
+find = 'let limit = Duration::from_secs(120);'
+replace = 'let limit = Duration::from_secs(150);'
+test = 'batchwright::mongodb::r15_a_call_from_outside_of_a_start_does_not_wait_without_an_end'
+
+[[change]]
+rule = 'R15'
+what = 'what is written about sent items waits for functions that take hours'
+file = 'crates/batchwright/src/store.rs'
+find = 'place = urgent.acquire_owned() => place,'
+replace = 'place = std::future::pending() => place,'
+test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a call of an operator'
+file = 'crates/batchwright/src/store.rs'
+find = 'true => unavailable(what, error),'
+replace = 'true => refused(what, error),'
+test = 'batchwright-testkit::runs::r19_the_steps_of_a_completed_run_are_asked_for_again'
+
+[[change]]
+rule = 'R6'
+what = 'somebody ends a step although a newer version has noted more about its items'
+file = 'crates/batchwright/src/store.rs'
+find = '''
+pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {
+    check_note(note)?;'''
+replace = 'pub fn left_in_doubt(note: &Value) -> Result<Vec<Reject>, Error> {'
+test = 'batchwright-testkit::memory::r6_a_note_with_something_new_in_it_is_left_alone'
+
+[[change]]
+rule = 'R6'
+what = 'a note with something new in it is taken for an old one'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some(field) => Err(too_old(&format!("a note about sent items with `{field}`"))),'
+replace = '''
+Some(field) if field.is_empty() => Err(too_old("a note")),
+        Some(_) => Ok(()),'''
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
+
+[[change]]
+rule = 'R6'
+what = 'whoever goes on with a part passes over what a newer version has noted'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;'
+replace = 'let _ = check_note(note);'
+test = 'batchwright-testkit::forms::r6_a_note_of_a_newer_version_is_left_alone'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were refused count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some("refused" | "stopped")'
+replace = 'Some("stopped")'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were stopped count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some("refused" | "stopped")'
+replace = 'Some("refused")'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'starts that are still at work count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = '!start.is_alive && !matches!(start.ending'
+replace = '!matches!(start.ending'
+test = 'batchwright-testkit::max_starts::r37_starts_that_vanish_count_once_their_lease_is_over'
+
+[[change]]
+rule = 'R34'
+what = 'a file that somebody else writes is shown for the part that was refused because of it'
+file = 'crates/batchwright/src/store.rs'
+find = '(!is_refused).then_some(noted)'
+replace = '(!is_refused || file["bytes"] == 0).then_some(noted)'
+test = 'batchwright-testkit::memory::r34_an_operator_sees_how_far_a_file_is'

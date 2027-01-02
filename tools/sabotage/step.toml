@@ -1,0 +1,966 @@
+# Changes to step.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R4'
+what = 'a part is done although a step inside of it is not'
+file = 'crates/batchwright/src/step.rs'
+find = 'inside: Some(Inside {'
+replace = 'inside: false.then_some(Inside {'
+test = 'batchwright-testkit::runs::r4_a_run_is_not_completed_when_a_part_swallows_the_error_of_a_step_in_it'
+
+[[change]]
+rule = 'R4'
+what = 'the next start tries a step again without which the job went on'
+file = 'crates/batchwright/src/step.rs'
+find = 'if let Some(failure) = &done.failure {'
+replace = 'if let Some(failure) = done.failure.as_ref().filter(|_| false) {'
+test = 'batchwright-testkit::runs::r4_a_job_can_go_on_without_a_step_that_has_failed'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that was only stopped'
+file = 'crates/batchwright/src/step.rs'
+find = 'if !error.is_about_the_work() || is_done || shared.steps.is_done(&at.step) {'
+replace = 'if is_done || shared.steps.is_done(&at.step) {'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_after_any_error'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that another process has done'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(done) if done.failure.is_some() => done,'
+replace = 'Some(done) => done,'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_without_a_step_that_somebody_else_has_done'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on because of an error of another run'
+file = 'crates/batchwright/src/step.rs'
+find = 'error.step().filter(|step| step.start == shared.start);'
+replace = 'error.step();'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_after_any_error'
+
+[[change]]
+rule = 'R4'
+what = 'a job goes on without a step that a newer program has begun under another name'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(done) if done.renamed_to.is_some() => {'
+replace = 'Some(done) if done.renamed_to.is_some() && done.failure.is_some() => {'
+test = 'batchwright-testkit::steps::r8_an_older_program_cannot_go_on_without_a_step_that_a_newer_one_has_begun'
+
+[[change]]
+rule = 'R7'
+what = 'the result of a `run` is not kept'
+file = 'crates/batchwright/src/step.rs'
+find = 'output: Some(output.clone()),'
+replace = 'output: None,'
+test = 'batchwright-testkit::steps::r7_a_step_that_is_done_returns_what_it_returned_before_and_calls_nothing'
+
+[[change]]
+rule = 'R7'
+what = 'a step can have the name of one inside of a part'
+file = 'crates/batchwright/src/step.rs'
+find = ' && !name.contains(INSIDE)'
+replace = ''
+test = 'batchwright-testkit::steps::r7_a_step_cannot_have_the_name_of_one_inside_of_a_part'
+
+[[change]]
+rule = 'R7'
+what = 'the names inside of a part that comes back are used up'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        steps.free(&within);
+'''
+replace = ''
+test = 'batchwright-testkit::steps::r7_a_part_that_comes_back_to_a_process_can_use_its_names_again'
+
+[[change]]
+rule = 'R7'
+what = 'a result that JSON cannot hold is stored as nothing'
+file = 'crates/batchwright/src/step.rs'
+find = 'let output = stored(&value.await?).map_err(|e| held.unusable(e))?;'
+replace = 'let output = stored(&value.await?).unwrap_or_default();'
+test = 'batchwright-testkit::steps::r7_a_result_that_is_not_json_is_refused'
+
+[[change]]
+rule = 'R8'
+what = 'a new step waits for 5 seconds only'
+file = 'crates/batchwright/src/step.rs'
+find = 'const PATIENCE_FOR_OTHERS: Duration = Duration::from_secs(10);'
+replace = 'const PATIENCE_FOR_OTHERS: Duration = Duration::from_secs(5);'
+test = 'batchwright-testkit::steps::r8_a_new_step_waits_up_to_10_seconds_for_the_program_to_come_to_the_unfinished_one'
+
+[[change]]
+rule = 'R8'
+what = '`before` is ignored'
+file = 'crates/batchwright/src/step.rs'
+find = '!shared.steps.reached(&other.step) && !self.before.contains(&other.step)'
+replace = '!shared.steps.reached(&other.step)'
+test = 'batchwright-testkit::steps::r8_a_step_that_was_put_in_on_purpose_begins_at_once'
+
+[[change]]
+rule = 'R8'
+what = 'the steps the program has come to are held against a new one'
+file = 'crates/batchwright/src/step.rs'
+find = '!shared.steps.reached(&other.step) && !self.before.contains(&other.step)'
+replace = '!self.before.contains(&other.step)'
+test = 'batchwright-testkit::steps::r8_a_new_step_begins_when_the_program_has_come_to_the_unfinished_one'
+
+[[change]]
+rule = 'R8'
+what = '`before` does not work inside of a part'
+file = 'crates/batchwright/src/step.rs'
+find = 'self.before.push(format!("{}{name}", self.within));'
+replace = 'self.before.push(name.to_string());'
+test = 'batchwright-testkit::steps::r8_a_renamed_step_inside_of_a_part_stops_before_it_writes'
+
+[[change]]
+rule = 'R8'
+what = 'a new step is held against those in the first part and not against those in its own'
+file = 'crates/batchwright/src/step.rs'
+find = 'let mut open = shared.unfinished(&self.within, &[]).await?;'
+replace = 'let mut open = shared.unfinished(&self.within.replace("[1]", "[0]"), &[]).await?;'
+test = 'batchwright-testkit::steps::r8_an_unfinished_step_in_one_part_does_not_hold_up_another_part'
+
+[[change]]
+rule = 'R8'
+what = 'nobody looks for unfinished steps'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+let mut open = shared.unfinished(&self.within, &[]).await?;
+'''
+replace = '''
+let mut open = shared.unfinished(&self.within, &[]).await?;
+            open.clear();
+'''
+test = 'batchwright-testkit::steps::r8_a_renamed_step_stops_before_it_writes'
+
+[[change]]
+rule = 'R8'
+what = 'the 10 seconds end with what was seen before they were over'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                    if looked.saturating_duration_since(since) >= PATIENCE_FOR_OTHERS {
+                        too_long = Some(other.step);
+                        continue;
+                    }
+'''
+replace = '''
+                    let over = since.elapsed() + Duration::from_millis(200) >= PATIENCE_FOR_OTHERS;
+                    too_long = over.then_some(other.step);
+'''
+test = 'batchwright-testkit::steps::r8_a_new_step_hears_of_the_unfinished_one_until_the_10_seconds_are_over'
+
+[[change]]
+rule = 'R8'
+what = 'an answer about the unfinished step counts for the time when it comes, however old it is'
+file = 'crates/batchwright/src/step.rs'
+find = 'if looked.saturating_duration_since(since) >= PATIENCE_FOR_OTHERS {'
+replace = 'if since.elapsed() >= PATIENCE_FOR_OTHERS {'
+test = 'batchwright-testkit::steps::r8_an_old_answer_does_not_say_that_the_other_step_is_unfinished'
+
+[[change]]
+rule = 'R8'
+what = 'the 10 seconds begin while the first answer about the unfinished step is on its way'
+file = 'crates/batchwright/src/step.rs'
+find = 'let since = *left.get_or_insert_with(Instant::now);'
+replace = 'let since = *left.get_or_insert(looked);'
+test = 'batchwright-testkit::steps::r8_a_late_answer_does_not_count_the_time_when_the_other_step_had_an_owner'
+
+[[change]]
+rule = 'R8'
+what = 'a step is new although another process has begun it since'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                        too_long = Some(other.step);
+                        continue;
+'''
+replace = '''
+                        return Err(self.may_be_renamed(&other.step));
+'''
+test = 'batchwright-testkit::steps::r8_a_step_is_not_new_any_more_if_another_process_has_done_it_since'
+
+[[change]]
+rule = 'R8'
+what = 'an unfinished step that somebody works on is held against a new one'
+file = 'crates/batchwright/src/step.rs'
+find = 'let owned = open.iter().any(|other| other.owned);'
+replace = 'let owned = false;'
+test = 'batchwright-testkit::steps::r8_the_10_seconds_do_not_count_while_another_process_has_the_unfinished_step'
+
+[[change]]
+rule = 'R8'
+what = 'a step with a new name begins from the beginning'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        if self.formerly.is_empty() {
+            return Ok(false);'''
+replace = '''
+        if !self.formerly.is_empty() {
+            return Ok(false);'''
+test = 'batchwright-testkit::steps::r8_a_step_goes_on_under_the_name_that_the_run_knows'
+
+[[change]]
+rule = 'R8'
+what = 'the old name of a step is not looked for after a long split'
+file = 'crates/batchwright/src/step.rs'
+find = 'if is_here || self.formerly.is_empty() {'
+replace = 'if is_here || !inputs.is_empty() {'
+test = 'batchwright-testkit::steps::r8_a_step_is_not_split_under_its_new_name_after_an_older_process_has_done_it'
+
+[[change]]
+rule = 'R8'
+what = 'an older program takes a step for done that has another name now'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        if done.renamed_to.is_some() {
+            return Err(is_renamed(&self.at.step, done));'''
+replace = '''
+        if false {
+            return Err(is_renamed(&self.at.step, done));'''
+test = 'batchwright-testkit::steps::r8_an_older_program_does_not_begin_a_step_that_has_another_name_now'
+
+[[change]]
+rule = 'R8'
+what = 'a step is not looked for under its old name once an older program has completed the run'
+file = 'crates/batchwright/src/step.rs'
+find = '[ErrorKind::Changed, ErrorKind::Abandoned]'
+replace = '[ErrorKind::Changed; 2]'
+test = 'batchwright-testkit::steps::r8_two_versions_of_a_program_share_a_run_whatever_happens'
+
+[[change]]
+rule = 'R8'
+what = 'an older program begins a step without which the job has gone on'
+file = 'crates/batchwright/src/step.rs'
+find = 'store.fail(&at, shared.start, &failure, &formerly)'
+replace = 'store.fail(&at, shared.start, &failure, &formerly[..0])'
+test = 'batchwright-testkit::steps::r8_an_older_program_does_not_begin_a_step_that_the_newer_one_has_given_up'
+
+[[change]]
+rule = 'R9'
+what = 'the work of a `tx` is saved first, and its step is marked as done after that'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                        held.conclude(tx, worked, &save).await
+'''
+replace = '''
+                        let first = Save { seq: save.seq, ..Save::default() };
+                        let tried = held.conclude(tx, worked, &first).await;
+                        if matches!(tried, Tried::Saved) {
+                            save.seq += 1;
+                            held.save(&save).await?;
+                        }
+                        tried
+'''
+test = 'batchwright-testkit::steps::r9_the_work_of_a_tx_and_the_mark_of_its_step_are_saved_together'
+
+[[change]]
+rule = 'R9'
+what = 'a `run` is not told of an earlier owner'
+file = 'crates/batchwright/src/step.rs'
+find = 'let mut again = held.claim.again;'
+replace = 'let mut again = false;'
+test = 'batchwright-testkit::steps::r9_a_run_is_told_that_an_earlier_owner_may_have_done_its_work'
+
+[[change]]
+rule = 'R9'
+what = 'a `run` is always told that its work may be done'
+file = 'crates/batchwright/src/step.rs'
+find = 'let mut again = held.claim.again;'
+replace = 'let mut again = true;'
+test = 'batchwright-testkit::steps::r9_a_run_that_nobody_has_begun_is_not_told_so'
+
+[[change]]
+rule = 'R9'
+what = 'a `run` is not told of a try before this one'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                again = true;
+'''
+replace = '''
+                again |= false;
+'''
+test = 'batchwright-testkit::steps::r9_a_run_that_is_called_again_after_a_passing_error_is_told_so'
+
+[[change]]
+rule = 'R10'
+what = 'the function that makes the split is called by every start'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        (begun.split, begun.most_rejects) = (true, most_rejects);
+'''
+replace = '''
+        (begun.split, begun.most_rejects) = (true, most_rejects);
+        let _ = split().await;
+'''
+test = 'batchwright-testkit::parts::r10_the_first_split_is_used_by_every_later_start'
+
+[[change]]
+rule = 'R10'
+what = 'a split that failed is stored without parts'
+file = 'crates/batchwright/src/step.rs'
+find = '.persist(works, patience, what, split).await?;'
+replace = '.persist(works, patience, what, split).await.unwrap_or_default();'
+test = 'batchwright-testkit::parts::r10_a_split_that_failed_is_made_again'
+
+[[change]]
+rule = 'R10'
+what = 'a step that was split can become one that is not'
+file = 'crates/batchwright/src/step.rs'
+find = 'if held.claim.parts != 1 || !held.claim.input.is_null() => {'
+replace = 'if held.claim.parts == 0 => {'
+test = 'batchwright-testkit::parts::r10_a_step_cannot_become_one_that_is_split_and_the_other_way_round'
+
+[[change]]
+rule = 'R11'
+what = 'two workers of a process can have the same part'
+file = 'crates/batchwright/src/step.rs'
+find = 'failed.chain(self.busy.iter().copied()).collect()'
+replace = 'failed.collect()'
+test = 'batchwright-testkit::found::r11_a_process_does_not_take_a_part_it_still_works_on'
+
+[[change]]
+rule = 'R12'
+what = 'a process whose step was taken over fails'
+file = 'crates/batchwright/src/step.rs'
+find = 'Err(e) if e.kind() == ErrorKind::Lost => begun.lost(&held.claim).map(|()| None),'
+replace = 'Err(e) if e.kind() == ErrorKind::Lost => Err(e),'
+test = 'batchwright-testkit::parts::r12_an_owner_that_was_frozen_in_a_run_returns_what_its_successor_did'
+
+[[change]]
+rule = 'R12'
+what = 'a process whose part was taken over fails'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                Err(e) if e.kind() == ErrorKind::Lost => self.lost(&held.claim),
+'''
+replace = ''
+test = 'batchwright-testkit::steps::r7_a_part_that_comes_back_to_a_process_can_use_its_names_again'
+
+[[change]]
+rule = 'R12'
+what = 'a part is taken without a look at the steps before it'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            let seen = self.shared.steps.seen_done(&self.within);
+'''
+replace = '''
+            let seen = vec![];
+'''
+test = 'batchwright-testkit::parts::r12_no_part_is_worked_on_after_a_step_before_it_got_lost'
+
+[[change]]
+rule = 'R13'
+what = 'the error does not name the part that was given up'
+file = 'crates/batchwright/src/step.rs'
+find = 'Ok(Taken::Left(parts)) => given_up = parts,'
+replace = 'Ok(Taken::Left(_)) => given_up.clear(),'
+test = 'batchwright-testkit::parts::r13_a_part_that_kills_every_process_is_given_up_after_5_and_the_others_are_done'
+
+[[change]]
+rule = 'R13'
+what = 'a step that was given up looks like any other failure'
+file = 'crates/batchwright/src/step.rs'
+find = 'Ok(Taken::Left(given_up)) => Err(self.ends_with(self.given_up(&given_up)).await),'
+replace = 'Ok(Taken::Left(_)) => Err(self.error(ErrorKind::Database, " has lost its part")),'
+test = 'batchwright-testkit::parts::r13_a_step_that_kills_every_process_is_given_up'
+
+[[change]]
+rule = 'R14'
+what = 'a part that fails ends its step at once'
+file = 'crates/batchwright/src/step.rs'
+find = 'here.failed.push(Failure { part, error });'
+replace = 'return Err(error);'
+test = 'batchwright-testkit::parts::r14_a_failed_part_does_not_stop_the_others'
+
+[[change]]
+rule = 'R14'
+what = 'a part that failed is taken again by the same start'
+file = 'crates/batchwright/src/step.rs'
+find = 'let failed = self.failed.iter().map(|failure| failure.part);'
+replace = 'let failed = self.failed.iter().skip(1).map(|failure| failure.part);'
+test = 'batchwright-testkit::parts::r14_a_failed_part_is_not_taken_again_in_the_same_start'
+
+[[change]]
+rule = 'R14'
+what = 'the parts that were given up are not named next to those that failed'
+file = 'crates/batchwright/src/step.rs'
+find = 'errors.push(begun.given_up(&given_up));'
+replace = ''
+test = 'batchwright-testkit::parts::r14_a_failed_part_is_named_next_to_one_that_was_given_up'
+
+[[change]]
+rule = 'R14'
+what = 'an error after the work of a part is lost'
+file = 'crates/batchwright/src/step.rs'
+find = 'late.filter(Error::is_late)'
+replace = 'late.filter(|_| false)'
+test = 'batchwright-testkit::parts::r14_an_error_after_the_work_of_a_part_is_not_lost'
+
+[[change]]
+rule = 'R14'
+what = 'an error that all workers met is named by each of them'
+file = 'crates/batchwright/src/step.rs'
+find = 'errors.dedup_by_key(|e| self.shared.text(e));'
+replace = 'errors.retain(|e| !self.shared.text(e).is_empty());'
+test = 'batchwright-testkit::parts::r14_an_error_that_all_workers_met_is_named_once'
+
+[[change]]
+rule = 'R14'
+what = 'only ten errors after the work of a part are named'
+file = 'crates/batchwright/src/step.rs'
+find = 'late.iter().chain(others.iter().take(10))'
+replace = 'late.iter().take(10).chain(others.iter())'
+test = 'batchwright-testkit::parts::r14_every_part_with_an_error_after_its_work_is_named'
+
+[[change]]
+rule = 'R14'
+what = 'a step that is done cannot be tried again after an error'
+file = 'crates/batchwright/src/step.rs'
+find = 'begun.entered.allow_again();'
+replace = ''
+test = 'batchwright-testkit::parts::r14_a_step_can_be_tried_again_after_an_error_that_came_after_the_work'
+
+[[change]]
+rule = 'R15'
+what = 'the function that makes a split has no stall limit'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            () = clock.over() => {
+                let what = format!(": the function that splits'''
+replace = '''
+            () = clock.over(), if false => {
+                let what = format!(": the function that splits'''
+test = 'batchwright-testkit::parts::r15_a_split_that_never_returns_ends_after_an_hour'
+
+[[change]]
+rule = 'R15'
+what = 'a part that is lost again and again is tried for ever'
+file = 'crates/batchwright/src/step.rs'
+find = 'if *times < VANISHED_LIMIT {'
+replace = 'if *times < 1000 {'
+test = 'batchwright-testkit::parts::r15_a_part_that_is_lost_five_times_in_a_row_ends_its_step'
+
+[[change]]
+rule = 'R15'
+what = 'the losses of a part count although something is saved in between'
+file = 'crates/batchwright/src/step.rs'
+find = '(*times, *saves) = (0, claim.saves);'
+replace = '*saves = claim.saves;'
+test = 'batchwright-testkit::parts::r15_a_part_that_is_lost_more_often_goes_on_if_something_is_saved_in_between'
+
+[[change]]
+rule = 'R15'
+what = 'the look for steps inside of a part has no time limit'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            Ok(Taken::Part(held)) => Ok(Next::Part(held)),
+'''
+replace = '''
+            Ok(Taken::Part(held)) => match held.has_no_steps().await {
+                Ok(()) => Ok(Next::Part(held)),
+                Err(e) => {
+                    held.give_back().await;
+                    Err(self.shared.obey(&self.at, e).await)
+                }
+            },
+'''
+test = 'batchwright-testkit::parts::r15_the_stall_limit_counts_from_the_beginning_of_the_part'
+
+[[change]]
+rule = 'R15'
+what = 'the function of a `.tx` goes on although its transaction is gone'
+file = 'crates/batchwright/src/step.rs'
+find = 'let worked = held.work_in(&mut tx, work).await;'
+replace = '''
+let mut work = work;
+                        let worked = work(&mut tx).await;'''
+test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
+
+[[change]]
+rule = 'R15'
+what = 'a `.tx` begins although there is no room for it'
+file = 'crates/batchwright/src/step.rs'
+find = 'let room = held.room(false, &mut patience).await?;'
+replace = 'let room = ();'
+test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_does_not_fail'
+
+[[change]]
+rule = 'R15'
+what = 'a function that splits a step goes on although its time is up'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            // First, because the job can have put the function aside and come back to it later.
+            () = clock.over() => {
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `stall_limit`");
+                Err(self.error(ErrorKind::Stalled, what))
+            }
+            inputs = split => inputs,
+'''
+replace = '''
+            inputs = split => inputs,
+            // First, because the job can have put the function aside and come back to it later.
+            () = clock.over() => {
+                let what = format!(": the function that splits it did not return for {limit:?}, which is the `stall_limit`");
+                Err(self.error(ErrorKind::Stalled, what))
+            }
+'''
+test = 'batchwright-testkit::parts::r15_a_function_whose_time_is_up_does_not_go_on'
+
+[[change]]
+rule = 'R15'
+what = 'the stall limit of a step is that of the job'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.stall_limit = limit;
+'''
+replace = '''
+        let _ = limit;
+'''
+test = 'batchwright-testkit::steps::r15_a_step_can_have_a_stall_limit_of_its_own'
+
+[[change]]
+rule = 'R19'
+what = 'a step is tried for as long as the job, whatever it says'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.patience = patience;
+'''
+replace = '''
+        let _ = patience;
+'''
+test = 'batchwright-testkit::steps::r19_a_step_can_be_tried_for_a_time_of_its_own'
+
+[[change]]
+rule = 'R12'
+what = 'a step is begun inside of a part that is known to be lost'
+file = 'crates/batchwright/src/step.rs'
+find = 'if !stop.is_set() && !self.is_left() && except().is_some() {'
+replace = 'if !stop.is_set() && except().is_some() {'
+test = 'batchwright-testkit::parts::r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost'
+
+[[change]]
+rule = 'R12'
+what = 'a step inside of a part that is known to be lost is taken again and again'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            if self.is_left() {
+                return Err(self.left().await);
+            }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r12_nothing_is_begun_inside_of_a_part_that_is_known_to_be_lost'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was left behind is begun after the part around it was given back'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(around) => around.left().await,'
+replace = 'Some(_) => std::future::pending().await,'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a whole step that was left behind goes on until it has its part'
+file = 'crates/batchwright/src/step.rs'
+find = 'let found = self.unless_left(self.look()).await;'
+replace = 'let found = self.look().await;'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a split step that was left behind goes on until it has a part'
+file = 'crates/batchwright/src/step.rs'
+find = 'begun.unless_left(begun.in_time(inputs)).await'
+replace = 'begun.in_time(inputs).await'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'a worker that was left behind goes on until it has another part'
+file = 'crates/batchwright/src/step.rs'
+find = 'None => match self.unless_left(self.take(|| lock(here).wanted())).await {'
+replace = 'None => match self.take(|| lock(here).wanted()).await {'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R14'
+what = 'a step inside of a lost part ends in the middle of a save beside it'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(around) => around.left().await,'
+replace = '''
+                Some(around) => {
+                    while !around.is_left() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+'''
+test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it'
+
+[[change]]
+rule = 'R14'
+what = 'a step that finds out that the part around it is lost ends in the middle of a save beside it'
+file = 'crates/batchwright/src/step.rs'
+find = 'ErrorKind::Lost => self.left().await,'
+replace = 'ErrorKind::Lost => lost(),'
+test = 'batchwright-testkit::parts::r14_a_step_beside_a_save_inside_of_a_lost_part_does_not_end_it'
+
+[[change]]
+rule = 'R14'
+what = 'a function that panics after the work of its part looks as if it had been cut off'
+file = 'crates/batchwright/src/step.rs'
+find = 'let worked = self.shared.guard(async { work(part, input).await }).await;'
+replace = 'let worked = work(part, input).await;'
+test = 'batchwright-testkit::panics::r14_a_panic_after_the_work_of_a_part_is_not_lost'
+
+[[change]]
+rule = 'R19'
+what = 'the pauses of a step are not followed'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.settings.pauses = Pauses::new(pauses);
+'''
+replace = '''
+        let _ = Pauses::new(pauses);
+'''
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
+rule = 'R21'
+what = 'other parts are begun although it is no use to go on'
+file = 'crates/batchwright/src/step.rs'
+find = 'here.is_over |= error.is_the_end();'
+replace = 'here.is_over |= false && error.is_the_end();'
+test = 'batchwright-testkit::chunks::r21_a_step_with_parts_ends_at_once_when_it_is_no_use_to_go_on'
+
+[[change]]
+rule = 'R28'
+what = 'the work of a part is a function, although it has begun with steps'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            held.has_no_steps().await?;
+            if held.shared.stop.is_set() {'''
+replace = '            if held.shared.stop.is_set() {'
+test = 'batchwright-testkit::sources::r28_a_part_that_has_begun_with_steps_cannot_do_something_else'
+
+[[change]]
+rule = 'R28'
+what = 'the work of a part is a transaction, although it has begun with steps'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            held.has_no_steps().await?;
+            let mut patience'''
+replace = '            let mut patience'
+test = 'batchwright-testkit::sources::r28_a_part_that_has_begun_with_steps_cannot_do_something_else'
+
+[[change]]
+rule = 'R29'
+what = 'a split step counts as stopped although its last part is done'
+file = 'crates/batchwright/src/step.rs'
+find = 'return self.done_anyway().await.ok_or(e);'
+replace = 'return Err(e);'
+test = 'batchwright-testkit::runs::r29_a_split_step_whose_last_part_is_done_anyway_is_done'
+
+[[change]]
+rule = 'R29'
+what = 'a slow answer about the end of a split step is not waited for'
+file = 'crates/batchwright/src/step.rs'
+find = 'let until = shared.work_until(shared.stop.since()?);'
+replace = 'let until = shared.stop.since()?;'
+test = 'batchwright-testkit::runs::r29_a_slow_answer_does_not_hide_that_a_split_step_is_done'
+
+[[change]]
+rule = 'R29'
+what = 'the end of a split step is waited for without a limit'
+file = 'crates/batchwright/src/step.rs'
+find = 'timeout_at(until, done)'
+replace = 'timeout_at(until + lease, done)'
+test = 'batchwright-testkit::runs::r29_a_slow_answer_does_not_hide_that_a_split_step_is_done'
+
+[[change]]
+rule = 'R29'
+what = 'there is no time to hear of the end of a split step if its last part has taken long'
+file = 'crates/batchwright/src/step.rs'
+find = 'let until = until.max(Instant::now() + lease / 10);'
+replace = ''
+test = 'batchwright-testkit::runs::r29_a_slow_answer_does_not_hide_that_a_split_step_is_done'
+
+[[change]]
+rule = 'R29'
+what = 'whoever looks for the end of a split step takes a part of it'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        let done = timeout_at(until, done).await.ok()?.ok()??;
+        Some(Taken::Done(done))
+'''
+replace = '''
+        timeout_at(until, done).await.ok()?.ok()?;
+        match self.shared.take(&self.at, vec![], vec![]).await {
+            Ok(Take::Done(done)) => Some(Taken::Done(done)),
+            _ => None,
+        }
+'''
+test = 'batchwright-testkit::runs::r29_a_start_that_looks_for_the_end_of_a_split_step_keeps_no_new_part'
+
+[[change]]
+rule = 'R29'
+what = 'a step counts as done although the function of its last part has failed'
+file = 'crates/batchwright/src/step.rs'
+find = 'if e.kind() == ErrorKind::Stopped && lock(here).taken().is_empty() => {'
+replace = 'if e.kind() == ErrorKind::Stopped => {'
+test = 'batchwright-testkit::runs::r29_a_function_that_stops_after_the_work_of_its_part_is_named'
+
+[[change]]
+rule = 'R29'
+what = 'a part that was taken while the wish to stop came is worked on'
+file = 'crates/batchwright/src/step.rs'
+find = 'if !stop.is_set() && !self.is_left() && except().is_some() {'
+replace = 'if !self.is_left() && except().is_some() {'
+test = 'batchwright-testkit::runs::r29_no_function_is_called_after_the_wish_to_stop'
+
+[[change]]
+rule = 'R30'
+what = '`each(0, ..)` does nothing and says nothing'
+file = 'crates/batchwright/src/step.rs'
+find = 'if at_once == 0 {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r30_the_parts_at_once_are_followed_or_refused'
+
+[[change]]
+rule = 'R30'
+what = 'a part that has done nothing counts as done'
+file = 'crates/batchwright/src/step.rs'
+find = '            Use::Nothing => {'
+replace = '''
+            Use::Nothing if held.claim.seq == 0 => {
+                held.save(&Save {
+                    seq: 1,
+                    done: true,
+                    ..Save::default()
+                })
+                .await
+            }
+            Use::Nothing => {'''
+test = 'batchwright-testkit::runs::r30_a_part_that_comes_back_without_having_done_anything_is_an_error'
+
+[[change]]
+rule = 'R30'
+what = 'a step inside of a part can ask for more time than the one around it'
+file = 'crates/batchwright/src/step.rs'
+find = 'if settings.stall_limit > limit {'
+replace = 'if settings.stall_limit > limit && limit.is_zero() {'
+test = 'batchwright-testkit::steps::r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start goes on where another one was'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            info!(
+                step,
+                part, position, "goes on with a part that was begun before"
+            );
+'''
+replace = ''
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a part kills its processes'
+file = 'crates/batchwright/src/step.rs'
+find = 'if claim.lease > self.shared.settings.lease {'
+replace = 'if false {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_a_part_may_kill_its_processes'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start finds out what the parts are'
+file = 'crates/batchwright/src/step.rs'
+find = 'let _called = begun.entered.calls();'
+replace = ''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'one only hears that a step begins when it is split'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                begun.say_that_it_begins();
+                let inputs = {
+'''
+replace = '''
+                let inputs = {
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'what begins inside of parts fills the log'
+file = 'crates/batchwright/src/step.rs'
+find = 'Some(_) => debug!(step, "a step begins"),'
+replace = 'Some(_) => info!(step, "a step begins"),'
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'a step that was done before is said to be done by each start'
+file = 'crates/batchwright/src/step.rs'
+find = 'match (self.entered.was_done_before(), &self.around) {'
+replace = 'match (false, &self.around) {'
+test = 'batchwright-testkit::events::r32_a_step_that_was_done_before_is_not_done_again'
+
+[[change]]
+rule = 'R5'
+what = 'a panic goes on although the step was split after that'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.shared.panicked_in(&error, steps.map(Arc::clone));
+'''
+replace = '''
+        drop((&error, steps));
+'''
+test = 'batchwright-testkit::panics::r5_only_a_panic_goes_on_that_the_job_has_not_got_over'
+
+[[change]]
+rule = 'R5'
+what = 'a panic over the input of a part is one of the whole job'
+file = 'crates/batchwright/src/step.rs'
+find = 'let inputs = begun.shared.caught(inputs).await;'
+replace = 'let inputs = Ok::<_, crate::error::Panicked>(inputs.await);'
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does is a step of the run'
+file = 'crates/batchwright/src/step.rs'
+find = 'shared.steps.enter(Kind::EachStart, "", &at.step, None)'
+replace = 'shared.steps.enter(Kind::Step, "", &at.step, None)'
+test = 'batchwright-testkit::history::r36_each_start_does_it_and_it_is_no_step'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does can have any name'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        shared.check_name(&name)?;
+'''
+replace = ''
+test = 'batchwright-testkit::history::r36_its_name_is_no_other_name_of_the_start'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does can be done twice in one start'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+            entered.passed();
+'''
+replace = '''
+            let _ = &mut entered;
+'''
+test = 'batchwright-testkit::history::r36_its_name_is_no_other_name_of_the_start'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does begins after the wish to stop'
+file = 'crates/batchwright/src/step.rs'
+find = 'let mut worked = match shared.stop.is_set() {'
+replace = 'let mut worked = match false {'
+test = 'batchwright-testkit::history::r36_it_does_not_begin_after_the_wish_to_stop'
+
+[[change]]
+rule = 'R36'
+what = 'a stop does not wait for what each start does'
+file = 'crates/batchwright/src/step.rs'
+find = 'let (_busy, _called) = (shared.busy(), entered.calls());'
+replace = 'let _called = entered.calls();'
+test = 'batchwright-testkit::history::r36_a_stop_waits_for_what_each_start_does'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does has no time limit'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                    () = clock.over() => {
+                        let what = format!("did not'''
+replace = '''
+                    () = clock.over(), if false => {
+                        let what = format!("did not'''
+test = 'batchwright-testkit::history::r36_it_does_not_go_on_for_ever'
+
+[[change]]
+rule = 'R36'
+what = 'what each start does goes on after the end of the start'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                    () = shared.over.wait() => {
+                        Err(error('''
+replace = '''
+                    () = shared.over.wait(), if false => {
+                        Err(error('''
+test = 'batchwright-testkit::history::r36_it_does_not_go_on_for_ever'
+
+[[change]]
+rule = 'R38'
+what = 'nobody is told of the end of a step'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        self.shared.tell(Some(step), None, Some(how), new);
+'''
+replace = '''
+        drop((step, how, new));
+'''
+test = 'batchwright-testkit::history::r38_a_job_is_told_after_each_save_and_at_each_end'
+
+[[change]]
+rule = 'R38'
+what = 'one is told once more of a step that was done before'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+        if self.entered.was_done_before() {
+            return;
+        }
+        let ending'''
+replace = '        let ending'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R38'
+what = 'the time of a `.run` is not measured'
+file = 'crates/batchwright/src/step.rs'
+find = 'let writes = (&*held.tally, Phase::Write);'
+replace = 'let writes = (&*held.tally, Phase::Work);'
+test = 'batchwright-testkit::history::r38_whoever_adds_the_numbers_up_has_all_that_was_done'
+
+[[change]]
+rule = 'R38'
+what = 'the time of a `.tx` is not measured'
+file = 'crates/batchwright/src/step.rs'
+find = '''
+                            let _works = held.tally.measure(Phase::Write);
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_the_times_say_where_the_time_goes'
+
+[[change]]
+rule = 'R38'
+what = 'the wait for another process is not measured'
+file = 'crates/batchwright/src/step.rs'
+find = 'let waits = !is_ours && !self.is_waiting.swap(true, Relaxed);'
+replace = 'let waits = false && !is_ours && !self.is_waiting.swap(true, Relaxed);'
+test = 'batchwright-testkit::history::r38_the_times_say_where_the_time_goes'
+
+[[change]]
+rule = 'R38'
+what = 'each worker that waits for another process counts for itself'
+file = 'crates/batchwright/src/step.rs'
+find = 'let waits = !is_ours && !self.is_waiting.swap(true, Relaxed);'
+replace = 'let waits = !is_ours || !self.is_waiting.swap(true, Relaxed);'
+test = 'batchwright-testkit::history::r38_workers_that_wait_together_wait_once'
+
+[[change]]
+rule = 'R31'
+what = 'the log of a part shows the position that nobody should see'
+file = 'crates/batchwright/src/step.rs'
+find = 'position.map(|position| self.shared.shown(position))'
+replace = 'position.cloned()'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'

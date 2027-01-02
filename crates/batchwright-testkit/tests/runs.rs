@@ -2306,23 +2306,23 @@ async fn r30_a_patience_of_zero_is_followed_and_nothing_is_tried_again() {
         .process("a")
         .on("begin", 2, Fault::FailBefore(Cause::Passing));
     let error = a.start(import).await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert_eq!(names(&a).iter().filter(|name| **name == "begin").count(), 2);
     assert_eq!(sim.keys("orders"), [1, 2, 3]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn r30_a_time_limit_of_zero_does_not_mean_that_there_is_none() {
-    let import = async |p| import_with(p, |job| job.time_limit(Duration::ZERO)).await;
+async fn r30_a_stall_limit_of_zero_does_not_mean_that_there_is_none() {
+    let import = async |p| import_with(p, |job| job.stall_limit(Duration::ZERO)).await;
     let error = Sim::new(1).process("a").start(import).await.error();
-    let kinds = [ErrorKind::Misuse, ErrorKind::TimeLimit];
+    let kinds = [ErrorKind::Misuse, ErrorKind::Stalled];
     assert!(kinds.contains(&error.kind()), "{error}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn r30_the_longest_time_there_is_can_be_set() {
     let most = Duration::MAX;
-    let import = async |p| import_with(p, |job| job.patience(most).time_limit(most)).await;
+    let import = async |p| import_with(p, |job| job.patience(most).stall_limit(most)).await;
     let sim = Sim::new(1);
     let a = sim.process("a").on("begin", 2, Fault::Outage(1000));
     a.start(import).await.completed();
@@ -2373,8 +2373,9 @@ async fn r31_every_error_names_its_step_and_says_who_failed() {
         let end = a.start(everything).await;
         let point = a.points()[nth - 1].name;
         let End::Returned(Err(error)) = end else {
-            // The engine makes such a call again, or the other worker does everything.
-            assert!(["beat", "release", "take"].contains(&point), "{point}");
+            // The engine makes such a call again, the other worker does everything, or nothing depends on it.
+            let harmless = ["beat", "note", "release", "take"];
+            assert!(harmless.contains(&point), "{point}");
             continue;
         };
         let text = whole(&error);
@@ -3028,7 +3029,7 @@ async fn r19_the_steps_of_a_completed_run_are_asked_for_again() {
 
     let c = sim.process("c").on("steps", 1, Fault::Outage(100_000));
     let error = c.start(import).await.error();
-    assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
 }
 
 /// The first file is broken for `a`, which thinks about it for a while. Meanwhile `b` takes this file and works on it. Then the job
@@ -3407,4 +3408,12 @@ async fn r12_a_run_that_was_completed_by_another_start_is_not_completed_again_wi
     b.completed();
     let _ = c.start(program).await;
     assert_eq!(sim.keys("rows"), [1], "completed: {}", sim.completed());
+}
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        r29_no_item_is_to_blame_after_the_writer_was_told_to_stop
+        r29_no_item_is_to_blame_if_the_stop_comes_while_the_bad_one_is_looked_for
+    }
 }

@@ -6,11 +6,12 @@ use batchwright::store::{RunQuery, Store};
 use batchwright::{Cx, Doubt, ErrorKind, Job, Part, Result, bad, not_sent};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
+use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -21,6 +22,25 @@ type Rows = Arc<Mutex<Vec<i64>>>;
 struct InMemory {
     store: Memory,
     rows: Rows,
+    /// The rows that somebody has put into a transaction, which is at this address. They are gone when the transaction has forgotten them.
+    new: Mutex<Vec<(usize, Weak<i64>)>>,
+}
+
+impl InMemory {
+    /// Whether a row is there for a transaction.
+    fn has(&self, tx: &MemoryTx, row: i64) -> bool {
+        let mut new = self.new.lock().unwrap();
+        new.retain(|(_, row)| row.strong_count() > 0);
+        let at = address(tx);
+        let is_new =
+            |(tx, its): &(usize, Weak<i64>)| *tx == at && its.upgrade().as_deref() == Some(&row);
+        new.iter().any(is_new) || self.rows.lock().unwrap().contains(&row)
+    }
+}
+
+/// Nobody moves a transaction while a writer works in it.
+fn address(tx: &MemoryTx) -> usize {
+    std::ptr::from_ref(tx) as usize
 }
 
 /// In real time: a call takes none, so a clock that only goes on when nobody has anything to do would stand still.
@@ -36,11 +56,22 @@ impl Database for InMemory {
     }
 
     async fn put(&self, tx: &mut MemoryTx, row: i64) -> Result<()> {
-        if self.rows.lock().unwrap().contains(&row) {
+        if self.has(tx, row) {
             return Err(bad(format!("the row {row} is there already")));
         }
-        write(&self.rows, tx, &[row]);
+        let (rows, row) = (Arc::clone(&self.rows), Arc::new(row));
+        let new = (address(tx), Arc::downgrade(&row));
+        self.new.lock().unwrap().push(new);
+        tx.on_commit(move || rows.lock().unwrap().push(*row));
         Ok(())
+    }
+
+    async fn put_behind(&self, tx: &mut MemoryTx, row: i64, other: i64) -> Result<bool> {
+        if !self.has(tx, other) {
+            return Err(bad(format!("the row {other} is missing")));
+        }
+        self.put(tx, row).await?;
+        Ok(true)
     }
 
     async fn put_late(&self, _: &mut MemoryTx) -> Result<bool> {
@@ -63,6 +94,22 @@ impl Database for InMemory {
 
     async fn set_version(&self, _: Option<i32>) {
         unreachable!("there is only one")
+    }
+
+    async fn set_additions(&self, _: i32) {
+        unreachable!("there is only one version")
+    }
+
+    async fn make_older(&self) {
+        unreachable!("there is only one version")
+    }
+
+    async fn set_state(&self, _: i64, _: &'static str) {
+        unreachable!("nobody else can change a run")
+    }
+
+    async fn forget_totals(&self, _: i64) {
+        // They are always added up.
     }
 
     async fn remove(self) {}
@@ -235,4 +282,24 @@ fn a_job_beside_others_ends_although_the_clock_is_paused() {
     // Of the real clock.
     let ended = receive.recv_timeout(Duration::from_secs(10));
     ended.expect("the job comes to no end");
+}
+
+/// A few random jobs that are always the same ones. See `batchwright_testkit::random` for how to run more of them.
+#[tokio::test(start_paused = true)]
+async fn r16_random_jobs_write_every_item_once() {
+    let database = async |_| database().await;
+    random::write::write(random::seeds(1000), &Setting::in_memory(), database).await;
+}
+
+/// The same for jobs that send, with a receiver that remembers what it got.
+#[tokio::test(start_paused = true)]
+async fn r22_random_jobs_send_every_item_as_they_say() {
+    let database = async |_| database().await;
+    random::send::send(random::seeds(1000), &Setting::in_memory(), database).await;
+}
+
+/// The same for both, with several processes for each, of which some vanish.
+#[test]
+fn r11_random_jobs_are_done_by_several_processes() {
+    random::many::many(random::seeds(40), 400, database);
 }

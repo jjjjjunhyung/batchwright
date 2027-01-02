@@ -351,8 +351,18 @@ where
     /// The faults that can be added to a case, later in time than the last one it has. The points
     /// are those that came when the case was run.
     fn one_more(&self, case: &Case, starts: &[Vec<Point>]) -> Vec<Next<'_>> {
-        let last = case.faults.last();
-        let last = last.map_or(0, |f| starts[f.start - 1][f.point - 1].order);
+        let last = match case.faults.last() {
+            None => 0,
+            Some(fault) => {
+                let points = starts.get(fault.start - 1);
+                match points.and_then(|points| points.get(fault.point - 1)) {
+                    Some(point) => point.order,
+                    // A job that writes files waits for the disk, and that takes another time in each run. So with several processes this one
+                    // can have ended before it came to the point. Then nothing went wrong, and the case is one that was there already.
+                    None => return vec![],
+                }
+            }
+        };
         let mut all = vec![];
         for (start, points) in (1..).zip(starts) {
             // The idle calls since something came of one. More of them are like the ones before.

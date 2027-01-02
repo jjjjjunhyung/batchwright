@@ -107,6 +107,6 @@ text{fill:#a3afbf}.h,.big,.name,.code{fill:#f0f4f9}.num,.kt{fill:#fff}.two{fill:
 <rect x="555.5" y="308" width="166.5" height="86" rx="10" class="tile"/>
 <g class="s4"><rect x="565" y="341" width="149.5" height="46" fill="url(#rows)"/><circle cx="575.5" cy="325" r="8.5" class="ok"/><path d="m571.7 325.2 2.7 2.7 4.9-5.4" class="tick"/><path d="M699.5 317h10v14l-5-4-5 4z" class="mark"/></g>
 <text x="590.5" y="330.3" class="h">chunk 4</text>
-<text x="40" y="427"><tspan class="zone">YOUR DATABASE</tspan><tspan dx="12">PostgreSQL or MongoDB</tspan></text>
+<text x="40" y="416" class="zone">YOUR DATABASE</text><text x="40" y="437">PostgreSQL, MySQL, MariaDB or MongoDB</text>
 <g class="s5"><circle cx="469" cy="421.5" r="11" class="ok"/><path d="m464 421.8 3.5 3.5 6.3-7" class="tick"/></g><text x="488" y="428" class="big">Every row is there once</text>
 </svg>

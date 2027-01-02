@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A weakness in security
+    url: https://github.com/jjjjjunhyung/batchwright/security/advisories/new
+    about: Report it privately, and not in an issue that everybody can read.
+  - name: How do I ..
+    url: https://docs.rs/batchwright/latest/batchwright/guide/
+    about: The guide says how to write a job, how to choose its settings and how to run it. If it does not say it, that is an issue.

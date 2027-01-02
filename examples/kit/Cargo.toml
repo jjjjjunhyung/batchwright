@@ -1,0 +1,15 @@
+[package]
+name = "kit"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What the tests of the examples have in common"
+
+[dependencies]
+batchwright.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

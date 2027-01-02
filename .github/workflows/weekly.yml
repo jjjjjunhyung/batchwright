@@ -1,0 +1,329 @@
+name: Weekly
+
+# The checks that take too long for a pull request. They can also be started by hand: before a release, and after a change to a
+# rule, to the engine or to a store. Their seeds come from the week, so each week has other ones, and a week can be repeated.
+on:
+  schedule:
+    - cron: "37 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      rules:
+        description: Only break these rules, such as R12 R16, and do nothing else.
+        type: string
+      week:
+        description: The week whose seeds to take, such as 202701. This one if it is empty.
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Nothing here is taken from a cache. Nobody waits for it, and the pull requests need the room.
+env:
+  CARGO_TERM_COLOR: always
+  # Everything is built anew, or many times.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # What the others need to know: the rules that each job breaks, and the first seed.
+  plan:
+    name: plan
+    # Not every week in each copy of the repository.
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shares: ${{ steps.plan.outputs.shares }}
+      seed: ${{ steps.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          RULES: ${{ inputs.rules }}
+          WEEK: ${{ inputs.week }}
+        run: |
+          # Several rules are several words.
+          read -ra rules <<< "$RULES"
+          shares="$(python3 tools/shares.py 10 "${rules[@]}")"
+          seed="${WEEK:-$(date +%G%V)}000000"
+          echo "shares=$shares" >> "$GITHUB_OUTPUT"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "The first seed is $seed. These rules are broken beside each other: $shares" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Breaks each rule of docs/rules.md in several ways, and looks whether a test notices.
+  sabotage:
+    name: break ${{ matrix.rules }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        rules: ${{ fromJSON(needs.plan.outputs.shares) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      - run: tools/databases.sh mysql
+      - env:
+          RULES: ${{ matrix.rules }}
+        run: |
+          read -ra rules <<< "$RULES"
+          python3 tools/sabotage.py "${rules[@]}"
+
+  # Kills, freezes and cuts off real processes, for half an hour on each database.
+  chaos:
+    name: chaos on ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: PostgreSQL
+            address: postgres://postgres:batch@127.0.0.1:5432/chaos
+            start: tools/databases.sh postgres && docker exec batchwright-test-pg createdb -U postgres chaos
+          - name: MySQL
+            address: mysql://root@127.0.0.1:3306/chaos
+            start: tools/databases.sh mysql && docker exec batchwright-test-mysql mysqladmin -u root create chaos
+          - name: MariaDB
+            address: mysql://root@127.0.0.1:3307/chaos
+            start: tools/databases.sh mysql && docker exec batchwright-test-mariadb mariadb-admin -u root create chaos
+          # It makes a database when something is written into it.
+          - name: MongoDB
+            address: mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs
+            start: tools/databases.sh mongodb
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: ${{ matrix.start }}
+      - run: cargo build -p batchwright-chaos
+      - env:
+          ADDRESS: ${{ matrix.address }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          # Its logs go there.
+          TMPDIR: ${{ github.workspace }}/logs
+        run: target/debug/batchwright-chaos "$ADDRESS" "$SEED" 1800
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: chaos on ${{ matrix.name }}
+          path: logs
+          retention-days: 30
+
+  # Random jobs with a model of what has to come out, many more of them than in a pull request.
+  random:
+    name: random jobs
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BATCHWRIGHT_SEED: ${{ needs.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh
+      - run: tools/databases.sh mysql
+      # In memory the clock goes on by itself, so a case takes a few milliseconds.
+      - run: cargo test --release -p batchwright-testkit --test memory --test conformance random_jobs
+        env:
+          BATCHWRIGHT_CASES: "30000"
+      - run: cargo test --release -p batchwright --all-features --test postgres --test mysql --test mongodb random_jobs
+        env:
+          BATCHWRIGHT_CASES: "2000"
+
+  # The databases that are neither the oldest nor the newest ones. ci.yml has those for every pull request.
+  databases:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: PostgreSQL 14, start: postgres 14 }
+          - { name: PostgreSQL 15, start: postgres 15 }
+          - { name: PostgreSQL 16, start: postgres 16 }
+          - { name: PostgreSQL 17, start: postgres 17 }
+          - { name: PostgreSQL 18, start: postgres 18 }
+          - { name: MongoDB 7.0, start: mongodb 7.0 }
+          - { name: MongoDB 8.0, start: mongodb 8.0 }
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: nextest
+          fallback: none
+      - run: tools/databases.sh ${{ matrix.start }}
+      - run: cargo nextest run -p batchwright --all-features --no-fail-fast --test-threads 8 --retries 2
+
+  # All tests that need no database, with the lowest version of each dependency that Cargo.toml allows.
+  minimal-versions:
+    name: minimum dependency versions
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo +nightly generate-lockfile -Z direct-minimal-versions
+      - run: cargo +stable test -p batchwright -p batchwright-testkit --locked
+
+  # Lets the requests of some processes to MongoDB through in orders that hardly ever come by themselves.
+  orders:
+    name: orders of requests
+    needs: plan
+    if: inputs.rules == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: tools/databases.sh mongodb
+      - run: cargo build -p batchwright-orders
+      - env:
+          SEED: ${{ needs.plan.outputs.seed }}
+        run: target/debug/batchwright-orders "$BATCHWRIGHT_MONGODB" "$SEED" 1800 8
+
+  # As far as they need no database. All others run on Linux.
+  systems:
+    name: ${{ matrix.os }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test -p batchwright -p batchwright-testkit
+      - run: cargo check -p batchwright --features postgres
+
+  # Compares jobs with loops that were written by hand, and fails if a job takes much longer than it did in the weeks before. What these
+  # have come to is in the artifact of the last one.
+  bench:
+    name: speed on ${{ matrix.name }}
+    needs: plan
+    if: inputs.rules == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: PostgreSQL
+            address: postgres://postgres:batch@127.0.0.1:5432/postgres
+            start: tools/databases.sh postgres
+          - name: MySQL
+            address: mysql://root@127.0.0.1:3306/mysql
+            start: tools/databases.sh mysql
+          - name: MariaDB
+            address: mysql://root@127.0.0.1:3307/mysql
+            start: tools/databases.sh mysql
+          - name: MongoDB
+            address: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+            start: tools/databases.sh mongodb
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      # For what the weeks before have come to.
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # They do not wait for the disk, so that it does not matter how fast that is.
+      - run: ${{ matrix.start }}
+      - run: cargo build --release -p batchwright-bench
+      - name: Which week was the last one
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: speed-${{ matrix.name }}
+        run: |
+          run="$(tools/last_artifact.sh "$NAME")"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The last week: ${run:-none, so this is the first one}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.last.outputs.run != ''
+        with:
+          name: speed-${{ matrix.name }}
+          path: speed
+          run-id: ${{ steps.last.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Compare
+        # With this one the step fails if the first of two programs does.
+        shell: bash
+        env:
+          ADDRESS: ${{ matrix.address }}
+        # So many times that what else the computer does is no reason to fail, see crates/batchwright-bench/src/history.rs.
+        run: |
+          mkdir -p speed
+          target/release/batchwright-bench "$ADDRESS" --times 15 --json speed/last.json --history speed/history.jsonl |
+            tee -a "$GITHUB_STEP_SUMMARY"
+      # Also if it was slow, because this is a week as well.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: speed-${{ matrix.name }}
+          path: speed
+          retention-days: 90
+
+  tell:
+    needs: [plan, sabotage, chaos, random, databases, minimal-versions, orders, systems, bench]
+    # Whoever has started it by hand looks at it anyway.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/tell.yml
+    with:
+      title: The weekly checks have failed

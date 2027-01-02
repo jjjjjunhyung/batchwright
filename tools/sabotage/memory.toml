@@ -1,0 +1,177 @@
+# Changes to memory.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R30'
+what = 'Memory: the runs of all keys are in the answer'
+file = 'crates/batchwright/src/memory.rs'
+find = '''
+            && query.of_key().is_none_or(|key| self.key == key)
+'''
+replace = ''
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run on which somebody has worked a moment ago counts as idle'
+file = 'crates/batchwright/src/memory.rs'
+find = '!start.is_alive() && start.silence() >= time'
+replace = '!start.is_alive()'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run that was begun anew a moment ago counts as idle'
+file = 'crates/batchwright/src/memory.rs'
+find = '''
+self.created.at.elapsed() >= time
+                && '''
+replace = ''
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run without the result of a step counts as clean'
+file = 'crates/batchwright/src/memory.rs'
+find = '(self.rejects.is_empty() && self.left_out() == 0);'
+replace = 'self.rejects.is_empty();'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run that ended just now is among those that ended long ago'
+file = 'crates/batchwright/src/memory.rs'
+find = 'self.ended.is_some_and(|ended| ended.at.elapsed() > time);'
+replace = 'self.ended.is_some_and(|ended| ended.at.elapsed() + time > time);'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: a start that was refused hides the one that works'
+file = 'crates/batchwright/src/memory.rs'
+find = 'let seen = start.is_alive().then_some(start.seen.at);'
+replace = 'let seen = start.is_alive() && *number > 99;'
+test = 'batchwright-testkit::memory::r33_a_run_that_somebody_works_on_says_so'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: starts that have ended count among those at work'
+file = 'crates/batchwright/src/memory.rs'
+find = 'starts().filter(|start| start.is_alive()).count() as u64'
+replace = 'starts().count() as u64'
+test = 'batchwright-testkit::memory::r33_a_run_that_somebody_works_on_says_so'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: what was read inside of a part counts twice'
+file = 'crates/batchwright/src/memory.rs'
+find = '.filter(|(name, _)| !name.contains(INSIDE));'
+replace = '.filter(|(name, _)| !name.is_empty());'
+test = 'batchwright-testkit::memory::r33_a_run_says_what_was_left_out_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: items in doubt count as set aside'
+file = 'crates/batchwright/src/memory.rs'
+find = 'counts.rejected = (self.rejects.len() - in_doubt) as u64;'
+replace = 'counts.rejected = self.rejects.len() as u64;'
+test = 'batchwright-testkit::memory::r33_a_run_says_what_was_left_out_in_it'
+
+[[change]]
+rule = 'R38'
+what = 'Memory: a late call writes about a start that has ended'
+file = 'crates/batchwright/src/memory.rs'
+find = 'its.start == start && its.ended.is_none()'
+replace = 'its.start == start'
+test = 'batchwright-testkit::memory::r38_only_a_start_that_is_at_work_is_written_about'
+
+[[change]]
+rule = 'R38'
+what = 'Memory: a start comes to its steps anew with each heartbeat'
+file = 'crates/batchwright/src/memory.rs'
+find = '*known = WorkInfo { began_at, ..info };'
+replace = '''
+let _ = began_at;
+                *known = info;'''
+test = 'batchwright-testkit::memory::r38_what_each_start_has_done_is_kept'
+
+[[change]]
+rule = 'R38'
+what = 'Memory: the starts of a run come in the order in which they began'
+file = 'crates/batchwright/src/memory.rs'
+find = 'run.starts.iter().rev()'
+replace = 'run.starts.iter()'
+test = 'batchwright-testkit::memory::r38_what_each_start_has_done_is_kept'
+
+[[change]]
+rule = 'R13'
+what = 'Memory: nobody can see when a run was unblocked'
+file = 'crates/batchwright/src/memory.rs'
+find = '''
+            run.unblocked = Some(Moment::now());
+'''
+replace = ''
+test = 'batchwright-testkit::memory::r13_whoever_looks_at_a_run_sees_when_it_was_unblocked'
+
+[[change]]
+rule = 'R16'
+what = 'Memory: an item that was set aside loses its text'
+file = 'crates/batchwright/src/memory.rs'
+find = 'item: reject.item.clone(),'
+replace = 'item: None,'
+test = 'batchwright-testkit::memory::r16_rejects_are_saved_with_their_chunk'
+
+[[change]]
+rule = 'R28'
+what = 'Memory: whoever goes on with a part does not hear how its source was read'
+file = 'crates/batchwright/src/memory.rs'
+find = 'claim.settings.clone_from(&row.settings);'
+replace = 'claim.settings = None;'
+test = 'batchwright-testkit::memory::r16_every_field_of_a_save_comes_back'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: the end of a run does not say what was done in it'
+file = 'crates/batchwright/src/memory.rs'
+find = 'Ending::Completed(_) => Finished::Completed(run.totals()),'
+replace = 'Ending::Completed(_) => Finished::Completed(Totals::default()),'
+test = 'batchwright-testkit::memory::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: whoever opens a run that is completed does not hear what was done in it'
+file = 'crates/batchwright/src/memory.rs'
+find = 'State::Completed(_) => found.totals(),'
+replace = 'State::Completed(_) => Totals::default(),'
+test = 'batchwright-testkit::memory::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: a start that was refused has worked'
+file = 'crates/batchwright/src/memory.rs'
+find = '.filter(|s| s.ending != Some("refused"))'
+replace = '.filter(|s| s.ending != Some(""))'
+test = 'batchwright-testkit::memory::r33_a_start_that_was_refused_is_no_work_on_a_run'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run that was completed long ago is among the last ones'
+file = 'crates/batchwright/src/memory.rs'
+find = 'ended.at.elapsed() <= time'
+replace = 'ended.at.elapsed() <= time.max(Duration::from_secs(900))'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R21'
+what = 'Memory: what a refused call has left for the commit happens all the same'
+file = 'crates/batchwright/src/memory.rs'
+find = 'tx.at_the_end.truncate(savepoint);'
+replace = 'let _ = savepoint;'
+test = 'batchwright-testkit::memory::r21_a_transaction_goes_back_to_its_savepoint'
+
+[[change]]
+rule = 'R34'
+what = 'nobody sees the files that a step writes'
+file = 'crates/batchwright/src/memory.rs'
+find = 'files: step.used.union(&step.fresh).filter_map(file).collect(),'
+replace = 'files: step.used.iter().filter_map(file).collect(),'
+test = 'batchwright-testkit::memory::r34_an_operator_sees_how_far_a_file_is'

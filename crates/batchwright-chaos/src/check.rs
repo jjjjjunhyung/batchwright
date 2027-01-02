@@ -1,7 +1,9 @@
 //! What a case has to leave behind.
 
 use crate::db::{Db, Kept, counts};
-use crate::jobs::{LEFT, OF_PART, RIGHT, TIME_LIMIT, TOTAL, TROUBLE, Told, is_run, next};
+use crate::jobs::{
+    HEADER, LEFT, OF_PART, RIGHT, STALL_LIMIT, TOTAL, TROUBLE, Told, footer, is_run, next, text_of,
+};
 use crate::plan::{Case, Fate, Harm, Kind, Plan, Row, Trouble, Way};
 use crate::receiver::is_again;
 use crate::scene::{Failed, GIVEN_UP, Story};
@@ -9,6 +11,8 @@ use batchwright::Result;
 use batchwright::store::{Counts, VANISHED_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 /// The part of a step, as in the tables of the engine.
@@ -17,8 +21,11 @@ type At = (String, i32);
 /// What has to be there.
 #[derive(Default)]
 struct Want {
-    /// The rows that are written or sent.
+    /// The rows that are written to the database or sent.
     out: Vec<Row>,
+    /// The files with the others, and what is in them. All numbers of their rows together.
+    files: BTreeMap<String, String>,
+    in_files: i64,
     once: Vec<Row>,
     /// The calls of `.run` steps.
     runs: Vec<i64>,
@@ -34,7 +41,7 @@ impl Want {
         let mut want = Want::default();
         match case.kind {
             Kind::Load { .. } => {
-                want.read(case, ("load".into(), 0), (0, case.rows));
+                want.read(case, ("load".into(), 0), 0, (0, case.rows));
                 want.total();
             }
             Kind::Parts => {
@@ -45,7 +52,7 @@ impl Want {
             }
             Kind::Send { .. } => {
                 for (part, range) in case.ranges().into_iter().enumerate() {
-                    want.read(case, ("send".into(), part as i32), range);
+                    want.read(case, ("send".into(), part as i32), part as i64, range);
                 }
                 want.value = want.out.len() as i64;
                 want.once.push((TOTAL, want.value));
@@ -66,16 +73,23 @@ impl Want {
 
     /// The last step, which sums up what the others have written.
     fn total(&mut self) {
-        self.value = self.out.iter().map(|(_, n)| n).sum();
+        self.value = self.out.iter().map(|(_, n)| n).sum::<i64>() + self.in_files;
         self.once.push((TOTAL, self.value));
         self.nothing("total");
     }
 
-    fn read(&mut self, case: &Case, at: At, (after, to): (i64, i64)) -> Counts {
-        let mut all = Counts::default();
+    /// `part` is the number of the part at the top, for the name of its file.
+    fn read(&mut self, case: &Case, at: At, part: i64, (after, to): (i64, i64)) -> Counts {
+        let (mut all, mut text) = (Counts::default(), HEADER.to_owned());
+        let has_file = case.has_file(part);
         for id in after + 1..=to {
             all.read += 1;
             match case.fate(id) {
+                Fate::Goes(n) if has_file => {
+                    all.written += 1;
+                    self.in_files += n;
+                    text += &format!("{id},{n}\n");
+                }
                 Fate::Goes(n) => {
                     all.written += 1;
                     self.out.push((id, n));
@@ -87,6 +101,9 @@ impl Want {
                 }
             }
         }
+        if has_file {
+            self.files.insert(case.file_of(part), text + &footer(all));
+        }
         self.parts.insert(at, all);
         all
     }
@@ -94,10 +111,10 @@ impl Want {
     fn part(&mut self, case: &Case, part: i64, (after, to): (i64, i64)) {
         let at = ("parts".to_owned(), part as i32);
         match case.way(part) {
-            Way::Chunks => drop(self.read(case, at, (after, to))),
+            Way::Chunks => drop(self.read(case, at, part, (after, to))),
             Way::Steps => {
                 let inside = |step| format!("parts[{part}] > {step}");
-                let all = self.read(case, (inside("load"), 0), (after, to));
+                let all = self.read(case, (inside("load"), 0), part, (after, to));
                 self.nothing(inside("end"));
                 self.nothing(inside("note"));
                 self.parts.insert(at, all);
@@ -135,6 +152,11 @@ impl Want {
         self.runs.push(RIGHT);
         self.value = 2 * value;
     }
+}
+
+/// The files that a case writes, and what each of them has to have.
+pub fn files(case: &Case) -> BTreeMap<String, String> {
+    Want::new(case).files
 }
 
 /// Collects what is wrong.
@@ -186,6 +208,7 @@ pub async fn check<D: Db>(
     plan: &Plan,
     story: &Story,
     received: &[Row],
+    folder: &Path,
 ) -> Result<Vec<String>> {
     let case = &plan.case;
     let want = Want::new(case);
@@ -219,11 +242,32 @@ pub async fn check<D: Db>(
     } else {
         let out = db.rows(&case.table("out")).await?;
         findings.same("rows", &want.out, &out);
+        written(&mut findings, case, &want, folder)?;
         runs(&mut findings, &want.runs, &calls);
     }
     parts(&mut findings, &want, &kept);
     reports(&mut findings, &want, &story.completed, &kept);
     Ok(findings.0)
+}
+
+/// Each file is there, byte for byte, and nothing else is left of it.
+fn written(findings: &mut Findings, case: &Case, want: &Want, folder: &Path) -> Result<()> {
+    for (name, text) in &want.files {
+        let found = text_of(case, &folder.join(name));
+        let found = found.unwrap_or_else(|e| format!("cannot be read: {e}"));
+        let differ = text.lines().zip(found.lines()).position(|(a, b)| a != b);
+        findings.expect(*text == found, || {
+            let (wanted, found) = (text.lines().count(), found.lines().count());
+            format!(
+                "{name} has {found} lines and not {wanted}, and the first other one is {differ:?}"
+            )
+        });
+    }
+    let left = fs::read_dir(folder)?.filter_map(|file| file.ok()?.file_name().into_string().ok());
+    let left = left.filter(|name| name.starts_with(&format!(".{}-", case.name)));
+    let left: Vec<_> = left.collect();
+    findings.expect(left.is_empty(), || format!("files are left: {left:?}"));
+    Ok(())
 }
 
 /// A start may only fail for a reason.
@@ -239,12 +283,7 @@ fn starts(findings: &mut Findings, plan: &Plan, story: &Story) {
         }
     });
     for Failed { who, error, .. } in &story.failed {
-        // The error names each part that failed, like this: "step `parts`, part 2: nothing was saved".
-        let names = error
-            .split("part ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once(':'));
-        let mut parts: Vec<_> = names.map(|(part, _)| part).collect();
+        let mut parts = parts_that_failed(error);
         let all = parts.len();
         parts.sort_unstable();
         parts.dedup();
@@ -265,11 +304,22 @@ fn starts(findings: &mut Findings, plan: &Plan, story: &Story) {
         let frozen = story.frozen.get(who).copied().unwrap_or_default();
         let expected = kind == GIVEN_UP
             || TROUBLE.iter().any(|trouble| error.contains(trouble))
-            || kind == "Some(TimeLimit)" && frozen + Duration::from_secs(1) > TIME_LIMIT;
+            || kind == "Some(Stalled)" && frozen + Duration::from_secs(1) > STALL_LIMIT;
         findings.expect(expected, || {
             format!("a start failed, and the database was there all the time: {kind} {error}")
         });
     }
+}
+
+/// The part that each error of a start is about. Those of several parts come one after the other, like this:
+/// "step `parts` failed: step `parts`, part 2: nothing was saved; step `parts`, part 5: nothing was saved". The reason of one can name
+/// its part once more, and that says nothing.
+fn parts_that_failed(error: &str) -> Vec<&str> {
+    let parts = error.split("; step `").filter_map(|one| {
+        let (_, rest) = one.split_once("`, part ")?;
+        rest.split(|c: char| !c.is_ascii_digit()).next()
+    });
+    parts.collect()
 }
 
 /// `.run` steps are done at least once, and only the first time is not called `again` (R9).
@@ -455,5 +505,24 @@ fn reports(findings: &mut Findings, want: &Want, completed: &[Told], kept: &Kept
                 format!("a start says {said:?} for `{step}`, and the tables {all:?}")
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part that took too long has the reason for that behind it, which names the part as well.
+    #[test]
+    fn a_part_counts_once_however_often_its_error_names_it() {
+        let stalled = "step `send`, part 2: nothing was saved for 8s, which is the `stall_limit`: step `send`, part 2: the chunk from 333 to \
+                       352 was sent, but this cannot be saved: unexpected end of file";
+        assert_eq!(parts_that_failed(stalled), ["2"]);
+        let both =
+            format!("step `send` failed: {stalled}; step `send`, part 14: row 5 is a bad one");
+        assert_eq!(parts_that_failed(&both), ["2", "14"]);
+        let twice = format!("step `send` failed: {stalled}; {stalled}");
+        assert_eq!(parts_that_failed(&twice), ["2", "2"]);
+        assert_eq!(parts_that_failed("step `load` failed: no answer"), [""; 0]);
     }
 }

@@ -105,8 +105,9 @@
 
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    failed_call,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
 use serde::Serialize;
@@ -117,7 +118,7 @@ use std::fmt::{self, Debug};
 use std::future::{pending, poll_fn};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::ready;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, watch};
 use tokio::time::sleep;
 
@@ -233,7 +234,7 @@ pub struct Point {
     pub kind: Kind,
     /// Its place among the points of all processes, in the order of time.
     pub order: usize,
-    /// Whether nothing came of it: it failed, it has to wait, or it is a heartbeat. The engine
+    /// Whether nothing came of it: it failed, it has to wait, or it is a heartbeat or what is written down with one. The engine
     /// repeats such calls for as long as it takes.
     pub idle: bool,
     /// Whether the engine has got an answer from the store, also if it was an error.
@@ -316,6 +317,13 @@ struct Plan {
     points: Vec<Point>,
 }
 
+/// What the engine asks of a transaction that goes on after that.
+enum Question<'a> {
+    Savepoint,
+    BackToSavepoint(&'a Claim),
+    Check(&'a Claim),
+}
+
 #[derive(Debug)]
 enum At {
     Number(usize),
@@ -371,6 +379,8 @@ impl Process {
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<SimTx>) -> Result<T>,
     {
+        // So that the same case takes the same way, with the same random pauses.
+        let job = job.seed(self.sim.number());
         job.stop_on(self.stopped()).run(self, work).await
     }
 
@@ -465,9 +475,8 @@ impl Process {
         plan.unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs a program until it returns, or returns `None` at the instant the process is killed.
-    /// The program is dropped then, and nothing it does in `Drop` reaches the database.
-    pub(crate) async fn live<T>(&self, program: impl Future<Output = T>) -> Option<T> {
+    /// Runs a program in this process until it returns or the process is killed. A fault that was planned does not have to happen.
+    pub async fn live<T>(&self, program: impl Future<Output = T>) -> Option<T> {
         let mut program = Box::pin(program);
         let mut thaw = Box::pin(sleep(Duration::ZERO));
         // Tasks that the engine has spawned are not polled from here. They stop at their next
@@ -506,7 +515,7 @@ impl Process {
             name,
             kind,
             order: self.sim.next_order(),
-            idle: name == "beat",
+            idle: ["beat", "note"].contains(&name),
             answered: false,
             fault: fault.clone(),
         });
@@ -588,6 +597,34 @@ impl Process {
         self.answered(&sim, answer)
     }
 
+    /// The same for a transaction that goes on. If the call fails, nothing else works in there.
+    async fn ask(&self, tx: &mut SimTx, question: Question<'_>) -> Result<(), CommitError> {
+        let name = match question {
+            Question::Savepoint => "savepoint",
+            Question::BackToSavepoint(_) => "back_to_savepoint",
+            Question::Check(_) => "check",
+        };
+        let (sim, fault) = self.arrive(name, Kind::Store).await;
+        let mut called = self.before(&sim, &fault).await;
+        let mut said = Ok(());
+        if called.is_ok() {
+            said = match question {
+                Question::Savepoint => sim.savepoint(tx).await,
+                Question::BackToSavepoint(claim) => sim.back_to_savepoint(tx, claim).await,
+                Question::Check(claim) => sim.check(tx, claim).await,
+            };
+            called = self.after(&fault).await;
+        }
+        let answer = match called {
+            Ok(()) => said,
+            Err(e) => {
+                tx.spoil();
+                Err(CommitError::Unknown(e.into()))
+            }
+        };
+        self.answered(&sim, answer)
+    }
+
     /// The same for what an operator does, which has an error type of its own.
     async fn operate<T, F>(
         &self,
@@ -599,9 +636,9 @@ impl Process {
     {
         let call = |sim| async move { Ok(call(sim).await?) };
         let result = self.call(name, call).await;
-        result.map_err(|error| match error.downcast::<Error>() {
-            Ok(own) => *own,
-            Err(other) => Error::new(batchwright::ErrorKind::Database, name).because(other),
+        result.map_err(|error| {
+            let cause = self.cause(&*error);
+            failed_call(name, error, cause, |_| None)
         })
     }
 }
@@ -629,7 +666,7 @@ impl Store for Process {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         let finish = move |sim: Sim| async move { sim.finish(run, start, ending, begun).await };
         Box::pin(self.call("finish", finish))
     }
@@ -715,6 +752,11 @@ impl Store for Process {
         Box::pin(self.call("beat", beat))
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        let note = move |sim: Sim| async move { Store::note(&sim, run, start, work).await };
+        Box::pin(self.call("note", note))
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         let release = move |sim: Sim| async move { sim.release(owner).await };
         Box::pin(self.call("release", release))
@@ -737,28 +779,28 @@ impl Store for Process {
         self.sim.gone(tx)
     }
 
+    fn has_savepoints(&self) -> bool {
+        self.sim.has_savepoints()
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+        Box::pin(self.ask(tx, Question::Savepoint))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        Box::pin(self.ask(tx, Question::BackToSavepoint(claim)))
+    }
+
     fn check<'a>(
         &'a self,
         tx: &'a mut SimTx,
         claim: &'a Claim,
     ) -> Fut<'a, Result<(), CommitError>> {
-        Box::pin(async move {
-            let (sim, fault) = self.arrive("check", Kind::Store).await;
-            let mut called = self.before(&sim, &fault).await;
-            let mut checked = Ok(());
-            if called.is_ok() {
-                checked = sim.check(tx, claim).await;
-                called = self.after(&fault).await;
-            }
-            let answer = match called {
-                Ok(()) => checked,
-                Err(e) => {
-                    tx.spoil();
-                    Err(CommitError::Unknown(e.into()))
-                }
-            };
-            self.answered(&sim, answer)
-        })
+        Box::pin(self.ask(tx, Question::Check(claim)))
     }
 
     fn commit<'a>(
@@ -808,6 +850,19 @@ impl Store for Process {
         self.sim.cause(error)
     }
 
+    /// No point for a fault. It changes nothing, and a start asks for it every few seconds for as long as it lives.
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        self.sim.sign_of_life()
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Store::prepare(&self.sim)
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Store::now(&self.sim)
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         let abandon = move |sim: Sim| async move { sim.abandon(job, key).await };
         Box::pin(self.operate("abandon", abandon))
@@ -842,8 +897,19 @@ impl Store for Process {
         Store::runs(&self.sim, query)
     }
 
+    // A start with `max_starts` asks for this and the next two as well, and one that finds the run completed for the steps.
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        let find = move |sim: Sim| async move { Store::find(&sim, job, key).await };
+        Box::pin(self.operate("find", find))
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        let starts = move |sim: Sim| async move { Store::starts(&sim, run, limit).await };
+        Box::pin(self.operate("starts", starts))
+    }
+
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
-        // A start that finds the run completed asks for them as well.
         let steps = move |sim: Sim| async move { Store::steps(&sim, run).await };
         Box::pin(self.operate("steps", steps))
     }

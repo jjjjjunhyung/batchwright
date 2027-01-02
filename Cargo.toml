@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# It needs the published 0.1.0 and has a lock file of its own, see its Cargo.toml.
+exclude = ["crates/batchwright-upgrade"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,13 +15,14 @@ batchwright = { path = "crates/batchwright", version = "0.1.0" }
 batchwright-testkit = { path = "crates/batchwright-testkit" }
 futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
 serde = { version = "1.0.221", features = ["derive"] }
-# A position with a fraction has to come back exactly the way it was saved.
-serde_json = { version = "1.0.142", features = ["float_roundtrip"] }
+# A position with a fraction has to come back exactly the way it was saved. The text of a number is for amounts in JSON files.
+serde_json = { version = "1.0.142", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1.47", default-features = false }
 tracing = { version = "0.1.41", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(without_guide)"] }
 unsafe_code = "forbid"
 
 # Line numbers are enough to follow a failing test, and the builds are smaller.

@@ -1,0 +1,27 @@
+[package]
+name = "settle"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "settle"
+
+[dependencies]
+# For `service`, which only stands for somebody else's.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+batchwright.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+# Both use the same TLS.
+sqlx = { workspace = true, features = ["derive", "tls-rustls-aws-lc-rs"] }
+tokio.workspace = true
+tracing = "0.1"
+tracing-subscriber = { workspace = true, features = ["json"] }
+
+[dev-dependencies]
+batchwright = { workspace = true, features = ["testing"] }
+kit.workspace = true
+
+[lints]
+workspace = true

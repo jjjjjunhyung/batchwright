@@ -1,0 +1,1530 @@
+# Changes to chunk.rs and the files in chunk/, for tools/sabotage.py.
+
+[[change]]
+rule = 'R2'
+what = 'a start reads from the beginning again'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'position: claim.position.clone(),'
+replace = 'position: None,'
+test = 'batchwright-testkit::runs::r2_a_start_carries_the_run_on'
+
+[[change]]
+rule = 'R15'
+what = 'the function of a `.write` goes on although its transaction is gone'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let worked = match held.work_in(&mut now.tx, write).await {'
+replace = 'let worked = match write(&mut now.tx).await {'
+test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
+
+[[change]]
+rule = 'R15'
+what = 'the second function of a `.send_then` goes on although its transaction is gone'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'self.held.work_in(&mut tx, then).await'
+replace = 'then(&mut tx).await'
+test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
+
+[[change]]
+rule = 'R15'
+what = 'a `.write` begins although there is no room for it'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+        let room = self.held.room(false, patience).await?;
+        let begun = match wants_savepoint {
+            true => self.held.begin_with_savepoint().await,
+            false => self.held.begin().await,
+        };'''
+replace = '''
+        let begun = match wants_savepoint {
+            true => self.held.begin_with_savepoint().await,
+            false => self.held.begin().await,
+        };
+        let room = self.held.room(false, patience).await?;'''
+test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_does_not_fail'
+
+[[change]]
+rule = 'R15'
+what = 'what is written about sent items begins although there is no room for it'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'true => Some(self.held.room(true, &mut patience).await?),'
+replace = 'true => None::<()>,'
+test = 'batchwright-testkit::sending::r24_what_is_written_about_sent_items_does_not_wait_for_long_functions'
+
+[[change]]
+rule = 'R16'
+what = 'the position of the first item of the chunk is saved'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let end = chunk.places.last();'
+replace = 'let end = chunk.places.first();'
+test = 'batchwright-testkit::chunks::r16_data_position_counts_and_rejects_are_saved_in_one_transaction'
+
+[[change]]
+rule = 'R16'
+what = 'the items that were set aside are not saved with the chunk'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+                ..Counts::default()
+            },
+            rejects,
+'''
+replace = '''
+                ..Counts::default()
+            },
+            rejects: vec![],
+'''
+test = 'batchwright-testkit::chunks::r16_data_position_counts_and_rejects_are_saved_in_one_transaction'
+
+[[change]]
+rule = 'R16'
+what = 'what was read before an error is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::End(error)) => intake.broken = Some(error),'
+replace = 'Err(Halt::End(error)) => return Err(Halt::End(error)),'
+test = 'batchwright-testkit::chunks::r16_what_was_read_before_a_failure_is_saved_first'
+
+[[change]]
+rule = 'R16'
+what = 'a record counts twice if the way of sending changes'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'read -= u64::from(self.is_settled(&self.json(place)?));'
+replace = 'read -= u64::from(false && self.is_settled(&self.json(place)?));'
+test = 'batchwright-testkit::sending::r16_a_record_counts_once_although_the_way_of_sending_changes'
+
+[[change]]
+rule = 'R17'
+what = 'the writer is called for a chunk without items'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let tried = if chunk.items.is_empty() {'
+replace = 'let tried = if false {'
+test = 'batchwright-testkit::chunks::r17_the_writer_is_never_called_without_items'
+
+[[change]]
+rule = 'R17'
+what = 'items are written in the order in which their functions end'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        let row = &mut round.line.all[at];
+        row.state = match returned {'''
+replace = '''
+        let first = |row: &RowOf<S, P>| matches!(row.state, State::Works);
+        let at = round.line.all.iter().position(first).unwrap_or(at);
+        let row = &mut round.line.all[at];
+        row.state = match returned {'''
+test = 'batchwright-testkit::chunks::r17_items_are_written_in_the_order_they_were_read'
+
+[[change]]
+rule = 'R17'
+what = 'a chunk without items is sent'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'let sent = if places.is_empty() {'
+replace = 'let sent = if false {'
+test = 'batchwright-testkit::sending::r17_a_chunk_without_items_is_not_sent'
+
+[[change]]
+rule = 'R17'
+what = 'a chunk does not end after its time'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'self.over = sizes.or_after.and_then(|time| now().checked_add(time));'
+replace = 'self.over = sizes.or_after.and_then(|time| now().checked_add(time * 1000));'
+test = 'batchwright-testkit::settings::r17_a_chunk_ends_after_its_time_with_what_was_read'
+
+[[change]]
+rule = 'R17'
+what = 'functions begin after the time of a chunk'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                0 => self.line.wanted(),
+                _ if self.line.is_over() => 0,
+'''
+replace = ''
+test = 'batchwright-testkit::settings::r17_a_function_that_is_under_way_comes_to_its_end'
+
+[[change]]
+rule = 'R17'
+what = 'a chunk waits for a pause that ends after its time'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(is_over || self.is_over_before(intake, &reading))'
+replace = 'is_over'
+test = 'batchwright-testkit::settings::r17_what_is_ready_behind_one_that_is_not_waits_for_the_next_chunk'
+
+[[change]]
+rule = 'R17'
+what = 'what is ready behind the end of a chunk is worked on again'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+(is_over || self.is_over_before(intake, &reading)) {
+'''
+replace = '''
+(is_over || self.is_over_before(intake, &reading)) {
+                intake.line.cut(0, 0);
+                (intake.reader, intake.ended) = (None, false);
+'''
+test = 'batchwright-testkit::settings::r17_what_is_ready_behind_one_that_is_not_waits_for_the_next_chunk'
+
+[[change]]
+rule = 'R17'
+what = 'the function for a chunk gets what is behind the end of the step'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if ends_the_step(e) || known.is_over(judged + n, aside, true).is_some() {'
+replace = 'if false {'
+test = 'batchwright-testkit::map_chunk::r19_what_is_in_front_of_the_end_of_the_step_is_saved'
+
+[[change]]
+rule = 'R17'
+what = 'the place of a call that has ended stays empty until all others have'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'while running.len() < at_once && in_a_row < at_once && next < items.len() {'
+replace = 'while (next % at_once > 0 || running.is_empty()) && in_a_row < at_once && next < items.len() {'
+test = 'batchwright-testkit::send_one::r17_a_place_is_free_again_as_soon_as_its_call_has_an_answer'
+
+[[change]]
+rule = 'R19'
+what = 'every error of the source is tried again'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '            _ => Halt::End(self.failed(what, error)),'
+replace = '            _ => Halt::Again(self.failed(what, error)),'
+test = 'batchwright-testkit::chunks::r19_any_other_error_ends_the_step_at_once'
+
+[[change]]
+rule = 'R19'
+what = 'a passing error of the source ends the step'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Cause::Passing => Halt::Again(self.stayed(what, error)),'
+replace = 'Cause::Passing => Halt::End(self.stayed(what, error)),'
+test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done'
+
+[[change]]
+rule = 'R19'
+what = 'a passing error of the function of an item ends the step'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        if shared.cause(&error) != Cause::Passing {
+            return State::Bad(kind, error);'''
+replace = '''
+        if true {
+            return State::Bad(kind, error);'''
+test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done'
+
+[[change]]
+rule = 'R19'
+what = 'after a passing error reading begins where the start began'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'None => self.position.clone(),'
+replace = 'None => self.held.claim.position.clone(),'
+test = 'batchwright-testkit::chunks::r19_after_a_passing_error_reading_begins_again_after_the_last_item_that_is_done'
+
+[[change]]
+rule = 'R19'
+what = 'a function that always fails is tried for ever'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if now > ready {'
+replace = 'if now >= ready {'
+test = 'batchwright-testkit::chunks::r19_a_function_that_always_fails_is_tried_for_two_minutes'
+
+[[change]]
+rule = 'R19'
+what = 'a source that fails now and then is given up after two minutes'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+            if records > line {
+                reading.reset();
+            }
+'''
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_source_that_fails_before_any_chunk_is_full_comes_to_its_end'
+
+[[change]]
+rule = 'R19'
+what = 'all bad items of a chunk share two minutes'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                refused = Refused::Never;
+            }
+            patience.reset();
+'''
+replace = '''
+                refused = Refused::Never;
+            }
+'''
+test = 'batchwright-testkit::chunks::r19_the_two_minutes_begin_anew_while_a_bad_item_is_looked_for'
+
+[[change]]
+rule = 'R19'
+what = 'an item between two that failed is worked on again'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                    if row.has_waited() {
+                        self.came'''
+replace = '''
+                    if true {
+                        self.came'''
+test = 'batchwright-testkit::reading::r19_the_others_are_called_before_a_busy_one_is_tried_again'
+
+[[change]]
+rule = 'R19'
+what = 'a service that is away is asked about every item of the chunk'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        self.in_a_row >= self.sizes.at_once
+'''
+replace = '''
+        false
+'''
+test = 'batchwright-testkit::chunks::r19_a_service_that_is_away_is_not_asked_about_every_item'
+
+[[change]]
+rule = 'R19'
+what = 'what is known of an item counts for another one in its place'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Some((item, place)) if place == row.place => {'
+replace = 'Some((item, _)) => {'
+test = 'batchwright-testkit::chunks::r19_what_is_known_of_an_item_does_not_count_for_another_one'
+
+[[change]]
+rule = 'R19'
+what = 'a passing error of one item is blamed on it, although the whole transaction is undone'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let passes = |error: &BoxError| shared.cause(error) == Cause::Passing;'
+replace = 'let passes = |_: &BoxError| false;'
+test = 'batchwright-testkit::chunks::r19_a_passing_error_of_one_item_is_about_the_whole_transaction'
+
+[[change]]
+rule = 'R19'
+what = 'the second function of a step is tried for as long as the job'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'let mut own = shared.stubborn().lasting(settings.patience);'
+replace = 'let mut own = shared.stubborn();'
+test = 'batchwright-testkit::sending::r19_the_second_function_is_tried_for_as_long_as_the_step_says'
+
+[[change]]
+rule = 'R19'
+what = 'functions begin behind an item that ends the step'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if self.next >= last || self.end.is_behind(self.judged + self.next) {'
+replace = 'if self.next >= last {'
+test = 'batchwright-testkit::reading::r19_no_item_is_begun_behind_the_one_that_ends_the_step'
+
+[[change]]
+rule = 'R19'
+what = 'an error of the database is a try of the item'
+file = 'crates/batchwright/src/chunk/tries.rs'
+find = '''
+            _ if place == Place::Database => Ok(Again::Soon(*times)),
+'''
+replace = ''
+test = 'batchwright-testkit::reading::r19_an_error_of_the_database_is_no_try_of_an_item'
+
+[[change]]
+rule = 'R19'
+what = 'the source is read from the first failed item on again, and not only up to the last one'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'let takes_over = intake.ended && !intake.line.is_over();'
+replace = 'let takes_over = true;'
+test = 'batchwright-testkit::reading::r19_only_the_records_up_to_the_failed_ones_are_read_once_more'
+
+[[change]]
+rule = 'R19'
+what = 'the functions in front of `map_chunk` are not called again for its items'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                        Err(e) => self.failed_once::<S, P>(row, "work", e),
+                    };
+                }
+                return Ok(());'''
+replace = '''
+                        Err(e) => State::Bad("work", e),
+                    };
+                }
+                return Ok(());'''
+test = 'batchwright-testkit::map_chunk::r19_only_the_items_that_were_busy_are_given_to_the_function_again'
+
+[[change]]
+rule = 'R19'
+what = 'calls go out while the service is away'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'while running.len() < at_once && in_a_row < at_once && next < items.len() {'
+replace = 'while running.len() < at_once && next < items.len() {'
+test = 'batchwright-testkit::send_one::r19_no_other_item_goes_out_while_the_service_is_away'
+
+[[change]]
+rule = 'R21'
+what = 'one item more than the limit is set aside'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'if is_bad && aside > self.more {'
+replace = 'if is_bad && aside.saturating_sub(1) > self.more {'
+test = 'batchwright-testkit::runs::r30_max_rejects_is_followed_before_write_and_before_send'
+
+[[change]]
+rule = 'R21'
+what = 'a record that cannot be read is recorded as one whose function failed'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'let kind = if has::<OfWork>(&*e) { "work" } else { "read" };'
+replace = 'let kind = "work";'
+test = 'batchwright-testkit::chunks::r21_each_item_set_aside_is_recorded_with_its_position_the_kind_and_the_reason'
+
+[[change]]
+rule = 'R21'
+what = 'the item is only looked for if there is a limit'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Tried::Data(e) if !chunk.items.is_empty() => e,'
+replace = 'Tried::Data(e) if !chunk.items.is_empty() && self.sizes.max_rejects.is_some() => e,'
+test = 'batchwright-testkit::chunks::r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named'
+
+[[change]]
+rule = 'R21'
+what = 'the reason of an item in doubt can be longer than the others'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'true => shared.stored(&format!("it may have been sent, and fails now: {text}")),'
+replace = 'true => format!("it may have been sent, and fails now: {}", shared.stored(&text)),'
+test = 'batchwright-testkit::sending::r21_the_reason_of_an_item_in_doubt_has_at_most_4000_characters'
+
+[[change]]
+rule = 'R21'
+what = 'the limit begins anew with every start'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'more: most.saturating_sub(rejected),'
+replace = 'more: most,'
+test = 'batchwright-testkit::chunks::r21_the_limit_counts_over_all_starts'
+
+[[change]]
+rule = 'R21'
+what = 'the limit is counted in the order in which bad items are found'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                let over = limit.first_of(&bad, chunk.places.len(), chunk.done);
+                if let Some((at, why)) = over {'''
+replace = '''
+                let over = limit.first_of(&bad, chunk.places.len(), chunk.done);
+                if let Some((at, why)) = over.filter(|_| false) {'''
+test = 'batchwright-testkit::chunks::r21_the_limit_counts_what_was_found_later_but_read_before'
+
+[[change]]
+rule = 'R21'
+what = 'an error of a step is blamed on the item around it'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'has::<Error>(&**error) || is_fatal(error) || has::<Panicked>(&**error)'
+replace = 'is_fatal(error) || has::<Panicked>(&**error)'
+test = 'batchwright-testkit::chunks::r21_an_error_of_a_step_is_not_blamed_on_an_item'
+
+[[change]]
+rule = 'R21'
+what = 'the bad items behind one that is refused count as well'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'limit.is_over(at, chunk.bad().len() + 1, true)'
+replace = 'limit.is_over(at, chunk.bad().len() + rest.bad().len() + 1, true)'
+test = 'batchwright-testkit::chunks::r21_the_order_of_reading_counts_for_every_mix_of_bad_items'
+
+[[change]]
+rule = 'R21'
+what = 'the item that is one too many hides the ones before it'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+            later.push(Chunk::failed(error));
+            return Ok(());
+'''
+replace = '''
+            return Err(error);
+'''
+test = 'batchwright-testkit::chunks::r21_the_order_of_reading_counts_for_every_mix_of_bad_items'
+
+[[change]]
+rule = 'R21'
+what = 'an item is blamed after it was refused once'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Refused::Never => false,'
+replace = 'Refused::Never => true,'
+test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_on_its_own_before_it_is_blamed'
+
+[[change]]
+rule = 'R21'
+what = 'one of two items is blamed although they only do not go together'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if chunk.items.len() > 1 {'
+replace = 'if chunk.items.len() > 2 {'
+test = 'batchwright-testkit::chunks::r21_the_last_change_counts_if_a_row_comes_twice_in_a_chunk'
+
+[[change]]
+rule = 'R21'
+what = 'a long row of bad items is not saved before its end'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let can_wait = chunk.rejects.len() < 2;'
+replace = 'let can_wait = true;'
+test = 'batchwright-testkit::chunks::r21_a_long_row_of_bad_items_is_saved_on_the_way'
+
+[[change]]
+rule = 'R21'
+what = 'an item is blamed although something else came between the two times it was refused'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                    refused = Refused::Never;
+                    is_plain = true;'''
+replace = '                    is_plain = true;'
+test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed'
+
+[[change]]
+rule = 'R21'
+what = 'an item is blamed for what the database only says behind a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                    is_plain = true;
+                    continue;
+                }
+                self.set_only'''
+replace = '''
+                    continue;
+                }
+                self.set_only'''
+test = 'batchwright-testkit::chunks::r21_an_item_that_is_only_refused_behind_a_savepoint_is_written'
+
+[[change]]
+rule = 'R21'
+what = 'a refusal counts although it can come from the savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Refused::Behind => self.savepoints == Savepoints::Work,'
+replace = 'Refused::Behind => true,'
+test = 'batchwright-testkit::chunks::r21_a_refusal_that_can_come_from_the_savepoint_is_not_the_first_of_two'
+
+[[change]]
+rule = 'R21'
+what = 'what the database only says behind a savepoint ends the step'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if has_savepoint && held.shared.is_broken(&e) && !has::<Error>(&*e) =>'
+replace = 'if false && !has::<Error>(&*e) =>'
+test = 'batchwright-testkit::chunks::r21_what_a_writer_says_only_behind_a_savepoint_does_not_count'
+
+[[change]]
+rule = 'R21'
+what = 'a function that says itself that it cannot go on is called again behind a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if has_savepoint && held.shared.is_broken(&e) && !has::<Error>(&*e) =>'
+replace = 'if has_savepoint && !has::<Error>(&*e) =>'
+test = 'batchwright-testkit::chunks::r21_what_a_writer_says_itself_ends_the_search_at_once'
+
+[[change]]
+rule = 'R21'
+what = 'every chunk has a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let wants_savepoint = search.is_on && self.savepoints != Savepoints::Off && !is_plain;'
+replace = 'let wants_savepoint = self.savepoints != Savepoints::Off && !is_plain;'
+test = 'batchwright-testkit::chunks::r21_a_chunk_without_bad_items_has_no_savepoint'
+
+[[change]]
+rule = 'R21'
+what = 'a piece that is refused costs a transaction in a database with savepoints'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Err(e) if has_savepoint && held.shared.cause(&e) == Cause::Data => {'
+replace = 'Err(e) if false && held.shared.cause(&e) == Cause::Data => {'
+test = 'batchwright-testkit::chunks::r21_what_is_refused_costs_no_transaction_with_savepoints'
+
+[[change]]
+rule = 'R21'
+what = 'the pieces behind a bad item stay as small as they are'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let far = std::mem::take(&mut search.written).max(1);'
+replace = 'let far = std::mem::take(&mut search.written).min(1);'
+test = 'batchwright-testkit::chunks::r21_pieces_go_together_again_behind_a_bad_item'
+
+[[change]]
+rule = 'R21'
+what = 'a rest that has to be refused is tried all the same'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if search.has_found && len > 1 && len == search.suspects {'
+replace = 'if false {'
+test = 'batchwright-testkit::chunks::r21_what_has_to_be_refused_is_not_tried'
+
+[[change]]
+rule = 'R21'
+what = 'the rest is cut in pieces although two items only do not go together'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if search.has_found && len > 1 && len == search.suspects {'
+replace = 'if len > 1 && len == search.suspects {'
+test = 'batchwright-testkit::chunks::r21_what_has_to_be_refused_is_not_tried'
+
+[[change]]
+rule = 'R21'
+what = 'an item is tried for as long as the step, whatever is set'
+file = 'crates/batchwright/src/chunk/tries.rs'
+find = 'Some(tries) if *times < tries =>'
+replace = 'Some(tries) if *times < tries.max(u32::MAX) =>'
+test = 'batchwright-testkit::chunks::r21_an_item_that_was_tried_often_enough_is_to_blame'
+
+[[change]]
+rule = 'R21'
+what = 'an item is to blame although the job says that all of them are lost'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'has::<Error>(&**error) || is_fatal(error) || has::<Panicked>(&**error)'
+replace = 'has::<Error>(&**error) || has::<Panicked>(&**error)'
+test = 'batchwright-testkit::chunks::r21_the_job_can_say_who_is_to_blame'
+
+[[change]]
+rule = 'R21'
+what = 'the parts of a step have no limit together'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let Some(most) = self.held.most_rejects else {'
+replace = 'let Some(most) = self.held.most_rejects.filter(|_| false) else {'
+test = 'batchwright-testkit::chunks::r21_all_parts_of_a_step_can_share_a_limit'
+
+[[change]]
+rule = 'R21'
+what = 'items that a function could not write count as written'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+        save.counts.written -= errors.len() as u64;
+'''
+replace = ''
+test = 'batchwright-testkit::chunks::r21_a_function_can_say_which_items_were_not_written'
+
+[[change]]
+rule = 'R21'
+what = 'nothing is saved of a chunk with one item too many'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                        Cut::At(at, error) => {
+                            drop(chunk.split(at));
+                            error
+                        }
+'''
+replace = '''
+                        Cut::At(_, error) => return Err(error),
+'''
+test = 'batchwright-testkit::chunks::r21_what_is_before_the_item_that_ends_the_step_is_saved'
+
+[[change]]
+rule = 'R21'
+what = 'an item that cannot be sent ends the step'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'let why = limit.is_over(here, with_it, is_bad)'
+replace = 'let why = limit.is_over(here, with_it + 1_000_000, is_bad)'
+test = 'batchwright-testkit::sending::r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent'
+
+[[change]]
+rule = 'R21'
+what = 'a bad item is recorded before those in front of it have come to their end'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'let is_behind = at < posting.passed;'
+replace = 'let is_behind = at <= posting.passed;'
+test = 'batchwright-testkit::sending::r21_what_was_sent_beside_one_too_many_is_not_sent_again'
+
+[[change]]
+rule = 'R21'
+what = 'nobody hears of a fatal error behind another one'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'Some(first) => first.and([&error]),'
+replace = 'Some(first) => first,'
+test = 'batchwright-testkit::sending::r21_no_part_is_begun_after_a_fatal_error_behind_another_one'
+
+[[change]]
+rule = 'R21'
+what = 'reading an item and working on it share their tries'
+file = 'crates/batchwright/src/chunk/tries.rs'
+find = 'Place::Read => &mut self.read,'
+replace = 'Place::Read => &mut self.work,'
+test = 'batchwright-testkit::sources::r21_reading_an_item_and_working_on_it_have_tries_of_their_own'
+
+[[change]]
+rule = 'R21'
+what = 'the only item that goes out cannot be a bad one if others of its chunk were left out'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'let is_to_blame = places.len() == 1'
+replace = 'let is_to_blame = chunk.places.len() == 1'
+test = 'batchwright-testkit::sending::r21_the_only_item_that_is_left_of_a_chunk_can_be_a_bad_one'
+
+[[change]]
+rule = 'R21'
+what = 'nobody hears of a fatal error behind items that fail'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'written.map_err(|e| e.and(known.chain(&failed)))?;'
+replace = 'written.map_err(|e| e.and(known.take(0)))?;'
+test = 'batchwright-testkit::sending::r21_no_part_is_begun_after_a_fatal_error_behind_items_that_fail'
+
+[[change]]
+rule = 'R21'
+what = 'the last bad item is said to be one too many, and not the first'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let over = (known..bad.len()).find_map(|nth| {'
+replace = 'let over = (known..bad.len()).rev().find_map(|nth| {'
+test = 'batchwright-testkit::sending::r21_the_first_one_too_many_counts_although_another_part_was_faster'
+
+[[change]]
+rule = 'R21'
+what = 'a share is not asked at its first record'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let is_asked = number == from || is_bad && number > from;'
+replace = 'let is_asked = is_bad && number >= from;'
+test = 'batchwright-testkit::settings::r21_no_more_than_a_share_of_the_records_is_set_aside'
+
+[[change]]
+rule = 'R21'
+what = 'a share is not asked at the end of the part'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+        self.share_of(number, aside as u64, most)
+    }
+
+    /// The first record'''
+replace = '''
+        self.share_of(number, aside as u64, most).filter(|_| false)
+    }
+
+    /// The first record'''
+test = 'batchwright-testkit::settings::r21_no_more_than_a_share_of_the_records_is_set_aside'
+
+[[change]]
+rule = 'R21'
+what = 'a share is a little smaller than it says'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '(aside as f64 / number as f64 > most)'
+replace = '(aside as f64 > most * number as f64)'
+test = 'batchwright-testkit::settings::r21_no_more_than_a_share_of_the_records_is_set_aside'
+
+[[change]]
+rule = 'R21'
+what = 'a share begins anew with every start'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let aside = self.rejected + aside;'
+replace = 'let aside = aside.max(self.rejected.min(0));'
+test = 'batchwright-testkit::settings::r21_no_more_than_a_share_of_the_records_is_set_aside'
+
+[[change]]
+rule = 'R21'
+what = 'the limit of all parts is not enough without one of each part'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '(None, Some(_)) => u64::MAX,'
+replace = '(None, Some(_)) => 0,'
+test = 'batchwright-testkit::settings::r21_the_limit_of_all_parts_needs_none_for_each'
+
+[[change]]
+rule = 'R21'
+what = 'an item is set aside because its function has panicked'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'has::<Error>(&**error) || is_fatal(error) || has::<Panicked>(&**error)'
+replace = 'has::<Error>(&**error) || is_fatal(error)'
+test = 'batchwright-testkit::functions::r21_no_item_is_to_blame_for_a_panic'
+
+[[change]]
+rule = 'R21'
+what = 'the text of an item that is set aside is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'row.text = text.or(row.text.take());'
+replace = 'drop(text);'
+test = 'batchwright-testkit::settings::r21_the_text_of_an_item_that_is_set_aside_is_stored'
+
+[[change]]
+rule = 'R21'
+what = 'the text of a record that cannot be read is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'row.text = Some(short(&shared.shown_text(text)));'
+replace = 'drop(short(&shared.shown_text(text)));'
+test = 'batchwright-testkit::settings::r21_the_text_of_an_item_that_is_set_aside_is_stored'
+
+[[change]]
+rule = 'R21'
+what = 'an item in doubt has no text'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'save.add_doubt(place.clone(), reason, chunk.text(*at));'
+replace = 'save.add_doubt(place.clone(), reason, chunk.text(*at).filter(|_| false));'
+test = 'batchwright-testkit::settings::r21_an_item_in_doubt_has_its_text_if_it_was_read_again'
+
+[[change]]
+rule = 'R22'
+what = 'the function is not told that items may have been sent'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'shared.guard(send(&chunk.items, again)).await'
+replace = 'shared.guard(send(&chunk.items, false)).await'
+test = 'batchwright-testkit::sending::r22_resend_sends_exactly_the_noted_items_again_and_says_so'
+
+[[change]]
+rule = 'R22'
+what = 'new items go out together with those in doubt'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if self.again.is_some_and(|again| again != row.again) {'
+replace = 'if false {'
+test = 'batchwright-testkit::sending::r22_a_chunk_has_only_items_that_are_in_doubt_or_none'
+
+[[change]]
+rule = 'R22'
+what = 'a process that was frozen sends what is in doubt without asking whose part it is'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+            if chunk.again {
+                self.held.confirm().await?;
+'''
+replace = '''
+            if chunk.again {
+'''
+test = 'batchwright-testkit::sending::r22_a_process_that_lost_its_part_does_not_send_what_is_in_doubt'
+
+[[change]]
+rule = 'R22'
+what = 'a chunk goes out without a note'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+                self.save_note(places).await?;
+'''
+replace = ''
+test = 'batchwright-testkit::sending::r22_the_note_has_the_items_that_go_out_and_is_saved_before'
+
+[[change]]
+rule = 'R22'
+what = 'an item that belongs to the next chunk is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+            if self.again.is_some_and(|again| again != row.again) {
+                return false;'''
+replace = '''
+            if self.again.is_some_and(|again| again != row.again) {
+                self.all.truncate(self.rows);
+                return false;'''
+test = 'batchwright-testkit::sending::r22_a_chunk_has_only_items_that_are_in_doubt_or_none'
+
+[[change]]
+rule = 'R26'
+what = 'nobody notices that two records have the same position'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if !is_twin {'
+replace = 'if !is_twin || true {'
+test = 'batchwright-testkit::reading::r26_a_source_that_gives_the_same_position_twice_ends_every_start'
+
+[[change]]
+rule = 'R26'
+what = 'nobody looks at the record behind a chunk before that is saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(judged + self.rows < sizes.chunk() || !S::SURE)'
+replace = 'judged + self.rows < sizes.chunk()'
+test = 'batchwright-testkit::reading::r26_one_pair_with_the_same_position_ends_every_start_wherever_it_is'
+
+[[change]]
+rule = 'R26'
+what = 'the record behind a chunk is lost'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        if judged + self.rows >= sizes.chunk() {
+            return false;'''
+replace = '''
+        if judged + self.rows >= sizes.chunk() {
+            self.all.truncate(self.rows);
+            return false;'''
+test = 'batchwright-testkit::chunks::r16_data_position_counts_and_rejects_are_saved_in_one_transaction'
+
+[[change]]
+rule = 'R26'
+what = 'a source that begins at a position and not behind it is believed'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(None, Some(saved)) => self.json(now)? == *saved,'
+replace = '(None, Some(_)) => false,'
+test = 'batchwright-testkit::reading::r26_a_source_that_gives_the_last_record_again_ends_every_start'
+
+[[change]]
+rule = 'R26'
+what = 'a query for what is not done yet is asked once more before these are saved'
+file = 'crates/batchwright/src/source.rs'
+find = 'const SURE: bool = true;'
+replace = 'const SURE: bool = false;'
+test = 'batchwright-testkit::reading::r26_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R22'
+what = 'an item in doubt that is not sent again and fails now is a bad one'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if again && doubt == Doubt::Record {'
+replace = 'if false {'
+test = 'batchwright-testkit::sending::r22_an_item_in_doubt_that_is_not_sent_again_and_fails_now_is_recorded'
+
+[[change]]
+rule = 'R22'
+what = 'a new chunk ends the doubt about older ones'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'sending: note(&self.maybe, places, &self.settled),'
+replace = 'sending: note(&BTreeMap::new(), places, &self.settled),'
+test = 'batchwright-testkit::sending::r22_a_new_chunk_does_not_end_the_doubt_about_older_ones'
+
+[[change]]
+rule = 'R22'
+what = 'one item that went out ends the doubt about the others'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'self.maybe.remove(&json::key(place));'
+replace = 'self.maybe.retain(|_, _| place.is_null());'
+test = 'batchwright-testkit::sending::r22_an_item_stays_in_doubt_until_its_chunk_went_out'
+
+[[change]]
+rule = 'R22'
+what = 'an item in doubt that is left out now stays in doubt'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'for place in places.iter().chain(rejects) {'
+replace = 'for place in places.iter().chain(rejects.take(0)) {'
+test = 'batchwright-testkit::sending::r22_an_item_in_doubt_that_is_left_out_now_is_recorded'
+
+[[change]]
+rule = 'R22'
+what = '`Doubt::Record` sends an item in doubt again'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '} else if chunk.again && doubt == Doubt::Record {'
+replace = '} else if false {'
+test = 'batchwright-testkit::sending::r22_record_leaves_exactly_the_noted_items_out_and_records_them'
+
+[[change]]
+rule = 'R22'
+what = 'nobody notices that the positions have another form now'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'if now.ok().as_ref() != Some(at) {'
+replace = 'if now.ok().as_ref() == Some(&Value::Null) {'
+test = 'batchwright-testkit::sending::r22_a_note_whose_positions_have_another_form_now_is_refused'
+
+[[change]]
+rule = 'R22'
+what = 'a process that has lost its part notes its items all the same'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+                self.held.secure().await?;
+                self.save_note(places).await?;'''
+replace = '                self.save_note(places).await?;'
+test = 'batchwright-testkit::sending::r22_items_that_never_went_out_are_not_in_doubt'
+
+[[change]]
+rule = 'R22'
+what = 'a process that lost its part after the note sends'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+                // But if this took long, another process may be sending them by now.
+                self.held.secure().await?;
+'''
+replace = ''
+test = 'batchwright-testkit::sending::r22_a_process_that_lost_its_part_after_the_note_sends_nothing'
+
+[[change]]
+rule = 'R22'
+what = 'it is forgotten which items behind the position were sent'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'false => self.settled.insert(key, place.clone()),'
+replace = 'false => None,'
+test = 'batchwright-testkit::sending::r21_what_was_sent_beside_one_too_many_is_not_sent_again'
+
+[[change]]
+rule = 'R22'
+what = 'the function is not told that an item goes out once more'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'send.send(call, &items, again).await'
+replace = 'send.send(call, &items, false).await'
+test = 'batchwright-testkit::sending::r23_only_the_item_without_an_answer_is_in_doubt'
+
+[[change]]
+rule = 'R22'
+what = 'with `send_one` a thousand items are noted at once'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'sizes.chunk.get_or_insert(sizes.at_once);'
+replace = 'sizes.chunk.get_or_insert(1000);'
+test = 'batchwright-testkit::send_one::r22_a_crash_leaves_no_more_in_doubt_than_what_goes_out_at_once'
+
+[[change]]
+rule = 'R23'
+what = 'a chunk that was not sent is in doubt'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+            if !is_back {
+                // From now on they are in doubt'''
+replace = '''
+            if true {
+                // From now on they are in doubt'''
+test = 'batchwright-testkit::sending::r23_a_chunk_that_was_not_sent_is_not_in_doubt'
+
+[[change]]
+rule = 'R23'
+what = 'after any error a chunk counts as not sent'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+            if !is_back {
+                // From now on they are in doubt'''
+replace = '''
+            if false {
+                // From now on they are in doubt'''
+test = 'batchwright-testkit::sending::r23_after_an_error_from_sending_the_chunk_goes_out_again_or_is_recorded_at_once'
+
+[[change]]
+rule = 'R23'
+what = '`not_sent` is only found if nothing is around it'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'find_own::<NotSent>(&**error).is_some()'
+replace = 'error.is::<NotSent>()'
+test = 'batchwright-testkit::sending::r23_not_sent_is_found_inside_of_an_error_of_the_job'
+
+[[change]]
+rule = 'R23'
+what = '`not_sent` ends a doubt from before'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+            } else if !again {
+'''
+replace = '''
+            } else {
+                self.maybe.clear();
+'''
+test = 'batchwright-testkit::sending::r23_a_chunk_that_was_in_doubt_before_stays_in_doubt'
+
+[[change]]
+rule = 'R23'
+what = '`not_sent` ends the doubt about other chunks'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'self.save_note(&[]).await?;'
+replace = '''
+self.maybe.clear();
+                self.save_note(&[]).await?;'''
+test = 'batchwright-testkit::sending::r23_older_doubts_stay_when_a_chunk_was_not_sent'
+
+[[change]]
+rule = 'R23'
+what = 'an item without an answer goes out again although it must not'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'if !is_back && doubt == Doubt::Record && (passes || ends) {'
+replace = 'if false {'
+test = 'batchwright-testkit::sending::r23_only_the_item_without_an_answer_is_in_doubt'
+
+[[change]]
+rule = 'R23'
+what = 'a chunk without an answer goes out again although it must not'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'if !is_back && doubt == Doubt::Record && !is_to_blame {'
+replace = 'if false {'
+test = 'batchwright-testkit::sending::r23_after_an_error_from_sending_the_chunk_goes_out_again_or_is_recorded_at_once'
+
+[[change]]
+rule = 'R23'
+what = 'items without an answer to their call go out again although they must not'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'if !is_back && doubt == Doubt::Record {'
+replace = 'if false {'
+test = 'batchwright-testkit::send_one::r23_unless_it_is_allowed_no_item_may_stay_without_an_answer'
+
+[[change]]
+rule = 'R23'
+what = 'the step goes on, however many items stay without an answer'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'self.counts.in_doubt + more as u64 > self.sizes.max_in_doubt.unwrap_or(0)'
+replace = 'self.counts.in_doubt + more as u64 > u64::MAX - 1'
+test = 'batchwright-testkit::send_one::r23_one_item_too_many_in_doubt_ends_each_start'
+
+[[change]]
+rule = 'R23'
+what = 'the items in doubt are counted anew in every start'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'self.counts.in_doubt + more as u64 > self.sizes.max_in_doubt.unwrap_or(0)'
+replace = 'more as u64 > self.sizes.max_in_doubt.unwrap_or(0)'
+test = 'batchwright-testkit::send_one::r23_one_item_too_many_in_doubt_ends_each_start'
+
+[[change]]
+rule = 'R23'
+what = 'the part is done although the step ends at its last item'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'done: posting.done && posting.passed == records && round.end.is_none(),'
+replace = 'done: posting.done && posting.passed == records,'
+test = 'batchwright-testkit::sending::r22_items_in_doubt_are_recorded_if_the_job_goes_on_without_the_step'
+
+[[change]]
+rule = 'R23'
+what = 'items go out behind one that ends the step'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'if call.end.is_behind(call.at[next]) {'
+replace = 'if false {'
+test = 'batchwright-testkit::send_one::r19_behind_an_item_that_ends_the_step_no_other_one_goes_out'
+
+[[change]]
+rule = 'R24'
+what = 'the second function is not called for a chunk that is recorded'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'self.writes_too && !chunk.items.is_empty() && !is_bad;'
+replace = 'self.writes_too && !chunk.items.is_empty() && answer.is_some();'
+test = 'batchwright-testkit::sending::r24_the_rows_are_saved_in_the_transaction_that_marks_the_chunk'
+
+[[change]]
+rule = 'R24'
+what = 'the second function does not get what the first one returned'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'then(tx, &chunk.items, answer.as_ref()).await'
+replace = 'then(tx, &chunk.items, None).await'
+test = 'batchwright-testkit::sending::r24_the_rows_are_saved_in_the_transaction_that_marks_the_chunk'
+
+[[change]]
+rule = 'R24'
+what = 'nothing is written about items that were sent one by one'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'let then = async |tx: &mut Tx| then(tx, &items).await;'
+replace = 'let then = async |_: &mut Tx| Ok(());'
+test = 'batchwright-testkit::sending::r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent'
+
+[[change]]
+rule = 'R25'
+what = 'an item in doubt disappears with the source'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'for place in std::mem::take(&mut self.maybe).into_values() {'
+replace = 'for place in std::mem::take(&mut self.maybe).into_values().take(0) {'
+test = 'batchwright-testkit::sending::r25_an_item_in_doubt_that_is_gone_is_recorded_at_the_end'
+
+[[change]]
+rule = 'R25'
+what = 'items in doubt that come later are recorded as gone'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+        self.pass(&chunk.places)?;
+        if save.done {
+'''
+replace = '''
+        self.pass(&chunk.places)?;
+        if save.done || !chunk.again {
+'''
+test = 'batchwright-testkit::sending::r25_an_item_in_doubt_is_known_at_another_place'
+
+[[change]]
+rule = 'R26'
+what = 'a position that JSON cannot bring back is saved'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'json::kept(position).map_err(|e| self.unusable(e))'
+replace = 'serde_json::to_value(position).map_err(|e| self.unusable(e))'
+test = 'batchwright-testkit::sources::r26_a_position_that_json_cannot_bring_back_is_not_saved'
+
+[[change]]
+rule = 'R26'
+what = 'nobody looks at what a source says about itself'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = """
+        json::check(&now).map_err(|e| {
+            let what = "what the source says about itself"""
+replace = """
+        json::check(&()).map_err(|e| {
+            let what = "what the source says about itself"""
+test = 'batchwright-testkit::sources::r26_a_description_that_json_cannot_bring_back_ends_the_step'
+
+[[change]]
+rule = 'R26'
+what = 'a position that is too large is not noticed until it is needed'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'json::kept(position).map_err(|e| self.unusable(e))'
+replace = 'json::check(position).map(|()| Value::Null).map_err(|e| self.unusable(e))'
+test = 'batchwright-testkit::sources::r26_a_position_that_is_too_large_ends_the_step_wherever_it_is'
+
+[[change]]
+rule = 'R26'
+what = 'a reader does not hear what was written'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                if let Some(last) = last {
+                    intake.saved(self, &last, is_done).await;
+                }
+'''
+replace = '''
+                drop(last);
+'''
+test = 'batchwright-testkit::functions::r26_a_reader_hears_what_is_saved'
+
+[[change]]
+rule = 'R26'
+what = 'a reader does not hear what was sent with an answer for each item'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = '''
+                intake.saved(self, last, save.done).await;
+'''
+replace = '''
+                let _ = last;
+'''
+test = 'batchwright-testkit::functions::r26_a_reader_hears_what_is_saved'
+
+[[change]]
+rule = 'R26'
+what = 'nobody hears that the source could not take note of what is saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Halt::End(error) | Halt::Nothing(error) => self.broken = Some(error),'
+replace = 'Halt::End(_) | Halt::Nothing(_) => {}'
+test = 'batchwright-testkit::functions::r26_an_error_about_what_is_saved_is_one_of_reading'
+
+[[change]]
+rule = 'R26'
+what = 'a part that is done waits for its reader for as long as it takes'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'let limit = held.shared.settings.lease;'
+replace = 'let limit = held.shared.settings.lease * 1000;'
+test = 'batchwright-testkit::functions::r26_an_error_about_the_last_save_ends_nothing'
+
+[[change]]
+rule = 'R28'
+what = 'the description of the source is not saved'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'source: new(is_known, &self.source),'
+replace = 'source: new(true, &self.source),'
+test = 'batchwright-testkit::sources::r28_the_description_is_saved_with_the_first_chunk'
+
+[[change]]
+rule = 'R28'
+what = 'another source is opened before anybody looks at what it is'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        self.look_at(source).await?;
+        let after'''
+replace = '''
+        let opened = source.open(None).await;
+        drop(opened.map_err(|e| self.halt("cannot open the source", e))?);
+        self.look_at(source).await?;
+        let after'''
+test = 'batchwright-testkit::sources::r28_another_source_is_not_even_opened'
+
+[[change]]
+rule = 'R28'
+what = 'a position that does not fit the source is ignored'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'let after = after.map(serde_json::from_value).transpose();'
+replace = 'let after = Ok::<_, serde_json::Error>(after.and_then(|at| serde_json::from_value(at).ok()));'
+test = 'batchwright-testkit::sources::r28_a_position_that_does_not_fit_the_source_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'a source that changes while it is read is not noticed'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        if has_ended {
+            self.look_at(source).await?;
+'''
+replace = '''
+        if has_ended {
+'''
+test = 'batchwright-testkit::sources::r28_a_file_that_changes_while_it_is_read_is_noticed_at_the_end'
+
+[[change]]
+rule = 'R28'
+what = 'a part writes items, although it has begun with steps'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '''
+                held.has_no_steps().await?;
+                let mut flow = Flow::new(&held, sizes);
+                if held'''
+replace = '''
+                let mut flow = Flow::new(&held, sizes);
+                if held'''
+test = 'batchwright-testkit::sources::r28_a_part_that_has_begun_with_steps_cannot_do_something_else'
+
+[[change]]
+rule = 'R28'
+what = 'a part sends items, although it has begun with steps'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = '''
+                held.has_no_steps().await?;
+'''
+replace = ''
+test = 'batchwright-testkit::sources::r28_a_part_that_has_begun_with_steps_cannot_do_something_else'
+
+[[change]]
+rule = 'R29'
+what = 'an item is to blame although its function was told to stop'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                    if self.held.shared.may_be_stopping() {
+                        let error = stopped().because(self.failed(what(), e));'''
+replace = '''
+                    if false {
+                        let error = stopped().because(self.failed(what(), e));'''
+test = 'batchwright-testkit::runs::r29_no_item_is_to_blame_after_its_function_was_told_to_stop'
+
+[[change]]
+rule = 'R29'
+what = 'the next chunk begins after the wish to stop'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'match self.held.shared.stop.is_set() {'
+replace = 'match false {'
+test = 'batchwright-testkit::spring::spring_5639_a_start_that_was_stopped_is_not_completed'
+
+[[change]]
+rule = 'R29'
+what = 'an item is to blame although the writer was told to stop'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Tried::Data(e) if held.shared.may_be_stopping() => {'
+replace = 'Tried::Data(e) if held.shared.obeyed() => {'
+test = 'batchwright-testkit::runs::r29_no_item_is_to_blame_after_the_writer_was_told_to_stop'
+
+[[change]]
+rule = 'R30'
+what = '`max_rejects` is ignored'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '(Some(most), _) => most,'
+replace = '(Some(_), _) => 1000,'
+test = 'batchwright-testkit::runs::r30_max_rejects_is_followed_before_write_and_before_send'
+
+[[change]]
+rule = 'R30'
+what = '`at_once` is ignored'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'while self.running.len() < self.sizes.at_once && !self.is_away() {'
+replace = 'while self.running.is_empty() && !self.is_away() {'
+test = 'batchwright-testkit::runs::r30_chunks_and_at_once_are_followed_before_write_and_before_send'
+
+[[change]]
+rule = 'R30'
+what = '`at_once(0)` is accepted'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'Sizes { chunk: Some(0), .. } | Sizes { at_once: 0, .. } => {'
+replace = 'Sizes { chunk: Some(0), .. } => {'
+test = 'batchwright-testkit::runs::r30_chunks_and_at_once_of_zero_are_refused_before_write_and_before_send'
+
+[[change]]
+rule = 'R30'
+what = '`at_once` is accepted where no function works on the items'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'Sizes { at_once: 2.., .. } if !uses.one => {'
+replace = 'Sizes { at_once: 2.., .. } if !uses.one && self.at_once == 0 => {'
+test = 'batchwright-testkit::runs::r30_at_once_without_a_function_is_refused_before_write_and_before_send'
+
+[[change]]
+rule = 'R30'
+what = 'a limit of all parts can be passed inside of a part'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if work.is_limited() =>'
+replace = 'if work.is_limited() && name.is_empty() =>'
+test = 'batchwright-testkit::chunks::r30_a_step_inside_of_a_part_cannot_pass_the_limit_of_all_parts'
+
+[[change]]
+rule = 'R31'
+what = 'the start returns what is stored about an item, and not its error'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+            let error = error.unwrap_or_else(|| reject.reason.into());
+            (reject.kind, false, error)'''
+replace = '''
+            drop(error);
+            (reject.kind, false, reject.reason.into())'''
+test = 'batchwright-testkit::chunks::r31_the_error_of_an_item_that_was_set_aside_before_stays_as_it_is'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears of an item that is set aside'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+            warn!(%position, kind, reason, "an item is set aside");
+'''
+replace = '''
+            let _ = (position, kind, reason);
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R28'
+what = 'a source that has changed is read all the same'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Some(first) if *first != now => {'
+replace = 'Some(first) if *first != now && false => {'
+test = 'batchwright-testkit::sources::r28_another_source_is_not_even_opened'
+
+[[change]]
+rule = 'R28'
+what = 'a source that is read in another way goes on'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '(Some(first), Some(now)) => first != now,'
+replace = '(Some(_), Some(_)) => false,'
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'a source that says more than before is refused'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = """            (Some(first), Some(now)) => first != now,
+            _ => false,"""
+replace = """            (Some(first), Some(now)) => first != now,
+            _ => true,"""
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'the settings of a source are not kept for a part that an older version has begun'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'let has_settings = claim.settings.is_some() || has_saved;'
+replace = 'let has_settings = is_known || claim.settings.is_some() || has_saved;'
+test = 'batchwright-testkit::sources::r28_a_source_that_is_read_in_another_way_is_refused'
+
+[[change]]
+rule = 'R28'
+what = 'a part that has fewer records than it should is done'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if records < intake.line.least {'
+replace = 'if false {'
+test = 'batchwright-testkit::settings::r28_an_input_with_too_few_records_leaves_nothing_behind'
+
+[[change]]
+rule = 'R28'
+what = 'functions are called before it is known whether there are enough records'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+        self.judged + self.line.all.len() >= self.line.least
+'''
+replace = '''
+        true
+'''
+test = 'batchwright-testkit::settings::r28_an_input_with_too_few_records_leaves_nothing_behind'
+
+[[change]]
+rule = 'R28'
+what = 'it is asked again how many records there are, although something was saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'let least = if is_new { flow.sizes.at_least } else { 0 };'
+replace = 'let least = if is_new { flow.sizes.at_least } else { flow.sizes.at_least };'
+test = 'batchwright-testkit::settings::r28_nobody_asks_for_the_number_of_records_once_something_was_saved'
+
+[[change]]
+rule = 'R28'
+what = 'something is saved although the source has failed before there were enough records'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                if let Some(error) = intake.broken.take() {
+                    return Err(Halt::Nothing(error));
+                }
+                let Some(error) = intake.trouble.take() else {'''
+replace = '''
+                if intake.broken.is_some() {
+                    intake.line.least = 0;
+                    continue;
+                }
+                let Some(error) = intake.trouble.take() else {'''
+test = 'batchwright-testkit::settings::r28_a_source_that_fails_before_there_are_enough_records_saves_nothing'
+
+[[change]]
+rule = 'R30'
+what = '`or_after(0)` is accepted'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'or_after: Some(Duration::ZERO),'
+replace = 'or_after: Some(Duration::MAX),'
+test = 'batchwright-testkit::settings::r30_settings_of_a_step_that_cannot_be_followed_are_refused'
+
+[[change]]
+rule = 'R30'
+what = 'a share of more than all records is accepted'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'if !(0.0..=1.0).contains(&most) => {'
+replace = 'if !(0.0..=2.0).contains(&most) => {'
+test = 'batchwright-testkit::settings::r30_settings_of_a_step_that_cannot_be_followed_are_refused'
+
+[[change]]
+rule = 'R30'
+what = '`keep_rejected` is accepted in front of what changes the items'
+file = 'crates/batchwright/src/chunk.rs'
+find = 'sizes.lost_texts |= keep.is_some();'
+replace = 'drop(keep);'
+test = 'batchwright-testkit::settings::r30_the_text_of_an_item_is_made_behind_what_changes_the_items'
+
+[[change]]
+rule = 'R30'
+what = '`max_in_doubt` is accepted where no item can be in doubt'
+file = 'crates/batchwright/src/chunk.rs'
+find = '} if uses.sends != Some(Doubt::Record) => {'
+replace = '} if false => {'
+test = 'batchwright-testkit::send_one::r30_max_in_doubt_is_refused_where_no_item_can_stay_without_an_answer'
+
+[[change]]
+rule = 'R30'
+what = 'tries are accepted that do not fit into the `stall_limit`'
+file = 'crates/batchwright/src/chunk.rs'
+find = '} if pauses.between(tries) > stall_limit => {'
+replace = '} if pauses.between(tries) > stall_limit * 1000 => {'
+test = 'batchwright-testkit::reading::r30_tries_that_do_not_fit_into_the_stall_limit_are_refused'
+
+[[change]]
+rule = 'R30'
+what = 'the function for a chunk can return another number of results'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Ok(results) if results.len() == count => {'
+replace = 'Ok(results) if results.len() != usize::MAX => {'
+test = 'batchwright-testkit::map_chunk::r30_the_function_for_a_chunk_has_to_return_one_result_for_each_item'
+
+[[change]]
+rule = 'R30'
+what = '`tries` is refused although the source has a function of its own'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'each: P::SAYS || S::WORKS,'
+replace = 'each: P::SAYS,'
+test = 'batchwright::lib::chunk::tests::the_function_of_a_source_has_its_tries'
+
+[[change]]
+rule = 'R28'
+what = 'an input that was replaced while it was counted passes for a short one'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = '''
+                if next.is_none() {
+                    self.look_at(intake.source).await?;
+                }
+'''
+replace = ''
+test = 'batchwright-testkit::settings::r28_an_input_that_is_replaced_while_it_is_counted_is_no_short_one'
+
+[[change]]
+rule = 'R28'
+what = 'a query for what is not done yet passes for a short one if it is counted before'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) => return Err(self.too_few(records, least, true)),'
+replace = 'Err(Halt::Save) => return Err(self.too_few(records, least, false)),'
+test = 'batchwright-testkit::settings::r28_a_query_for_what_is_not_done_yet_is_only_counted_up_to_its_first_page'
+
+[[change]]
+rule = 'R28'
+what = 'a query for what is not done yet passes for a short one if it is counted with the first chunk'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'return Err(self.too_few(records, intake.line.least, intake.waits));'
+replace = 'return Err(self.too_few(records, intake.line.least, false));'
+test = 'batchwright-testkit::settings::r28_a_query_for_what_is_not_done_yet_is_only_counted_up_to_its_first_page'
+
+[[change]]
+rule = 'R21'
+what = 'the text of an item gets lost if it is read ahead'
+file = 'crates/batchwright/src/chunk.rs'
+find = '''
+            source: Ahead::new(source, records),
+            process,
+            sizes,
+            keep,
+'''
+replace = '''
+            source: Ahead::new(source, records),
+            process,
+            sizes,
+            keep: keep.filter(|_| false),
+'''
+test = 'batchwright-testkit::ahead::r21_the_text_of_an_item_is_kept_although_it_is_read_ahead'
+
+[[change]]
+rule = 'R27'
+what = 'an item is read once more behind others that are not saved, which a query for what is not done yet refuses'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) if first > 0 && chunk.places.is_empty() => {'
+replace = 'Err(Halt::Save) if first > 1_000_000 => {'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_can_be_read_again'
+
+[[change]]
+rule = 'R27'
+what = 'a row that somebody else has done is looked for until the step ends'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'Err(Halt::Save) if at > first => {'
+replace = 'Err(Halt::Save) if at > 1_000_000 => {'
+test = 'batchwright-testkit::pages::r27_a_row_that_somebody_else_has_done_meanwhile_is_left_out'
+
+[[change]]
+rule = 'R27'
+what = 'the chunk waits for a row that only comes once the others are saved'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'if chunk.places.is_empty() && mem::take(&mut intake.waits) {'
+replace = 'if mem::take(&mut intake.waits) {'
+test = 'batchwright-testkit::pages::r27_a_query_for_what_is_not_done_yet_comes_to_its_end'
+
+[[change]]
+rule = 'R23'
+what = 'the error about a chunk without an answer sounds as if it had not gone out'
+file = 'crates/batchwright/src/chunk/send.rs'
+find = 'false => may_have_arrived(&which, doubt),'
+replace = 'false => format!("cannot send {which}"),'
+test = 'batchwright-testkit::sending::r23_an_error_says_whether_something_may_have_arrived'
+
+[[change]]
+rule = 'R23'
+what = 'the error about an item without an answer sounds as if it had not gone out'
+file = 'crates/batchwright/src/chunk/send_each.rs'
+find = 'false => may_have_arrived(&which, doubt),'
+replace = 'false => format!("{which} cannot be sent"),'
+test = 'batchwright-testkit::sending::r23_an_error_says_whether_something_may_have_arrived'
+
+[[change]]
+rule = 'R23'
+what = 'nobody hears that an item without an answer goes out again'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'Doubt::Resend => ", and goes out again",'
+replace = 'Doubt::Resend => "",'
+test = 'batchwright-testkit::sending::r23_an_error_says_whether_something_may_have_arrived'

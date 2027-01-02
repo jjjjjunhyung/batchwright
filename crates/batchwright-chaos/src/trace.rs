@@ -2,12 +2,12 @@
 
 use batchwright::Result;
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StepId, StepInfo, Store, Take, Unfinished,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::{Debug, Display};
 use std::sync::Mutex;
@@ -76,6 +76,21 @@ fn line(text: impl Display) {
     eprintln!("{} {text}", now());
 }
 
+/// How many transactions a process has asked for without hearing that they are there, by its log. It can have died before the answer.
+pub fn begun_without_an_answer(log: &str) -> usize {
+    let mut asked = HashSet::new();
+    for line in log.lines() {
+        // Such as "71234.000123 17 > begin load[0] as 42" and "71234.000456 17 < Ok(())".
+        let mut words = line.splitn(5, ' ').skip(1);
+        match [(); 4].map(|()| words.next().unwrap_or_default()) {
+            [number, ">", "begin" | "begin_with_savepoint", _] => asked.insert(number),
+            [number, "<", "Ok(())", _] => asked.remove(number),
+            _ => false,
+        };
+    }
+    asked.len()
+}
+
 /// The time in seconds, without the first digits. It is the same in every process.
 pub fn now() -> String {
     let now = SystemTime::now()
@@ -127,7 +142,7 @@ impl<S: Store> Store for Traced<S> {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         let what = format!("{ending:?} after {begun:?}");
         traced("finish", what, self.0.finish(run, start, ending, begun))
     }
@@ -205,6 +220,14 @@ impl<S: Store> Store for Traced<S> {
         traced("beat", what, self.0.beat(start, lease, owners))
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        traced("note", format!("{work:?}"), self.0.note(run, start, work))
+    }
+
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        self.0.sign_of_life()
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         traced("release", owner, self.0.release(owner))
     }
@@ -224,6 +247,32 @@ impl<S: Store> Store for Traced<S> {
 
     fn gone<'a>(&'a self, tx: &S::Tx) -> Fut<'a, BoxError> {
         self.0.gone(tx)
+    }
+
+    fn has_savepoints(&self) -> bool {
+        self.0.has_savepoints()
+    }
+
+    fn begin_with_savepoint<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<S::Tx>> {
+        Box::pin(async move {
+            let going = LOG.begin("begin_with_savepoint", part(claim));
+            let tx = self.0.begin_with_savepoint(claim).await;
+            going.end(tx.as_ref().map(|_| ()));
+            tx
+        })
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut S::Tx) -> Fut<'a, Result<(), CommitError>> {
+        traced("savepoint", "", self.0.savepoint(tx))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut S::Tx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let back = self.0.back_to_savepoint(tx, claim);
+        traced("back_to_savepoint", part(claim), back)
     }
 
     fn check<'a>(
@@ -274,6 +323,14 @@ impl<S: Store> Store for Traced<S> {
         self.0.words(error)
     }
 
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        self.0.prepare()
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        self.0.now()
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         self.0.abandon(job, key)
     }
@@ -301,6 +358,14 @@ impl<S: Store> Store for Traced<S> {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         self.0.runs(query)
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        self.0.find(job, key)
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        self.0.starts(run, limit)
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {

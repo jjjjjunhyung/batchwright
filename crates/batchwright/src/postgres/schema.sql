@@ -1,7 +1,7 @@
--- The tables of batchwright, version 2. `Pg::prepare` runs this file. If your database is
+-- The tables of batchwright, version 2 with 1 addition. `Pg::prepare` runs this file. If your database is
 -- changed by migrations only, use it as one. The columns are explained in docs/tables.md.
 
-create table batchwright_version (version int primary key);
+create table batchwright_version (version int primary key, additions int not null default 0);
 
 create table batchwright_run (
     run bigint generated always as identity primary key,
@@ -13,6 +13,12 @@ create table batchwright_run (
     value json,
     created_at timestamptz not null default clock_timestamp(),
     ended_at timestamptz,
+    rejected bigint,
+    in_doubt bigint,
+    left_out int,
+    unblocked_at timestamptz,
+    read bigint,
+    written bigint,
     unique (job, key, round)
 );
 
@@ -23,7 +29,7 @@ create table batchwright_start (
     began_at timestamptz not null default clock_timestamp(),
     seen_at timestamptz not null default clock_timestamp(),
     ended_at timestamptz,
-    ending text check (ending in ('completed', 'stopped', 'failed')),
+    ending text check (ending in ('completed', 'stopped', 'failed', 'refused')),
     failure text,
     until timestamptz not null default clock_timestamp(),
     stop boolean not null default false
@@ -59,6 +65,7 @@ create table batchwright_part (
     output json,
     done boolean not null default false,
     saved_at timestamptz,
+    settings json,
     primary key (run, step, part),
     foreign key (run, step) references batchwright_step on delete cascade
 ) with (fillfactor = 50);
@@ -87,8 +94,35 @@ create table batchwright_reject (
     kind text not null check (kind in ('read', 'work', 'write', 'send', 'doubt')),
     reason text not null,
     created_at timestamptz not null default clock_timestamp(),
-    id bigint generated always as identity primary key
+    id bigint generated always as identity primary key,
+    item text
 );
 create index on batchwright_reject (run, step, part);
 
-insert into batchwright_version values (2);
+-- Each heartbeat changes these rows.
+create table batchwright_work (
+    start bigint not null references batchwright_start on delete cascade,
+    step text collate "C" not null,
+    run bigint not null,
+    began_at timestamptz not null,
+    seen_at timestamptz not null,
+    ended_at timestamptz,
+    ending text,
+    failure text,
+    parts int not null,
+    read bigint not null,
+    written bigint not null,
+    rejected bigint not null,
+    in_doubt bigint not null,
+    chunks bigint not null,
+    tries bigint not null,
+    read_ms bigint not null,
+    work_ms bigint not null,
+    write_ms bigint not null,
+    save_ms bigint not null,
+    wait_ms bigint not null,
+    primary key (start, step)
+) with (fillfactor = 50);
+create index on batchwright_work (run);
+
+insert into batchwright_version (version, additions) values (2, 1);

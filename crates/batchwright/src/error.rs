@@ -2,7 +2,9 @@
 
 use crate::steps::StepReport;
 use crate::store::{Cause, StepId};
+use std::any::Any;
 use std::error::Error as StdError;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{fmt, io};
 
 /// Any error at all.
@@ -15,7 +17,8 @@ pub type Result<T, E = BoxError> = std::result::Result<T, E>;
 /// Why a step, or a whole start, did not get to its end.
 ///
 /// It is an ordinary error, so `?` turns it into whatever the job itself returns. `{error}` is
-/// only what went wrong, and `{error:?}` also says why, down to the words of the database.
+/// only what went wrong, and `{error:?}` also says why, down to the words of the database. Both can have data of an item in them, whatever
+/// the [`mask`](crate::Job::mask) of the job is. For a place where nobody may see that there is [`masked`](Self::masked).
 pub struct Error(Box<Inner>);
 
 struct Inner {
@@ -25,6 +28,8 @@ struct Inner {
     steps: Vec<StepReport>,
     /// The message and its causes in the words of the store, if it has better ones.
     text: Option<String>,
+    /// What the job makes of this, if a start has ended with it and the job changes such texts.
+    masked: Option<String>,
     /// Whether the message says which step it is about.
     placed: bool,
     /// Whether what it is about counts as done all the same, so that no later start will see it.
@@ -59,9 +64,11 @@ pub(crate) struct OfStep {
 pub enum ErrorKind {
     /// A function of the job returned an error, or more items were to blame than allowed.
     Function,
-    /// The database refused something, did not answer for too long, or has lost what was
-    /// saved in it.
+    /// The database refused something, or has lost what was saved in it.
     Database,
+    /// The database could not be reached, did not answer in time, or said all the time that the same can work later. The next start
+    /// goes on once it is back.
+    Unavailable,
     /// The run was begun with other parameters, another source or other steps.
     Changed,
     /// The job returned without an error, but something it began is not done.
@@ -72,8 +79,8 @@ pub enum ErrorKind {
     Abandoned,
     /// Another process works on the run, and this start is one that wants to be [`alone`](crate::Job::alone).
     Running,
-    /// Nothing was saved for longer than the time limit.
-    TimeLimit,
+    /// Nothing was saved for a part for longer than the [`stall_limit`](crate::Job::stall_limit).
+    Stalled,
     /// The tables are missing, or older or newer than this version of the crate.
     Tables,
     /// The start was asked to stop.
@@ -82,6 +89,28 @@ pub enum ErrorKind {
     Lost,
     /// The engine was used in a way that cannot work.
     Misuse,
+}
+
+/// In a few words, for a program that shows or counts errors without what they say about the data. `{kind:?}` is the name. The words can get
+/// better with every version, so compare the kinds and not these.
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ErrorKind::Function => "a function of the job has failed",
+            ErrorKind::Database => "the database has refused something, or has lost it",
+            ErrorKind::Unavailable => "the database is away",
+            ErrorKind::Changed => "the run was begun with something else",
+            ErrorKind::Unfinished => "something that was begun is not done",
+            ErrorKind::GivenUp => "it was given up after it has failed too often",
+            ErrorKind::Abandoned => "somebody has given the run up",
+            ErrorKind::Running => "another process works on the run",
+            ErrorKind::Stalled => "nothing was saved for too long",
+            ErrorKind::Tables => "the tables do not fit this version",
+            ErrorKind::Stopped => "the start was asked to stop",
+            ErrorKind::Lost => "another process works on the part now",
+            ErrorKind::Misuse => "the program uses the engine in a way that cannot work",
+        })
+    }
 }
 
 impl Error {
@@ -95,11 +124,93 @@ impl Error {
         &self.0.steps
     }
 
+    /// What the program can end with, so that whoever has started it knows what to do next. 75 and 78 are the numbers that
+    /// `sysexits.h` has for this.
+    ///
+    /// | Code | What to do | [`kind`](Self::kind) |
+    /// |---|---|---|
+    /// | 75 | start it again later, and it goes on | `Stopped`, `Running`, `Unavailable`, `Lost` |
+    /// | 78 | look at it first, because it would end like this again | `Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse` |
+    /// | 1 | nobody can tell | `Function` and all others |
+    ///
+    /// [The guide](crate::guide::running#a-cronjob) has a CronJob that goes by them.
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Job, Result, store::Store};
+    /// use std::process::ExitCode;
+    ///
+    /// # async fn import<Tx: Send>(cx: Cx<Tx>) -> Result<()> { Ok(()) }
+    /// # async fn end<S: Store + Clone>(store: S) -> ExitCode {
+    /// // At the end of `async fn main() -> ExitCode`.
+    /// match Job::new("import", "2026-12-27").run(&store, import).await {
+    ///     Ok(_) => ExitCode::SUCCESS,
+    ///     Err(error) => {
+    ///         eprintln!("{error:?}");
+    ///         error.exit_code().into()
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    #[doc(alias("ExitCodeMapper", "exit_status"))]
+    pub fn exit_code(&self) -> u8 {
+        use ErrorKind::*;
+        match self.0.kind {
+            Stopped | Running | Unavailable | Lost => 75,
+            Changed | GivenUp | Abandoned | Tables | Misuse => 78,
+            Function | Database | Unfinished | Stalled => 1,
+        }
+    }
+
+    /// All that `{error:?}` shows, after [`Job::mask`](crate::Job::mask) has changed it. This is what the log and the tables have as well, for
+    /// a program whose output is seen by others:
+    ///
+    /// ```
+    /// # use batchwright::{Cx, Job, Result, memory::{Memory, MemoryTx}};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// # let store = Memory::new();
+    /// # let import = async |_: Cx<MemoryTx>| Err::<(), _>("kim@example.org is not valid".into());
+    /// let hide = |text: &str| text.replace("kim@example.org", "***");
+    /// let job = Job::new("import", "2026-12-27").mask(hide);
+    /// if let Err(error) = job.run(&store, import).await {
+    ///     eprintln!("{}", error.masked()); // `import` failed: *** is not valid
+    /// #   assert_eq!(error.masked(), "`import` failed: *** is not valid");
+    /// #   assert_eq!(format!("{error:?}"), "`import` failed: kim@example.org is not valid");
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Without a `mask` it is the same as `{error:?}`. So is that of an error that does not come from a start, such as one of
+    /// [`Store::runs`](crate::store::Store::runs), because no job has anything to do with it.
+    #[doc(alias = "redact")]
+    pub fn masked(&self) -> String {
+        match &self.0.masked {
+            Some(masked) => masked.clone(),
+            None => format!("{self:?}"),
+        }
+    }
+
+    /// What [`masked`](Self::masked) says from now on.
+    pub(crate) fn masked_by(mut self, mask: impl FnOnce(&str) -> String) -> Self {
+        let text = format!("{self:?}");
+        self.0.masked = Some(or_why_not(|| mask(&text)));
+        self
+    }
+
     /// How a start ended. If a step of another job has made this start, that one still has to say
     /// where it was.
     pub(crate) fn of_start(mut self, text: String, steps: Vec<StepReport>) -> Self {
         (self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);
         self.0.is_of_start = true;
+        self
+    }
+
+    /// The same error, which shows itself and its causes in the words of a store.
+    pub(crate) fn in_words(
+        mut self,
+        words: impl Fn(&(dyn StdError + 'static)) -> Option<String>,
+    ) -> Self {
+        self.0.text = Some(chain(&self, words));
         self
     }
 
@@ -121,6 +232,7 @@ impl Error {
             source: None,
             steps: vec![],
             text: None,
+            masked: None,
             placed: false,
             late: false,
             step: None,
@@ -142,8 +254,8 @@ impl Error {
 
     /// Whether a step has ended with it because of its work, and because of nothing else (R4).
     pub(crate) fn is_about_the_work(&self) -> bool {
-        use ErrorKind::{Function, GivenUp, TimeLimit};
-        [Function, TimeLimit, GivenUp].contains(&self.0.kind) && !self.0.is_mixed
+        use ErrorKind::{Function, GivenUp, Stalled};
+        [Function, Stalled, GivenUp].contains(&self.0.kind) && !self.0.is_mixed
     }
 
     /// Whether a function of this start has said that it is no use to go on, however deep inside of the step it was.
@@ -201,7 +313,8 @@ impl Error {
     pub(crate) fn or_at(mut self, place: impl fmt::Display) -> Self {
         if !self.0.placed {
             self.0.message = format!("{place}: {}", self.0.message);
-            self.0.text = None;
+            // What another job made of it inside of this step is not what this one wants to show.
+            (self.0.text, self.0.masked) = (None, None);
         }
         self.placed()
     }
@@ -268,6 +381,15 @@ pub fn causes<'a>(
     })
 }
 
+/// What stands for a text that the job cannot make (R31).
+const NOT_SHOWN: &str = "it cannot be shown, because the function for it has panicked";
+
+/// A text that code of the job makes: what an error of it says, or what it wants to have shown. If that panics, nothing else goes wrong
+/// because of it.
+pub(crate) fn or_why_not(text: impl FnOnce() -> String) -> String {
+    catch_unwind(AssertUnwindSafe(text)).unwrap_or_else(|_| NOT_SHOWN.into())
+}
+
 /// An error and its causes in one line. A cause that the text before it already ends with is
 /// not repeated. `words` can say better what one of them means.
 pub(crate) fn chain(
@@ -276,7 +398,8 @@ pub(crate) fn chain(
 ) -> String {
     let mut text = String::new();
     for cause in causes(error) {
-        let cause = words(cause).unwrap_or_else(|| cause.to_string());
+        let cause = || words(cause).unwrap_or_else(|| cause.to_string());
+        let cause = or_why_not(cause);
         if text.is_empty() {
             text = cause;
         } else if !text.ends_with(&cause) {
@@ -288,10 +411,10 @@ pub(crate) fn chain(
 
 /// Says that an error is nobody's fault, and that the same thing can work the next time.
 ///
-/// The engine then does what it does for a lost connection to the database: it tries again
-/// for as long as the [`patience`](crate::Job::patience) of the job, with growing pauses, and
-/// no item is blamed. It knows such errors of the database itself, every [`io::Error`] that says that a
-/// connection was refused or lost, that there is no way to a host or that it took too long, and the time limit of
+/// The engine then does what it does for a lost connection to the database: it tries again for as long as the
+/// [`patience`](crate::Job::patience) of the job, with growing [`pauses`](crate::Job::pauses), and no item is blamed.
+/// It knows such errors of the database itself, every [`io::Error`] that says that a connection was refused or lost,
+/// that there is no way to a host or no free port for it, or that it took too long, and the time limit of
 /// `tokio::time::timeout`. This is for the others: a service that is busy, and the errors of an HTTP client. Many of
 /// those have a type of their own that says nothing to the engine.
 ///
@@ -300,11 +423,13 @@ pub(crate) fn chain(
 ///
 /// | Returned by | What is tried again |
 /// |---|---|
-/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, and those after it that were read already |
+/// | [`map`](crate::Reading::map) and [`filter_map`](crate::Reading::filter_map) | the item, together with others of its chunk that have failed |
+/// | [`map_chunk`](crate::Reading::map_chunk) | the chunk, or only the items that have such an error in the list |
 /// | a [`Source`](crate::Source) and its reader | reading, after the last record |
 /// | [`write`](crate::Reading::write), [`tx`](crate::Step::tx) | the function, in a new transaction |
 /// | [`run`](crate::Step::run), and the function given to [`parts`](crate::Step::parts) | the function |
 /// | [`send`](crate::Reading::send) | the chunk, if nothing went out ([`not_sent`]) or with [`Doubt::Resend`](crate::Doubt::Resend) |
+/// | [`send_one`](crate::Reading::send_one) and [`send_each`](crate::Reading::send_each) | the items of which the same is true |
 ///
 /// ```
 /// # use batchwright::{Result, passing};
@@ -319,6 +444,8 @@ pub(crate) fn chain(
 ///     }
 /// }
 /// ```
+#[doc(alias("retry", "retryable", "temporary", "transient"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn passing(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Passing, error)
 }
@@ -345,6 +472,8 @@ pub fn passing(error: impl Into<BoxError>) -> BoxError {
 ///     Ok(())
 /// }
 /// ```
+#[doc(alias("permanent", "reject", "skip"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn bad(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Data, error)
 }
@@ -364,6 +493,8 @@ pub fn bad(error: impl Into<BoxError>) -> BoxError {
 ///     }
 /// }
 /// ```
+#[doc(alias("abort", "no_skip", "unrecoverable"))]
+#[must_use = "it says nothing until the function returns it"]
 pub fn fatal(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Other, error)
 }
@@ -392,6 +523,87 @@ impl StdError for Said {
     }
 }
 
+/// An error about a record, together with the text that the source has read for it. For a source that reads texts: if the step keeps
+/// the items that are set aside (`keep_rejected`), this text is stored with the error.
+///
+/// ```
+/// # use batchwright::{Result, raw};
+/// fn parse(line: &str) -> Result<i64> {
+///     line.trim().parse::<i64>().map_err(|e| raw(line, e))
+/// }
+/// let error = parse("a lot").unwrap_err();
+/// assert_eq!(error.to_string(), "invalid digit found in string");
+/// ```
+#[must_use = "it says nothing until the function returns it"]
+pub fn raw(text: impl Into<String>, error: impl Into<BoxError>) -> BoxError {
+    let (text, error) = (text.into(), error.into());
+    Box::new(Raw { text, error })
+}
+
+/// Made by [`raw`].
+#[derive(Debug)]
+pub(crate) struct Raw {
+    pub text: String,
+    error: BoxError,
+}
+
+impl fmt::Display for Raw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl StdError for Raw {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.error)
+    }
+}
+
+/// An error of a function that works on an item while it is read, such as the one of `compute`. The engine gets it from the source, but
+/// the record could be read.
+#[derive(Debug)]
+pub(crate) struct OfWork(pub BoxError);
+
+impl fmt::Display for OfWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for OfWork {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// A function of the job has panicked. The panic itself is kept for the end of the start.
+#[derive(Debug)]
+pub(crate) struct Panicked {
+    text: String,
+    /// Tells it from the others that the start keeps.
+    pub number: i64,
+}
+
+impl Panicked {
+    /// With the words of the panic, if it has some.
+    pub fn new(panic: &(dyn Any + Send), number: i64) -> Self {
+        let text = panic.downcast_ref::<String>().map(String::as_str);
+        let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+        Panicked {
+            text: text.unwrap_or("without a text").into(),
+            number,
+        }
+    }
+}
+
+impl fmt::Display for Panicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the function panicked: {}", self.text)
+    }
+}
+
+impl StdError for Panicked {}
+
 /// This error, or the first one among its causes, that is of this type.
 pub(crate) fn find<'a, E: StdError + 'static>(
     error: &'a (dyn StdError + 'static),
@@ -413,13 +625,15 @@ pub(crate) fn has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bo
     find::<E>(error).is_some()
 }
 
-/// Says that nothing went out, for the function given to [`send`](crate::Reading::send).
+/// Says that nothing went out, for the function given to [`send`](crate::Reading::send), [`send_one`](crate::Reading::send_one) or
+/// [`send_each`](crate::Reading::send_each).
 ///
-/// After any other error nobody knows whether the items arrived, and the chunk stays
-/// in doubt. This one takes the chunk back, so the next start sends it as if for the
-/// first time. With [`passing`] around the error this start does so.
+/// After any other error nobody knows whether the items have arrived. So they are in doubt, and [`Doubt`](crate::Doubt) says what becomes
+/// of them. This one takes them back, so the next start sends them as if for the first time. With [`passing`] around the error this start
+/// does so.
 ///
-/// It is about the whole chunk. If some of its items went out, it is the wrong answer.
+/// It is about everything that the function was given, and in the list that `send_each` returns about one item. If some of these items went
+/// out, it is the wrong answer.
 ///
 /// ```
 /// # use batchwright::{Result, not_sent};
@@ -430,16 +644,18 @@ pub(crate) fn has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bo
 ///     Ok(())
 /// }
 /// ```
+#[must_use = "it says nothing until the function returns it"]
 pub fn not_sent(error: impl Into<BoxError>) -> BoxError {
     Box::new(NotSent(error.into()))
 }
 
+/// It has no words of its own: whoever shows it says already that something cannot be sent.
 #[derive(Debug)]
 pub(crate) struct NotSent(BoxError);
 
 impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "nothing was sent: {}", self.0)
+        self.0.fmt(f)
     }
 }
 
@@ -452,6 +668,7 @@ impl StdError for NotSent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn any_error_becomes_one_of_the_job() {
@@ -481,6 +698,46 @@ mod tests {
     }
 
     #[test]
+    fn r31_an_error_says_what_the_program_can_end_with() {
+        use ErrorKind::*;
+        let later = [Stopped, Running, Unavailable, Lost];
+        let look_first = [Changed, GivenUp, Abandoned, Tables, Misuse];
+        let others = [Function, Database, Unfinished, Stalled];
+        for (kinds, code) in [(&later[..], 75), (&look_first, 78), (&others, 1)] {
+            for kind in kinds {
+                let error = Error::new(*kind, "it has ended");
+                // The one that the program gets is often inside of another one.
+                let of_job = Error::from_work(|| "`import` failed".into(), error.into());
+                assert_eq!(of_job.exit_code(), code, "{kind:?}");
+            }
+        }
+    }
+
+    /// A program can show the kind alone, where nobody may see the data in an error.
+    #[test]
+    fn r31_each_kind_has_words_of_its_own() {
+        use ErrorKind::*;
+        let all = [
+            Function,
+            Database,
+            Unavailable,
+            Changed,
+            Unfinished,
+            GivenUp,
+            Abandoned,
+            Running,
+            Stalled,
+            Tables,
+            Stopped,
+            Lost,
+            Misuse,
+        ];
+        let words: BTreeSet<_> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(words.len(), all.len());
+        assert!(words.iter().all(|words| words.contains(' ')), "{words:?}");
+    }
+
+    #[test]
     fn debug_shows_the_causes_once() {
         let inner = Error::new(ErrorKind::Database, "duplicate key");
         let middle = Error::new(ErrorKind::Database, "cannot write: duplicate key").because(inner);
@@ -495,7 +752,7 @@ mod tests {
     fn marks_are_found_in_both_orders_and_not_seen() {
         for error in [passing(not_sent("busy")), not_sent(passing("busy"))] {
             assert!(has::<Said>(&*error) && has::<NotSent>(&*error));
-            assert_eq!(chain(&*error, |_| None), "nothing was sent: busy");
+            assert_eq!(chain(&*error, |_| None), "busy");
         }
         let inside = Error::new(ErrorKind::Function, "no answer").because(passing("busy"));
         assert!(has::<Said>(&inside) && !has::<NotSent>(&inside));

@@ -1229,7 +1229,8 @@ async fn r9_the_work_of_a_tx_and_the_mark_of_its_step_are_saved_together() {
     let a = sim.process("a").on("finish", 1, Fault::DieBefore);
     assert!(start(&a, one).await.died());
     assert_eq!((sim.keys("rows").len(), sim.parts()[0].done), (1, true));
-    sim.failover(1);
+    // The last one is the row of the history.
+    sim.failover(2);
     assert_eq!((sim.keys("rows").len(), sim.parts()[0].done), (0, false));
 }
 
@@ -1902,11 +1903,11 @@ async fn r30_an_old_name_has_to_be_one_that_a_step_can_have() {
 
 /// The step that takes long has a limit of its own, longer or shorter than that of the job. The other one has that of the job.
 #[tokio::test(start_paused = true)]
-async fn r15_a_step_can_have_a_time_limit_of_its_own() {
+async fn r15_a_step_can_have_a_stall_limit_of_its_own() {
     for (own, is_long) in [(5 * 3600, true), (60, false)] {
         let sim = Sim::new(1);
         let work = async |_: &Process, cx: &Cx<SimTx>| {
-            let step = cx.step("slow").time_limit(Duration::from_secs(own));
+            let step = cx.step("slow").stall_limit(Duration::from_secs(own));
             let nap = async |_| {
                 sleep(Duration::from_secs(2 * 3600)).await;
                 Ok(())
@@ -1916,7 +1917,7 @@ async fn r15_a_step_can_have_a_time_limit_of_its_own() {
             Ok(())
         };
         let error = start(&sim.process("a"), work).await.error();
-        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+        assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
         let (step, after) = match is_long {
             true => ("`other`", 3 * 3600),
             false => ("`slow`", 60),
@@ -1927,7 +1928,7 @@ async fn r15_a_step_can_have_a_time_limit_of_its_own() {
     }
 }
 
-/// A step inside of a part takes two hours. It has the time limit of the step around it. One that wants more than that is refused before
+/// A step inside of a part takes two hours. It has the stall limit of the step around it. One that wants more than that is refused before
 /// it does anything, because the step around it would end first.
 #[tokio::test(start_paused = true)]
 async fn r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it() {
@@ -1935,9 +1936,9 @@ async fn r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it() {
     for (around, own, expected) in [
         (Some(5), None, None),
         (Some(5), Some(3), None),
-        (None, None, Some(ErrorKind::TimeLimit)),
+        (None, None, Some(ErrorKind::Stalled)),
         (None, Some(5), Some(ErrorKind::Misuse)),
-        (Some(5), Some(1), Some(ErrorKind::TimeLimit)),
+        (Some(5), Some(1), Some(ErrorKind::Stalled)),
     ] {
         let sim = Sim::new(1);
         let calls = Cell::new(0);
@@ -1945,7 +1946,7 @@ async fn r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it() {
             let each = async |part: Part<SimTx>, _: i64| {
                 let mut step = part.step("slow");
                 if let Some(own) = own {
-                    step = step.time_limit(hours(own));
+                    step = step.stall_limit(hours(own));
                 }
                 let nap = async |_| {
                     calls.set(calls.get() + 1);
@@ -1955,7 +1956,7 @@ async fn r30_a_step_inside_of_a_part_has_no_more_time_than_the_one_around_it() {
             };
             let mut files = cx.step("files");
             if let Some(around) = around {
-                files = files.time_limit(hours(around));
+                files = files.stall_limit(hours(around));
             }
             files.parts(async || Ok(vec![1])).each(1, each).await?;
             Ok(())
@@ -2033,7 +2034,7 @@ async fn r30_a_step_without_any_time_is_refused() {
     let work = async |_: &Process, cx: &Cx<SimTx>| {
         let _ = cx
             .step("step")
-            .time_limit(Duration::ZERO)
+            .stall_limit(Duration::ZERO)
             .run(async |_| Ok(()))
             .await;
         Ok(())

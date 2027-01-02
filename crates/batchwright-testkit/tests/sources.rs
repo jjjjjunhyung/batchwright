@@ -2,8 +2,8 @@
 
 use batchwright::store::Cause;
 use batchwright::{
-    Csv, Cx, Doubt, Error, ErrorKind, Job, Part, Reader, Record, Report, Result, Source, bad, csv,
-    fatal, pages, passing,
+    Csv, CsvPosition, Cx, Doubt, Error, ErrorKind, FilesPosition, Job, JsonArrayPosition,
+    LinePosition, Part, Reader, Record, Report, Result, Source, bad, csv, fatal, pages, passing,
 };
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{Fault, Process};
@@ -16,6 +16,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs::{self, File};
+use std::hash::Hash;
 use std::io;
 #[cfg(unix)]
 use std::io::Write as _;
@@ -70,6 +71,25 @@ type Row = (i64, String);
 
 /// Settings of a file.
 type Set = fn(Csv<Row>) -> Csv<Row>;
+
+/// Somebody who gets positions can keep what he knows about a record by them.
+#[test]
+fn r27_every_position_can_be_the_key_of_a_map() {
+    fn can_be_a_key<P: Clone + Debug + Eq + Hash + Serialize + DeserializeOwned>() {}
+    can_be_a_key::<CsvPosition>();
+    can_be_a_key::<JsonArrayPosition>();
+    can_be_a_key::<LinePosition>();
+    can_be_a_key::<FilesPosition<LinePosition>>();
+}
+
+/// It can also come from the settings of the program.
+#[tokio::test]
+async fn r28_the_name_of_a_key_can_be_any_text() {
+    let column = ["order", "id"].join("_");
+    let orders = pages(column, |_| async { Ok(Vec::<i64>::new()) }, |order| *order);
+    let said = orders.describe().await.unwrap();
+    assert_eq!(said, json!({ "key": "order_id" }));
+}
 
 /// The functions get the position that the tables have. A run that was begun without it goes on with it.
 #[tokio::test(start_paused = true)]
@@ -370,7 +390,8 @@ async fn r26_an_error_without_a_position_ends_the_step() {
     assert_eq!(error.kind(), ErrorKind::Function, "{text}");
     assert!(text.contains("load"), "{text}");
     assert!(text.contains("the call failed"), "{text}");
-    assert_eq!(sim.parts()[0].position, Some(4.into()));
+    // The last item of the first page waits for the second one (R27).
+    assert_eq!(sim.parts()[0].position, Some(3.into()));
     sim.process("b").start(load).await.completed();
     assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
     assert!(sim.rejects().is_empty());
@@ -924,9 +945,9 @@ async fn r21_an_error_of_decode_says_who_is_to_blame() {
     assert_eq!(sim.keys("rows"), [1, 5]);
     let rejects = sim.rejects().into_iter().map(|r| (r.kind, r.reason));
     let reasons = [
-        "line 3, field 1: no such letter",
-        "line 5, field 1: connection refused",
-        "line 6, field 1: connection refused",
+        "column `name`: line 3, field 1: no such letter",
+        "column `name`: line 5, field 1: connection refused",
+        "column `name`: line 6, field 1: connection refused",
     ];
     assert!(rejects.eq(reasons.map(|reason| ("read", reason.to_string()))));
 
@@ -1478,17 +1499,15 @@ async fn r27_a_key_that_comes_twice_ends_the_step() {
         let error = end.await.error();
         let text = format!("{error:?}");
         assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
-        assert!(
-            text.contains(&format!("`id` {twice} came after 4")),
-            "{text}"
-        );
+        let what = format!("`id` {twice} came once more after it was saved");
+        assert!(text.contains(&what), "{text}");
         assert_eq!(sim.keys("rows"), [1, 2, 3, 4]);
         assert!(sim.rejects().is_empty());
     }
 }
 
 /// The query has `>=`, and the keys are texts, or tuples with one. This is found before the first item
-/// is used, however few there are in a page. For numbers no other page is needed.
+/// is used. A number that comes again is only a mistake once it is saved, and so is a text that is alone in its page.
 #[tokio::test(start_paused = true)]
 async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
     fn number(n: &i64) -> Value {
@@ -1521,11 +1540,13 @@ async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
             let error = end.await.error();
             let text = format!("{error:?}");
             assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
-            assert!(text.contains("came after"), "{text}");
-            let (used, read) = match of {
-                0 => ((1..=size as i64).collect(), 2),
-                _ => (vec![], 2),
+            let (used, what) = match (of, size) {
+                (0, _) | (_, 1) => (size as i64, "came once more after it was saved"),
+                // The third query shows that it looks at the key.
+                _ => (0, "came after"),
             };
+            assert!(text.contains(what), "{text}");
+            let (used, read) = (Vec::from_iter(1..=used), 3);
             assert_eq!(sim.keys("rows"), used, "{of}, {size}");
             assert_eq!(pages_read.into_inner(), read, "{of}, {size}");
         }
@@ -1757,6 +1778,73 @@ async fn r28_another_source_is_not_even_opened() {
         .await
     });
     is_refused(&b, &end.await.error(), "load", ["\"id\"", "another one"]);
+}
+
+/// Records that are read in some way.
+struct Sorted(Value);
+
+impl Source for Sorted {
+    type Item = i64;
+    type Position = i64;
+    type Reader = RecordsReader;
+
+    async fn describe(&self) -> Result<Value> {
+        Ok(json!({ "format": 1 }))
+    }
+
+    fn settings(&self) -> Value {
+        self.0.clone()
+    }
+
+    async fn open(&self, after: Option<i64>) -> Result<RecordsReader> {
+        records(1..=7).open(after).await
+    }
+}
+
+/// Each start reads with the settings that come next. The first ones are kept, and only what both sides say has to be the same.
+#[tokio::test(start_paused = true)]
+async fn r28_a_source_that_is_read_in_another_way_is_refused() {
+    let load = async |p: Process, settings: &Value, with_position: bool| {
+        p.job(Job::new("job", "1"), async |cx| {
+            let items = cx.step("load").read(Sorted(settings.clone())).chunks(2);
+            if with_position {
+                let items = items.with_position();
+                items.map(async |(n, _)| Ok(n)).write(insert).await?;
+            } else {
+                items.write(insert).await?;
+            }
+            Ok(())
+        })
+        .await
+    };
+    let (none, first) = (Value::Null, json!({ "by": "id" }));
+    let more = json!({ "by": "id", "quotes": false });
+    let other = json!({ "by": "day", "quotes": false });
+    for with_position in [false, true] {
+        // An older version of the source has not said anything, and the next one does. From then on that counts.
+        for (begins, goes_on) in [(&none, &first), (&first, &more), (&more, &first)] {
+            let sim = Sim::new(1);
+            for settings in [begins, goes_on] {
+                let a = sim.process("a").on("commit", 1, Fault::DieAfter);
+                let died = a.start(async |p| load(p, settings, with_position).await);
+                assert!(died.await.died());
+            }
+            let kept = if begins.is_null() { goes_on } else { begins };
+            let part = &sim.parts()[0];
+            assert_eq!(part.settings.as_ref(), Some(kept));
+            assert_eq!(part.position, Some(4.into()));
+
+            let b = sim.process("b");
+            let refused = b.start(async |p| load(p, &other, with_position).await);
+            let error = refused.await.error();
+            is_refused(&b, &error, "load", [r#"`by` was "id""#, r#"is "day" now"#]);
+
+            let c = sim.process("c");
+            let end = c.start(async |p| load(p, goes_on, with_position).await);
+            end.await.completed();
+            assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

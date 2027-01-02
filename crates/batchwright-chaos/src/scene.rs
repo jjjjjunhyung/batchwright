@@ -1,18 +1,21 @@
 //! One case: starts processes, hurts them, and starts others until the run is completed.
 
-use crate::check::check;
-use crate::db::{Db, insist};
-use crate::jobs::{Told, Work};
+use crate::check::{check, files};
+use crate::db::{Db, Left, insist};
+use crate::jobs::{Told, Work, text_of};
 use crate::plan::{Case, Cut, Kind, Life, Plan, What, When, number};
 use crate::receiver::Receiver;
-use crate::relay::Relay;
+use crate::relay::{Protocol, Relay};
+use crate::trace::begun_without_an_answer;
 use batchwright::Result;
 use batchwright::store::Store;
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write as _};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -25,6 +28,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 /// How long it may take after the last bad thing until the run is completed, and then until all
 /// processes have ended. The longest lease of a part that lost 4 owners is 32 seconds.
 const LIMIT: Duration = Duration::from_secs(40);
+/// As long as the last process was about to save something a moment ago, the disk or the computer is only slow.
+const MOMENT: Duration = Duration::from_secs(5);
 /// How long to wait after that, to see whether it ends at all.
 const LAST_LIMIT: Duration = Duration::from_secs(150);
 
@@ -115,6 +120,8 @@ struct Scene<'a, D> {
     completed: AtomicBool,
     /// When the last bad thing was over, or the run was completed.
     calm: Mutex<Instant>,
+    /// When a process was about to save something the last time.
+    saves: Mutex<Instant>,
     /// The ids of the processes that have not ended.
     alive: Mutex<BTreeMap<usize, u32>>,
     /// Those of the processes. They stay open until the end, because a commit can still be on its way
@@ -153,6 +160,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
         next: AtomicUsize::new(0),
         completed: AtomicBool::new(false),
         calm: Mutex::new(Instant::now()),
+        saves: Mutex::new(Instant::now()),
         alive: Mutex::default(),
         relays: Mutex::default(),
         story: Mutex::default(),
@@ -166,6 +174,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
     let ended = tokio::select! {
         () = all => true,
         () = scene.watch() => false,
+        never = scene.look_at_files() => match never {},
     };
     let mut story = scene.story.into_inner().unwrap();
     story.ended_all = tools.ended_all.load(Relaxed) > ended_all;
@@ -183,7 +192,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
     story.lines.push(cuts);
     if ended {
         let calls = scene.receiver.calls();
-        let wrong = insist(async || check(db, plan, &story, &calls).await).await?;
+        let wrong = insist(async || check(db, plan, &story, &calls, &tools.folder).await).await?;
         story.wrong.extend(wrong);
         // All processes are gone. A connection that was lost a moment ago can still be open there.
         for _ in 0..8 {
@@ -193,8 +202,8 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
                 left.retain(|name, _| now.contains_key(name));
             }
         }
-        let left = left.values().map(|left| format!("left open: {left}"));
-        story.wrong.extend(left);
+        let logs = |by: &str| fs::read_to_string(tools.folder.join(format!("{by}.log")));
+        story.wrong.extend(in_the_way(left.into_values(), logs));
     }
 
     if tools.keep || !story.wrong.is_empty() {
@@ -207,6 +216,9 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
         let _ = fs::remove_file(tools.folder.join(format!("{}-{who}.log", case.name)));
     }
     let _ = fs::remove_file(&scene.file);
+    for name in files(case).keys() {
+        let _ = fs::remove_file(tools.folder.join(name));
+    }
     Ok(story)
 }
 
@@ -275,8 +287,9 @@ impl<D: Db> Scene<'_, D> {
     /// Comes back if it takes much too long.
     async fn watch(&self) {
         let calm = || self.calm.lock().unwrap().elapsed();
-        while calm() < LIMIT {
-            sleep(LIMIT.saturating_sub(calm())).await;
+        let saves = || self.saves.lock().unwrap().elapsed();
+        while calm() < LAST_LIMIT && (calm() < LIMIT || saves() < MOMENT) {
+            sleep(LIMIT.saturating_sub(calm()).max(MOMENT / 10)).await;
         }
         self.look().await;
         while calm() < LAST_LIMIT {
@@ -285,6 +298,27 @@ impl<D: Db> Scene<'_, D> {
         self.wrong(format!(
             "nothing has changed {LAST_LIMIT:?} after the last harm"
         ));
+    }
+
+    /// Looks at the files all the time. Whatever is there under its name has to be whole.
+    async fn look_at_files(&self) -> Infallible {
+        let (files, mut seen) = (files(self.case()), BTreeMap::new());
+        loop {
+            for (name, text) in &files {
+                let path = self.tools.folder.join(name);
+                let Ok(about) = fs::metadata(&path) else {
+                    continue;
+                };
+                // It is another file whenever one gets the name.
+                if seen.insert(name, about.ino()) != Some(about.ino()) {
+                    let found = text_of(self.case(), &path);
+                    if found.ok().as_ref() != Some(text) {
+                        self.wrong(format!("{name} was there before it was whole"));
+                    }
+                }
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn unblock(&self) {
@@ -319,8 +353,7 @@ impl<D: Db> Scene<'_, D> {
         let mut relay = None;
         if self.plan.relayed() {
             let server = server(self.url);
-            let mongodb = self.url.starts_with("mongodb");
-            let new = Relay::open(server, mongodb, life.cuts).await;
+            let new = Relay::open(server, Protocol::of(self.url), life.cuts).await;
             let new = new.expect("there is a free port");
             url = url.replacen(server, &format!("127.0.0.1:{}", new.port), 1);
             let mut relays = self.relays.lock().unwrap();
@@ -364,6 +397,9 @@ impl<D: Db> Scene<'_, D> {
                     if let Some(json) = line.strip_prefix("told ") {
                         told = serde_json::from_str(json).ok();
                         continue;
+                    }
+                    if line == "commit" {
+                        *self.saves.lock().unwrap() = Instant::now();
                     }
                     let turn = seen.entry(line.clone()).or_default();
                     *turn += 1;
@@ -463,6 +499,7 @@ impl<D: Db> Scene<'_, D> {
 
     /// Writes down what everybody is doing, because they should be done by now.
     async fn look(&self) {
+        let calm = self.calm.lock().unwrap().elapsed();
         let when = match self.completed.load(Relaxed) {
             true => "although the run is completed",
             false => "and the run is not completed",
@@ -487,11 +524,35 @@ impl<D: Db> Scene<'_, D> {
         let _ = fs::write(&path, text);
         let who: Vec<_> = alive.keys().collect();
         self.wrong(format!(
-            "{LIMIT:?} after the last harm the processes {who:?} still work, {when}. See the lines with `!` in \
+            "{} s after the last harm the processes {who:?} still work, {when}. See the lines with `!` in \
              their logs, and {}",
+            calm.as_secs(),
             path.display()
         ));
     }
+}
+
+/// The transactions that were left open and can hold up others. If the database does not say whether one has only begun, its process has to
+/// have asked for that without an answer that it worked.
+fn in_the_way(
+    left: impl Iterator<Item = Left>,
+    log_of: impl Fn(&str) -> io::Result<String>,
+) -> Vec<String> {
+    let mut only_begun = HashMap::<String, usize>::new();
+    let is_in_the_way = |left: &Left| {
+        if !left.may_have_only_begun {
+            return true;
+        }
+        let log = || log_of(&left.by).unwrap_or_default();
+        let count = only_begun.entry(left.by.clone());
+        let count = count.or_insert_with(|| begun_without_an_answer(&log()));
+        let has_more = *count == 0;
+        *count = count.saturating_sub(1);
+        has_more
+    };
+    left.filter(is_in_the_way)
+        .map(|left| format!("left open: {}: {}", left.by, left.about))
+        .collect()
 }
 
 /// The part of an address that names the server and its port.
@@ -499,4 +560,45 @@ pub fn server(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.split_once('@').map_or(rest, |(_, rest)| rest);
     rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was asked for last got no answer that it worked. So one transaction of this process can have only begun, and any other one has
+    /// more in it.
+    #[test]
+    fn a_transaction_that_only_its_process_knows_is_looked_up_in_its_log() {
+        let log = "71234.000100 17 > begin load[0] as 42\n71234.000200 17 < Ok(())\n71234.000300 18 > commit load[0] as 42\n\
+                   71234.000400 19 > begin load[1] as 43\n71234.000500 20 > begin_with_savepoint load[2] as 44\n\
+                   71234.000600 20 < Err(Error { kind: Io })\n71234.000700 21 > begin load[3] as 45\n71234.000800 21 < Ok(())\n";
+        assert_eq!(begun_without_an_answer(log), 2);
+        let left = |by: &str, may_have_only_begun| Left {
+            by: by.into(),
+            about: "open".into(),
+            may_have_only_begun,
+        };
+        let log_of = |by: &str| match by {
+            "c1-0" => Ok(log.to_owned()),
+            "c1-1" => Ok(String::new()),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        };
+        let all = [
+            left("c1-0", true),
+            left("c1-0", false),
+            left("c1-0", true),
+            left("c1-0", true),
+            left("c1-1", true),
+        ];
+        let found = in_the_way(all.into_iter(), log_of);
+        assert_eq!(
+            found,
+            [
+                "left open: c1-0: open",
+                "left open: c1-0: open",
+                "left open: c1-1: open"
+            ]
+        );
+    }
 }

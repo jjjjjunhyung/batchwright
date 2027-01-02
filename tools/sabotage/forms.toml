@@ -1,0 +1,315 @@
+# Changes that give what is stored another form than 0.1.0 has (R6). The tests that notice are in
+# crates/batchwright-testkit/tests/forms.rs.
+
+[[change]]
+rule = 'R6'
+what = 'the position in a file says under another name where the next row is'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '''
+    line: u64,
+    next: Place,
+}
+'''
+replace = '''
+    line: u64,
+    #[serde(rename = "goes_on")]
+    next: Place,
+}
+'''
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the position in a file counts its bytes under another name'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '''
+    byte: u64,
+    line: u64,
+    record: u64,
+}
+'''
+replace = '''
+    #[serde(rename = "at")]
+    byte: u64,
+    line: u64,
+    record: u64,
+}
+'''
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the position in a file does without the number of the row'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '''
+    line: u64,
+    record: u64,
+}
+'''
+replace = '''
+    line: u64,
+    #[serde(skip)]
+    record: u64,
+}
+'''
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the time of a file has fewer digits'
+file = 'crates/batchwright/src/files.rs'
+find = 'format!("{sign}{}.{:09}", since.as_secs(), since.subsec_nanos())'
+replace = 'format!("{sign}{}.{:06}", since.as_secs(), since.subsec_micros())'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'pages say under another name what their key is'
+file = 'crates/batchwright/src/source.rs'
+find = 'json!({ "key": self.name })'
+replace = 'json!({ "sorted by": self.name })'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'items on their way out are noted under another name'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'then(|| json!({ "maybe": maybe }))'
+replace = 'then(|| json!({ "sent": maybe }))'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'settled items are noted under another name'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'json!({ "maybe": maybe, "settled": settled })'
+replace = 'json!({ "maybe": maybe, "done": settled })'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the settled items in the note of 0.1.0 are not seen'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'Ok((places("maybe")?, places("settled")?))'
+replace = 'Ok((places("maybe")?, places("done")?))'
+test = 'batchwright-testkit::forms::r22_a_note_of_0_1_0_is_read'
+
+[[change]]
+rule = 'R6'
+what = 'the input of a part is stored as a text'
+file = 'crates/batchwright/src/step.rs'
+find = 'inputs.iter().map(stored).collect::<Result<_, _>>()'
+replace = 'inputs.iter().map(|input| stored(input).map(|input| input.to_string().into())).collect::<Result<_, _>>()'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'what a step has returned is stored inside of something else'
+file = 'crates/batchwright/src/step.rs'
+find = 'let output = stored(&value.await?).map_err(|e| held.unusable(e))?;'
+replace = 'let output = stored(&(value.await?,)).map_err(|e| held.unusable(e))?;'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'counts are stored under other names'
+file = 'crates/batchwright/src/store.rs'
+find = '''
+    /// Items that may have been sent or not, and were not sent again (R22).
+    pub in_doubt: u64,
+'''
+replace = '''
+    /// Items that may have been sent or not, and were not sent again (R22).
+    #[serde(rename = "doubts")]
+    pub in_doubt: u64,
+'''
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'a file goes on a line behind the position of 0.1.0'
+file = 'crates/batchwright/src/files/csv.rs'
+find = 'position.set_byte(byte).set_line(line).set_record(record);'
+replace = 'position.set_byte(byte).set_line(line + 1).set_record(record);'
+test = 'batchwright-testkit::forms::r26_reading_goes_on_after_a_position_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'pages begin anew after a key of 0.1.0'
+file = 'crates/batchwright/src/source.rs'
+find = 'last: after,'
+replace = 'last: after.filter(|_| false),'
+test = 'batchwright-testkit::forms::r27_reading_goes_on_after_a_key_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the input of a part is read from a text'
+file = 'crates/batchwright/src/step.rs'
+find = 'let input = serde_json::from_value(held.claim.input.clone()).map_err(|e| {'
+replace = 'let input = serde_json::from_str(held.claim.input.as_str().unwrap_or_default()).map_err(|e| {'
+test = 'batchwright-testkit::forms::r10_the_inputs_of_0_1_0_are_read'
+
+[[change]]
+rule = 'R6'
+what = 'what a step has returned is looked for inside of something else'
+file = 'crates/batchwright/src/step.rs'
+find = 'serde_json::from_value(done.output).map_err(|e| {'
+replace = 'serde_json::from_value(done.output).map(|(output,)| output).map_err(|e| {'
+test = 'batchwright-testkit::forms::r7_a_result_of_0_1_0_is_read'
+
+[[change]]
+rule = 'R6'
+what = 'PostgreSQL: what 0.1.0 has sent without noting the outcome goes out as if for the first time'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'claim.sending = json(row.try_get(5)?)?;'
+replace = 'claim.sending = None;'
+test = 'batchwright::postgres::r6_a_run_that_0_1_0_has_begun_is_carried_on'
+
+[[change]]
+rule = 'R6'
+what = 'MongoDB: what 0.1.0 has sent without noting the outcome goes out as if for the first time'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'claim.sending = json(&part, "sending")?;'
+replace = 'claim.sending = None;'
+test = 'batchwright::mongodb::r6_a_run_that_0_1_0_has_begun_is_carried_on'
+
+[[change]]
+rule = 'R6'
+what = 'a file says under another name how many bytes it has'
+file = 'crates/batchwright/src/files.rs'
+find = 'json!({ format: { "bytes": size, "fingerprint": fingerprint } })'
+replace = 'json!({ format: { "size": size, "fingerprint": fingerprint } })'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'a file that is known by its time says under another name how many bytes it has'
+file = 'crates/batchwright/src/files.rs'
+find = 'json!({ format: { "bytes": about.len(), "time": time } })'
+replace = 'json!({ format: { "size": about.len(), "time": time } })'
+test = 'batchwright-testkit::forms::r6_this_version_writes_the_forms_of_0_1_0'
+
+[[change]]
+rule = 'R6'
+what = 'the items in the note of 0.1.0 are looked for under another name'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'Ok((places("maybe")?, places("settled")?))'
+replace = 'Ok((places("sent")?, places("settled")?))'
+test = 'batchwright-testkit::forms::r22_a_note_of_0_1_0_is_read'
+
+[[change]]
+rule = 'R6'
+what = 'the position of a line says under another name where the next one is'
+file = 'crates/batchwright/src/files/lines.rs'
+find = '''
+pub struct LinePosition {
+    line: u64,
+    next: Place,
+}
+'''
+replace = '''
+pub struct LinePosition {
+    line: u64,
+    #[serde(rename = "goes_on")]
+    next: Place,
+}
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'the position in an array says under another name which element it is'
+file = 'crates/batchwright/src/files/json_array.rs'
+find = '''
+pub struct JsonArrayPosition {
+    element: u64,
+'''
+replace = '''
+pub struct JsonArrayPosition {
+    #[serde(rename = "number")]
+    element: u64,
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'the position in several files says under another name where it is'
+file = 'crates/batchwright/src/files/many.rs'
+find = '''
+    file: u64,
+    at: P,
+}
+'''
+replace = '''
+    file: u64,
+    #[serde(rename = "position")]
+    at: P,
+}
+'''
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'several files say under another name what they are'
+file = 'crates/batchwright/src/files/many.rs'
+find = 'json!({ "files": all })'
+replace = 'json!({ "all": all })'
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of lines describes itself under another name'
+file = 'crates/batchwright/src/files/lines.rs'
+find = 'SourceFile::new(path, "file")'
+replace = 'SourceFile::new(path, "text")'
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file says under another name that it is unpacked'
+file = 'crates/batchwright/src/files.rs'
+find = 'of_format["unpack"] ='
+replace = 'of_format["packed"] ='
+test = 'batchwright-testkit::forms::r6_each_format_of_files_keeps_its_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of `csv` says under another name what is between its fields'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '"delimiter": char::from(self.delimiter),'
+replace = '"between": char::from(self.delimiter),'
+test = 'batchwright-testkit::forms::r6_the_settings_of_csv_keep_their_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a file of `csv` does not say which byte is its quote if that is the usual one'
+file = 'crates/batchwright/src/files/csv.rs'
+find = '''letter(self.quotes.then_some(self.quote.unwrap_or(b'"')))'''
+replace = 'letter(self.quote)'
+test = 'batchwright-testkit::forms::r6_the_settings_of_csv_keep_their_forms'
+
+[[change]]
+rule = 'R6'
+what = 'a piece of a file says under another name where it begins'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = '''
+    pub(super) from: Option<Cut>,
+'''
+replace = '''
+    #[serde(rename = "after")]
+    pub(super) from: Option<Cut>,
+'''
+test = 'batchwright-testkit::forms::r6_a_piece_of_a_file_keeps_its_form'
+
+[[change]]
+rule = 'R6'
+what = 'a piece of a later version is read as if it were one of this'
+file = 'crates/batchwright/src/files/pieces.rs'
+find = '''
+#[serde(deny_unknown_fields)]
+pub struct Piece {
+'''
+replace = '''
+pub struct Piece {
+'''
+test = 'batchwright-testkit::forms::r6_a_piece_of_a_file_keeps_its_form'

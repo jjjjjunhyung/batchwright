@@ -10,7 +10,8 @@
 //!   one gets an error with [`Cause::Passing`]. `settle` waits for the row of the part, and so do
 //!   the calls that end a step or the run. `take` leaves such a part out.
 //! - **After an error** every other statement of the transaction fails, and the commit fails as
-//!   well, also if the function of the job swallowed the error.
+//!   well, also if the function of the job swallowed the error. Only a savepoint of the engine is a way back. A database
+//!   [without them](Sim::set_savepoints) is like MongoDB.
 //! - **A silent transaction** is ended by the database when nothing was heard of it for as long as
 //!   the lease of its part. Its rows are free then.
 //! - **A commit can be in flight.** The caller has an error or no answer, the rows are still
@@ -31,6 +32,7 @@
 //! | [`insert_deferred`](SimTx::insert_deferred) | the same, but only [`Store::check`] and the commit fail |
 //! | [`upsert`](SimTx::upsert), [`delete`](SimTx::delete), [`get`](SimTx::get) | |
 //! | [`fail`](SimTx::fail) | a statement that fails with the chosen [`Cause`]. `let _ = tx.fail(cause).await;` swallows it |
+//! | [`isolate`](SimTx::isolate) | has to be the first statement in the transaction, and fails behind a savepoint |
 //! | [`commit`](SimTx::commit), [`rollback`](SimTx::rollback) | ends the transaction, which a job must not do (R20) |
 //!
 //! # In a test
@@ -44,16 +46,19 @@
 //! What an operator does goes through [`Store`]: `sim.abandon("import", "1").await`.
 
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Other, Reject, RejectInfo,
-    Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, causes, is_inside, left_in_doubt,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Opened, Other, Reject,
+    RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
+    StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, causes,
+    failed_call, is_inside, left_in_doubt, noted_file, unknown_state,
 };
-use batchwright::{BoxError, Error, ErrorKind, Result};
+use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Display};
-use std::future::pending;
+use std::future::{pending, ready};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
@@ -61,6 +66,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 /// The version of the engine's tables.
 const VERSION: i32 = 2;
+
+/// How much was added to them since 0.1.0.
+const ADDITIONS: i32 = 1;
 
 /// How many commits a failover can lose at most.
 const HISTORY: usize = 32;
@@ -81,6 +89,7 @@ struct Db {
     ended: Notify,
     /// If there can only be so many transactions of functions at the same time.
     rooms: Mutex<Option<Rooms>>,
+    has_savepoints: AtomicBool,
     began: Instant,
 }
 
@@ -135,12 +144,14 @@ enum Life {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Tables {
     version: Option<i32>,
+    additions: i32,
     runs: Vec<Run>,
     starts: Vec<Start>,
     steps: Vec<Step>,
     parts: Vec<Part>,
     leases: Vec<Lease>,
     rejects: Vec<Rejected>,
+    works: Vec<Worked>,
     rows: BTreeMap<RowKey, Row>,
 }
 
@@ -161,6 +172,9 @@ pub struct Run {
     pub value: Option<Value>,
     pub created_at: Duration,
     pub ended_at: Option<Duration>,
+    /// What was done in it and left out, once it is completed.
+    pub totals: Option<Totals>,
+    pub unblocked_at: Option<Duration>,
 }
 
 /// A row of `batchwright_start`. The times count from the beginning of the test.
@@ -178,9 +192,26 @@ pub struct Start {
     pub ended_at: Option<Duration>,
     /// Whether somebody wants it to stop.
     pub stop: bool,
-    /// `completed`, `stopped` or `failed`.
+    /// `completed`, `stopped`, `failed` or `refused`.
     pub ending: Option<&'static str>,
     pub failure: Option<String>,
+}
+
+/// A row of `batchwright_work`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub struct Worked {
+    pub start: i64,
+    pub step: String,
+    pub run: i64,
+    pub began_at: Duration,
+    pub seen_at: Duration,
+    pub ended_at: Option<Duration>,
+    pub ending: Option<&'static str>,
+    pub failure: Option<String>,
+    pub parts: u64,
+    pub counts: Counts,
+    pub times: Times,
 }
 
 /// A row of `batchwright_step`.
@@ -209,6 +240,7 @@ pub struct Part {
     pub owner: i64,
     pub seq: i64,
     pub source: Option<Value>,
+    pub settings: Option<Value>,
     pub position: Option<Value>,
     pub sending: Option<Value>,
     pub counts: Counts,
@@ -242,6 +274,7 @@ pub struct Rejected {
     pub position: Value,
     pub kind: &'static str,
     pub reason: String,
+    pub item: Option<String>,
     pub created_at: Duration,
 }
 
@@ -322,10 +355,19 @@ struct Open {
     waits_for: Option<u64>,
     /// A statement has failed, so nothing else works any more.
     spoiled: bool,
+    savepoint: Option<Savepoint>,
     in_flight: bool,
     /// How long it may be silent.
     lease: Duration,
     heard: Duration,
+}
+
+/// What a transaction had done when its savepoint was set.
+#[derive(Clone)]
+struct Savepoint {
+    writes: usize,
+    deferred: Vec<(RowKey, String)>,
+    locks: BTreeSet<Lock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -348,6 +390,66 @@ pub(crate) struct Flight {
     pub error: bool,
 }
 
+thread_local! {
+    /// Whether the databases that are made on this thread have none.
+    static WITHOUT_SAVEPOINTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs a test once more, with databases that have no savepoints, as MongoDB has none.
+pub fn without_savepoints(test: fn()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WITHOUT_SAVEPOINTS.set(false);
+        }
+    }
+    WITHOUT_SAVEPOINTS.set(true);
+    let _back = Back;
+    test();
+}
+
+/// Panics if the text of a file has a test of R21 that is not among these. Those that have savepoints in their name are left out.
+pub fn has_every_test_of_r21(file: &str, tests: &[&str]) {
+    let names = file.split("fn ").skip(1).filter_map(|rest| {
+        let (name, _) = rest.split_once('(')?;
+        let is_wanted = name.starts_with("r21_") && !name.contains("savepoint");
+        is_wanted.then_some(name)
+    });
+    let missing: Vec<_> = names.filter(|name| !tests.contains(name)).collect();
+    assert!(missing.is_empty(), "only run with savepoints: {missing:?}");
+}
+
+/// Makes a test of each of these tests in the module around, with databases that have no savepoints. They are called
+/// `without_savepoints::r21_..` in a module of that name. With the name of the file, every test of R21 in there has to be among them.
+///
+/// ```
+/// # mod tests {
+/// # fn r21_a_bad_item_is_set_aside() {}
+/// mod without_savepoints {
+///     batchwright_testkit::without_savepoints! { r21_a_bad_item_is_set_aside }
+/// }
+/// # }
+/// ```
+#[macro_export]
+macro_rules! without_savepoints {
+    ($file:literal: $($test:ident)*) => {
+        $crate::without_savepoints! { $($test)* }
+
+        #[test]
+        fn every_test_of_r21_is_here_as_well() {
+            $crate::sim::has_every_test_of_r21(include_str!($file), &[$(stringify!($test)),*]);
+        }
+    };
+    ($($test:ident)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $crate::sim::without_savepoints(super::$test);
+            }
+        )*
+    };
+}
+
 impl Sim {
     /// An empty database with the tables of the engine. The seed decides how long the calls take.
     pub fn new(seed: u64) -> Self {
@@ -356,6 +458,7 @@ impl Sim {
             began,
             tables: Tables {
                 version: Some(VERSION),
+                additions: ADDITIONS,
                 ..Tables::default()
             },
             history: VecDeque::new(),
@@ -380,6 +483,7 @@ impl Sim {
             state: Mutex::new(state),
             ended: Notify::new(),
             rooms: Mutex::default(),
+            has_savepoints: AtomicBool::new(!WITHOUT_SAVEPOINTS.get()),
             began,
         };
         Sim {
@@ -445,6 +549,11 @@ impl Sim {
         self.state().tables.rejects.clone()
     }
 
+    /// What each start has written down about its steps.
+    pub fn works(&self) -> Vec<Worked> {
+        self.state().tables.works.clone()
+    }
+
     /// Whether there is a run, and the last round of every run is completed.
     pub fn completed(&self) -> bool {
         let runs = self.runs();
@@ -477,10 +586,61 @@ impl Sim {
         self.state().tables.version = version;
     }
 
+    /// Changes how much was added to the engine's tables since 0.1.0.
+    pub fn set_additions(&self, additions: i32) {
+        self.state().tables.additions = additions;
+    }
+
+    /// How much was added to them.
+    pub fn additions(&self) -> i32 {
+        self.state().tables.additions
+    }
+
+    /// Puts the tables of 0.1.0 in the place of these, without any rows.
+    pub fn make_older(&self) {
+        self.state().tables = Tables {
+            version: Some(VERSION),
+            ..Tables::default()
+        };
+    }
+
+    /// Makes the engine's tables, or adds what is missing in them, as a program does before its first start.
+    pub fn prepare(&self) -> Result<(), Error> {
+        let mut s = self.state();
+        if s.tables.version.is_none_or(|version| version == VERSION) {
+            s.tables.version = Some(VERSION);
+            s.tables.additions = s.tables.additions.max(ADDITIONS);
+        }
+        s.version()
+    }
+
+    /// Takes away what 0.1.0 does not write into a run that it completes.
+    pub fn forget_totals(&self, run: i64) {
+        let mut s = self.state();
+        let mut runs = s.tables.runs.iter_mut();
+        if let Some(run) = runs.find(|r| r.run == run) {
+            run.totals = None;
+        }
+    }
+
+    /// Gives a run a state that only a newer version of the crate knows.
+    pub fn set_state(&self, run: i64, state: &'static str) {
+        let mut s = self.state();
+        let mut runs = s.tables.runs.iter_mut();
+        if let Some(run) = runs.find(|r| r.run == run) {
+            run.state = state;
+        }
+    }
+
     /// From now on there can be so many transactions of functions at the same time, in all processes together (R15).
     pub fn set_rooms(&self, rooms: usize) {
         let mut all = self.db.rooms.lock().unwrap_or_else(PoisonError::into_inner);
         *all = Some(Rooms::new(rooms));
+    }
+
+    /// Whether a transaction can go back to a savepoint. It can unless somebody says something else (R21).
+    pub fn set_savepoints(&self, has_savepoints: bool) {
+        self.db.has_savepoints.store(has_savepoints, Relaxed);
     }
 
     /// A replica that was behind takes over: the last commits are lost, at most 32, and so is
@@ -544,6 +704,11 @@ impl Sim {
         let db = Arc::clone(&self.db);
         let point = None;
         Sim { db, process, point }
+    }
+
+    /// A number that no other process on this database has.
+    pub(crate) fn number(&self) -> u64 {
+        self.process as u64
     }
 
     /// The handle for a call that is the point with this number.
@@ -637,6 +802,22 @@ impl Sim {
         state
     }
 
+    /// What an operator asks for, and a start as well.
+    async fn reads<T>(
+        &self,
+        what: String,
+        read: impl Fn(&mut State) -> T,
+        show: impl Fn(&T) -> String,
+    ) -> Result<T, Error> {
+        self.state().version()?;
+        let name = format!("read {what}");
+        let answer = self.call(what, |s| Ok(read(s)), |_, answer| show(answer));
+        answer.await.map_err(|e| {
+            let cause = self.cause(&*e);
+            failed_call(&name, e, cause, |_| None)
+        })
+    }
+
     /// One call to the database. The effect takes place at one instant.
     async fn call<T>(
         &self,
@@ -674,6 +855,34 @@ impl Sim {
 
     async fn lock(&self, id: u64, lock: Lock) -> Result<(), SimError> {
         self.when_free(|s| s.try_lock(id, &lock)).await
+    }
+
+    /// Without a number the function of the job has ended the transaction.
+    async fn about_a_savepoint(
+        &self,
+        what: &str,
+        id: Option<u64>,
+        work: impl FnOnce(&mut State, u64) -> Result<(), CommitError>,
+    ) -> Result<(), CommitError> {
+        self.travel().await;
+        let answer = match id {
+            _ if !self.has_savepoints() => {
+                let missing = SimError::new(Cause::Other, "this database has no savepoints");
+                Err(CommitError::Refused(missing.into()))
+            }
+            None => Err(CommitError::Ended),
+            Some(id) => work(&mut self.state(), id),
+        };
+        // What was locked since then is free.
+        self.db.ended.notify_waiters();
+        let outcome = match &answer {
+            Ok(()) => "ok".into(),
+            Err(CommitError::Refused(e) | CommitError::Unknown(e)) => format!("error: {e}"),
+            Err(error) => format!("{error:?}"),
+        };
+        self.note(format!("{what} -> {outcome}"));
+        self.travel().await;
+        answer
     }
 
     /// Looks at the keys of the rows that were inserted as deferred.
@@ -814,7 +1023,11 @@ impl Tables {
     /// The same for an operator, to whom a run that is not there is an error.
     fn known(&mut self, job: &str, key: &str) -> Result<&mut Run, Error> {
         let missing = || misuse(format!("there is no run `{key}` of `{job}`"));
-        self.latest(job, key).ok_or_else(missing)
+        let run = self.latest(job, key).ok_or_else(missing)?;
+        match run.state {
+            "open" | "completed" | "abandoned" => Ok(run),
+            other => Err(unknown_state(other)),
+        }
     }
 
     fn part(&mut self, run: i64, step: &str, part: i32) -> Option<&mut Part> {
@@ -846,9 +1059,24 @@ impl Tables {
         names.filter(move |step| step.starts_with(within) && self.is_undone(run, step))
     }
 
-    /// Ends a step without a result, with those inside of it that are not done (R4).
-    fn end_step(&mut self, run: i64, step: &str, failure: &str, now: Duration) {
+    /// Ends a step without a result, with those inside of it that are not done (R4). Nothing changes if that is not possible.
+    fn end_step(
+        &mut self,
+        run: i64,
+        step: &str,
+        failure: &str,
+        now: Duration,
+    ) -> Result<(), Error> {
         let is_its = |r: i64, name: &str| r == run && is_in(name, step);
+        for part in &self.parts {
+            if let Some(note) = part
+                .sending
+                .as_ref()
+                .filter(|_| is_its(part.run, &part.step) && !part.done)
+            {
+                left_in_doubt(note)?;
+            }
+        }
         let undone = self.leases.iter().filter(|l| is_its(l.run, &l.step));
         let undone: BTreeSet<_> = undone.map(|l| l.step.clone()).collect();
         let steps = self.steps.iter_mut();
@@ -859,13 +1087,39 @@ impl Tables {
         for part in parts.filter(|p| is_its(p.run, &p.step) && !p.done) {
             (part.owner, part.done) = (0, true);
             let left = part.sending.take();
-            let left = left.map_or(vec![], |note| left_in_doubt(&note));
+            let left = left.map_or(Ok(vec![]), |note| left_in_doubt(&note))?;
             part.counts.in_doubt += left.len() as u64;
             let left = left.into_iter();
             self.rejects
                 .extend(left.map(|reject| rejected(run, &part.step, part.part, reject, now)));
         }
         self.leases.retain(|l| !is_its(l.run, &l.step));
+        Ok(())
+    }
+
+    /// The counts of a run, and how many of its steps were left out. Those that have set something aside inside of a part are not in the
+    /// counts of the step at the top if the job goes on without that one.
+    fn totals(&self, run: i64) -> Totals {
+        let mut counts = Counts::default();
+        let at_the_top = self
+            .parts
+            .iter()
+            .filter(|p| p.run == run && !p.step.contains(" > "));
+        at_the_top.for_each(|part| counts += part.counts);
+        let rejects = || self.rejects.iter().filter(|r| r.run == run);
+        counts.in_doubt = rejects().filter(|r| r.kind == "doubt").count() as u64;
+        counts.rejected = rejects().count() as u64 - counts.in_doubt;
+        let steps = self.steps.iter().filter(|s| s.run == run);
+        let left_out = steps.filter(|s| s.failure.is_some()).count() as u64;
+        Totals { counts, left_out }
+    }
+
+    /// The same for one that is completed. It has its numbers, unless an older version has done that.
+    fn totals_of(&self, run: i64) -> Totals {
+        let run = self.runs.iter().find(|r| r.run == run);
+        run.map_or_else(Totals::default, |run| {
+            run.totals.unwrap_or_else(|| self.totals(run.run))
+        })
     }
 
     /// Whether the run knows a step by one of its older names (R8).
@@ -931,6 +1185,7 @@ impl Tables {
         part.seq = save.seq;
         part.position = kept(save.position).or(part.position.take());
         part.source = kept(save.source).or(part.source.take());
+        part.settings = kept(save.settings).or(part.settings.take());
         part.sending = kept(save.sending);
         part.counts += save.counts;
         part.output = kept(save.output).or(part.output.take());
@@ -954,6 +1209,7 @@ fn rejected(run: i64, step: &str, part: i32, reject: Reject, created_at: Duratio
         position: kept(&reject.position),
         kind: reject.kind,
         reason: reject.reason,
+        item: reject.item,
         created_at,
     }
 }
@@ -1079,6 +1335,7 @@ impl State {
             locks: BTreeSet::new(),
             waits_for: None,
             spoiled: false,
+            savepoint: None,
             in_flight: false,
             lease,
             heard: self.now(),
@@ -1116,6 +1373,37 @@ impl State {
         }
         tx.heard = now;
         Ok(tx)
+    }
+
+    fn set_savepoint(&mut self, id: u64) -> Result<(), CommitError> {
+        let unknown = |e: SimError| CommitError::Unknown(e.into());
+        self.answers(id).map_err(unknown)?;
+        let tx = self.usable(id);
+        let tx = tx.map_err(|e| CommitError::Refused(e.into()))?;
+        tx.savepoint = Some(Savepoint {
+            writes: tx.writes.len(),
+            deferred: tx.deferred.clone(),
+            locks: tx.locks.clone(),
+        });
+        Ok(())
+    }
+
+    fn back_to_savepoint(&mut self, id: u64, claim: &Claim) -> Result<(), CommitError> {
+        let unknown = |e: SimError| CommitError::Unknown(e.into());
+        self.answers(id).map_err(unknown)?;
+        let now = self.now();
+        let tx = self.open.get_mut(&id).expect("it has answered");
+        let Some(savepoint) = tx.savepoint.clone() else {
+            let missing = SimError::new(Cause::Other, "there is no savepoint");
+            return Err(CommitError::Refused(missing.into()));
+        };
+        tx.writes.truncate(savepoint.writes);
+        (tx.deferred, tx.locks) = (savepoint.deferred, savepoint.locks);
+        (tx.spoiled, tx.waits_for, tx.heard) = (false, None, now);
+        match self.is_owner(claim) {
+            true => Ok(()),
+            false => Err(CommitError::NotOwner),
+        }
     }
 
     fn holder(&self, lock: &Lock) -> Option<u64> {
@@ -1205,10 +1493,25 @@ impl State {
         part.is_some_and(|p| p.owner == claim.owner)
     }
 
-    /// Refuses tables that this version does not know (R6).
+    /// The same for a call that is not made by the engine, also while the database cannot be reached.
+    fn answers_an_operator(&self) -> Result<(), Error> {
+        let away = |e| {
+            failed_call(
+                "ask the database",
+                Box::new(e),
+                Some(Cause::Passing),
+                |_| None,
+            )
+        };
+        self.reach().map_err(away)?;
+        self.version()
+    }
+
+    /// Refuses tables that this version does not know, and those in which something is missing (R6).
     fn version(&self) -> Result<(), Error> {
         let what = match self.tables.version {
-            Some(VERSION) => return Ok(()),
+            Some(VERSION) if self.tables.additions >= ADDITIONS => return Ok(()),
+            Some(VERSION) => "the tables do not have everything. Call `prepare`".into(),
             None => "there are no tables".into(),
             Some(other) => format!("the tables have version {other}, not {VERSION}"),
         };
@@ -1238,6 +1541,8 @@ impl State {
                     value: None,
                     created_at: now,
                     ended_at: None,
+                    totals: None,
+                    unblocked_at: None,
                 });
             }
             let run = tables.latest(job, key).expect("it was made above");
@@ -1246,11 +1551,17 @@ impl State {
                 state: match run.state {
                     "open" => RunState::Open,
                     "abandoned" => RunState::Abandoned,
-                    _ => RunState::Completed(run.value.clone().unwrap_or_default()),
+                    "completed" => RunState::Completed(run.value.clone().unwrap_or_default()),
+                    other => return Err(unknown_state(other)),
                 },
                 params: run.params.get_or_insert_with(|| kept(params)).clone(),
                 other: None,
+                totals: Totals::default(),
             };
+            if let RunState::Completed(_) = opened.state {
+                let totals = tables.totals_of(opened.run);
+                return Ok(Opened { totals, ..opened });
+            }
             let is_at_work =
                 |s: &&Start| s.run == opened.run && s.ended_at.is_none() && s.until >= now;
             let mut at_work = tables.starts.iter().filter(is_at_work);
@@ -1264,10 +1575,10 @@ impl State {
                         heard: other.seen_at.as_nanos() as i64,
                         left: other.until - now,
                     };
-                    return Opened {
+                    return Ok(Opened {
                         other: Some(other),
                         ..opened
-                    };
+                    });
                 }
                 // Its lease was over before it has asked again.
                 if let Some(known) = tables.starts.iter_mut().find(|s| s.start == start) {
@@ -1275,7 +1586,7 @@ impl State {
                     // It can be there from an earlier round, in which it has done nothing.
                     known.stop &= known.run == opened.run;
                     known.run = opened.run;
-                    return opened;
+                    return Ok(opened);
                 }
                 tables.starts.push(Start {
                     start,
@@ -1290,8 +1601,8 @@ impl State {
                     failure: None,
                 });
             }
-            opened
-        });
+            Ok(opened)
+        })?;
         self.last_run = self.last_run.max(opened.run);
         Ok(opened)
     }
@@ -1302,12 +1613,13 @@ impl State {
         start: i64,
         ending: &Ending,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         let now = self.now();
         let (name, failure) = match ending {
             Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
             Ending::Stopped(why) => ("stopped", why.clone()),
             Ending::Failed(why) => ("failed", Some(why.clone())),
+            Ending::Refused(why) => ("refused", Some(why.clone())),
         };
         let mut starts = self.tables.starts.iter();
         let known = starts.any(|s| (s.run, s.start) == (run, start));
@@ -1318,24 +1630,28 @@ impl State {
                 let what = "the run does not know this start";
                 Err(Error::new(ErrorKind::Database, what))?;
             }
-            _ if !known => return Ok(vec![]),
+            _ if !known => return Ok(Finished::Ended),
             (Ending::Completed(_), Some("abandoned")) => {
                 Err(Error::new(ErrorKind::Abandoned, "the run was given up"))?;
             }
             (Ending::Completed(_), Some("open")) => {
                 let undone = self.tables.undone_or_gone(run, "", begun);
                 if !undone.is_empty() {
-                    return Ok(undone);
+                    return Ok(Finished::Undone(undone));
                 }
+            }
+            (Ending::Completed(_), Some(other)) if other != "completed" => {
+                Err(unknown_state(other))?;
             }
             _ => {}
         }
         self.change(|tables| {
+            let totals = tables.totals(run);
             if let Ending::Completed(value) = ending {
                 let mut runs = tables.runs.iter_mut();
                 if let Some(run) = runs.find(|r| r.run == run && r.state == "open") {
                     (run.state, run.value) = ("completed", Some(kept(value)));
-                    run.ended_at = Some(now);
+                    (run.ended_at, run.totals) = (Some(now), Some(totals));
                 }
             }
             let leases = tables.leases.iter_mut();
@@ -1347,7 +1663,10 @@ impl State {
                 start.failure = failure;
             }
         });
-        Ok(vec![])
+        Ok(match ending {
+            Ending::Completed(_) => Finished::Completed(self.tables.totals_of(run)),
+            _ => Finished::Ended,
+        })
     }
 
     fn unfinished(&self, run: i64, within: &str, begun: &[String]) -> Vec<Unfinished> {
@@ -1406,6 +1725,7 @@ impl State {
             owner: 0,
             seq: 0,
             source: None,
+            settings: None,
             position: None,
             sending: None,
             counts: Counts::default(),
@@ -1464,9 +1784,9 @@ impl State {
         start: i64,
         failure: &str,
         formerly: &[String],
-    ) -> Result<Result<(), SimError>, Duration> {
+    ) -> Result<Result<()>, Duration> {
         if let Err(error) = self.reach() {
-            return Ok(Err(error));
+            return Ok(Err(error.into()));
         }
         let (run, step, now) = (at.run, at.step.to_string(), self.now());
         if !self.tables.is_open(run) || !self.tables.is_at_work(run, start) {
@@ -1475,10 +1795,10 @@ impl State {
         if let Some(until) = self.saves_until(run, &step) {
             return Err(until);
         }
-        self.change(|tables| match tables.has_step(run, &step) {
+        let failed = self.change(|tables| match tables.has_step(run, &step) {
             true if tables.is_undone(run, &step) => tables.end_step(run, &step, failure, now),
-            true => {}
-            false if tables.is_known(run, &step, formerly) => {}
+            true => Ok(()),
+            false if tables.is_known(run, &step, formerly) => Ok(()),
             false => {
                 let step = Step {
                     run,
@@ -1491,9 +1811,10 @@ impl State {
                 };
                 tables.take_names(&step, formerly);
                 tables.steps.push(step);
+                Ok(())
             }
         });
-        Ok(Ok(()))
+        Ok(failed.map_err(Into::into))
     }
 
     fn take(
@@ -1573,6 +1894,7 @@ impl State {
             claim.seq = part.seq;
             claim.input = part.input.clone();
             claim.source = part.source.clone();
+            claim.settings = part.settings.clone();
             claim.position = part.position.clone();
             claim.sending = part.sending.clone();
             claim.counts = part.counts;
@@ -1680,6 +2002,8 @@ impl State {
             value: None,
             created_at: self.now(),
             ended_at: None,
+            totals: None,
+            unblocked_at: None,
             ..last
         };
         self.change(|tables| tables.runs.push(next));
@@ -1692,6 +2016,10 @@ impl State {
         self.change(|tables| {
             for lease in tables.leases.iter_mut().filter(free) {
                 (lease.owner, lease.vanished) = (0, 0);
+            }
+            let mut runs = tables.runs.iter_mut();
+            if let Some(run) = runs.find(|r| r.run == run) {
+                run.unblocked_at = Some(now);
             }
         });
         Ok(())
@@ -1739,41 +2067,126 @@ impl State {
             false => "is not one of them",
             true if !self.tables.is_undone(run, step) => "is done",
             true if is_owned => "has a part on which somebody works",
-            true => {
-                self.change(|tables| tables.end_step(run, step, TAKEN_OUT, now));
-                return Ok(Ok(()));
-            }
+            true => return Ok(self.change(|tables| tables.end_step(run, step, TAKEN_OUT, now))),
         };
         Ok(Err(misuse(format!(
             "of the steps of the run `{key}`, `{step}` cannot be taken out: it {why}"
         ))))
     }
 
-    fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
-        let (job, open, limit) = query.parts();
+    /// Whether a run is one of those that somebody asks for.
+    fn is_like(&self, run: &Run, query: &RunQuery) -> bool {
         let now = self.now();
+        let is_idle = |time: Duration| {
+            // One that was refused has not worked.
+            let has_worked = |s: &&Start| s.run == run.run && s.ending != Some("refused");
+            let mut starts = self.tables.starts.iter().filter(has_worked);
+            let is_over = |since: Duration| now.saturating_sub(since) >= time;
+            is_over(run.created_at)
+                && starts.all(|s| {
+                    let is_alive = s.ended_at.is_none() && s.until >= now;
+                    !is_alive && is_over(s.ended_at.map_or(s.seen_at, |at| at.max(s.seen_at)))
+                })
+        };
+        let has_ended =
+            |time: Duration| run.ended_at.is_some_and(|at| now.saturating_sub(at) > time);
+        let was_completed = |time: Duration| run.state == "completed" && !has_ended(time);
+        let is_unclean = || {
+            let Totals { counts, left_out } = self.tables.totals_of(run.run);
+            run.state == "completed" && counts.rejected + counts.in_doubt + left_out > 0
+        };
+        query.of_job().is_none_or(|job| run.job == job)
+            && query.of_key().is_none_or(|key| run.key == key)
+            && (!query.is_open() || run.state == "open")
+            && query.idle_for().is_none_or(is_idle)
+            && (!query.is_unclean() || is_unclean())
+            && query.completed_for().is_none_or(was_completed)
+            && query.ended_for().is_none_or(has_ended)
+    }
+
+    fn run_info(&self, r: &Run) -> RunInfo {
+        let Totals { counts, left_out } = self.tables.totals_of(r.run);
+        let mut info = RunInfo::default();
+        (info.run, info.round) = (r.run, r.round as u32);
+        (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
+        (info.params, info.value) = (r.params.clone(), r.value.clone());
+        (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
+        info.unblocked_at = r.unblocked_at.map(time);
+        (info.counts, info.left_out) = (counts, left_out);
+        let starts = self.tables.starts.iter().filter(|s| s.run == r.run);
+        let starts: Vec<_> = starts.map(|s| self.start_info(s)).collect();
+        info.starts = starts.len() as u64;
+        info.at_work = starts.iter().filter(|s| s.is_alive).count() as u64;
+        // The last of those that are at work. If there is none, all of them are the same in this.
+        let last = starts.into_iter().enumerate();
+        let last = last.max_by_key(|(number, s)| (s.is_alive.then_some(s.seen_at), *number));
+        info.last_start = last.map(|(_, start)| start);
+        info
+    }
+
+    fn start_info(&self, s: &Start) -> StartInfo {
+        let mut start = StartInfo::default();
+        start.start = s.start;
+        start.host.clone_from(&s.process);
+        (start.began_at, start.seen_at) = (time(s.began_at), time(s.seen_at));
+        start.ended_at = s.ended_at.map(time);
+        start.is_alive = s.ended_at.is_none() && s.until >= self.now();
+        (start.ending, start.failure) = (s.ending.map(Into::into), s.failure.clone());
+        start
+    }
+
+    fn run_infos(&self, query: &RunQuery) -> Vec<RunInfo> {
         let runs = self.tables.runs.iter().rev();
-        let runs =
-            runs.filter(|r| job.is_none_or(|job| r.job == job) && (!open || r.state == "open"));
-        let runs = runs.take(limit as usize).map(|r| {
-            let mut info = RunInfo::default();
-            (info.run, info.round) = (r.run, r.round);
-            (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
-            (info.params, info.value) = (r.params.clone(), r.value.clone());
-            (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
-            let last = self.tables.starts.iter().rfind(|s| s.run == r.run);
-            info.last_start = last.map(|s| {
-                let mut start = StartInfo::default();
-                start.host.clone_from(&s.process);
-                (start.began_at, start.seen_at) = (time(s.began_at), time(s.seen_at));
-                start.ended_at = s.ended_at.map(time);
-                start.is_alive = s.ended_at.is_none() && s.until >= now;
-                (start.ending, start.failure) = (s.ending.map(Into::into), s.failure.clone());
-                start
-            });
-            info
+        let runs = runs.filter(|run| self.is_like(run, query));
+        let runs = runs.take(query.most() as usize);
+        runs.map(|run| self.run_info(run)).collect()
+    }
+
+    fn start_infos(&self, run: i64, limit: u32) -> Vec<StartInfo> {
+        let starts = self.tables.starts.iter().rev().filter(|s| s.run == run);
+        let starts = starts.take(limit as usize).map(|s| {
+            let mut start = self.start_info(s);
+            let works = self.tables.works.iter().filter(|w| w.start == s.start);
+            start.steps = works.map(work_info).collect();
+            start
+                .steps
+                .sort_by(|a, b| (a.began_at, &a.step).cmp(&(b.began_at, &b.step)));
+            start
         });
-        runs.collect()
+        starts.collect()
+    }
+
+    /// Writes down what a start has done for its steps, unless it has ended. It has come to a step when it did so the first time.
+    fn note(&mut self, run: i64, start: i64, work: &[Work]) {
+        let now = self.now();
+        if !self.tables.is_at_work(run, start) {
+            return;
+        }
+        self.change(|tables| {
+            for work in work {
+                let row = Worked {
+                    start,
+                    step: work.step.to_string(),
+                    run,
+                    began_at: now.saturating_sub(work.began),
+                    seen_at: now,
+                    ended_at: work.ended.map(|ago| now.saturating_sub(ago)),
+                    ending: work.ending,
+                    failure: work.failure.clone(),
+                    parts: work.parts,
+                    counts: work.counts,
+                    times: work.times,
+                };
+                let mut works = tables.works.iter_mut();
+                match works.find(|w| (w.start, &w.step) == (start, &row.step)) {
+                    Some(known) => {
+                        let began_at = known.began_at;
+                        *known = Worked { began_at, ..row };
+                    }
+                    None => tables.works.push(row),
+                }
+            }
+        });
     }
 
     fn step_infos(&self, run: i64) -> Vec<StepInfo> {
@@ -1793,6 +2206,9 @@ impl State {
                 info.done += u64::from(part.done);
                 info.counts += part.counts;
                 info.saved_at = info.saved_at.max(part.saved_at.map(time));
+                let note = part.sending.as_ref().filter(|_| !part.done);
+                info.files
+                    .extend(note.and_then(|note| noted_file(part.part, note)));
             }
             for lease in self
                 .tables
@@ -1804,7 +2220,7 @@ impl State {
                 let saved = self.tables.saves(run, &s.step, lease.part);
                 info.owned += u64::from(is_owned);
                 if !is_owned && lease.vanished_for(0, saved) >= VANISHED_LIMIT {
-                    info.given_up.push(lease.part);
+                    info.given_up.push(lease.part as usize);
                 }
             }
             info
@@ -1816,9 +2232,10 @@ impl State {
         let rejects = self.tables.rejects.iter().filter(|r| r.run == run);
         let rejects = rejects.skip(skip as usize).take(limit as usize).map(|r| {
             let mut info = RejectInfo::default();
-            (info.step, info.part, info.position) = (r.step.clone(), r.part, r.position.clone());
-            (info.kind, info.reason) = (r.kind.into(), r.reason.clone());
-            info.created_at = time(r.created_at);
+            (info.step, info.part) = (r.step.clone(), r.part as usize);
+            (info.position, info.kind) = (r.position.clone(), r.kind.into());
+            info.reason.clone_from(&r.reason);
+            (info.item, info.created_at) = (r.item.clone(), time(r.created_at));
             info
         });
         rejects.collect()
@@ -1841,9 +2258,20 @@ impl State {
             tables.parts.retain(|p| !old.contains(&p.run));
             tables.leases.retain(|l| !old.contains(&l.run));
             tables.rejects.retain(|r| !old.contains(&r.run));
+            tables.works.retain(|w| !old.contains(&w.run));
         });
         old.len() as u64
     }
+}
+
+fn work_info(w: &Worked) -> WorkInfo {
+    let mut info = WorkInfo::default();
+    info.step.clone_from(&w.step);
+    (info.began_at, info.seen_at) = (time(w.began_at), time(w.seen_at));
+    (info.ended_at, info.ending) = (w.ended_at.map(time), w.ending.map(Into::into));
+    info.failure.clone_from(&w.failure);
+    (info.parts, info.counts, info.times) = (w.parts, w.counts, w.times);
+    info
 }
 
 /// The clock of the test begins with that of all computers.
@@ -1888,10 +2316,10 @@ impl Store for Sim {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
-        let show = |_: &mut _, undone: &Vec<String>| match undone.is_empty() {
-            true => "ok".into(),
-            false => format!("not done: {undone:?}"),
+    ) -> Fut<'a, Result<Finished>> {
+        let show = |_: &mut _, finished: &Finished| match finished {
+            Finished::Ended | Finished::Completed(_) => "ok".into(),
+            Finished::Undone(undone) => format!("not done: {undone:?}"),
         };
         let finish = move |s: &mut State| s.finish(run, start, ending, begun);
         Box::pin(self.call(format!("finish: {ending:?}"), finish, show))
@@ -1988,7 +2416,7 @@ impl Store for Sim {
             };
             self.note(format!("fail {}: {failure} -> {outcome}", at.step));
             self.travel().await;
-            Ok(failed?)
+            failed
         })
     }
 
@@ -2009,6 +2437,16 @@ impl Store for Sim {
             Beat { lost, .. } => format!("{} lost", s.owner_names(lost.iter().copied())),
         };
         Box::pin(self.call(what, beat, show))
+    }
+
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        let steps: Vec<_> = work.iter().map(|work| &*work.step).collect();
+        let what = format!("note {steps:?}");
+        let note = move |s: &mut State| {
+            s.note(run, start, work);
+            Ok(())
+        };
+        Box::pin(self.call(what, note, |_, ()| "ok".into()))
     }
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
@@ -2073,6 +2511,25 @@ impl Store for Sim {
                 }
             }
         })
+    }
+
+    fn has_savepoints(&self) -> bool {
+        self.db.has_savepoints.load(Relaxed)
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut SimTx) -> Fut<'a, Result<(), CommitError>> {
+        let id = (!tx.ended).then_some(tx.id);
+        Box::pin(self.about_a_savepoint("savepoint", id, State::set_savepoint))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut SimTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let id = (!tx.ended).then_some(tx.id);
+        let back = |s: &mut State, id| s.back_to_savepoint(id, claim);
+        Box::pin(self.about_a_savepoint("back to the savepoint", id, back))
     }
 
     fn check<'a>(
@@ -2143,6 +2600,22 @@ impl Store for Sim {
         own.map(|e| e.cause)
     }
 
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(ready(Ok(())))
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(ready(Sim::prepare(self)))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(async move {
+            let s = self.state();
+            s.answers_an_operator()?;
+            Ok(time(s.now()))
+        })
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             self.travel().await;
@@ -2201,31 +2674,50 @@ impl Store for Sim {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
-            s.version().map(|()| s.run_infos(query))
+            s.answers_an_operator()?;
+            Ok(s.run_infos(query))
         })
     }
 
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        let find = move |s: &mut State| {
+            let runs = s.tables.runs.iter();
+            let rounds = runs.filter(|r| r.job == job && r.key == key);
+            let last = rounds.max_by_key(|r| r.round);
+            last.map(|run| s.run_info(run))
+        };
+        let show = |run: &Option<RunInfo>| match run {
+            Some(run) => format!("run {}", run.run),
+            None => "none".into(),
+        };
+        Box::pin(self.reads(format!("find {job}/{key}"), find, show))
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        let read = move |s: &mut State| s.start_infos(run, limit);
+        let show = |starts: &Vec<StartInfo>| format!("{} of them", starts.len());
+        Box::pin(self.reads("starts".into(), read, show))
+    }
+
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
-        Box::pin(async move {
-            self.state().version()?;
-            let read = |s: &mut State| Ok(s.step_infos(run));
-            let show = |_: &mut _, steps: &Vec<StepInfo>| format!("{} of them", steps.len());
-            let steps = self.call("steps".into(), read, show).await;
-            steps.map_err(|e| Error::new(ErrorKind::Database, "cannot read the steps").because(e))
-        })
+        let read = move |s: &mut State| s.step_infos(run);
+        let show = |steps: &Vec<StepInfo>| format!("{} of them", steps.len());
+        Box::pin(self.reads("steps".into(), read, show))
     }
 
     fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
-            s.version().map(|()| s.reject_infos(run, skip, limit))
+            s.answers_an_operator()?;
+            Ok(s.reject_infos(run, skip, limit))
         })
     }
 
     fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
         Box::pin(async move {
             let mut s = self.state();
-            s.version().map(|()| s.delete(ended))
+            s.answers_an_operator()?;
+            Ok(s.delete(ended))
         })
     }
 }
@@ -2378,6 +2870,20 @@ impl SimTx {
     pub async fn fail(&mut self, cause: Cause) -> Result<()> {
         self.statement("a statement".into(), None, |_, _| {
             Err(SimError::new(cause, "the statement failed"))
+        })
+        .await
+    }
+
+    /// What has to come first in a transaction, as if it chose the isolation level: it fails if anything was written there, and
+    /// behind a savepoint.
+    pub async fn isolate(&mut self) -> Result<()> {
+        self.statement("isolate".into(), None, |s, id| {
+            let tx = s.usable(id)?;
+            if tx.savepoint.is_none() && tx.writes.is_empty() && tx.deferred.is_empty() {
+                return Ok(());
+            }
+            let message = "this has to come before anything else in the transaction";
+            Err(SimError::new(Cause::Other, message))
         })
         .await
     }

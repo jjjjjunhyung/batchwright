@@ -119,9 +119,11 @@ async fn r21_no_item_is_to_blame_for_a_row_that_a_failover_takes_back() {
         let a = a.on("beat", 2, Fault::HangBefore);
         let a = a.on("beat", 3, Fault::HangBefore);
         let failover = async {
-            sleep(Duration::from_millis(31_000 + ms)).await;
-            // All that `b` has committed: that it has the part, four chunks and the end.
-            sim.failover(6);
+            sleep(Duration::from_secs(29)).await;
+            let before = sim.commits();
+            sleep(Duration::from_millis(2_000 + ms)).await;
+            // All that `b` has committed since then: that it has the part, its chunks, and the end.
+            sim.failover((sim.commits() - before) as usize);
         };
         tokio::join!(start_both(&import, a, b), failover);
         sim.process("c").start(import).await.completed();
@@ -261,4 +263,12 @@ async fn r8_a_step_that_another_process_has_done_is_not_new() {
     let [a, b] = start_both(two_steps, a, b).await;
     assert!(b.died());
     a.completed();
+}
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "found.rs":
+        r21_no_item_is_to_blame_when_the_part_was_lost
+        r21_no_item_is_to_blame_for_a_row_that_a_failover_takes_back
+    }
 }

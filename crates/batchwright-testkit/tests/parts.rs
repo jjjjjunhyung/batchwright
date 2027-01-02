@@ -1,7 +1,10 @@
 //! Parts and their owners: the rules R10 to R15.
 
+use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{Cause, StepId, Store};
-use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, pages, passing};
+use batchwright::{
+    Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, Step, bad, pages, passing,
+};
 use batchwright_testkit::budget;
 use batchwright_testkit::explore::{Case, Explorer};
 use batchwright_testkit::process::{End, Fault, Process};
@@ -812,6 +815,51 @@ async fn r12_an_owner_that_nobody_replaced_goes_on_after_its_lease() {
     assert_eq!(sim.keys("rows"), [1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(sim.parts()[0].owner, owner);
     assert!(sim.elapsed() < Duration::from_secs(50) + AT_ONCE);
+}
+
+/// `a` wakes up when `b` has the part, and its function fails. Of all its questions whether the part is still its own only one gets an answer: one
+/// of the heartbeat, or one of the step that wants to know whether this is why the function has failed. Either is enough.
+#[tokio::test(start_paused = true)]
+async fn r12_it_does_not_matter_who_hears_that_a_part_is_lost() {
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let number = cx.step("number").run(async |_| {
+            p.point("in it").await?;
+            p.point("broken").await?;
+            sleep(Duration::from_secs(100)).await;
+            Ok(7)
+        });
+        Ok(number.await?)
+    };
+    // The beats with these numbers fail.
+    let run = async |failing: &[usize]| {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("in it", 1, Fault::FreezeBefore(40));
+        let a = a.on("broken", 1, Fault::FailBefore(Cause::Other));
+        let fail = |a: Process, nth: &usize| a.on("beat", *nth, Fault::FailBefore(Cause::Passing));
+        let a = failing.iter().fold(a, fail);
+        let job = Job::new("job", "1").patience(Duration::from_secs(20));
+        let b = sim.process("b");
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await.completed();
+        };
+        let (end, ()) = tokio::join!(a.live(a.job(job, async |cx| work(&a, &cx).await)), later);
+        let points = a.points().into_iter();
+        let beats = points.filter(|point| point.name == "beat").count();
+        (end.expect("nothing kills it"), beats, sim.log())
+    };
+    let (end, beats, _) = run(&Vec::from_iter(2..100)).await;
+    let error = end.expect_err("nobody can know");
+    assert!(error.to_string().contains("number"), "{error}");
+    assert!(beats > 10, "{beats}");
+    for answered in 2..=beats {
+        let failing = (2..=beats).filter(|nth| *nth != answered);
+        let (end, _, log) = run(&Vec::from_iter(failing)).await;
+        match end {
+            Ok(report) => assert_eq!(report.value, 7),
+            Err(error) => panic!("beat {answered} of {beats}: {error}\n{log}"),
+        }
+    }
 }
 
 /// Two processes, and everything that makes one of them lose its part or its last chunks.
@@ -1693,7 +1741,7 @@ async fn r14_a_start_fails_when_it_cannot_find_out_whether_a_part_is_done() {
         match a.start(program).await {
             End::Returned(Ok(_)) => assert!(moved.get(), "nobody hears of it: {}", sim.log()),
             End::Returned(Err(error)) => {
-                assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+                assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
                 assert!(!moved.get());
                 told += 1;
             }
@@ -2003,6 +2051,43 @@ async fn r11_what_was_left_behind_ends_when_its_part_is_given_back() {
         let text = format!("{how}, {way}, {end:?}: {last:?}\n{}", sim.log());
         assert!(last > end / 2 && last < end + AT_ONCE * 2, "{text}");
     }
+}
+
+/// In memory a transaction begins without waiting for anything. The part is given back while the engine asks about the transaction of the
+/// first call, and it gets no room for another one.
+#[tokio::test(start_paused = true)]
+async fn r11_nothing_comes_after_a_question_about_what_was_left_behind() {
+    let (calls, given_back) = (Rc::new(Cell::new(0)), Rc::new(Notify::new()));
+    let work = async |cx: Cx<MemoryTx>| {
+        let each = async |part: Part<MemoryTx>, _: i64| {
+            let (count, now) = (Rc::clone(&calls), Rc::clone(&given_back));
+            spawn_local(async move {
+                let items = part.step("items").read(records(1..=4)).max_rejects(4);
+                let write = async |_: &mut MemoryTx, _: &[i64]| {
+                    count.set(count.get() + 1);
+                    if count.get() == 1 {
+                        now.notified().await;
+                    }
+                    Err(bad("there is something wrong with one of them"))
+                };
+                items.write(write).await
+            });
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(calls.get(), 1, "it waits");
+            // The question takes as long as the one whether this part is still ours, after which it is given back.
+            given_back.notify_one();
+            Err("it takes too long".into())
+        };
+        let files = cx.step("files").parts(async || Ok(vec![1]));
+        let _ = files.each(1, each).await;
+        sleep(LEASE).await;
+        Ok(())
+    };
+    let store = Memory::new();
+    let ended = Job::new("job", 1).run(&store, work);
+    let ended = LocalSet::new().run_until(ended).await;
+    assert_eq!(ended.unwrap_err().kind(), ErrorKind::Unfinished);
+    assert_eq!(calls.get(), 1);
 }
 
 /// A save is on its way when a step is left behind, or a question whether a function has ended its transaction. That comes
@@ -2404,7 +2489,7 @@ async fn never_ends(work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<()>) -> (
 }
 
 /// In real time. The function does not let go of its thread, so it cannot be cut off. But after the
-/// time limit its lease is not renewed any more.
+/// stall limit its lease is not renewed any more.
 #[test]
 fn r15_a_function_that_keeps_its_thread_does_not_keep_its_part() {
     let sim = Sim::new(1);
@@ -2414,7 +2499,7 @@ fn r15_a_function_that_keeps_its_thread_does_not_keep_its_part() {
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             let runtime = runtime.worker_threads(2).enable_time().build().unwrap();
             let job = Job::new("job", "1").lease(Duration::from_secs(1));
-            let job = job.time_limit(Duration::from_secs(2));
+            let job = job.stall_limit(Duration::from_secs(2));
             let work = async |cx: Cx<SimTx>| {
                 let work = async |_| {
                     std::thread::sleep(blocked);
@@ -2450,7 +2535,7 @@ async fn forever(tx: &mut SimTx) -> Result<()> {
 async fn r15_a_function_that_never_returns_ends_after_an_hour() {
     async fn ends(work: impl AsyncFn(&Process, &Cx<SimTx>) -> Result<()>) {
         let (error, took) = never_ends(work).await;
-        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+        assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
         assert!(error.to_string().contains("`step`"), "{error}");
         assert!(took >= HOUR && took < HOUR + 2 * LEASE, "{took:?}");
     }
@@ -2513,7 +2598,7 @@ async fn r15_a_function_that_leaves_its_transaction_alone_ends_sooner() {
             .await?)
     };
     let (error, took) = never_ends(work).await;
-    assert_eq!(error.kind(), ErrorKind::Database, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.to_string().contains("`step`"), "{error}");
     let patience = Duration::from_secs(120);
     assert!(took >= patience && took < patience + 2 * LEASE, "{took:?}");
@@ -2581,6 +2666,7 @@ async fn with_a_server_that_vanishes(kind: &str, call: Option<usize>) -> (usize,
 /// transaction, the function is cut off and called again. Nobody waits until the old transaction is undone.
 #[tokio::test(start_paused = true)]
 async fn r15_a_function_whose_transaction_is_gone_is_called_again() {
+    let has_savepoints = Sim::new(1).has_savepoints();
     // The second call of the function with the bad item is one that looks for it.
     for (kind, call) in [
         ("tx", 1),
@@ -2591,7 +2677,10 @@ async fn r15_a_function_whose_transaction_is_gone_is_called_again() {
     ] {
         let (undone, _) = with_a_server_that_vanishes(kind, None).await;
         let (undone_then, took) = with_a_server_that_vanishes(kind, Some(call)).await;
-        assert_eq!(undone, undone_then, "{kind}, call {call}");
+        // This call is the first one with a savepoint. So nothing has shown yet that savepoints do no harm, and the bad item has to be refused
+        // once more without one (R21).
+        let more = usize::from(has_savepoints && (kind, call) == ("bad item", 2));
+        assert_eq!(undone + more, undone_then, "{kind}, call {call}");
         assert!(took >= LEASE / 3, "{kind}, call {call}: {took:?}");
         assert!(took < LEASE / 3 + AT_ONCE, "{kind}, call {call}: {took:?}");
     }
@@ -2624,14 +2713,14 @@ async fn r15_a_split_that_never_returns_ends_after_an_hour() {
     let split = async || pending::<Result<Vec<i64>>>().await;
     let work = async |p: &Process, cx: &Cx<SimTx>| files(p, cx, split).await;
     let (error, _) = never_ends(work).await;
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn r15_the_time_limit_can_be_set() {
+async fn r15_the_stall_limit_can_be_set() {
     let sim = Sim::new(1);
     let program = async |p: Process| {
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(5));
         let work = async |cx: Cx<SimTx>| {
             Ok(cx
                 .step("step")
@@ -2641,7 +2730,7 @@ async fn r15_the_time_limit_can_be_set() {
         p.job(job, work).await
     };
     let error = sim.process("a").start(program).await.error();
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
     let took = sim.elapsed();
     assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(5) + AT_ONCE);
 }
@@ -2649,11 +2738,11 @@ async fn r15_the_time_limit_can_be_set() {
 /// Before `b` works on a step for which `a` has saved nothing, it looks for steps inside of it. This call
 /// never gets an answer.
 #[tokio::test(start_paused = true)]
-async fn r15_the_time_limit_counts_from_the_beginning_of_the_part() {
+async fn r15_the_stall_limit_counts_from_the_beginning_of_the_part() {
     for kind in ["run", "tx", "write", "send"] {
         let sim = Sim::new(1);
         let program = async |p: Process| {
-            let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+            let job = Job::new("job", "1").stall_limit(Duration::from_secs(5));
             let work = async |cx: Cx<SimTx>| {
                 let step = cx.step("step");
                 let numbers = p.numbers(1..=3);
@@ -2677,7 +2766,7 @@ async fn r15_the_time_limit_counts_from_the_beginning_of_the_part() {
         assert!(a.start(program).await.died());
         let b = sim.process("b").on("begun", 1, Fault::HangBefore);
         let error = b.start(program).await.error();
-        assert_eq!(error.kind(), ErrorKind::TimeLimit, "{kind}: {error}");
+        assert_eq!(error.kind(), ErrorKind::Stalled, "{kind}: {error}");
         let took = sim.elapsed();
         assert!(
             took < LEASE + Duration::from_secs(5) + AT_ONCE,
@@ -2707,7 +2796,7 @@ async fn r15_the_time_begins_again_with_every_chunk() {
 
 /// The limit is for the owner of a part, not for a process that waits for it.
 #[tokio::test(start_paused = true)]
-async fn r15_a_process_that_waits_for_another_one_has_no_time_limit() {
+async fn r15_a_process_that_waits_for_another_one_has_no_stall_limit() {
     let sim = Sim::new(1);
     let (a, b) = (sim.process("a"), sim.process("b"));
     let (a, b) = tokio::join!(start(&a, slow), start(&b, slow));
@@ -2878,7 +2967,7 @@ async fn r15_a_start_ends_although_the_database_never_answers_again() {
         let error = job(a, work).await.unwrap_err();
         assert_eq!(
             error.kind(),
-            ErrorKind::Database,
+            ErrorKind::Unavailable,
             "from {first} on: {error}"
         );
         let took = sim.elapsed();
@@ -2921,7 +3010,7 @@ async fn r15_a_part_that_waits_for_room_does_not_fail() {
                 long.each(6, each).await?;
                 Ok(())
             };
-            let job = Job::new("job", "1").time_limit(Duration::from_secs(150));
+            let job = Job::new("job", "1").stall_limit(Duration::from_secs(150));
             p.job(job, work).await
         };
         sim.process("a").start(program).await.completed();
@@ -2953,7 +3042,7 @@ async fn r15_a_part_that_waits_for_room_keeps_the_time_it_has_left() {
             let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
             Ok(parts.each(3, each).await?)
         };
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(95));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(95));
         p.job(job, work).await
     };
     sim.process("a").start(program).await.completed();
@@ -2963,7 +3052,7 @@ async fn r15_a_part_that_waits_for_room_keeps_the_time_it_has_left() {
 
 /// Something is saved shortly after the part has begun. So only a moment is left when the time is looked at again.
 #[tokio::test(start_paused = true)]
-async fn r15_the_time_limit_is_kept_to_the_moment() {
+async fn r15_the_stall_limit_is_kept_to_the_moment() {
     let sim = Sim::new(1);
     let program = async |p: Process| {
         let slow = async |n: i64| {
@@ -2977,11 +3066,11 @@ async fn r15_the_time_limit_is_kept_to_the_moment() {
                 .await?;
             Ok(())
         };
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(100));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(100));
         p.job(job, work).await
     };
     let error = sim.process("a").start(program).await.error();
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
     assert_eq!(sim.keys("rows"), [1]);
     let took = sim.elapsed();
     assert!(took < Duration::from_millis(100_400), "{took:?}");
@@ -3008,11 +3097,11 @@ async fn r15_a_part_has_no_more_time_because_it_has_waited_for_room() {
             let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
             Ok(parts.each(3, each).await?)
         };
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(95));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(95));
         p.job(job, work).await
     };
     let error = sim.process("a").start(program).await.error();
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
     assert_eq!(sim.elapsed().as_secs(), 180 + 15);
 }
 
@@ -3033,7 +3122,7 @@ async fn r15_that_a_step_waits_for_room_does_not_count_for_the_part_around_it() 
             let parts = cx.step("step").parts(async || Ok(vec![1, 2, 3]));
             Ok(parts.each(3, each).await?)
         };
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(150));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(150));
         p.job(job, work).await
     };
     sim.process("a").start(program).await.completed();
@@ -3070,7 +3159,7 @@ async fn r15_a_function_that_was_put_aside_does_not_keep_its_room_for_ever() {
                 Ok::<_, Error>(aside)
             };
             let ((), aside) = tokio::try_join!(first, rest)?;
-            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::Stalled);
             Ok(())
         };
         let error = start(&sim.process("a"), work).await.error();
@@ -3192,7 +3281,7 @@ async fn r15_a_function_that_has_lost_its_room_does_not_go_on() {
         };
         let (next, aside) = tokio::join!(cx.step("next").tx(next), come_back);
         next?;
-        assert_eq!(aside.unwrap_err().kind(), ErrorKind::TimeLimit);
+        assert_eq!(aside.unwrap_err().kind(), ErrorKind::Stalled);
         Ok(())
     };
     start(&sim.process("a"), work).await.error();
@@ -3224,11 +3313,11 @@ async fn r15_a_function_whose_time_is_up_does_not_go_on() {
             });
             assert!(timeout(AT_ONCE, &mut aside).await.is_err());
             sleep(Duration::from_secs(5)).await;
-            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+            assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::Stalled);
             Ok(())
         };
         let work = async |p: Process| {
-            let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+            let job = Job::new("job", "1").stall_limit(Duration::from_secs(5));
             p.job(job, async |cx| work(&p, &cx).await).await
         };
         sim.process("a").start(work).await.error();
@@ -3268,12 +3357,12 @@ async fn r15_a_function_whose_time_is_up_does_not_go_on_before_a_late_timer() {
         std::thread::sleep(limit);
         // Both before anything else gets the thread.
         let (parts, step) = tokio::join!(biased; parts, step);
-        assert_eq!(parts.unwrap_err().kind(), ErrorKind::TimeLimit);
-        assert_eq!(step.unwrap_err().kind(), ErrorKind::TimeLimit);
+        assert_eq!(parts.unwrap_err().kind(), ErrorKind::Stalled);
+        assert_eq!(step.unwrap_err().kind(), ErrorKind::Stalled);
         Ok(())
     };
     let work = async |p: Process| {
-        let job = Job::new("job", "1").time_limit(limit);
+        let job = Job::new("job", "1").stall_limit(limit);
         p.job(job, async |cx| work(&p, &cx).await).await
     };
     sim.process("a").start(work).await.error();
@@ -3310,11 +3399,11 @@ async fn r15_a_late_save_does_not_bring_back_a_part_whose_time_was_up() {
         inner.take().expect("it is there").await?;
         assert_eq!(sim.elapsed().as_secs(), 7);
         secs(1).await;
-        assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::TimeLimit);
+        assert_eq!(aside.await.unwrap_err().kind(), ErrorKind::Stalled);
         Ok(())
     };
     let work = async |p: Process| {
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(5));
         p.job(job, work).await
     };
     sim.process("a").start(work).await.error();
@@ -3343,12 +3432,12 @@ async fn r15_the_time_after_a_save_goes_by_while_the_process_stands_still() {
         Ok(())
     };
     let work = async |p: Process| {
-        let job = Job::new("job", "1").time_limit(Duration::from_secs(5));
+        let job = Job::new("job", "1").stall_limit(Duration::from_secs(5));
         p.job(job, work).await
     };
     let a = sim.process("a").on("commit", 2, Fault::FreezeAfter(3));
     let error = a.start(work).await.error();
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error:?}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error:?}");
     assert!(!went_on.get(), "{}", sim.log());
     assert_eq!(sim.keys("rows").len(), 2);
 }
@@ -3364,7 +3453,7 @@ fn r15_a_function_that_keeps_its_thread_does_not_keep_its_room() {
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             let runtime = runtime.worker_threads(2).enable_time().build().unwrap();
             let job = Job::new("job", name).lease(Duration::from_secs(1));
-            let job = job.time_limit(Duration::from_secs(1));
+            let job = job.stall_limit(Duration::from_secs(1));
             let work = async |cx: Cx<SimTx>| {
                 let work = async |_: &mut SimTx| {
                     work(&let_go);
@@ -3404,7 +3493,7 @@ async fn r15_a_function_that_waits_for_a_step_and_keeps_its_room_ends_after_an_h
         Ok(cx.step("step").tx(waits).await?)
     };
     let error = start(&sim.process("a"), work).await.error();
-    assert_eq!(error.kind(), ErrorKind::TimeLimit, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Stalled, "{error}");
     let took = sim.elapsed();
     assert!(took >= HOUR && took < HOUR + LEASE, "{took:?}");
 }
@@ -3590,5 +3679,12 @@ async fn r29_a_part_that_waits_for_room_ends_at_once_after_the_wish_to_stop() {
         tokio::join!(async { a.start(first).await.completed() }, waits);
         sim.process("c").start(second).await.completed();
         assert_eq!(sim.keys("rows"), [1]);
+    }
+}
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        r15_a_function_whose_transaction_is_gone_is_called_again
     }
 }

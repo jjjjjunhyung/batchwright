@@ -1,0 +1,77 @@
+# Changes to what the documents show, for tools/sabotage.py. Whoever copies it has to get something that works.
+
+[[change]]
+rule = 'R35'
+what = 'the guide reads the orders of a day by a key that two of them can have'
+file = 'crates/batchwright/src/guide/table_to_table.md'
+find = '''.bind(day).key("placed_at").key("id");'''
+replace = '''.bind(day).key("placed_at");'''
+test = 'batchwright-guide::programs::every_order_of_the_day_becomes_a_sale'
+
+[[change]]
+rule = 'R27'
+what = 'the guide does not mark the orders as done that it has written'
+file = 'crates/batchwright/src/guide/table_to_table.md'
+find = '''
+    done.execute(&mut **tx).await?;
+'''
+replace = '''
+    drop(done);
+'''
+test = 'batchwright-guide::on_postgres::what_is_marked_as_done_is_read_once'
+
+[[change]]
+rule = 'R10'
+what = 'the ranges of the guide have a gap between them'
+file = 'crates/batchwright/src/guide/table_to_table.md'
+find = 'where run = $1 and id between $2 and $3";'
+replace = 'where run = $1 and id >= $2 and id < $3";'
+test = 'batchwright-guide::on_postgres::a_hundred_parts_have_each_order_once'
+
+[[change]]
+rule = 'R24'
+what = 'the guide throws the numbers of the receipts away'
+file = 'crates/batchwright/src/guide/sending.md'
+find = '''
+        sqlx::query(sql).bind(ids).bind(receipts).execute(&mut **tx).await?;
+'''
+replace = '''
+        sqlx::query(sql).bind(ids).bind(vec![None::<&str>; receipts.len()]).execute(&mut **tx).await?;
+'''
+test = 'batchwright-guide::on_postgres::the_answers_of_a_service_are_kept'
+
+[[change]]
+rule = 'R32'
+what = 'the guide shows a line of the log that no start says'
+file = 'crates/batchwright/src/guide/first_job.md'
+find = 'INFO goes on with a part that was begun before step="load" part=0 position='
+replace = 'INFO goes on with a part that somebody has begun step="load" part=0 position='
+test = 'batchwright-guide::programs::the_first_job_goes_on_after_a_kill'
+
+[[change]]
+rule = 'R33'
+what = 'whoever deletes runs of MongoDB by hand, as the page shows it, leaves their history behind'
+file = 'docs/tables.md'
+find = '''["start", "step", "part", "lease", "reject", "work"]'''
+replace = '''["start", "step", "part", "lease", "reject"]'''
+test = 'batchwright-guide::on_mongodb::the_queries_for_the_collections_work'
+
+[[change]]
+rule = 'R6'
+what = 'the role of the jobs has no rights for a table that comes with a new version'
+file = 'docs/production.md'
+find = 'alter default privileges in schema public grant select, insert, update, delete on tables'
+replace = 'grant select, insert, update, delete on all tables in schema public'
+test = 'batchwright-guide::on_postgres::a_role_gets_the_rights_for_what_is_added'
+
+[[change]]
+rule = 'R15'
+what = 'the engine opens more connections for itself than the pages say'
+file = 'crates/batchwright/src/postgres/connections.rs'
+find = '''
+        let rooms = rooms.clamp(1, Semaphore::MAX_PERMITS - OWN);
+'''
+replace = '''
+        let rooms = rooms.clamp(1, Semaphore::MAX_PERMITS - OWN) * 2;
+'''
+test = 'batchwright-guide::on_postgres::a_process_has_no_more_connections_than_the_page_says'

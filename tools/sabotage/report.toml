@@ -1,0 +1,41 @@
+# Changes to report.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R33'
+what = 'a report without the result of a step is clean'
+file = 'crates/batchwright/src/report.rs'
+find = '(rejected, in_doubt, self.left_out) == (0, 0, 0)'
+replace = '(rejected, in_doubt) == (0, 0)'
+test = 'batchwright-testkit::report::r33_a_report_is_clean_if_nothing_was_left_out'
+
+[[change]]
+rule = 'R33'
+what = 'a report with items in doubt is clean'
+file = 'crates/batchwright/src/report.rs'
+find = '(rejected, in_doubt, self.left_out) == (0, 0, 0)'
+replace = '(rejected, in_doubt.min(0), self.left_out) == (0, 0, 0)'
+test = 'batchwright-testkit::report::r33_a_report_is_clean_if_nothing_was_left_out'
+
+[[change]]
+rule = 'R33'
+what = 'the words of a report do not say that a step has no result'
+file = 'crates/batchwright/src/report.rs'
+find = 'if self.left_out > 0 {'
+replace = 'if self.left_out > 99 {'
+test = 'batchwright-testkit::report::r33_a_report_says_in_a_few_lines_what_was_done'
+
+[[change]]
+rule = 'R33'
+what = 'the words of a report pass over a step inside of a part that has failed'
+file = 'crates/batchwright/src/report.rs'
+find = '!step.name.contains(INSIDE) || step.failure.is_some()'
+replace = '!step.name.contains(INSIDE)'
+test = 'batchwright-testkit::report::r33_a_report_says_in_a_few_lines_what_was_done'
+
+[[change]]
+rule = 'R33'
+what = 'a step that has taken no time counts as done before'
+file = 'crates/batchwright/src/report.rs'
+find = 'None if step.already_done => "done before".into(),'
+replace = 'None if step.elapsed.is_zero() => "done before".into(),'
+test = 'batchwright-testkit::report::r33_a_report_says_which_steps_were_done_before'

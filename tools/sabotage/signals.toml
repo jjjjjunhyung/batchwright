@@ -1,0 +1,67 @@
+# Changes to signals.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R29'
+what = 'a signal stops nothing'
+file = 'crates/batchwright/src/signals.rs'
+find = 'self.first.send_replace(Some((signal, Instant::now())));'
+replace = ''
+test = 'batchwright-testkit::signals::r29_a_signal_stops_the_start'
+
+[[change]]
+rule = 'R29'
+what = 'a program whose function hangs cannot be ended by a signal'
+file = 'crates/batchwright/src/signals.rs'
+find = 'std::process::exit(code);'
+replace = 'let _ = code;'
+test = 'batchwright-testkit::signals::r29_the_next_signal_ends_the_program_at_once'
+
+[[change]]
+rule = 'R29'
+what = 'the code of the program does not say which signal has ended it'
+file = 'crates/batchwright/src/signals.rs'
+find = '_ = interrupt.recv() => STATE.came("SIGINT", 130),'
+replace = '_ = interrupt.recv() => STATE.came("SIGINT", 143),'
+test = 'batchwright-testkit::signals::r29_the_next_signal_ends_the_program_at_once'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears why the program has ended at once'
+file = 'crates/batchwright/src/signals.rs'
+find = 'warn!('
+replace = 'crate::log::debug!('
+test = 'batchwright-testkit::signals::r29_the_next_signal_ends_the_program_at_once'
+
+[[change]]
+rule = 'R29'
+what = 'a signal that is sent twice ends the program at once'
+file = 'crates/batchwright/src/signals.rs'
+find = 'Some((_, at)) if at.elapsed() < Duration::from_secs(1) => return,'
+replace = 'Some((_, at)) if at.elapsed() < Duration::ZERO => return,'
+test = 'batchwright-testkit::signals::r29_a_signal_that_is_sent_twice_is_one'
+
+[[change]]
+rule = 'R29'
+what = 'a start that begins after the signal does not hear of it'
+file = 'crates/batchwright/src/signals.rs'
+find = 'match first.wait_for(Option::is_some).await.map(|first| *first) {'
+replace = '''
+let _ = first.changed().await;
+                match first.wait_for(Option::is_some).await.map(|first| *first) {'''
+test = 'batchwright-testkit::signals::r29_a_signal_stops_all_starts_and_those_that_begin_later'
+
+[[change]]
+rule = 'R29'
+what = 'a signal is lost if no start is at work'
+file = 'crates/batchwright/src/signals.rs'
+find = 'None if *starts > 0 => {'
+replace = 'None => {'
+test = 'batchwright-testkit::signals::r29_a_signal_that_finds_no_start_ends_the_program'
+
+[[change]]
+rule = 'R29'
+what = 'a start that has ended counts as one that hears the signal'
+file = 'crates/batchwright/src/signals.rs'
+find = '*lock(&STATE.starts) -= 1;'
+replace = ''
+test = 'batchwright-testkit::signals::r29_a_signal_that_finds_no_start_ends_the_program'

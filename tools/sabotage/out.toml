@@ -1,0 +1,680 @@
+# Changes to chunk/out.rs, files/out.rs and what belongs to them, for tools/sabotage.py.
+
+[[change]]
+rule = 'R34'
+what = 'the position is saved before the disk has the bytes'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+            folder.sync(name, &own.file).await?;
+'''
+replace = ''
+test = 'batchwright-testkit::out::r34_everything_that_is_saved_is_on_the_disk'
+
+[[change]]
+rule = 'R34'
+what = 'something is saved before the disk has the name of the file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+                folder.sync_names().await?;
+                own.is_on_disk = true;'''
+replace = '''
+
+                own.is_on_disk = true;'''
+test = 'batchwright-testkit::out::r34_everything_that_is_saved_is_on_the_disk'
+
+[[change]]
+rule = 'R34'
+what = 'the part is done before the disk has the new name'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        self.folder.sync_names().await?;
+        self.tidy_up().await;'''
+replace = '''
+
+        self.tidy_up().await;'''
+test = 'batchwright-testkit::out::r34_everything_that_is_saved_is_on_the_disk'
+
+[[change]]
+rule = 'R34'
+what = 'something comes behind a copy before the disk has that'
+file = 'crates/batchwright/src/files/out.rs'
+find = '''
+
+        self.sync(name, into).await?;
+'''
+replace = ''
+test = 'batchwright-testkit::out::r34_the_file_of_the_last_owner_goes_away_with_the_first_save'
+
+[[change]]
+rule = 'R34'
+what = 'whoever finds everything written reads on all the same'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'while !files.is_whole() {'
+replace = 'while !files.is_whole() || files.own.is_none() && last.is_none() {'
+test = 'batchwright-testkit::out::r34_a_whole_file_that_is_another_one_now_gets_no_name'
+
+[[change]]
+rule = 'R34'
+what = 'it is not saved that nothing is missing'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'written.whole = chunk.done;'
+replace = 'written.whole = chunk.done && chunk.items.len() > 2;'
+test = 'batchwright-testkit::out::r34_a_whole_file_that_is_another_one_now_gets_no_name'
+
+[[change]]
+rule = 'R34'
+what = 'an old file goes away when the step begins'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        folder.look_at(&name).await?;
+'''
+replace = '''
+
+        folder.look_at(&name).await?;
+        folder.delete(&name.to_string_lossy()).await;
+'''
+test = 'batchwright-testkit::out::r34_an_old_file_stays_until_the_new_one_is_whole'
+
+[[change]]
+rule = 'R34'
+what = 'a file that has its name already counts as gone'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'if !is_renamed && !self.is_whole_in(&self.name).await? {'
+replace = 'if !is_renamed {'
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_whatever_happens'
+
+[[change]]
+rule = 'R34'
+what = 'all owners of a part write into the same file'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'let own = format!("{prefix}{:016x}", claim.owner);'
+replace = 'let own = format!("{prefix}{:016x}", 0);'
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_with_two_processes'
+
+[[change]]
+rule = 'R34'
+what = 'the next owner takes whatever is in the file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'print.filter(|print| print.text() == saved.fingerprint) {'
+replace = 'print.filter(|print| print.text() != "") {'
+test = 'batchwright-testkit::out::r34_a_half_written_file_that_is_gone_ends_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'a whole file gets its name whatever is in it'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'name == self.names.own || self.is_whole_in(&name).await?'
+replace = '!name.is_empty()'
+test = 'batchwright-testkit::out::r34_a_whole_file_that_is_another_one_now_gets_no_name'
+
+[[change]]
+rule = 'R34'
+what = 'a file with other bytes is the finished one if it is as long'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'Ok(print.is_some_and(|print| print.text() == saved.fingerprint))'
+replace = 'Ok(print.is_some())'
+test = 'batchwright-testkit::out::r34_an_old_file_stays_until_the_new_one_is_whole'
+
+[[change]]
+rule = 'R34'
+what = 'nobody notices a lost file before functions are called'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        match size.is_some_and(|size| size >= *bytes) {'''
+replace = '''
+
+        match size.is_none_or(|size| size >= *bytes) {'''
+test = 'batchwright-testkit::out::r34_an_old_file_stays_until_the_new_one_is_whole'
+
+[[change]]
+rule = 'R34'
+what = 'what the database has forgotten is not looked for in the finished file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'for name in all.chain([self.name.clone()]) {'
+replace = 'for name in all {'
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_whatever_happens'
+
+[[change]]
+rule = 'R34'
+what = 'nor in the file of a later owner'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let others = self.left.iter().filter(|name| **name != saved.name);'
+replace = 'let others = self.left.iter().filter(|name| name.is_empty());'
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_whatever_happens'
+
+[[change]]
+rule = 'R34'
+what = 'a file that somebody has deleted ends the step'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+                None => {
+                    // The next owner'''
+replace = '''
+
+                None if begin < u64::MAX => return Err("it is gone".into()),
+                None => {
+                    // The next owner'''
+test = 'batchwright-testkit::out::r34_a_file_that_somebody_has_deleted_is_written_anew'
+
+[[change]]
+rule = 'R34'
+what = 'whoever has lost the part writes its file anew'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+                    self.held.confirm().await?;
+                    let file = folder.create(name).await?;'''
+replace = '''
+
+                    let file = folder.create(name).await?;'''
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_with_two_processes'
+
+[[change]]
+rule = 'R34'
+what = 'a process that stood still saves the name of a file that nobody will look after'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        held.secure().await?;
+        save.sending = Some(written.note());'''
+replace = '''
+
+        save.sending = Some(written.note());'''
+test = 'batchwright-testkit::out::r34_a_process_that_wakes_up_leaves_no_file_behind'
+
+[[change]]
+rule = 'R34'
+what = 'a file gets its name although the part may belong to somebody else'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        self.held.secure().await?;
+        self.with_file(async || files.finish().await).await?;'''
+replace = '''
+
+        self.with_file(async || files.finish().await).await?;'''
+test = 'batchwright-testkit::out::r5_a_process_of_an_earlier_round_does_not_replace_the_file'
+
+[[change]]
+rule = 'R34'
+what = 'the file of the last owner stays until the end'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+            own.print = Some(own.next.clone());
+        }
+        self.tidy_up().await;'''
+replace = '''
+
+            own.print = Some(own.next.clone());
+        }'''
+test = 'batchwright-testkit::out::r34_the_file_of_the_last_owner_goes_away_with_the_first_save'
+
+[[change]]
+rule = 'R34'
+what = 'what an earlier owner has left stays if only the name was missing'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        self.folder.sync_names().await?;
+        self.tidy_up().await;
+        Ok(())'''
+replace = '''
+
+        self.folder.sync_names().await?;
+        Ok(())'''
+test = 'batchwright-testkit::out::r34_what_was_left_goes_away_although_only_the_name_was_missing'
+
+[[change]]
+rule = 'R34'
+what = 'nobody looks for the files of owners who have saved nothing'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'true => folder.files_of(&names).await?,'
+replace = 'true => vec![],'
+test = 'batchwright-testkit::out::r34_every_item_is_in_the_file_once_with_two_processes'
+
+[[change]]
+rule = 'R34'
+what = 'an owner deletes its own file if it has to begin twice'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'left.retain(|name| *name != names.own && Some(name) != noted);'
+replace = 'left.retain(|name| Some(name) != noted);'
+test = 'batchwright-testkit::out::r19_the_file_from_the_first_try_is_not_deleted'
+
+[[change]]
+rule = 'R34'
+what = 'a file of which nothing was saved is left behind'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+            unsaved.delete(&held).await;
+'''
+replace = '''
+
+            unsaved.is_there.store(false, Relaxed);
+'''
+test = 'batchwright-testkit::out::r34_a_full_disk_ends_the_step_and_the_next_start_goes_on'
+
+[[change]]
+rule = 'R34'
+what = 'the same if the work on the part is cut off'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'runtime.spawn(async move { folder.delete(&name).await });'
+replace = 'runtime.spawn(async move { folder.size(&name).await.is_ok() });'
+test = 'batchwright-testkit::out::r34_every_part_writes_a_packed_file_whatever_happens'
+
+[[change]]
+rule = 'R34'
+what = 'a file whose name was saved goes away with the process'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        files.unsaved.is_there.store(false, Relaxed);
+'''
+replace = ''
+test = 'batchwright-testkit::out::r34_a_full_disk_ends_the_step_and_the_next_start_goes_on'
+
+[[change]]
+rule = 'R34'
+what = 'what could not be deleted is forgotten'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'left.push(name.clone());'
+replace = 'let _ = (&mut left, name.clone());'
+test = 'batchwright-testkit::out::r15_nobody_waits_for_a_file_that_cannot_be_deleted'
+
+[[change]]
+rule = 'R15'
+what = 'a disk that does not delete a file holds the step up'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let left = timeout(held.shared.settings.lease, delete).await;'
+replace = 'let left = timeout(held.shared.settings.stall_limit, delete).await;'
+test = 'batchwright-testkit::out::r15_nobody_waits_for_a_file_that_cannot_be_deleted'
+
+[[change]]
+rule = 'R15'
+what = 'what could not be deleted in time is forgotten'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'left.unwrap_or(all)'
+replace = 'left.unwrap_or_default()'
+test = 'batchwright-testkit::out::r15_nobody_waits_for_a_file_that_cannot_be_deleted'
+
+[[change]]
+rule = 'R15'
+what = 'a large file has to be copied in the time in which something has to be saved'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        self.held.got_further();
+        match'''
+replace = '''
+
+        match'''
+test = 'batchwright-testkit::out::r15_a_large_file_is_copied_for_as_long_as_it_takes'
+
+[[change]]
+rule = 'R34'
+what = 'what was cut off is done after what comes later'
+file = 'crates/batchwright/src/files/out.rs'
+find = '''
+
+                let _turn = turn;
+'''
+replace = '''
+
+                drop(turn);
+'''
+test = 'batchwright::lib::files::out::tests::r34_what_was_left_behind_is_done_before_the_rest'
+
+[[change]]
+rule = 'R34'
+what = 'nobody looks whether the file is as long as it should be'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'Some(size) if size == end => break,'
+replace = 'Some(size) if size <= end => break,'
+test = 'batchwright-testkit::out::r34_a_disk_that_loses_bytes_is_noticed'
+
+[[change]]
+rule = 'R34'
+what = 'a folder in the place of the file is only noticed at the end'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'is_some_and(|about| !about.is_file())'
+replace = 'is_some_and(|about| about.len() == 1)'
+test = 'batchwright-testkit::out::r34_a_place_where_no_file_can_be_is_refused_at_once'
+
+[[change]]
+rule = 'R19'
+what = 'a disk that is away for a moment ends the step'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '.persist(writes, held.patience(), what, work)'
+replace = '.persist(writes, held.patience().lasting(std::time::Duration::ZERO), what, work)'
+test = 'batchwright-testkit::out::r19_a_disk_that_is_away_for_a_moment_is_asked_again'
+
+[[change]]
+rule = 'R34'
+what = 'two parts can write the same file'
+file = 'crates/batchwright/src/shared.rs'
+find = '(first != who).then(|| first.clone())'
+replace = '(first.is_empty()).then(|| first.clone())'
+test = 'batchwright-testkit::out::r34_two_parts_with_the_same_file_are_refused_in_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'only the first start hears that two parts write the same file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+            self.held.save(&save).await?;
+            self.after(&save);
+        }
+        Ok(noted)'''
+replace = '''
+
+        }
+        Ok(noted)'''
+test = 'batchwright-testkit::out::r34_two_parts_with_the_same_file_are_refused_in_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'a part that was refused cannot get a file of its own'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let is_new = first.same_as.is_some() && claim.position.is_none();'
+replace = 'let is_new = false;'
+test = 'batchwright-testkit::out::r34_two_parts_with_the_same_file_are_refused_in_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'the same file by another path is another one'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'aside(move || fs::canonicalize(folder))'
+replace = 'aside(move || Ok::<_, io::Error>(folder))'
+test = 'batchwright-testkit::out::r34_two_parts_with_the_same_file_are_refused_in_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'a step that is done has no file any more'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        let (place, other) = place(work.shared(), &file, &name).await?;
+        loop {
+            let held = match work.next().await? {
+                Next::Done(done) => return Ok(done.counts),
+                Next::Part(held) => held,
+            };'''
+replace = '''
+
+        loop {
+            let held = match work.next().await? {
+                Next::Done(done) => return Ok(done.counts),
+                Next::Part(held) => held,
+            };
+            let (place, other) = place(work.shared(), &file, &name).await?;'''
+test = 'batchwright-testkit::out::r34_two_steps_with_the_same_file_are_refused_in_every_start'
+
+[[change]]
+rule = 'R34'
+what = 'a run goes on with a file of another name'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '!names.is_ours(&noted.name))'
+replace = '!names.is_ours(&noted.name) && noted.name.is_empty())'
+test = 'batchwright-testkit::out::r34_a_file_keeps_its_name_as_long_as_the_run_is_open'
+
+[[change]]
+rule = 'R34'
+what = 'an owner takes the files of other parts for those of its own'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'let prefix = format!(".{}.{run}-{print}-{part}-", &name[..end]);'
+replace = 'let prefix = format!(".{}.{run}-{print}-{part}", &name[..end]);'
+test = 'batchwright::lib::files::out::tests::r34_the_files_of_a_part_are_known_by_their_names'
+
+[[change]]
+rule = 'R34'
+what = 'a step is not told from another one by the name of the file'
+file = 'crates/batchwright/src/files/out.rs'
+find = '''
+
+        print.add_piece(claim.at.step.as_bytes());
+'''
+replace = ''
+test = 'batchwright::lib::files::out::tests::r34_the_files_of_a_part_are_known_by_their_names'
+
+[[change]]
+rule = 'R34'
+what = 'two long names that begin in the same way are one'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'print.add_piece(name.as_bytes());'
+replace = 'print.add_piece(&name.as_bytes()[..name.len().min(100)]);'
+test = 'batchwright::lib::files::out::tests::r34_a_long_name_leaves_room_for_the_rest'
+
+[[change]]
+rule = 'R34'
+what = 'a long name leaves no room for the rest'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'let mut end = name.len().min(100);'
+replace = 'let mut end = name.len();'
+test = 'batchwright::lib::files::out::tests::r34_a_long_name_leaves_room_for_the_rest'
+
+[[change]]
+rule = 'R34'
+what = 'a relative path begins where the program is when the step begins'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'path: std::path::absolute(path).unwrap_or_else(|_| path.into()),'
+replace = 'path: path.into(),'
+test = 'batchwright::lib::files::out::tests::r34_a_relative_path_begins_where_the_program_is_now'
+
+[[change]]
+rule = 'R30'
+what = 'a path without the name of a file is taken'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'return Err(shared.misuse(format!("{who}: {what}")));'
+replace = 'return Err(Error::new(ErrorKind::Function, what));'
+test = 'batchwright-testkit::out::r34_a_place_where_no_file_can_be_is_refused_at_once'
+
+[[change]]
+rule = 'R30'
+what = 'settings of a step that cannot be followed are passed over'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'sizes.check(uses, &work, name.clone())?;'
+replace = 'let _ = sizes.check(uses, &work, name.clone());'
+test = 'batchwright-testkit::out::r30_the_settings_of_a_step_count_for_a_file_as_well'
+
+[[change]]
+rule = 'R28'
+what = 'a part that has written to the database goes on with a file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'if noted.is_none() && claim.seq > 0 {'
+replace = 'if noted.is_none() && claim.seq > 9 {'
+test = 'batchwright-testkit::out::r28_a_part_cannot_change_between_a_file_and_something_else'
+
+[[change]]
+rule = 'R28'
+what = 'a part that has begun a file goes on with sending'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = 'note.get("file")?;'
+replace = 'note.get("files")?;'
+test = 'batchwright-testkit::out::r28_a_part_cannot_change_between_a_file_and_something_else'
+
+[[change]]
+rule = 'R28'
+what = 'a part that was refused because of its file is not asked any more how much there is'
+file = 'crates/batchwright/src/chunk/fill.rs'
+find = 'claim.source.is_none() && claim.position.is_none()'
+replace = 'claim.seq == 0'
+test = 'batchwright-testkit::out::r28_a_part_that_was_refused_is_still_asked_how_much_there_is'
+
+[[change]]
+rule = 'R28'
+what = 'one half of a file is packed, and the other one not'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'half.packed != of.is_packed()'
+replace = 'half.packed == of.is_packed() && half.name.is_empty()'
+test = 'batchwright-testkit::out::r28_a_file_is_not_packed_in_one_half_only'
+
+[[change]]
+rule = 'R28'
+what = 'a file that is whole gets no name because the rest would be packed in another way'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '.filter(|noted| noted.bytes > 0 && !noted.whole);'
+replace = '.filter(|noted| noted.bytes > 0);'
+test = 'batchwright-testkit::out::r28_a_file_is_not_packed_in_one_half_only'
+
+[[change]]
+rule = 'R34'
+what = 'an input without items makes no packed file'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'Some(pack) if is_needed || !bytes.is_empty() => {'
+replace = 'Some(pack) if !bytes.is_empty() => {'
+test = 'batchwright-testkit::out::r34_an_input_without_items_makes_a_file'
+
+[[change]]
+rule = 'R34'
+what = 'an input without items makes no file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'if chunk.done || !chunk.places.is_empty() {'
+replace = 'if !chunk.places.is_empty() {'
+test = 'batchwright-testkit::out::r34_an_input_without_items_makes_a_file'
+
+[[change]]
+rule = 'R34'
+what = 'every save begins with the header'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let (is_first, end) = (files.saved.is_none(), chunk.done.then_some(all));'
+replace = 'let (is_first, end) = (true, chunk.done.then_some(all));'
+test = 'batchwright-testkit::out::r34_each_save_is_a_packed_file'
+
+[[change]]
+rule = 'R34'
+what = 'the footer only counts what this save has'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let mut all = self.done().counts;'
+replace = 'let mut all = Counts::default();'
+test = 'batchwright-testkit::out::r34_each_save_is_a_packed_file'
+
+[[change]]
+rule = 'R34'
+what = 'nothing is between two items if something is saved in between'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let Counts { written, .. } = self.done().counts;'
+replace = 'let Counts { written, .. } = Counts::default();'
+test = 'batchwright-testkit::out::r21_what_comes_before_one_bad_item_too_many_is_in_the_file'
+
+[[change]]
+rule = 'R34'
+what = 'something is in front of the first item'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'if number > 0 {'
+replace = 'if number > 0 || !is_first {'
+test = 'batchwright::lib::files::out::tests::r34_the_header_comes_once_and_something_between_any_two_items'
+
+[[change]]
+rule = 'R34'
+what = 'the fingerprint depends on how much is written at once'
+file = 'crates/batchwright/src/files/out.rs'
+find = 'let missing = (8 - self.rest.len()).min(bytes.len());'
+replace = 'let missing = bytes.len().min(8);'
+test = 'batchwright::lib::files::out::tests::r34_the_fingerprint_of_a_file_does_not_depend_on_how_it_was_written'
+
+[[change]]
+rule = 'R34'
+what = 'a panic of a function of the file ends the program at once'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let bytes = held.shared.guard_now(make);'
+replace = 'let bytes = Result::Ok(make());'
+test = 'batchwright-testkit::out::r34_a_panic_of_a_function_of_the_file_ends_the_step'
+
+[[change]]
+rule = 'R6'
+what = 'what only a newer version can have noted about a file is passed over'
+file = 'crates/batchwright/src/store.rs'
+find = 'match unknown(file, &OF_A_FILE) {'
+replace = 'match unknown(file, &OF_A_FILE).filter(|_| false) {'
+test = 'batchwright-testkit::out::r6_a_file_of_a_newer_version_is_left_alone'
+
+[[change]]
+rule = 'R6'
+what = 'a note about a file without its name is one'
+file = 'crates/batchwright/src/store.rs'
+find = 'None if !file["name"].is_string() =>'
+replace = 'None if file["name"].is_object() =>'
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
+
+[[change]]
+rule = 'R6'
+what = 'a note can be about a file and about sent items'
+file = 'crates/batchwright/src/store.rs'
+find = 'note.len() > 1'
+replace = 'note.len() > 9'
+test = 'batchwright::lib::store::tests::r6_what_only_a_newer_version_can_have_written_is_refused'
+
+[[change]]
+rule = 'R4'
+what = 'a step that writes a file cannot be left out'
+file = 'crates/batchwright/src/store.rs'
+find = 'None if note.get("file").is_some() => check_file(note),'
+replace = 'None if note.get("file").is_some() => Err(too_old("a note about a file")),'
+test = 'batchwright-testkit::conformance::r34_a_file_that_was_begun_leaves_no_item_in_doubt'
+
+[[change]]
+rule = 'R26'
+what = 'the source does not hear of the last save of a file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'intake.saved(self, &last, true).await;'
+replace = 'let _ = last;'
+test = 'batchwright-testkit::out::r26_a_source_hears_what_is_in_the_file'
+
+[[change]]
+rule = 'R26'
+what = 'the source hears of a save of a file before the part is done'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'last.as_ref().filter(|_| !chunk.done)'
+replace = 'last.as_ref()'
+test = 'batchwright-testkit::out::r26_a_source_hears_what_is_in_the_file'
+
+[[change]]
+rule = 'R29'
+what = 'after the wish to stop a whole file gets no name'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+        // Nobody can take the name back, so this is asked as late as it can be.
+'''
+replace = '''
+
+        self.may_go_on()?;
+'''
+test = 'batchwright-testkit::out::r29_a_file_is_gone_on_with_after_a_stop'
+
+[[change]]
+rule = 'R29'
+what = 'a start that is asked to stop writes on'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '''
+
+            self.may_go_on()?;
+            let (mut chunk, failed)'''
+replace = '''
+
+            let (mut chunk, failed)'''
+test = 'batchwright-testkit::out::r29_a_file_is_gone_on_with_after_a_stop'
+
+[[change]]
+rule = 'R29'
+what = 'a start that is asked to stop copies all of the file'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'match self.held.shared.stop.is_set() {'
+replace = 'match self.held.is_left() {'
+test = 'batchwright-testkit::out::r29_a_start_stops_in_the_middle_of_a_copy'
+
+[[change]]
+rule = 'R38'
+what = 'what a file takes is the time of saving'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'let writes = (&*held.tally, Phase::Write);'
+replace = 'let writes = (&*held.tally, Phase::Save);'
+test = 'batchwright-testkit::out::r38_the_time_of_a_file_is_that_of_writing'

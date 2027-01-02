@@ -1,0 +1,54 @@
+# The servers that the examples need, each on its usual port, and only for this computer. Every example says which ones:
+#
+#     docker compose up -d --wait postgres kafka
+#     docker compose down -v                         # nothing of it is kept
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_PASSWORD: batch }
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - ./databases.sql:/docker-entrypoint-initdb.d/databases.sql:ro
+      - .:/examples:ro
+    healthcheck: { test: pg_isready -h 127.0.0.1 -U postgres, interval: 1s, retries: 60 }
+
+  kafka:
+    image: apache/kafka-native:4.4.0
+    ports: ["127.0.0.1:9092:9092"]
+    mem_limit: 500m
+    environment:
+      # By itself it is called `localhost`, which a client can take for the address ::1, where nobody listens. The broker reaches itself by this
+      # address as well. So if you need another port, change it in every line that has it, or transactions hang.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+      # Once one thing is set, all of it has to be. This is a single broker that is its own controller.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck: { test: nc -z 127.0.0.1 9092, interval: 1s, retries: 60 }
+
+  rabbitmq:
+    image: rabbitmq:4.4-alpine
+    ports: ["127.0.0.1:5672:5672"]
+    mem_limit: 500m
+    healthcheck: { test: rabbitmq-diagnostics -q check_port_connectivity, interval: 5s, timeout: 30s, retries: 20 }
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.5
+    ports: ["127.0.0.1:9091:9091"]
+    healthcheck: { test: "wget -q --spider http://127.0.0.1:9091/-/ready", interval: 1s, retries: 60 }
+
+  # Asks the Pushgateway, and has the alarms. To look at: http://127.0.0.1:9090/alerts
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports: ["127.0.0.1:9090:9090"]
+    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro"]
+
+  # Writes all that it gets into its log.
+  otel-collector:
+    image: otel/opentelemetry-collector:0.167.0
+    ports: ["127.0.0.1:4318:4318"]

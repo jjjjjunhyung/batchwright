@@ -1,0 +1,555 @@
+# Changes to job.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R1'
+what = 'a key of any length is accepted'
+file = 'crates/batchwright/src/job.rs'
+find = 'text.is_empty() || text.len() > 200 || text.contains(char::is_control)'
+replace = 'text.is_empty() || text.contains(char::is_control)'
+test = 'batchwright-testkit::runs::r1_names_and_keys_have_1_to_200_bytes_without_control_characters'
+
+[[change]]
+rule = 'R1'
+what = 'the key is not part of the run'
+file = 'crates/batchwright/src/job.rs'
+find = 'store.open(&name, &key, &params, start, settings.lease, alone)'
+replace = 'store.open(&name, "key", &params, start, settings.lease, alone)'
+test = 'batchwright-testkit::runs::r1_another_key_or_another_name_is_another_run'
+
+[[change]]
+rule = 'R2'
+what = 'a start does not say that the run was completed before'
+file = 'crates/batchwright/src/job.rs'
+find = 'report.already_completed = true;'
+replace = 'report.already_completed = false;'
+test = 'batchwright-testkit::runs::r2_a_start_of_a_completed_run_does_nothing_and_returns_its_value'
+
+[[change]]
+rule = 'R2'
+what = 'a value that JSON cannot bring back is stored as nothing'
+file = 'crates/batchwright/src/job.rs'
+find = 'Ok((stored.map_err(unusable)?, value))'
+replace = 'Ok((stored.map_err(unusable).unwrap_or_default(), value))'
+test = 'batchwright-testkit::runs::r2_a_value_that_is_not_json_is_refused'
+
+[[change]]
+rule = 'R2'
+what = 'a start that wants to be alone joins another one'
+file = 'crates/batchwright/src/job.rs'
+find = 'store.open(&name, &key, &params, start, settings.lease, alone)'
+replace = 'store.open(&name, &key, &params, start, settings.lease, false)'
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_is_refused_beside_another_one'
+
+[[change]]
+rule = 'R2'
+what = 'a start that wants to be alone is refused because of a dead one'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                    None => {
+                        let left_ms = millis(its.left);
+                        info!(
+                            host = its.host,
+                            left_ms, "waits to see whether another process is alive"
+                        )
+                    }
+'''
+replace = '''
+                    None => return Err(Error::is_running(&its.host)),
+'''
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_goes_on_after_a_dead_one'
+
+[[change]]
+rule = 'R2'
+what = 'another dead start counts as a sign of life'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(heard) if its.heard > heard =>'
+replace = 'Some(heard) if its.heard != heard =>'
+test = 'batchwright-testkit::runs::r2_a_start_that_wants_to_be_alone_goes_on_after_two_dead_ones'
+
+[[change]]
+rule = 'R3'
+what = 'other parameters are not noticed'
+file = 'crates/batchwright/src/job.rs'
+find = 'if opened.params != params {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r3_a_start_with_other_parameters_is_refused_before_any_step'
+
+[[change]]
+rule = 'R3'
+what = 'other parameters are not noticed when the run is completed'
+file = 'crates/batchwright/src/job.rs'
+find = 'if opened.params != params {'
+replace = 'if opened.params != params && opened.state == RunState::Open {'
+test = 'batchwright-testkit::runs::r3_a_start_with_other_parameters_is_refused_before_any_step'
+
+[[change]]
+rule = 'R3'
+what = 'the parameters are compared as a text, in which the order counts'
+file = 'crates/batchwright/src/job.rs'
+find = 'self.params = checked(params);'
+replace = 'self.params = checked(params).map(|value| Value::String(value.to_string()));'
+test = 'batchwright-testkit::runs::r3_the_same_parameters_are_recognized'
+
+[[change]]
+rule = 'R3'
+what = 'parameters that cannot be kept are left out'
+file = 'crates/batchwright/src/job.rs'
+find = 'self.params = checked(params);'
+replace = 'self.params = Ok(checked(params).unwrap_or_default());'
+test = 'batchwright-testkit::runs::r3_parameters_that_cannot_be_kept_are_refused'
+
+[[change]]
+rule = 'R4'
+what = 'nobody looks at the steps that are not done'
+file = 'crates/batchwright/src/job.rs'
+find = 'Ok(Finished::Ended) => {}'
+replace = 'Ok(Finished::Ended | Finished::Undone(_)) => {}'
+test = 'batchwright-testkit::runs::r4_a_run_is_not_completed_when_the_job_swallows_the_error_of_a_step'
+
+[[change]]
+rule = 'R4'
+what = 'the database is not told which steps the program has begun'
+file = 'crates/batchwright/src/job.rs'
+find = 'let begun = self.steps.begun("");'
+replace = 'let begun: Vec<String> = vec![];'
+test = 'batchwright-testkit::found::r4_a_run_is_not_completed_without_its_last_step'
+
+[[change]]
+rule = 'R5'
+what = 'a run that was given up can be started'
+file = 'crates/batchwright/src/job.rs'
+find = 'if opened.state == RunState::Abandoned {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r5_every_later_start_of_an_abandoned_run_is_refused'
+
+[[change]]
+rule = 'R5'
+what = 'a start that failed is not noted, so it looks as if it had vanished'
+file = 'crates/batchwright/src/job.rs'
+find = 'let noted = self.finish(&ending, since).await;'
+replace = '''
+let noted = Err::<Vec<String>, _>(stopped());
+        drop((ending, since));'''
+test = 'batchwright-testkit::runs::r5_a_run_is_open_until_it_is_completed_and_each_start_says_how_it_ended'
+
+[[change]]
+rule = 'R5'
+what = 'a start whose first call got no answer has no ending'
+file = 'crates/batchwright/src/job.rs'
+find = ' || tries.into_inner() > 1'
+replace = ''
+test = 'batchwright-testkit::found::r5_a_start_that_finds_the_run_completed_has_an_ending'
+
+[[change]]
+rule = 'R5'
+what = 'a start that is stopped while it opens the run has no ending'
+file = 'crates/batchwright/src/job.rs'
+find = 'Err(e) if e.kind() == ErrorKind::Stopped => {'
+replace = 'Err(e) if e.kind() == ErrorKind::Lost => {'
+test = 'batchwright-testkit::runs::r5_a_start_that_never_heard_of_its_run_has_an_ending'
+
+[[change]]
+rule = 'R5'
+what = 'a panic ends the process before anybody hears how the start has ended'
+file = 'crates/batchwright/src/job.rs'
+find = 'let work = pin!(shared.guard(work));'
+replace = 'let work = pin!(work);'
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R5'
+what = 'a panic does not go on after the end of the start'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+            resume_unwind(panic);
+        }
+'''
+replace = '''
+            drop(panic);
+        }
+'''
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R5'
+what = 'a start with other parameters has failed'
+file = 'crates/batchwright/src/job.rs'
+find = 'let ending = Ending::Refused(shared.reason(&refused));'
+replace = 'let ending = Ending::Failed(shared.reason(&refused));'
+test = 'batchwright-testkit::starts::r5_a_start_that_is_refused_has_not_failed'
+
+[[change]]
+rule = 'R14'
+what = 'nobody hears that a function was cut off after the work of its part'
+file = 'crates/batchwright/src/job.rs'
+find = 'ended = self.with_rest(ended);'
+replace = ''
+test = 'batchwright-testkit::parts::r14_a_function_that_is_cut_off_after_the_work_of_its_part_is_named'
+
+[[change]]
+rule = 'R12'
+what = 'a start that has done nothing completes the run'
+file = 'crates/batchwright/src/job.rs'
+find = '.finish(&Ending::AlreadyCompleted, Instant::now())'
+replace = '.finish(&Ending::Completed(stored.clone()), Instant::now())'
+test = 'batchwright-testkit::runs::r12_a_run_that_was_completed_by_another_start_is_not_completed_again_without_its_work'
+
+[[change]]
+rule = 'R19'
+what = 'the pauses of a job are not followed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        self.settings.pauses = Pauses::new(pauses);
+'''
+replace = '''
+        let _ = Pauses::new(pauses);
+'''
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
+rule = 'R29'
+what = 'the job can hide that it was asked to stop'
+file = 'crates/batchwright/src/job.rs'
+find = 'if self.obeyed() {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r29_no_step_begins_after_a_stop_and_the_job_cannot_hide_it'
+
+[[change]]
+rule = 'R29'
+what = 'a job that was done anyway has not ended well'
+file = 'crates/batchwright/src/job.rs'
+find = 'if self.obeyed() {'
+replace = 'if self.stop.is_set() {'
+test = 'batchwright-testkit::runs::r29_a_job_that_was_done_anyway_is_completed'
+
+[[change]]
+rule = 'R29'
+what = 'a stop hides that a step beside it failed'
+file = 'crates/batchwright/src/job.rs'
+find = 'ErrorKind::Stopped => self.with_failures(e),'
+replace = 'ErrorKind::Stopped => e,'
+test = 'batchwright-testkit::runs::r29_a_stop_does_not_hide_that_a_step_beside_it_failed'
+
+[[change]]
+rule = 'R29'
+what = 'the end of a start is waited for as long as a call may take'
+file = 'crates/batchwright/src/job.rs'
+find = 'sleep_until(until - before).await;'
+replace = 'sleep_until(until - before + self.settings.lease).await;'
+test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
+
+[[change]]
+rule = 'R29'
+what = 'a start that was frozen until its time is over does not note its end'
+file = 'crates/batchwright/src/job.rs'
+find = 'let noted = self.limited_to(what, last, finish()).await;'
+replace = 'let noted = self.limited_to(what, last, async { Err(crate::shared::NoAnswer(last).into()) }).await;'
+test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
+
+[[change]]
+rule = 'R29'
+what = 'a start that hangs at its beginning is not cut off'
+file = 'crates/batchwright/src/job.rs'
+find = 'let opened = shared.asks_in_time(pin!(opened)).await;'
+replace = 'let opened = opened.await;'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'a start of a completed run that hangs is not cut off'
+file = 'crates/batchwright/src/job.rs'
+find = 'let steps = shared.asks_in_time(pin!(shared.steps_of_the_run())).await;'
+replace = 'let steps = shared.steps_of_the_run().await;'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'the first heartbeat is waited for, however little time there is'
+file = 'crates/batchwright/src/job.rs'
+find = 'if let Err(e) = shared.asks_in_time(pin!(beat_once)).await {'
+replace = 'if let Err(e) = beat_once.await {'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_it_never_began_its_work'
+
+[[change]]
+rule = 'R29'
+what = 'the calls at the end of a start take as long as without a limit for it'
+file = 'crates/batchwright/src/job.rs'
+find = 'self.within.map_or(usual, |within| usual.min(within / 40))'
+replace = 'usual'
+test = 'batchwright-testkit::starts::r29_a_start_ends_in_time_although_nobody_answers'
+
+[[change]]
+rule = 'R29'
+what = 'the end of a start is noted once after what was cut off, and then never again'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(within) => asked + within,'
+replace = 'Some(within) => asked + within / 2,'
+test = 'batchwright-testkit::starts::r29_the_end_of_a_start_is_noted_as_long_as_there_is_time'
+
+[[change]]
+rule = 'R29'
+what = 'a start does not listen to the signals that it was told to listen to'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                let signal = asked.await;
+'''
+replace = '''
+                let signal = asked.await;
+                std::future::pending::<()>().await;
+'''
+test = 'batchwright-testkit::signals::r29_a_signal_stops_the_start'
+
+[[change]]
+rule = 'R29'
+what = 'the program itself cannot ask a start that listens to signals'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                info!("the program has asked this start to stop");
+                stop.set();
+'''
+replace = '''
+                info!("the program has asked this start to stop");
+'''
+test = 'batchwright-testkit::signals::r29_the_program_and_its_signals_can_both_ask'
+
+[[change]]
+rule = 'R30'
+what = 'a lease can be longer than a database can count'
+file = 'crates/batchwright/src/job.rs'
+find = 'Duration::from_secs(1)..=HUNDRED_YEARS;'
+replace = 'Duration::from_secs(1)..=Duration::MAX;'
+test = 'batchwright-testkit::runs::r30_a_lease_can_last_a_hundred_years_and_no_longer'
+
+[[change]]
+rule = 'R30'
+what = 'a lease of less than a second is accepted'
+file = 'crates/batchwright/src/job.rs'
+find = 'Duration::from_secs(1)..=HUNDRED_YEARS;'
+replace = 'Duration::from_millis(1)..=HUNDRED_YEARS;'
+test = 'batchwright-testkit::runs::r30_a_lease_is_followed_and_one_of_less_than_a_second_is_refused'
+
+[[change]]
+rule = 'R30'
+what = 'a job that would be cut off at once is begun'
+file = 'crates/batchwright/src/job.rs'
+find = 'if within.is_some_and(|within| within.is_zero()) {'
+replace = 'if false {'
+test = 'batchwright-testkit::starts::r30_no_time_after_the_wish_to_stop_is_refused'
+
+[[change]]
+rule = 'R32'
+what = 'a log as JSON loses the name of the job'
+file = 'crates/batchwright/src/job.rs'
+find = 'error_span!("job", job = self.name, key)'
+replace = 'error_span!("job", name = self.name, key)'
+test = 'batchwright-testkit::events::r32_a_start_says_what_it_does'
+
+[[change]]
+rule = 'R32'
+what = 'the time of a start is a text'
+file = 'crates/batchwright/src/job.rs'
+find = 'info!(run, start, elapsed_ms, "the run is completed");'
+replace = 'info!(run, start, elapsed_ms = ?report.elapsed, "the run is completed");'
+test = 'batchwright-testkit::events::r32_a_time_is_a_number_of_milliseconds'
+
+[[change]]
+rule = 'R32'
+what = 'an alarm does not hear any more that a run is completed'
+file = 'crates/batchwright/src/job.rs'
+find = 'info!(run, start, elapsed_ms, "the run is completed");'
+replace = 'crate::log::debug!(run, start, elapsed_ms, "the run is completed");'
+test = 'batchwright-testkit::events::r32_the_lines_about_the_end_of_a_start_stay'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database is away while only a function works'
+file = 'crates/batchwright/src/job.rs'
+find = 'beside.add(asks(Arc::downgrade(&shared)));'
+replace = 'drop(asks(Arc::downgrade(&shared)));'
+test = 'batchwright-testkit::events::r32_a_start_says_within_ten_seconds_that_the_database_is_away'
+
+[[change]]
+rule = 'R38'
+what = 'nobody is told of the end of a start'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        self.tell(None, None, Some(how), || self.steps.take_new());
+'''
+replace = '''
+        let _ = how;
+'''
+test = 'batchwright-testkit::history::r38_a_job_is_told_after_each_save_and_at_each_end'
+
+[[change]]
+rule = 'R38'
+what = 'the history does not have the end of a start'
+file = 'crates/batchwright/src/job.rs'
+find = 'let is_written = self.note(limit).await;'
+replace = 'let is_written = true;'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R38'
+what = 'the history lacks the end of a start that the database has missed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+        if !is_written && noted.is_ok() {
+'''
+replace = '''
+        if false && !is_written && noted.is_ok() {
+'''
+test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'
+
+[[change]]
+rule = 'R38'
+what = 'the history lacks the end of a completed start that the database has missed'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                if !is_written {
+'''
+replace = '''
+                if false && !is_written {
+'''
+test = 'batchwright-testkit::history::r38_the_last_rows_are_written_once_the_database_is_back'
+
+[[change]]
+rule = 'R38'
+what = 'a step that was cut off has failed in the history'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                    shared.steps.leave("stopped");
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_a_step_that_was_cut_off_was_stopped'
+
+[[change]]
+rule = 'R31'
+what = 'the log shows the key that nobody should see'
+file = 'crates/batchwright/src/job.rs'
+find = 'let key = shown(&self.mask_data, &self.key);'
+replace = 'let key = self.key.clone();'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'an error shows the key that nobody should see'
+file = 'crates/batchwright/src/job.rs'
+find = '"the run `{shown_key}` of `{name}` was begun with'
+replace = '"the run `{key}` of `{name}` was begun with'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'a key that is refused is shown'
+file = 'crates/batchwright/src/job.rs'
+find = '("key", &key, &shown_key)'
+replace = '("key", &key, &key)'
+test = 'batchwright-testkit::starts::r31_a_key_that_is_refused_is_not_shown'
+
+[[change]]
+rule = 'R37'
+what = 'a run is started for ever'
+file = 'crates/batchwright/src/job.rs'
+find = 'if last.len() < enough {'
+replace = 'if !last.is_empty() {'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'a start is refused although each one gets further'
+file = 'crates/batchwright/src/job.rs'
+find = 'in_vain(&starts, saved.chain(unblocked).max())'
+replace = 'in_vain(&starts, saved.take(0).chain(unblocked).max())'
+test = 'batchwright-testkit::max_starts::r37_whatever_is_saved_begins_the_count_anew'
+
+[[change]]
+rule = 'R37'
+what = 'nobody can have a run that was given up started again'
+file = 'crates/batchwright/src/job.rs'
+find = 'in_vain(&starts, saved.chain(unblocked).max())'
+replace = 'in_vain(&starts, saved.chain(unblocked.filter(|_| false)).max())'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were refused hide those that came to nothing'
+file = 'crates/batchwright/src/job.rs'
+find = 'some = some.saturating_mul(10);'
+replace = 'return Ok(None);'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'a start that was frozen counts itself'
+file = 'crates/batchwright/src/job.rs'
+find = 'starts.retain(|start| start.start != self.start);'
+replace = 'starts.retain(|_| true);'
+test = 'batchwright-testkit::max_starts::r37_a_start_does_not_count_itself'
+
+[[change]]
+rule = 'R37'
+what = 'a job with a thread of its own has no limit'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                within,
+                max_starts,
+                seed,
+            };'''
+replace = '''
+                within,
+                max_starts: max_starts.filter(|_| false),
+                seed,
+            };'''
+test = 'batchwright-testkit::max_starts::r37_a_job_beside_other_work_is_refused_as_well'
+
+[[change]]
+rule = 'R37'
+what = 'the error does not say why the last start has failed'
+file = 'crates/batchwright/src/job.rs'
+find = 'Error::new(ErrorKind::GivenUp, what).because(why)'
+replace = 'Error::new(ErrorKind::GivenUp, what + &why[..0])'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'the error shows the key as it is'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+shown(&self.mask_data, &self.key),
+            self.job'''
+replace = '''
+self.key,
+            self.job'''
+test = 'batchwright-testkit::max_starts::r37_the_error_shows_what_the_job_allows'
+
+[[change]]
+rule = 'R30'
+what = 'a job that never begins is taken'
+file = 'crates/batchwright/src/job.rs'
+find = 'if max_starts == Some(0) {'
+replace = 'if max_starts == Some(u32::MAX) {'
+test = 'batchwright-testkit::max_starts::r30_a_limit_of_no_starts_is_refused'
+
+[[change]]
+rule = 'R33'
+what = 'the report of the start that completes a run has no numbers'
+file = 'crates/batchwright/src/job.rs'
+find = 'Ok(Finished::Completed(all)) => totals = all,'
+replace = 'Ok(Finished::Completed(_)) => {}'
+test = 'batchwright-testkit::report::r33_the_report_has_what_was_done_in_the_whole_run'
+
+[[change]]
+rule = 'R33'
+what = 'the report of a start that finds the run completed has no numbers'
+file = 'crates/batchwright/src/job.rs'
+find = 'Report::new(shared.run, value, steps, opened.totals)'
+replace = 'Report::new(shared.run, value, steps, Totals::default())'
+test = 'batchwright-testkit::report::r33_the_report_has_what_was_done_in_the_whole_run'
+
+[[change]]
+rule = 'R32'
+what = 'the heartbeat still holds the span of the start when that has come back'
+file = 'crates/batchwright/src/job.rs'
+find = 'beside.end().await;'
+replace = 'drop(beside);'
+test = 'batchwright-testkit::events::r32_the_span_of_a_start_is_closed_when_run_comes_back'

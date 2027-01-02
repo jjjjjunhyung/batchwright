@@ -1,18 +1,16 @@
 //! What the errors of sqlx and PostgreSQL mean, and how to say it.
 
 use crate::shared::OfTheEngine;
-use crate::store::{Cause, causes};
-use crate::{BoxError, Error, ErrorKind};
+use crate::store::{Cause, causes, failed_call};
+use crate::{BoxError, Error};
 use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use std::error::Error as StdError;
 
 /// An error of a call that is not made by the engine.
 pub(crate) fn error(what: &str, error: BoxError) -> Error {
-    match error.downcast::<Error>() {
-        Ok(own) => *own,
-        Err(other) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(other),
-    }
+    let cause = cause(&*error);
+    failed_call(what, error, cause, words)
 }
 
 /// An error of a statement of the engine. The role can have a time limit for each statement, and one that waits for somebody
@@ -30,9 +28,28 @@ pub(crate) fn code(error: &sqlx::Error) -> Option<String> {
     error.as_database_error()?.code().map(Into::into)
 }
 
+/// Whether the server does nothing more in this transaction, because a statement has failed in it before.
+pub(crate) fn is_aborted(error: &sqlx::Error) -> bool {
+    code(error).as_deref() == Some("25P02")
+}
+
+/// Whether there is no savepoint with the name that somebody wants to go back to, or no transaction at all. A savepoint ends with its
+/// transaction.
+pub(crate) fn has_no_savepoint(error: &sqlx::Error) -> bool {
+    matches!(code(error).as_deref(), Some("3B001" | "25P01"))
+}
+
 pub(crate) fn severity(error: &sqlx::Error) -> Option<PgSeverity> {
     let error = error.as_database_error()?;
     Some(error.try_downcast_ref::<PgDatabaseError>()?.severity())
+}
+
+/// Whether the server itself has said that the same can work the next time, such as after a deadlock.
+pub(crate) fn gives_way(error: &(dyn StdError + 'static)) -> bool {
+    let of_the_server = error
+        .downcast_ref()
+        .and_then(sqlx::Error::as_database_error);
+    of_the_server.is_some() && cause(error) == Some(Cause::Passing)
 }
 
 /// The first error of the database among all the causes counts.
@@ -103,6 +120,7 @@ pub(crate) fn words(error: &(dyn StdError + 'static)) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorKind;
     use std::io;
 
     #[test]

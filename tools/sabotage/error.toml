@@ -1,0 +1,97 @@
+# Changes to error.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R4'
+what = 'one error of several decides about the step'
+file = 'crates/batchwright/src/error.rs'
+find = '!errors.iter().all(Error::is_about_the_work);'
+replace = '!errors.iter().any(Error::is_about_the_work);'
+test = 'batchwright-testkit::runs::r4_a_job_cannot_go_on_if_one_of_several_errors_is_not_about_the_work'
+
+[[change]]
+rule = 'R4'
+what = 'an error around several others hides one that is not about the work'
+file = 'crates/batchwright/src/error.rs'
+find = 'error.0.is_mixed = own.is_some_and(|own| own.0.is_mixed);'
+replace = 'error.0.is_mixed = false;'
+test = 'batchwright-testkit::runs::r4_an_error_around_several_others_hides_none_of_them'
+
+[[change]]
+rule = 'R22'
+what = 'what another job says about its items counts for the one that has run it'
+file = 'crates/batchwright/src/error.rs'
+find = 'let is_other = |e: &Error| e.0.step.is_some() || e.0.is_of_start;'
+replace = 'let is_other = |e: &Error| e.0.step.is_some() && e.0.is_of_start && false;'
+test = 'batchwright-testkit::sending::r22_what_another_job_says_about_its_items_is_not_said_about_this_one'
+
+[[change]]
+rule = 'R31'
+what = 'a job inside of a step hides the step around it'
+file = 'crates/batchwright/src/error.rs'
+find = '(self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);'
+replace = '(self.0.text, self.0.steps) = (Some(text), steps);'
+test = 'batchwright-testkit::runs::r31_the_error_of_a_job_inside_of_a_step_names_both_steps'
+
+[[change]]
+rule = 'R31'
+what = 'a program whose database is away says that somebody has to look at it first'
+file = 'crates/batchwright/src/error.rs'
+find = 'Stopped | Running | Unavailable | Lost => 75,'
+replace = 'Stopped | Running | Unavailable | Lost => 78,'
+test = 'batchwright-testkit::chunks::r31_an_error_says_who_stayed_away'
+
+[[change]]
+rule = 'R31'
+what = 'a program that has to be changed says that it can just be started again'
+file = 'crates/batchwright/src/error.rs'
+find = 'Changed | GivenUp | Abandoned | Tables | Misuse => 78,'
+replace = 'Changed | GivenUp | Abandoned | Tables | Misuse => 75,'
+test = 'batchwright::lib::error::tests::r31_an_error_says_what_the_program_can_end_with'
+
+[[change]]
+rule = 'R31'
+what = 'an error without words ends the start'
+file = 'crates/batchwright/src/error.rs'
+find = 'let cause = or_why_not(cause);'
+replace = 'let cause = cause();'
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
+
+[[change]]
+rule = 'R31'
+what = 'the text that others may see is not changed'
+file = 'crates/batchwright/src/error.rs'
+find = 'self.0.masked = Some(or_why_not(|| mask(&text)));'
+replace = 'self.0.masked = Some(or_why_not(|| (text, mask).0));'
+test = 'batchwright-testkit::starts::r31_a_program_can_print_its_error_as_others_may_see_it'
+
+[[change]]
+rule = 'R31'
+what = 'the error of a job does not hear of its function for texts'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(mask) => error.masked_by(|text| mask(text)),'
+replace = 'Some(_) => error,'
+test = 'batchwright-testkit::starts::r31_a_program_can_print_its_error_as_others_may_see_it'
+
+[[change]]
+rule = 'R31'
+what = 'a job shows the words of another one that it has run'
+file = 'crates/batchwright/src/error.rs'
+find = '(self.0.text, self.0.masked) = (None, None);'
+replace = 'self.0.text = None;'
+test = 'batchwright-testkit::starts::r31_the_error_of_a_job_around_another_one_is_masked_by_its_own_function'
+
+[[change]]
+rule = 'R23'
+what = 'an item that did not go out is told twice'
+file = 'crates/batchwright/src/error.rs'
+find = '''
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+'''
+replace = '''
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "nothing was sent: {}", self.0)
+'''
+test = 'batchwright-testkit::sending::r23_an_error_says_whether_something_may_have_arrived'

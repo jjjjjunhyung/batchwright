@@ -2,7 +2,8 @@
 //!
 //! This is for tests of a job, and for jobs that nobody has to carry on after a crash. Everything else is as with a database:
 //! chunks, parts, bad items, tries, limits. But the next program knows nothing of the runs of this one, so a job that was
-//! killed begins from the beginning, and only processes that share a database can share a run.
+//! killed begins from the beginning, and only processes that share a database can share a run. In a test the process of a job can die and be
+//! started again all the same: see the module `testing`, behind the feature of this name.
 //!
 //! ```
 //! use batchwright::memory::{Memory, MemoryTx};
@@ -35,9 +36,10 @@
 
 use crate::step::INSIDE;
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, Opened, Other, Reject,
-    RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, host, is_inside, left_in_doubt,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Inside, Opened, Other,
+    Reject, RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo,
+    Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host, is_inside,
+    left_in_doubt, noted_file,
 };
 use crate::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
@@ -51,17 +53,21 @@ use tokio::task::yield_now;
 use tokio::time::Instant;
 
 /// Keeps the runs until it and its clones are dropped.
+#[doc(alias("ResourcelessJobRepository", "in_memory", "mock"))]
 #[derive(Clone, Default)]
 pub struct Memory(Arc<Mutex<Tables>>);
 
 /// A transaction of [`Memory`].
 pub struct MemoryTx {
     at_the_end: Vec<Box<dyn FnOnce() + Send>>,
+    /// How much of this was there at the savepoint, if there is one.
+    savepoint: Option<usize>,
 }
 
 impl MemoryTx {
     /// Does this when the transaction is committed, and never if it is not. It happens together with the save, so nobody
-    /// sees one without the other.
+    /// sees one without the other. What a writer has given it in a call that came to nothing is forgotten, because an item was
+    /// [`bad`](crate::bad) for example.
     ///
     /// It must not take long or panic, and cannot use the [`Memory`].
     pub fn on_commit(&mut self, work: impl FnOnce() + Send + 'static) {
@@ -91,11 +97,12 @@ struct Tables {
 struct Run {
     job: String,
     key: String,
-    round: i32,
+    round: u32,
     state: State,
     params: Option<Value>,
     created: Moment,
     ended: Option<Moment>,
+    unblocked: Option<Moment>,
     /// In the order they began.
     starts: Vec<Start>,
     steps: BTreeMap<Arc<str>, Step>,
@@ -126,6 +133,8 @@ struct Start {
     ended: Option<Moment>,
     ending: Option<&'static str>,
     failure: Option<String>,
+    /// What it has done for its steps.
+    works: Vec<WorkInfo>,
 }
 
 struct Step {
@@ -147,6 +156,7 @@ struct Part {
     input: Value,
     seq: i64,
     source: Option<Value>,
+    settings: Option<Value>,
     position: Option<Value>,
     sending: Option<Value>,
     counts: Counts,
@@ -200,8 +210,15 @@ impl Start {
         self.ended.is_none() && self.until >= Instant::now()
     }
 
+    /// How long ago it was heard of last.
+    fn silence(&self) -> Duration {
+        let ended = self.ended.map_or(self.seen.at, |ended| ended.at);
+        ended.max(self.seen.at).elapsed()
+    }
+
     fn info(&self) -> StartInfo {
         StartInfo {
+            start: self.start,
             host: self.host.clone(),
             began_at: self.began.time,
             seen_at: self.seen.time,
@@ -209,6 +226,41 @@ impl Start {
             is_alive: self.is_alive(),
             ending: self.ending.map(Into::into),
             failure: self.failure.clone(),
+            steps: vec![],
+        }
+    }
+
+    /// The same with what it has done, in the order in which it came to the steps.
+    fn info_with_steps(&self) -> StartInfo {
+        let mut steps = self.works.clone();
+        steps.sort_by(|a, b| (a.began_at, &a.step).cmp(&(b.began_at, &b.step)));
+        StartInfo {
+            steps,
+            ..self.info()
+        }
+    }
+
+    /// Writes down what it has done for a step. It has come to the step when it did so the first time.
+    fn note(&mut self, work: &Work) {
+        let now = SystemTime::now();
+        let ago = |time: Duration| now.checked_sub(time).unwrap_or(now);
+        let info = WorkInfo {
+            step: work.step.to_string(),
+            began_at: ago(work.began),
+            seen_at: now,
+            ended_at: work.ended.map(ago),
+            ending: work.ending.map(Into::into),
+            failure: work.failure.clone(),
+            parts: work.parts,
+            counts: work.counts,
+            times: work.times,
+        };
+        match self.works.iter_mut().find(|its| its.step == info.step) {
+            Some(known) => {
+                let began_at = known.began_at;
+                *known = WorkInfo { began_at, ..info };
+            }
+            None => self.works.push(info),
         }
     }
 }
@@ -255,23 +307,34 @@ impl Step {
         };
     }
 
-    /// Ends what is left of a step that has failed. Returns the items in doubt, each with its part.
-    fn fail(&mut self, failure: &str) -> Vec<(i32, Reject)> {
+    /// The items of the parts that are left that are in doubt, each with its part.
+    fn in_doubt(&self) -> Result<Vec<(i32, Reject)>, Error> {
+        let mut in_doubt = vec![];
+        for &number in self.fresh.iter().chain(&self.used) {
+            if let Some(note) = &self.parts[number as usize].sending {
+                let left = left_in_doubt(note)?.into_iter();
+                in_doubt.extend(left.map(|reject| (number, reject)));
+            }
+        }
+        Ok(in_doubt)
+    }
+
+    /// Ends what is left of a step that has failed.
+    fn fail(&mut self, failure: &str, in_doubt: &[(i32, Reject)]) {
         self.failure = Some(failure.to_owned());
         let mut open = std::mem::take(&mut self.fresh);
         open.append(&mut self.used);
-        let mut in_doubt = vec![];
         for number in open {
-            let Some(part) = self.part(number) else {
-                continue;
-            };
-            (part.owner, part.lease.owner, part.done) = (0, 0, true);
-            let left = part.sending.take();
-            let left = left.map_or(vec![], |note| left_in_doubt(&note));
-            part.counts.in_doubt += left.len() as u64;
-            in_doubt.extend(left.into_iter().map(|reject| (number, reject)));
+            if let Some(part) = self.part(number) {
+                (part.owner, part.lease.owner, part.done) = (0, 0, true);
+                part.sending = None;
+            }
         }
-        in_doubt
+        for (number, _) in in_doubt {
+            if let Some(part) = self.part(*number) {
+                part.counts.in_doubt += 1;
+            }
+        }
     }
 }
 
@@ -281,7 +344,7 @@ fn within(step: &str, part: i32) -> String {
 }
 
 impl Run {
-    fn new(job: &str, key: &str, round: i32) -> Self {
+    fn new(job: &str, key: &str, round: u32) -> Self {
         Run {
             job: job.into(),
             key: key.into(),
@@ -290,6 +353,7 @@ impl Run {
             params: None,
             created: Moment::now(),
             ended: None,
+            unblocked: None,
             starts: vec![],
             steps: BTreeMap::new(),
             rejects: vec![],
@@ -323,15 +387,22 @@ impl Run {
         itself.into_iter().chain(inside).cloned().collect()
     }
 
-    /// Ends a step without a result, with those inside of it that are not done (R4).
-    fn end_step(&mut self, step: &str, failure: &str) {
+    /// Ends a step without a result, with those inside of it that are not done (R4). Nothing changes if that is not possible.
+    fn end_step(&mut self, step: &str, failure: &str) -> Result<(), Error> {
         let now = SystemTime::now();
-        for name in self.names_in(step) {
-            let step = self.steps.get_mut(&name).filter(|step| !step.is_done());
-            let in_doubt = step.map_or(vec![], |step| step.fail(failure)).into_iter();
-            let rejects = in_doubt.map(|(part, reject)| reject_info(&name, part, &reject, now));
+        let names = self.names_in(step).into_iter();
+        let undone = names.filter(|name| !self.steps[name].is_done());
+        let undone = undone.map(|name| Ok((self.steps[&name].in_doubt()?, name)));
+        for (in_doubt, name) in undone.collect::<Result<Vec<_>, Error>>()? {
+            if let Some(step) = self.steps.get_mut(&name) {
+                step.fail(failure, &in_doubt);
+            }
+            let rejects = in_doubt
+                .iter()
+                .map(|(part, reject)| reject_info(&name, *part, reject, now));
             self.rejects.extend(rejects);
         }
+        Ok(())
     }
 
     /// The names of the steps that are not done, of those whose names begin with `within`, in the order they were begun. After them
@@ -469,6 +540,10 @@ impl Tables {
             },
             params: found.params.get_or_insert_with(|| params.clone()).clone(),
             other: None,
+            totals: match &found.state {
+                State::Completed(_) => found.totals(),
+                _ => Totals::default(),
+            },
         };
         let mut alive = found.starts.iter().filter(|s| s.is_alive());
         if !found.is_open() || alive.any(|s| s.start == start) {
@@ -499,6 +574,7 @@ impl Tables {
             ended: None,
             ending: None,
             failure: None,
+            works: vec![],
         });
         opened
     }
@@ -509,20 +585,21 @@ impl Tables {
         start: i64,
         ending: &Ending,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         let run = self.runs.get_mut(&run);
         let run = run.filter(|run| run.starts.iter().any(|s| s.start == start));
         let (name, failure) = match ending {
             Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
             Ending::Stopped(why) => ("stopped", why.clone()),
             Ending::Failed(why) => ("failed", Some(why.clone())),
+            Ending::Refused(why) => ("refused", Some(why.clone())),
         };
         let run = match (ending, run) {
             (Ending::Completed(_), None) => {
                 let what = "the run does not know this start";
                 return Err(Error::new(ErrorKind::Database, what).into());
             }
-            (_, None) => return Ok(vec![]),
+            (_, None) => return Ok(Finished::Ended),
             (_, Some(run)) => run,
         };
         if let Ending::Completed(value) = ending {
@@ -534,7 +611,7 @@ impl Tables {
                 State::Open => {
                     let undone = run.undone("", begun);
                     if !undone.is_empty() {
-                        return Ok(undone);
+                        return Ok(Finished::Undone(undone));
                     }
                     run.end(State::Completed(value.clone()));
                 }
@@ -545,7 +622,10 @@ impl Tables {
             (start.ended, start.ending) = (Some(Moment::now()), Some(name));
             start.failure = failure;
         }
-        Ok(vec![])
+        Ok(match ending {
+            Ending::Completed(_) => Finished::Completed(run.totals()),
+            _ => Finished::Ended,
+        })
     }
 
     fn split(
@@ -651,6 +731,7 @@ impl Tables {
         claim.seq = row.seq;
         claim.input = row.input.clone();
         claim.source.clone_from(&row.source);
+        claim.settings.clone_from(&row.settings);
         claim.position.clone_from(&row.position);
         claim.sending.clone_from(&row.sending);
         claim.counts = row.counts;
@@ -695,6 +776,7 @@ impl Tables {
         part.seq = save.seq;
         part.position = save.position.clone().or(part.position.take());
         part.source = save.source.clone().or(part.source.take());
+        part.settings = save.settings.clone().or(part.settings.take());
         part.sending.clone_from(&save.sending);
         part.counts += save.counts;
         part.output = save.output.clone().or(part.output.take());
@@ -738,10 +820,7 @@ impl Tables {
             None => "is not one of them",
             Some(step) if step.is_done() => "is done",
             _ if its.iter().any(is_owned) => "has a part on which somebody works",
-            _ => {
-                run.end_step(step, TAKEN_OUT);
-                return Ok(());
-            }
+            _ => return run.end_step(step, TAKEN_OUT),
         };
         let what = format!(
             "of the steps of the run `{key}` of `{job}`, `{step}` cannot be taken out: it {why}"
@@ -797,6 +876,12 @@ impl Run {
             State::Completed(value) => ("completed", Some(value.clone())),
             State::Abandoned => ("abandoned", None),
         };
+        let starts = || self.starts.iter();
+        // The last of those that are at work. If there is none, all of them are the same in this.
+        let last = starts().enumerate().max_by_key(|(number, start)| {
+            let seen = start.is_alive().then_some(start.seen.at);
+            (seen, *number)
+        });
         RunInfo {
             run: number,
             job: self.job.clone(),
@@ -807,8 +892,66 @@ impl Run {
             value,
             created_at: self.created.time,
             ended_at: self.ended.map(|ended| ended.time),
-            last_start: self.starts.last().map(Start::info),
+            unblocked_at: self.unblocked.map(|unblocked| unblocked.time),
+            last_start: last.map(|(_, start)| start.info()),
+            at_work: starts().filter(|start| start.is_alive()).count() as u64,
+            starts: self.starts.len() as u64,
+            counts: self.counts(),
+            left_out: self.left_out(),
         }
+    }
+
+    /// What was read and written by the steps at the top, and how many items were set aside. Those that a step inside of a part has set
+    /// aside are not among the counts of the step at the top if the job goes on without that one.
+    fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        let at_the_top = self.steps.iter().filter(|(name, _)| !name.contains(INSIDE));
+        for (_, step) in at_the_top {
+            counts += step.done().counts;
+        }
+        let in_doubt = self
+            .rejects
+            .iter()
+            .filter(|reject| reject.kind == "doubt")
+            .count();
+        counts.in_doubt = in_doubt as u64;
+        counts.rejected = (self.rejects.len() - in_doubt) as u64;
+        counts
+    }
+
+    fn left_out(&self) -> u64 {
+        let failed = self.steps.values().filter(|step| step.failure.is_some());
+        failed.count() as u64
+    }
+
+    fn totals(&self) -> Totals {
+        Totals {
+            counts: self.counts(),
+            left_out: self.left_out(),
+        }
+    }
+
+    /// Whether it is one of those that somebody asks for.
+    fn is_like(&self, query: &RunQuery) -> bool {
+        let is_idle = |time: Duration| {
+            // One that was refused has not worked.
+            let mut starts = self.starts.iter().filter(|s| s.ending != Some("refused"));
+            self.created.at.elapsed() >= time
+                && starts.all(|start| !start.is_alive() && start.silence() >= time)
+        };
+        let has_ended = |time: Duration| self.ended.is_some_and(|ended| ended.at.elapsed() > time);
+        let is_completed = matches!(self.state, State::Completed(_));
+        let is_unclean = || is_completed && !(self.rejects.is_empty() && self.left_out() == 0);
+        let was_completed = |time: Duration| {
+            is_completed && self.ended.is_some_and(|ended| ended.at.elapsed() <= time)
+        };
+        query.of_job().is_none_or(|job| self.job == job)
+            && query.of_key().is_none_or(|key| self.key == key)
+            && (!query.is_open() || self.is_open())
+            && query.idle_for().is_none_or(is_idle)
+            && (!query.is_unclean() || is_unclean())
+            && query.completed_for().is_none_or(was_completed)
+            && query.ended_for().is_none_or(has_ended)
     }
 
     fn step_info(&self, name: &str, step: &Step) -> StepInfo {
@@ -817,6 +960,7 @@ impl Run {
             !lease.is_owned() && lease.vanished_for(0, self.saves(name, **part)) >= VANISHED_LIMIT
         };
         let used = || step.used.iter();
+        let file = |part: &i32| noted_file(*part, step.parts[*part as usize].sending.as_ref()?);
         StepInfo {
             step: name.into(),
             parts: step.parts.len() as u64,
@@ -824,8 +968,9 @@ impl Run {
             owned: used()
                 .filter(|part| step.parts[**part as usize].lease.is_owned())
                 .count() as u64,
-            given_up: used().filter(given_up).copied().collect(),
+            given_up: used().filter(given_up).map(|part| *part as usize).collect(),
             counts: step.done().counts,
+            files: step.used.union(&step.fresh).filter_map(file).collect(),
             failure: step.failure.clone(),
             created_at: step.created.time,
             saved_at: step
@@ -840,10 +985,11 @@ impl Run {
 fn reject_info(step: &str, part: i32, reject: &Reject, created_at: SystemTime) -> RejectInfo {
     RejectInfo {
         step: step.into(),
-        part,
+        part: part as usize,
         position: reject.position.clone(),
         kind: reject.kind.into(),
         reason: reject.reason.clone(),
+        item: reject.item.clone(),
         created_at,
     }
 }
@@ -870,7 +1016,16 @@ impl Memory {
             steps().flat_map(|(run, _, step)| (0..).zip(&step.parts).map(move |part| (run, part)))
         };
         match table {
-            "run" => tables.runs.iter().map(|(run, row)| json!({ "run": run, "key": row.key })).collect(),
+            "run" => {
+                let rows = tables.runs.iter().map(|(run, row)| {
+                    let counts = row.counts();
+                    json!({
+                        "run": run, "key": row.key, "unblocked_at": row.unblocked.map(|at| at.time), "read": counts.read,
+                        "written": counts.written, "rejected": counts.rejected, "in_doubt": counts.in_doubt, "left_out": row.left_out(),
+                    })
+                });
+                rows.collect()
+            }
             "start" => {
                 let rows = tables.runs.iter().flat_map(|(run, row)| row.starts.iter().map(move |start| (run, start)));
                 let rows = rows.map(|(run, row)| {
@@ -897,10 +1052,15 @@ impl Memory {
                 let rows = rows.map(|(run, row)| {
                     json!({
                         "run": run, "step": row.step, "part": row.part, "position": row.position, "kind": row.kind,
-                        "reason": row.reason,
+                        "reason": row.reason, "item": row.item,
                     })
                 });
                 rows.collect()
+            }
+            "work" => {
+                let starts = tables.runs.iter().flat_map(|(run, row)| row.starts.iter().map(move |start| (run, start)));
+                let rows = starts.flat_map(|(run, row)| row.works.iter().map(move |work| (run, row.start, work)));
+                rows.map(|(run, start, work)| json!({ "run": run, "start": start, "step": work.step })).collect()
             }
             _ => vec![],
         }
@@ -940,7 +1100,7 @@ impl Store for Memory {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         self.with(move |tables| tables.finish(run, start, ending, begun))
     }
 
@@ -1032,7 +1192,7 @@ impl Store for Memory {
             };
             match run.steps.get(&at.step).map(Step::is_done) {
                 Some(true) => {}
-                Some(false) => run.end_step(&at.step, failure),
+                Some(false) => run.end_step(&at.step, failure)?,
                 None if run.takes_names(&at.step, formerly) => {
                     run.begin(&at.step, &[], Some(failure));
                 }
@@ -1051,6 +1211,18 @@ impl Store for Memory {
         self.with(move |tables| Ok(tables.beat(start, lease, owners)))
     }
 
+    fn note<'a>(&'a self, run: i64, start: i64, work: &'a [Work]) -> Fut<'a, Result<()>> {
+        self.with(move |tables| {
+            let starts = tables.runs.get_mut(&run).into_iter();
+            let mut starts = starts.flat_map(|run| &mut run.starts);
+            let start = starts.find(|its| its.start == start && its.ended.is_none());
+            if let Some(start) = start {
+                work.iter().for_each(|work| start.note(work));
+            }
+            Ok(())
+        })
+    }
+
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         self.with(move |tables| {
             if let Some((step, part)) = tables.owned(owner) {
@@ -1062,7 +1234,32 @@ impl Store for Memory {
     }
 
     fn begin<'a>(&'a self, _: &'a Claim) -> Fut<'a, Result<MemoryTx>> {
-        Box::pin(ready(Ok(MemoryTx { at_the_end: vec![] })))
+        Box::pin(ready(Ok(MemoryTx {
+            at_the_end: vec![],
+            savepoint: None,
+        })))
+    }
+
+    fn has_savepoints(&self) -> bool {
+        true
+    }
+
+    fn savepoint<'a>(&'a self, tx: &'a mut MemoryTx) -> Fut<'a, Result<(), CommitError>> {
+        tx.savepoint = Some(tx.at_the_end.len());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn back_to_savepoint<'a>(
+        &'a self,
+        tx: &'a mut MemoryTx,
+        claim: &'a Claim,
+    ) -> Fut<'a, Result<(), CommitError>> {
+        let Some(savepoint) = tx.savepoint else {
+            let what = misuse("the transaction has no savepoint".into());
+            return Box::pin(ready(Err(CommitError::Refused(what.into()))));
+        };
+        tx.at_the_end.truncate(savepoint);
+        self.check(tx, claim)
     }
 
     fn check<'a>(
@@ -1115,6 +1312,19 @@ impl Store for Memory {
         None // It has no errors of its own.
     }
 
+    /// There is nothing to make.
+    fn sign_of_life(&self) -> Fut<'_, Result<()>> {
+        Box::pin(ready(Ok(())))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(ready(Ok(SystemTime::now())))
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(ready(Ok(())))
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         self.with(move |tables| {
             let (_, run) = tables.known(job, key)?;
@@ -1156,6 +1366,7 @@ impl Store for Memory {
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         self.with(move |tables| {
             let (_, run) = tables.known(job, key)?;
+            run.unblocked = Some(Moment::now());
             run.free(|lease| {
                 let is_free = !lease.is_owned();
                 if is_free {
@@ -1189,14 +1400,28 @@ impl Store for Memory {
     }
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
-        let (job, open, limit) = query.parts();
         self.with(move |tables| {
             let runs = tables.runs.iter().rev();
-            let runs = runs.filter(|(_, run)| {
-                job.is_none_or(|job| run.job == job) && (!open || run.is_open())
-            });
-            let runs = runs.take(limit as usize);
+            let runs = runs.filter(|(_, run)| run.is_like(query));
+            let runs = runs.take(query.most() as usize);
             Ok(runs.map(|(number, run)| run.info(*number)).collect())
+        })
+    }
+
+    fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
+        self.with(move |tables| {
+            Ok(tables
+                .latest(job, key)
+                .map(|(number, run)| run.info(number)))
+        })
+    }
+
+    fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
+        self.with(move |tables| {
+            let run = tables.runs.get(&run).into_iter();
+            let starts = run.flat_map(|run| run.starts.iter().rev());
+            let starts = starts.take(limit as usize).map(Start::info_with_steps);
+            Ok(starts.collect())
         })
     }
 

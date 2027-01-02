@@ -1,12 +1,12 @@
 //! The jobs and the checks in PostgreSQL.
 
-use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
+use crate::db::{Db, Kept, Left, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use sqlx::AssertSqlSafe as Sql;
-use sqlx::postgres::{PgConnectOptions, PgPool};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -38,6 +38,8 @@ impl Db for Postgres {
 
     async fn connect(url: &str, name: &str) -> Result<Self> {
         let options = url.parse::<PgConnectOptions>()?.application_name(name);
+        // With all features the driver would ask the server for TLS first, and the relay has to read what is said after that.
+        let options = options.ssl_mode(PgSslMode::Disable);
         let pool = pool_options().max_connections(5).connect_lazy_with(options);
         Ok(Postgres {
             store: Traced(Pg::new(pool.clone())),
@@ -85,7 +87,7 @@ impl Db for Postgres {
 
     async fn drop_tables(&self, case: &Case) -> Result<()> {
         let names = TABLES.map(|name| case.table(name)).join(", ");
-        self.run(format!("drop table {names}")).await
+        self.run(format!("drop table if exists {names}")).await
     }
 
     async fn page(&self, after: i64, to: i64) -> Result<Vec<Row>> {
@@ -187,15 +189,15 @@ impl Db for Postgres {
         })
     }
 
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>> {
-        let open = "select format('%s %s', pid, xact_start),
-                 format('%s: open for %s, %s', application_name, clock_timestamp() - xact_start, query)
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>> {
+        let open = "select format('%s %s', pid, xact_start), application_name,
+                 format('open for %s, %s', clock_timestamp() - xact_start, query)
              from pg_stat_activity where application_name like $1 and xact_start is not null";
-        let open: Vec<(String, String)> = sqlx::query_as(open)
+        let open: Vec<(String, String, String)> = sqlx::query_as(open)
             .bind(format!("{}-%", case.name))
             .fetch_all(&self.pool)
             .await?;
-        Ok(open.into_iter().collect())
+        Ok(open.into_iter().map(Left::of).collect())
     }
 
     async fn end_connections(&self, name: Option<&str>) -> Result<()> {

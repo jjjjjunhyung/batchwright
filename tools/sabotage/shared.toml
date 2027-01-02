@@ -1,0 +1,878 @@
+# Changes to shared.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R5'
+what = 'a start is only seen while it owns a part'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        // Less than a lease, so that there is time for another try.
+'''
+replace = '''
+        if owners.is_empty() {
+            return Ok(());
+        }
+'''
+test = 'batchwright-testkit::runs::r5_a_start_is_seen_as_long_as_its_process_lives'
+
+[[change]]
+rule = 'R5'
+what = 'a panic goes on although the job has got over it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'ended.is_ok() || steps.any(|step| self.steps.is_done(step))'
+replace = 'ended.is_ok() || steps.any(|_| false)'
+test = 'batchwright-testkit::panics::r5_only_a_panic_goes_on_that_the_job_has_not_got_over'
+
+[[change]]
+rule = 'R5'
+what = 'a panic goes on after the wish to stop'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            .filter(|_| !ended.as_ref().is_err_and(was_stopped))
+'''
+replace = '''
+            .filter(|_| ended.as_ref().is_err_and(was_stopped) || true)
+'''
+test = 'batchwright-testkit::panics::r5_a_panic_does_not_go_on_after_the_wish_to_stop'
+
+[[change]]
+rule = 'R5'
+what = 'nobody hears of a panic after which the job has gone on'
+file = 'crates/batchwright/src/shared.rs'
+find = '= over.first() {'
+replace = '= over.first().filter(|_| false) {'
+test = 'batchwright-testkit::panics::r5_a_panic_does_not_go_on_if_the_job_has_gone_on'
+
+[[change]]
+rule = 'R5'
+what = 'a panic of the function that splits a step is one of the whole job'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let worked = self.guard(work()).await;'
+replace = 'let worked = work().await;'
+test = 'batchwright-testkit::panics::r5_a_start_whose_function_panics_has_failed_and_the_panic_goes_on'
+
+[[change]]
+rule = 'R6'
+what = 'the refusal of the tables looks like any other error of the database'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Ok(own) => *own,'
+replace = 'Ok(own) => Error::new(ErrorKind::Database, format!("cannot {what}")).because(own),'
+test = 'batchwright-testkit::runs::r6_a_start_refuses_tables_that_are_missing_older_or_newer'
+
+[[change]]
+rule = 'R11'
+what = 'a process that lives does not renew its leases in time'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let (mut pause, mut renewed) = (lease / 3, Instant::now());'
+replace = 'let (mut pause, mut renewed) = (lease * 2, Instant::now());'
+test = 'batchwright-testkit::parts::r11_a_part_is_worked_on_by_one_worker_at_a_time'
+
+[[change]]
+rule = 'R11'
+what = 'leases are not renewed'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let renews = shared.renew(None);'
+replace = 'let renews = async { Result::<()>::Ok(()) };'
+test = 'batchwright-testkit::parts::r11_a_part_is_worked_on_by_one_worker_at_a_time'
+
+[[change]]
+rule = 'R11'
+what = 'a step that is dropped while it takes a part keeps it'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            self.shared.release_later(self.owner);
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r11_a_step_does_not_keep_its_part_whenever_it_is_dropped'
+
+[[change]]
+rule = 'R11'
+what = 'a part is lost if its answer is there and nobody reads it'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            let _ = send.send(Answer {
+                shared,
+                owner,
+                taken,
+            });
+'''
+replace = '''
+            let late = Arc::clone(&shared);
+            let answer = Answer {
+                shared,
+                owner: 0,
+                taken,
+            };
+            if send.send(answer).is_err() {
+                late.release_later(owner);
+            }
+'''
+test = 'batchwright-testkit::parts::r11_a_step_does_not_keep_a_part_whose_owner_was_never_told'
+
+[[change]]
+rule = 'R12'
+what = 'an owner gives up when its lease ran out, although nobody took the part'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if beat.lost.contains(owner) {'
+replace = 'if beat.lost.contains(owner) || lock(&part.renewed).is_none_or(|at| at.elapsed() > part.lease) {'
+test = 'batchwright-testkit::parts::r12_an_owner_that_nobody_replaced_goes_on_after_its_lease'
+
+[[change]]
+rule = 'R13'
+what = 'a longer lease is as short as any other once it is renewed'
+file = 'crates/batchwright/src/shared.rs'
+find = '.map(|(owner, part)| (*owner, part.lease))'
+replace = '.map(|(owner, _)| (*owner, self.settings.lease))'
+test = 'batchwright-testkit::parts::r13_a_longer_lease_stays_longer_when_it_is_renewed'
+
+[[change]]
+rule = 'R14'
+what = 'a part is given back at the first try or not at all'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.stubborn().at_most(lease / 10);'
+replace = 'self.stubborn().at_most(Duration::ZERO);'
+test = 'batchwright-testkit::parts::r14_a_failed_part_is_given_back_at_the_second_try'
+
+[[change]]
+rule = 'R15'
+what = 'a function that never returns is waited for'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        self.now().saturating_duration_since(self.since)
+'''
+replace = '''
+        self.now().saturating_duration_since(self.now())
+'''
+test = 'batchwright-testkit::parts::r15_a_function_that_never_returns_ends_after_an_hour'
+
+[[change]]
+rule = 'R15'
+what = 'a call to the database may take as long as the work of a part'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.limited_to(what, self.settings.lease, call)'
+replace = 'self.limited_to(what, self.settings.stall_limit, call)'
+test = 'batchwright-testkit::parts::r15_a_call_to_the_database_has_the_time_limit_of_a_lease'
+
+[[change]]
+rule = 'R15'
+what = 'a heartbeat is waited for longer than the lease lasts'
+file = 'crates/batchwright/src/shared.rs'
+find = '(self.settings.lease, self.settings.lease / 3);'
+replace = '(self.settings.lease, self.settings.lease * 4);'
+test = 'batchwright-testkit::parts::r15_a_heartbeat_that_is_never_answered_does_not_cost_the_lease'
+
+[[change]]
+rule = 'R15'
+what = 'the lease of a part whose time is up is still renewed'
+file = 'crates/batchwright/src/shared.rs'
+find = 'None if !part.still.is_over() => true,'
+replace = 'None if part.lease > Duration::ZERO => true,'
+test = 'batchwright-testkit::parts::r15_a_function_that_keeps_its_thread_does_not_keep_its_part'
+
+[[change]]
+rule = 'R15'
+what = 'a step fails because its transaction is gone'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+    if has_passed
+        || has::<NoAnswer>(&**error)
+'''
+replace = '''
+    if has::<Gone>(&**error) {
+        return Cause::Other;
+    }
+    if has_passed
+        || has::<NoAnswer>(&**error)
+'''
+test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
+
+[[change]]
+rule = 'R15'
+what = 'what a part waits for room counts for its stall limit'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            its.stood += stood;
+'''
+replace = '''
+            let _ = stood;
+'''
+test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_does_not_fail'
+
+[[change]]
+rule = 'R15'
+what = 'that a step waits for its turn counts for the stall limit of the part around it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'std::iter::once(self).chain(&self.around);'
+replace = 'std::iter::once(self);'
+test = 'batchwright-testkit::parts::r15_that_a_step_waits_for_room_does_not_count_for_the_part_around_it'
+
+[[change]]
+rule = 'R15'
+what = 'a part that has little time left when it begins to wait for its turn runs out of it'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            _ => self.stopped,
+'''
+replace = '''
+            _ => Instant::now(),
+'''
+test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_keeps_the_time_it_has_left'
+
+[[change]]
+rule = 'R15'
+what = 'a function that the job has put aside keeps its room for ever'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+                part.leave_room();
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r15_a_function_that_was_put_aside_does_not_keep_its_room_for_ever'
+
+[[change]]
+rule = 'R15'
+what = 'a step that was left behind keeps its room when it is given back'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        self.lost.set();
+        self.enter(Place::Never);
+'''
+replace = '''
+        self.lost.set();
+'''
+test = 'batchwright-testkit::parts::r15_a_step_that_was_left_behind_gives_its_room_back'
+
+[[change]]
+rule = 'R15'
+what = 'a part that was given back can still get room'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        if let Place::Never = *place {
+            return false;
+        }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r15_a_part_that_was_given_back_gets_no_room_any_more'
+
+[[change]]
+rule = 'R15'
+what = 'a part that was given back can still wait for room'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        if let Place::Never = *place {
+            return None;
+        }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r15_a_part_that_was_given_back_gets_no_room_any_more'
+
+[[change]]
+rule = 'R15'
+what = 'a function goes on although its time is up if its timer is late'
+file = 'crates/batchwright/src/shared.rs'
+find = 'poll_fn(|cx| match self.is_over() {'
+replace = 'poll_fn(|cx| match false {'
+test = 'batchwright-testkit::parts::r15_a_function_whose_time_is_up_does_not_go_on_before_a_late_timer'
+
+[[change]]
+rule = 'R15'
+what = 'a late save brings a part back whose time was up'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        if its.elapsed() < self.limit {
+'''
+replace = '''
+        if its.elapsed() < Duration::MAX {
+'''
+test = 'batchwright-testkit::parts::r15_a_late_save_does_not_bring_back_a_part_whose_time_was_up'
+
+[[change]]
+rule = 'R15'
+what = 'the time of a part begins when somebody comes to note its save'
+file = 'crates/batchwright/src/shared.rs'
+find = 'its.since = its.since.max(at);'
+replace = 'its.since = its.now().max(at);'
+test = 'batchwright::lib::shared::tests::r15_the_time_of_a_part_begins_with_its_last_save'
+
+[[change]]
+rule = 'R15'
+what = 'a part goes on for some time after its time is up'
+file = 'crates/batchwright/src/shared.rs'
+find = 'sleep(self.limit - elapsed).await'
+replace = 'sleep((self.limit - elapsed).max(self.limit / 100)).await'
+test = 'batchwright-testkit::parts::r15_the_stall_limit_is_kept_to_the_moment'
+
+[[change]]
+rule = 'R15'
+what = 'a part that has waited for room has all the time there is after that'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            self.goes_on.notify_waiters();
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r15_a_part_has_no_more_time_because_it_has_waited_for_room'
+
+[[change]]
+rule = 'R19'
+what = 'the pauses after an error of the database do not grow'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            self.quick = self.quick.saturating_add(1);
+'''
+replace = '''
+            self.quick = 0;
+'''
+test = 'batchwright-testkit::chunks::r19_the_pauses_between_two_tries_grow'
+
+[[change]]
+rule = 'R19'
+what = 'the time that was set is not used by the engine'
+file = 'crates/batchwright/src/shared.rs'
+find = '            total: self.settings.patience,'
+replace = '            total: Duration::from_secs(120),'
+test = 'batchwright-testkit::chunks::r19_the_time_for_an_outage_can_be_set'
+
+[[change]]
+rule = 'R19'
+what = 'a service that is away is an error like any other'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if got_no_answer(&**error) || crate'
+replace = 'if crate'
+test = 'batchwright-testkit::chunks::r19_a_service_that_is_away_is_tried_again'
+
+[[change]]
+rule = 'R19'
+what = 'a passing error is only found if nothing is around it'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+    if let Some(said) = find_own::<Said>(&**error) {
+        return said.cause;
+    }
+    // Also those that another job, which the function has run, has tried for as long as it could.
+    let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
+'''
+replace = '''
+    if let Some(said) = error.downcast_ref::<Said>() {
+        return said.cause;
+    }
+    let has_passed = false;
+'''
+test = 'batchwright-testkit::chunks::r19_a_passing_error_is_found_inside_of_an_error_of_the_job'
+
+[[change]]
+rule = 'R19'
+what = 'every step around the one that failed waits two minutes more'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.patience().counted_from(self.away())'
+replace = 'self.patience()'
+test = 'batchwright-testkit::chunks::r19_a_start_that_has_lost_its_database_ends_after_two_minutes'
+
+[[change]]
+rule = 'R19'
+what = 'an item is set aside because the computer has no free port'
+file = 'crates/batchwright/src/shared.rs'
+find = '        AddrNotAvailable,'
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'a host without a way to it counts against the item'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        HostUnreachable,
+        NetworkUnreachable,
+        NetworkDown,
+'''
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'a name that is not found counts against the item'
+file = 'crates/batchwright/src/shared.rs'
+find = ' || words().starts_with(NO_SUCH_NAME)'
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'a time limit of the job counts against the item'
+file = 'crates/batchwright/src/shared.rs'
+find = 'e.is::<Elapsed>() || '
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'what an HTTP client says counts against the item'
+file = 'crates/batchwright/src/shared.rs'
+find = 'NO_ANSWER.contains(&&*words())'
+replace = 'false'
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'PostgreSQL: what another job has given up is not tried again'
+file = 'crates/batchwright/src/shared.rs'
+find = ' || has::<OfTheEngine>(&**error)'
+replace = ''
+test = 'batchwright::postgres::r19_what_another_job_has_given_up_can_work_the_next_time'
+
+[[change]]
+rule = 'R19'
+what = 'that another job had no answer is an error of the function'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        || has::<NoAnswer>(&**error)
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r19_what_another_job_has_given_up_can_work_the_next_time'
+
+[[change]]
+rule = 'R19'
+what = 'that the transaction of another job was gone is an error of the function'
+file = 'crates/batchwright/src/shared.rs'
+find = ' || has::<Gone>(&**error)'
+replace = ''
+test = 'batchwright-testkit::parts::r19_what_another_job_has_given_up_can_work_the_next_time'
+
+[[change]]
+rule = 'R19'
+what = 'a text that looks like the message of an HTTP client is no error of the item'
+file = 'crates/batchwright/src/shared.rs'
+find = ' && !is_text(e)'
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
+what = 'a panic is tried again if a function around it says that it passes'
+file = 'crates/batchwright/src/shared.rs'
+find = ' || has::<Panicked>(&**error)'
+replace = ''
+test = 'batchwright-testkit::panics::r19_a_panic_is_never_tried_again'
+
+[[change]]
+rule = 'R20'
+what = 'the function around a step is called again after one in it has ended its transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {'
+replace = 'if own.any(|e| e.kind() == ErrorKind::Misuse) && !has::<Said>(&**error) {'
+test = 'batchwright-testkit::chunks::r20_nor_does_a_function_around_its_step_get_it_called_again'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was put aside keeps its lease after the part around it was given back'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        for owner in left {
+            self.release_later(owner);
+        }
+'''
+replace = '''
+        drop(left);
+'''
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_given_back_with_the_part_around_it'
+
+[[change]]
+rule = 'R11'
+what = 'only the steps directly in a part are given back with it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'part.around.iter().any(|part| part.owner == around)'
+replace = 'part.around.first().is_some_and(|part| part.owner == around)'
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_given_back_with_the_part_around_it'
+
+[[change]]
+rule = 'R11'
+what = 'the steps in other parts are given back with a part'
+file = 'crates/batchwright/src/shared.rs'
+find = 'part.around.iter().any(|part| part.owner == around)'
+replace = 'around != i64::MIN && !part.around.is_empty()'
+test = 'batchwright-testkit::parts::r14_a_failed_part_does_not_stop_a_step_in_another_one'
+
+[[change]]
+rule = 'R11'
+what = 'what was left behind goes on after the end of the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.0.leave(None);'
+replace = ''
+test = 'batchwright-testkit::parts::r11_what_was_left_behind_ends_with_the_start'
+
+[[change]]
+rule = 'R11'
+what = 'a step that was left behind is begun after the end of the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'self.0.over.set();'
+replace = ''
+test = 'batchwright-testkit::parts::r11_a_step_that_was_left_behind_is_not_begun'
+
+[[change]]
+rule = 'R11'
+what = 'in memory a function is called once more after its part was given back'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+        if let Place::Never = *place {
+            return false;
+        }
+'''
+replace = ''
+test = 'batchwright-testkit::parts::r11_nothing_comes_after_a_question_about_what_was_left_behind'
+
+[[change]]
+rule = 'R19'
+what = 'the pauses between the tries of a function do not grow'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let factor = 4_u32.saturating_pow(tries.saturating_sub(1));'
+replace = 'let factor = 1_u32.saturating_pow(tries);'
+test = 'batchwright-testkit::reading::r19_a_function_is_called_again_after_the_pauses_of_the_job_or_of_the_step'
+
+[[change]]
+rule = 'R19'
+what = 'all that wait for the same service come back at the same moment'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            pause += self.dice.part_of(pause / RANDOM_PART);
+'''
+replace = ''
+test = 'batchwright-testkit::reading::r19_not_all_come_back_at_the_same_moment'
+
+[[change]]
+rule = 'R21'
+what = 'a reason is stored whole'
+file = 'crates/batchwright/src/shared.rs'
+find = 'text.chars().take(4_000);'
+replace = 'text.chars().take(40_000);'
+test = 'batchwright-testkit::chunks::r21_a_reason_has_at_most_4000_characters'
+
+[[change]]
+rule = 'R21'
+what = 'others see the position of an item that is set aside as it is'
+file = 'crates/batchwright/src/chunk/flow.rs'
+find = '''
+            reject.position = self.held.shared.shown(&reject.position);
+'''
+replace = '''
+            let _ = self.held.shared.shown(&reject.position);
+'''
+test = 'batchwright::lib::chunk::tests::nobody_sees_the_position_of_an_item'
+
+[[change]]
+rule = 'R29'
+what = 'a step that stops does not wait for the ones beside it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;'
+replace = 'let _ = (until, busy.borrow_and_update());'
+test = 'batchwright-testkit::runs::r29_the_steps_beside_it_are_waited_for_for_half_a_lease_and_no_longer'
+
+[[change]]
+rule = 'R29'
+what = 'a step that stops waits for the ones beside it for as long as they want'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let _ = timeout_at(until, busy.wait_for(|n| *n == 0)).await;'
+replace = 'let _ = timeout_at(until + Duration::from_secs(86_400), busy.wait_for(|n| *n == 0)).await;'
+test = 'batchwright-testkit::runs::r29_all_steps_together_wait_for_half_a_lease'
+
+[[change]]
+rule = 'R29'
+what = 'a part is kept if the answer that it was taken got lost'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+                shared.release_later(owner);
+            }
+            let taken = Some(taken);
+'''
+replace = '''
+            }
+            let taken = Some(taken);
+'''
+test = 'batchwright-testkit::runs::r29_a_part_is_given_back_if_the_step_never_heard_of_it'
+
+[[change]]
+rule = 'R29'
+what = 'a part is given back for as long as a call may take'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let _ = timeout(lease / 2, release).await;'
+replace = 'let _ = timeout(lease * 2, release).await;'
+test = 'batchwright-testkit::runs::r29_a_start_whose_last_calls_have_no_answer_ends_within_half_a_lease'
+
+[[change]]
+rule = 'R29'
+what = 'a start does not hear that somebody has asked it to stop'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if beat.stop && !self.stop.is_set() {'
+replace = 'if false {'
+test = 'batchwright-testkit::runs::r29_a_run_can_be_stopped_from_outside_of_its_processes'
+
+[[change]]
+rule = 'R29'
+what = 'nothing is cut off, whatever the job says'
+file = 'crates/batchwright/src/shared.rs'
+find = '() = is_over => None,'
+replace = '() = is_over, if false => None,'
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'what still works is cut off when there is no time left to say so'
+file = 'crates/batchwright/src/shared.rs'
+find = 'asked + within * 9 / 10'
+replace = 'asked + within'
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'nobody hears what was cut off'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            false => list(all),
+        };
+        let time'''
+replace = '''
+            false => String::from("something"),
+        };
+        let time'''
+test = 'batchwright-testkit::starts::r29_what_takes_too_long_after_the_wish_to_stop_is_cut_off'
+
+[[change]]
+rule = 'R29'
+what = 'the chunks beside each other have half a lease, whatever the job says'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(asked) if self.within.is_some() => self.work_until(asked),'
+replace = 'Some(_) if false => since,'
+test = 'batchwright-testkit::starts::r29_the_chunks_have_the_time_that_was_set'
+
+[[change]]
+rule = 'R30'
+what = 'the longest stall limit is more than the clock can add'
+file = 'crates/batchwright/src/shared.rs'
+find = 'sleep(self.limit - elapsed).await'
+replace = 'tokio::time::sleep_until(Instant::now() + (self.limit - elapsed)).await'
+test = 'batchwright-testkit::runs::r30_the_longest_time_there_is_can_be_set'
+
+[[change]]
+rule = 'R30'
+what = 'the job can hide that it asked for something impossible'
+file = 'crates/batchwright/src/shared.rs'
+find = 'lock(&self.misused).get_or_insert_with(|| what.clone());'
+replace = ''
+test = 'batchwright-testkit::runs::r30_the_job_cannot_hide_that_it_asked_for_something_impossible'
+
+[[change]]
+rule = 'R30'
+what = 'pauses that begin with zero are accepted'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let is_wrong = first.is_zero() || first > longest'
+replace = 'let is_wrong = first > longest'
+test = 'batchwright-testkit::reading::r30_pauses_that_cannot_be_followed_are_refused'
+
+[[change]]
+rule = 'R31'
+what = 'an error of the database does not name the step'
+file = 'crates/batchwright/src/shared.rs'
+find = 'error.or_at(format_args!("step `{}`", at.step))'
+replace = 'error'
+test = 'batchwright-testkit::runs::r31_every_error_names_its_step_and_says_who_failed'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away is the fault of the function'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Cause::Passing => ErrorKind::Unavailable,'
+replace = 'Cause::Passing => ErrorKind::Function,'
+test = 'batchwright-testkit::chunks::r31_an_error_says_who_stayed_away'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Cause::Passing => ErrorKind::Unavailable,'
+replace = 'Cause::Passing => ErrorKind::Database,'
+test = 'batchwright-testkit::chunks::r31_an_error_says_who_stayed_away'
+
+[[change]]
+rule = 'R31'
+what = 'a database that stays away looks like one that has refused a call of the engine'
+file = 'crates/batchwright/src/shared.rs'
+find = 'patience.wait(|| unavailable(what, e)).await?;'
+replace = 'patience.wait(|| refused(what, e)).await?;'
+test = 'batchwright-testkit::parts::r15_a_start_ends_although_the_database_never_answers_again'
+
+[[change]]
+rule = 'R31'
+what = 'the cause of what a store says about a transaction that is gone gets lost'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+impl std::error::Error for Gone {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+'''
+replace = '''
+impl std::error::Error for Gone {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        None
+'''
+test = 'batchwright::lib::shared::tests::what_a_store_says_about_a_transaction_that_is_gone_keeps_its_cause'
+
+[[change]]
+rule = 'R31'
+what = 'an error is stored with the data that the job wants to keep out'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => short(&or_why_not(|| mask(text))),'
+replace = 'Some(_) => short(text),'
+test = 'batchwright-testkit::runs::r31_the_job_can_keep_data_out_of_the_tables'
+
+[[change]]
+rule = 'R31'
+what = 'a mask that panics ends the start without a word'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => short(&or_why_not(|| mask(text))),'
+replace = 'Some(mask) => short(&mask(text)),'
+test = 'batchwright-testkit::panics::r31_a_mask_that_panics_hides_the_text_and_nothing_else'
+
+[[change]]
+rule = 'R31'
+what = 'a position is a text because somebody has changed it'
+file = 'crates/batchwright/src/shared.rs'
+find = 'serde_json::from_str(&shown).unwrap_or(Value::String(shown))'
+replace = 'Value::String(shown)'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R31'
+what = 'a position is lost if what is shown of it is no JSON'
+file = 'crates/batchwright/src/shared.rs'
+find = 'serde_json::from_str(&shown).unwrap_or(Value::String(shown))'
+replace = 'serde_json::from_str(&shown).unwrap_or(Value::Null)'
+test = 'batchwright-testkit::starts::r31_whatever_the_function_for_the_data_does_the_run_goes_on'
+
+[[change]]
+rule = 'R31'
+what = 'a panic of the function for the data ends the start'
+file = 'crates/batchwright/src/shared.rs'
+find = 'Some(mask) => or_why_not(|| mask(data)),'
+replace = 'Some(mask) => mask(data),'
+test = 'batchwright-testkit::starts::r31_whatever_the_function_for_the_data_does_the_run_goes_on'
+
+[[change]]
+rule = 'R32'
+what = 'a field of the line with which a start fails has another name'
+file = 'crates/batchwright/src/shared.rs'
+find = 'warn!(run, start, elapsed_ms, error = error_text, "{what}");'
+replace = 'warn!(run, start, elapsed_ms, why = error_text, "{what}");'
+test = 'batchwright-testkit::events::r32_the_lines_about_the_end_of_a_start_stay'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start waits for something'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if failing >= WORTH_A_WARNING {'
+replace = 'if false {'
+test = 'batchwright-testkit::events::r32_a_start_says_why_it_waits'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database does not answer before the call is given up'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let long = LONG_FOR_A_CALL.min(limit / 2);'
+replace = 'let long = limit;'
+test = 'batchwright-testkit::events::r32_a_start_says_that_the_database_does_not_answer'
+
+[[change]]
+rule = 'R32'
+what = 'with a short lease nobody hears that the database does not answer'
+file = 'crates/batchwright/src/shared.rs'
+find = 'let long = LONG_FOR_A_CALL.min(limit / 2);'
+replace = 'let long = LONG_FOR_A_CALL;'
+test = 'batchwright-testkit::events::r32_a_start_with_a_short_lease_says_earlier_that_nobody_answers'
+
+[[change]]
+rule = 'R32'
+what = 'a call that waits for another transaction looks like one to a database that is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if WAITING.contains(&what) {'
+replace = 'if false {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_it_waits_for_another_transaction'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that a start can be taken for dead'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if !std::mem::replace(&mut has_failed, true) {'
+replace = 'if false && !std::mem::replace(&mut has_failed, true) {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R32'
+what = 'each heartbeat that fails is a warning of its own'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if !std::mem::replace(&mut has_failed, true) {'
+replace = 'if !std::mem::replace(&mut has_failed, true) || has_failed {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the leases are renewed again'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if std::mem::take(&mut has_failed) {'
+replace = 'if std::mem::take(&mut has_failed) && false {'
+test = 'batchwright-testkit::events::r32_a_start_says_that_its_leases_are_not_renewed'
+
+[[change]]
+rule = 'R32'
+what = 'a start says twice that the database is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if lock(&shared.silent).is_none_or(|said| said < answered) {'
+replace = 'if true {'
+test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database is back'
+file = 'crates/batchwright/src/shared.rs'
+find = 'info!(after_ms, "the database answers again");'
+replace = 'let _ = after_ms;'
+test = 'batchwright-testkit::events::r32_a_start_says_within_ten_seconds_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'a function that keeps the thread looks like a database that is away'
+file = 'crates/batchwright/src/shared.rs'
+find = 'const PARTS: u32 = 10;'
+replace = 'const PARTS: u32 = 1;'
+test = 'batchwright-testkit::events::r32_a_function_that_keeps_the_thread_is_not_taken_for_a_silent_database'
+
+[[change]]
+rule = 'R32'
+what = 'each try of the heartbeat says that the database is away'
+file = 'crates/batchwright/src/shared.rs'
+find = '        let renewed_now = match has_failed {'
+replace = '        let renewed_now = match false {'
+test = 'batchwright-testkit::events::r32_a_start_does_not_say_again_and_again_that_the_database_is_away'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that the database is away if the start waits for another transaction'
+file = 'crates/batchwright/src/shared.rs'
+find = '''
+            warn!(what, after_ms, "waits for another transaction to end");
+'''
+replace = '''
+            warn!(what, after_ms, "waits for another transaction to end");
+            *lock(&self.silent) = Some(Instant::now());
+'''
+test = 'batchwright-testkit::events::r32_a_start_that_waits_for_a_transaction_says_that_the_database_is_away'
+
+[[change]]
+rule = 'R38'
+what = 'the history is only written at the end'
+file = 'crates/batchwright/src/shared.rs'
+find = 'if shared.noting.try_lock().is_ok() {'
+replace = 'if false {'
+test = 'batchwright-testkit::history::r38_the_history_has_a_row_for_each_step'
+
+[[change]]
+rule = 'R32'
+what = 'every try is a warning'
+file = 'crates/batchwright/src/shared.rs'
+find = 'const WORTH_A_WARNING: Duration = Duration::from_secs(1);'
+replace = 'const WORTH_A_WARNING: Duration = Duration::ZERO;'
+test = 'batchwright-testkit::events::r32_a_try_is_worth_a_warning_once_the_same_thing_fails_for_a_second'

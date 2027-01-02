@@ -1,12 +1,14 @@
 //! What the chaos has found, each as a small test that does not depend on chance.
 //!
-//! They need the databases of the other tests, in `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB`.
+//! They need the databases of the other tests, in `BATCHWRIGHT_PG` and `BATCHWRIGHT_MONGODB`. Those on MySQL and MariaDB are skipped without
+//! `BATCHWRIGHT_MYSQL` and `BATCHWRIGHT_MARIADB`.
 
 use crate::db::Db;
 use crate::mongo::Mongodb;
-use crate::plan::{Case, Cut, Kind};
+use crate::mysql::MySql;
+use crate::plan::{Case, Cut, Into, Kind};
 use crate::postgres::Postgres;
-use crate::relay::Relay;
+use crate::relay::{Protocol, Relay};
 use crate::scene::server;
 use crate::trace::now;
 use batchwright::{Cx, ErrorKind, Job, Report, Result};
@@ -23,8 +25,8 @@ use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
-/// Runs a test on both databases.
-macro_rules! on_both {
+/// Runs a test on all databases.
+macro_rules! on_all {
     ($($test:ident)*) => { $(
         mod $test {
             use super::*;
@@ -38,11 +40,30 @@ macro_rules! on_both {
             async fn mongodb() {
                 super::$test::<Mongodb>("BATCHWRIGHT_MONGODB").await.unwrap();
             }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mysql() {
+                if has("BATCHWRIGHT_MYSQL") {
+                    super::$test::<MySql>("BATCHWRIGHT_MYSQL").await.unwrap();
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mariadb() {
+                if has("BATCHWRIGHT_MARIADB") {
+                    super::$test::<MySql>("BATCHWRIGHT_MARIADB").await.unwrap();
+                }
+            }
         }
     )* };
 }
 
-on_both! {
+/// Whether there is such a server.
+fn has(variable: &str) -> bool {
+    std::env::var_os(variable).is_some()
+}
+
+on_all! {
     r02_two_starts_at_once_both_end_well
     r13_steps_inside_of_a_part_set_the_count_back
     r14_a_part_that_failed_is_not_taken_again
@@ -72,7 +93,7 @@ impl<D: Db> Place<D> {
     async fn new(variable: &str, name: &str) -> Result<Self> {
         let url = std::env::var(variable).map_err(|_| format!("{variable} is not set"))?;
         // The tests for MongoDB have no database in their address.
-        let url = url.replace("/?", "/chaos?");
+        let url = D::for_tests(&url.replace("/?", "/chaos?")).await?;
         let case = Case {
             name: format!("{name}_{}", now().replace('.', "_")),
             seed: 0,
@@ -81,13 +102,13 @@ impl<D: Db> Place<D> {
             parts: 1,
             unique: true,
             each: false,
+            into: Into::Table,
             lease: 1000,
         };
         let db = D::connect(&url, "found").await?;
         db.prepare().await?;
         db.make_tables(&case).await?;
-        let mongodb = url.starts_with("mongodb");
-        let relay = Relay::open(server(&url), mongodb, BTreeMap::new()).await?;
+        let relay = Relay::open(server(&url), Protocol::of(&url), BTreeMap::new()).await?;
         let through = url.replacen(server(&url), &format!("127.0.0.1:{}", relay.port), 1);
         let far = D::connect(&through, "found").await?;
         Ok(Place {
@@ -115,7 +136,7 @@ fn job(key: &str) -> Job {
     Job::new("chaos", key)
         .lease(Duration::from_secs(1))
         .patience(Duration::from_secs(10))
-        .time_limit(Duration::from_secs(3))
+        .stall_limit(Duration::from_secs(3))
 }
 
 /// Runs a start on a runtime of its own, as in a process of its own.
@@ -256,7 +277,7 @@ async fn end_with<D: Db>(cut: Cut, place: Place<D>) -> Result<()> {
     place.end().await
 }
 
-/// The first start never hears whether its insert worked, and fails after its time limit. The next
+/// The first start never hears whether its insert worked, and fails after its stall limit. The next
 /// one inserts the same row.
 async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
     variable: &str,
@@ -276,7 +297,7 @@ async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
         started.await
     };
     let first = start(&place.far, true).await;
-    assert_eq!(first.unwrap_err().kind(), ErrorKind::TimeLimit);
+    assert_eq!(first.unwrap_err().kind(), ErrorKind::Stalled);
     let _ = start(&place.db, false).await?;
     assert_eq!(place.db.rows(&table).await?, [(1, 1)]);
     place.end().await
@@ -287,7 +308,7 @@ async fn r15_a_first_statement_without_an_answer_holds_nobody_up<D: Db>(
 async fn r15_a_lost_rollback_holds_nobody_up<D: Db>(variable: &str) -> Result<()> {
     let place = Place::<D>::new(variable, "r15d").await?;
     let (table, tries, sent) = (place.case.table("out"), AtomicU32::new(0), Notify::new());
-    let job = place.job().time_limit(Duration::from_secs(20));
+    let job = place.job().stall_limit(Duration::from_secs(20));
     let ended = job.run(place.far.store(), async |cx| {
         let step = cx.step("one").tx(async |tx| {
             place.far.insert(tx, &table, &[(1, 1)]).await?;
@@ -440,7 +461,16 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
     let place = Place::<Mongodb>::new("BATCHWRIGHT_MONGODB", "begun").await?;
     let db = Mongodb::connect(&place.url, &format!("{}-0", place.case.name)).await?;
     let table = place.case.table("out");
-    let open = async || -> Result<usize> { Ok(place.db.left_open(&place.case).await?.len()) };
+    let open = async || -> Result<Vec<bool>> {
+        let left = place.db.left_open(&place.case).await?;
+        Ok(left.values().map(|left| left.may_have_only_begun).collect())
+    };
+    // From 7.0 on the server does not say what was done in a transaction. So these can all have only begun, and the log of the process says
+    // whether it was like that.
+    let (begun, more) = match place.db.version().await? {
+        ..=6 => (vec![], vec![false]),
+        _ => (vec![true], vec![true]),
+    };
     let ended = place.job().run(db.store(), async |cx| {
         let step = cx.step("one").tx(async |tx| {
             let begun = open().await?;
@@ -449,7 +479,7 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
         });
         Ok(step.await?)
     });
-    assert_eq!(ended.await?.value, (0, 1));
+    assert_eq!(ended.await?.value, (begun.clone(), more.clone()));
 
     // With a client of its own the session is new, so the server does not know it before the first one of these.
     let address = format!("{}&appName={}-1", place.url, place.case.name);
@@ -468,7 +498,9 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
         seen.push(open().await?);
         session.abort_transaction().await?;
         seen.push(open().await?);
-        assert_eq!(seen, [0, 0, 1, 1, 0], "{id}");
+        let none = || vec![];
+        let expected = [none(), begun.clone(), more.clone(), more.clone(), none()];
+        assert_eq!(seen, expected, "{id}");
     }
     place.end().await
 }

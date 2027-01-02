@@ -1,6 +1,11 @@
 //! The statements. `batchwright_` stands for what the names of the tables begin with, and is
 //! replaced by that together with their schema.
 
+use crate::store::RunQuery;
+
+/// What there is to know about the tables. Also works if nothing was added to them yet: the number is empty then.
+pub(crate) const VERSION: &str = "select version, (to_jsonb(v) ->> 'additions')::int";
+
 /// Begins the transactions of our own. Each statement sees what was committed before it, whatever
 /// the database is set to. If this process goes silent in the middle, the others do not have to
 /// wait for the row of the run for longer than this (R15).
@@ -43,23 +48,51 @@ const VANISHED: &str = "case
 end";
 
 /// The leases of parts that are not done. A part that is done can have one for a while, see [`FORGET`], and it means nothing.
-const OPEN: &str = "batchwright_lease l join batchwright_part p on not p.done and (p.run, p.step, p.part) = (l.run, l.step, l.part)";
+///
+/// The server can know nothing of a step that was split a moment ago, and then it takes every way to its rows for the same. One of
+/// them compares every lease with every part. So none of these statements leaves it the choice: each lease comes first, and its part
+/// is looked up by the whole key. `offset 0` keeps the two apart.
+const OPEN: &str = "batchwright_lease l cross join lateral (
+    select p.seq from batchwright_part p where not p.done and (p.run, p.step, p.part) = (l.run, l.step, l.part) offset 0
+) p";
+
+/// True if a part of the step `{step}` of the run `{run}` is not done, and else empty.
+///
+/// The server likes to read a whole table if it believes that it soon comes to such a lease. Mostly there is none. So it is told to
+/// go by the key, in which they are in this order already.
+const HAS_OPEN: &str = "(
+    select true from (select * from batchwright_lease where run = {run} and step = {step} order by part offset 0) as l
+    where (select not p.done from batchwright_part p where (p.run, p.step, p.part) = (l.run, l.step, l.part)) limit 1
+)";
 
 /// Those of the steps {seen} that are not done, or not there (R12).
 const LOST: &str = "
     select name from unnest({seen}::text[]) as seen (name)
-    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name and s.renamed_to is null)
-        or exists (select from {open} where l.run = $1 and l.step = seen.name)";
+    where not exists (select from batchwright_step s where s.run = $1 and s.step = seen.name and s.renamed_to is null offset 0)
+        or {has_open}";
 
-/// Takes the row of the part as well as that of the lease. An old owner that is about to commit
-/// still has the first one, and then the part is not free yet. The run comes first, as everywhere,
-/// so that this never waits for `abandon` or `finish` with something in its hands. A start that has
-/// ended gets nothing, not even if this call was on its way for so long.
+/// Locks the lease and the part of the row `{row}`, unless somebody else has one of them. Empty then, or if they are not any more as
+/// they were read. Else how often something was saved for the part, which can be newer than what was read.
 ///
-/// There can be 100,000 parts, and this must not look at all of them each time. Most were not taken
-/// by anybody yet, so the others are looked for on their own, with an index. A step also leaves its
-/// parts behind when they are done, but not their leases. `any (array[..])` is an `=` that keeps the
-/// database from reading them all as the beginning of a merge.
+/// An old owner that is about to commit still has the row of the part, and then the part is not free yet.
+const LOCKED: &str = "case when (
+    select true from batchwright_lease l where (l.run, l.step, l.part) = ({row}.run, {row}.step, {row}.part)
+        and (l.owner, l.vanished, l.until) = ({row}.owner, {row}.vanished, {row}.until) for update skip locked
+) then (
+    select p.seq from batchwright_part p where not p.done and (p.run, p.step, p.part) = ({row}.run, {row}.step, {row}.part)
+    for update skip locked
+) end";
+
+/// Takes the row of the part as well as that of the lease. The run comes first, as everywhere, so that this never waits for
+/// `abandon` or `finish` with something in its hands. A start that has ended gets nothing, not even if this call was on its way for
+/// so long.
+///
+/// There can be 100,000 parts, and this must not look at all of them each time. Most were not taken by anybody yet, so the others
+/// are looked for on their own, with an index. The first ones that nobody had are found in the order of the key, one after the
+/// other. For that the innermost `select` has nothing but the key and the order: the less the database believes to find, the more it
+/// likes to read all of it and to sort that.
+///
+/// An owner can have saved something since this began to look. Then it has not vanished for nothing.
 ///
 /// Takes nothing if one of the steps $8 is not done.
 const TAKE: &str = "
@@ -67,46 +100,45 @@ with start as (
     select from batchwright_run r join batchwright_start b using (run)
     where r.run = $1 and b.start = $3 and r.state = 'open' and b.ended_at is null for share of r, b
 ), used as (
-    select l.part, l.taken + case when l.owner = $4 then 0 else 1 end as taken, {vanished} as vanished,
-        l.run, l.step, p.seq, l.owner = $4 as own
-    from {open}
-    where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0) and l.part <> all($6)
-        and (l.owner in (0, $4) or l.until < clock_timestamp()) and {vanished} < $7 and exists (select from start)
-    order by own desc, 3, l.part
-    limit 1
-    for update of l, p skip locked
+    select run, step, part, taken, case when seq > saved then 0 else vanished end as vanished, own, seq from (
+        select u.run, u.step, u.part, u.taken + case when u.own then 0 else 1 end as taken, u.gone as vanished, u.own, u.saved,
+            {locked_used} as seq
+        from (
+            select l.*, p.seq as saved, l.owner = $4 as own, {vanished} as gone from {open}
+            where l.run = $1 and l.step = $2 and (l.owner <> 0 or l.vanished > 0) and l.part <> all($6)
+                and (l.owner in (0, $4) or l.until < clock_timestamp()) and {vanished} < $7 and exists (select from start)
+            order by own desc, gone, l.part offset 0
+        ) as u offset 0
+    ) as used where seq is not null limit 1
 ), fresh as (
-    select l.part, l.taken + 1 as taken, 0 as vanished, l.run, l.step, p.seq
-    from batchwright_lease l
-        join batchwright_part p on not p.done and p.run = l.run and p.step = l.step and p.part = any (array[l.part])
-    where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0 and l.part <> all($6)
-        and exists (select from start)
-    order by l.part
-    limit 1
-    for update of l, p skip locked
+    select run, step, part, taken, 0 as vanished, false as own, seq from (
+        select f.run, f.step, f.part, f.taken + 1 as taken, {locked_fresh} as seq
+        from (select * from batchwright_lease where run = $1 and step = $2 order by part offset 0) as f
+        where f.owner = 0 and f.vanished = 0 and f.part <> all($6) and exists (select from start) offset 0
+    ) as fresh where seq is not null limit 1
 ), free as (
-    select * from (select * from used union all select *, false from fresh) as found
+    select * from (select * from used union all select * from fresh) as found
     order by own desc, vanished, part
     limit 1
 ), lost as ({lost}
 ), mine as (
     select part, taken, vanished, seq + {inside} as saves from free l where not exists (select from lost)
 ), part as (
-    update batchwright_part p set owner = $4 from mine where p.run = $1 and p.step = $2 and p.part = mine.part
-    returning p.*
+    update batchwright_part set owner = $4 where run = $1 and step = $2 and part = (select part from mine) returning *
 ), lease as (
-    update batchwright_lease l
-    set owner = $4, start = $3, taken = mine.taken, vanished = mine.vanished, seq = mine.saves,
-        until = clock_timestamp() + make_interval(secs => $5 * 2 ^ mine.vanished)
-    from mine where l.run = $1 and l.step = $2 and l.part = mine.part
+    update batchwright_lease
+    set owner = $4, start = $3, (taken, vanished, seq, until) = (
+        select taken, vanished, saves, clock_timestamp() + make_interval(secs => $5 * 2 ^ vanished) from mine
+    ) where run = $1 and step = $2 and part = (select part from mine)
 )
 select part.part, part.seq, part.input::text, part.source::text, part.position::text, part.sending::text,
     part.read, part.written, part.rejected, part.in_doubt, mine.taken > 1, mine.vanished, mine.saves,
-    (select parts from batchwright_step where run = $1 and step = $2)
+    (select parts from batchwright_step where run = $1 and step = $2), part.settings::text
 from part, mine";
 
-/// What there is if nothing could be taken. No row if the run does not know the start, or the start
-/// has ended. $4 is no owner number here.
+/// What there is if nothing could be taken: whether the run is open, whether the step was split, whether any part is not done, whether
+/// others work on one or could, and the parts that were given up. No row if the run does not know the start, or the start has ended.
+/// $4 is no owner number here.
 const LEFT: &str = "
 with used as (
     select l.part, l.owner <> 0 and l.until >= clock_timestamp() as owned, l.part = any($3) as unwanted,
@@ -117,9 +149,8 @@ with used as (
     select l.part = any($3) as unwanted from {open}
     where l.run = $1 and l.step = $2 and l.owner = 0 and l.vanished = 0
 )
-select r.state = 'open', s.step is not null,
-    (select count(*) from used) + (select count(*) from fresh),
-    (select count(*) from used where owned or not (unwanted or given_up)) + (select count(*) from fresh where not unwanted),
+select r.state = 'open', s.step is not null, exists (select from used) or exists (select from fresh),
+    exists (select from used where owned or not (unwanted or given_up)) or exists (select from fresh where not unwanted),
     (select coalesce(array_agg(part order by part), '{}') from used where given_up and not (owned or unwanted))
 from batchwright_run r join batchwright_start b using (run) left join batchwright_step s on s.run = r.run and s.step = $2
 where r.run = $1 and b.start = $6 and b.ended_at is null";
@@ -129,6 +160,8 @@ pub(crate) fn take() -> String {
         .replace("{inside}", INSIDE)
         .replace("{lost}", &lost("$8"))
         .replace("{open}", OPEN)
+        .replace("{locked_used}", &LOCKED.replace("{row}", "u"))
+        .replace("{locked_fresh}", &LOCKED.replace("{row}", "f"))
 }
 
 pub(crate) fn left() -> String {
@@ -141,8 +174,13 @@ pub(crate) fn split() -> String {
     SPLIT.replace("{lost}", &lost("$5"))
 }
 
+fn has_open(run: &str, step: &str) -> String {
+    HAS_OPEN.replace("{run}", run).replace("{step}", step)
+}
+
 pub(crate) fn lost(seen: &str) -> String {
-    LOST.replace("{seen}", seen).replace("{open}", OPEN)
+    LOST.replace("{seen}", seen)
+        .replace("{has_open}", &has_open("$1", "seen.name"))
 }
 
 /// What a step came to whose parts are all done.
@@ -193,16 +231,18 @@ with lost as ({lost}
 )
 select (select array_agg(name) from lost), exists (select from step)";
 
-/// The statistics do not know a run that has just been split, and then the database compares every
-/// lease with every part.
-pub(crate) const ANALYZE: &str = "analyze (skip_locked) batchwright_part, batchwright_lease";
-/// With fewer parts than this it does not matter.
+/// With fewer parts than this it does not matter how the database finds one.
 pub(crate) const MANY: usize = 1000;
+
+/// Makes the server forget its plans, for this connection.
+pub(crate) const PLAN_ANEW: &str = "discard plans";
 
 /// The steps from $2 to $3 that are not done, but not those inside of their parts, and whether somebody
 /// works on them (R8). After them those of $4 that are not there (R28).
 pub(crate) fn unfinished() -> String {
-    UNFINISHED.replace("{open}", OPEN)
+    UNFINISHED
+        .replace("{open}", OPEN)
+        .replace("{has_open}", &has_open("s.run", "s.step"))
 }
 
 const UNFINISHED: &str = "
@@ -214,7 +254,7 @@ select step, owned from (
     from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
         and strpos(substr(s.step, length($2) + 1), ' > ') = 0
-        and exists (select from {open} where l.run = s.run and l.step = s.step)
+        and {has_open}
     union all
     select begun.step, null, false from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
@@ -228,14 +268,14 @@ order by step limit 10";
 
 /// The steps from $2 to $3 that are not done, and those of $4 that are not there (R4).
 pub(crate) fn undone() -> String {
-    UNDONE.replace("{open}", OPEN)
+    UNDONE.replace("{has_open}", &has_open("s.run", "s.step"))
 }
 
 const UNDONE: &str = "
 select step from (
     select s.step, s.created_at from batchwright_step s
     where s.run = $1 and s.step >= $2 and ($3 = '' or s.step < $3)
-        and exists (select from {open} where l.run = s.run and l.step = s.step)
+        and {has_open}
     union all
     select begun.step, null from unnest($4::text[]) as begun (step)
     where not exists (select from batchwright_step s where s.run = $1 and s.step = begun.step and s.renamed_to is null)
@@ -279,7 +319,7 @@ with level as (
     update batchwright_part
     set seq = $5, position = coalesce($6::json, position), source = coalesce($7::json, source), sending = $8::json,
         read = read + $9, written = written + $10, rejected = rejected + $11, in_doubt = in_doubt + $12,
-        output = coalesce($13::json, output), done = $14, saved_at = clock_timestamp()
+        output = coalesce($13::json, output), done = $14, saved_at = clock_timestamp(), settings = coalesce($18::json, settings)
     where run = $1 and step = $2 and part = $3 and owner = $4 and seq = $5 - 1
         and current_setting('batchwright.tx', true) = 'open'
     returning run, step, part
@@ -287,8 +327,8 @@ with level as (
     delete from batchwright_lease l using part, level
     where $14 and is_low and (l.run, l.step, l.part) = (part.run, part.step, part.part)
 ), reject as (
-    insert into batchwright_reject (run, step, part, position, kind, reason)
-    select part.*, x.position::json, x.kind, x.reason from part, unnest($15, $16, $17) as x (position, kind, reason)
+    insert into batchwright_reject (run, step, part, position, kind, reason, item)
+    select part.*, x.position::json, x.kind, x.reason, x.item from part, unnest($15, $16, $17, $19) as x (position, kind, reason, item)
 )
 select exists (select from part), current_setting('batchwright.tx', true) is not distinct from 'open', $14 and not is_low
 from level";
@@ -377,12 +417,14 @@ const ITS: &str = r"run = $1 and (step = $2 or step >= $2 || '[' and step < $2 |
 
 /// Whether a step is there under this name, whether it is done, and whether somebody works on it or inside of it.
 pub(crate) fn state_of_step() -> String {
-    STATE_OF_STEP.replace("{its}", ITS).replace("{open}", OPEN)
+    STATE_OF_STEP
+        .replace("{its}", ITS)
+        .replace("{has_open}", &has_open("$1", "$2"))
 }
 
 const STATE_OF_STEP: &str = "
 select exists (select from batchwright_step where run = $1 and step = $2 and renamed_to is null),
-    not exists (select from {open} where l.run = $1 and l.step = $2),
+    {has_open} is null,
     exists (select from batchwright_lease where {its} and owner <> 0 and until >= clock_timestamp())";
 
 /// Waits for the owners of the parts of a step that are about to commit, and lets none of them do it after this.
@@ -399,8 +441,7 @@ pub(crate) const FAIL: &str =
 
 /// Notes why a step has no result, and those inside of it that are not done either (R4).
 pub(crate) fn fail_all() -> String {
-    let undone = "exists (select from {open} where l.run = s.run and l.step = s.step)"
-        .replace("{open}", OPEN);
+    let undone = has_open("s.run", "s.step");
     format!("update batchwright_step s set failure = $3 where {ITS} and {undone}")
 }
 
@@ -438,30 +479,173 @@ fn micros(time: &str) -> String {
     format!("(extract(epoch from {time}) * 1000000)::bigint")
 }
 
-/// The runs of the job $1, or of all if that is null, only the open ones if $2, and $3 of them at most.
-pub(crate) fn runs() -> String {
+/// What was done in the run `{run}`, and what was left out in it. An item that a step inside of a part has read counts for the step at the
+/// top as well, so only those at the top are added up. But what was set aside in there is not among their counts if the job goes on
+/// without the step around it. So these are counted one by one.
+///
+/// A run that is completed has all of this in its own row, and then `{unknown}` is false. Nothing is read in that case.
+const TOTALS: &str = "(
+    select coalesce(sum(read), 0)::bigint as read, coalesce(sum(written), 0)::bigint as written
+    from batchwright_part where run = {run} and strpos(step, ' > ') = 0 and {unknown}
+) as done cross join lateral (
+    select count(*) filter (where kind <> 'doubt') as rejected, count(*) filter (where kind = 'doubt') as in_doubt
+    from batchwright_reject where run = {run} and {unknown}
+) as aside cross join lateral (
+    select count(*)::int as left_out from batchwright_step where run = {run} and failure is not null and {unknown}
+) as ended";
+
+/// The numbers of the run `r`, from its own row or from [`TOTALS`].
+const ITS_TOTALS: &str = "coalesce(r.read, done.read), coalesce(r.written, done.written), coalesce(r.rejected, aside.rejected),
+    coalesce(r.in_doubt, aside.in_doubt), coalesce(r.left_out, ended.left_out)::bigint";
+
+/// For the run `r`. One that is completed has its numbers, unless an older version has done that.
+fn totals_of_r() -> String {
+    TOTALS
+        .replace("{run}", "r.run")
+        .replace("{unknown}", "r.rejected is null")
+}
+
+/// What was done in the run $1, and what was left out in it.
+pub(crate) fn totals() -> String {
+    let totals = totals_of_r();
+    format!(
+        "select {ITS_TOTALS} from batchwright_run r cross join lateral {totals} where r.run = $1"
+    )
+}
+
+/// Marks the run $1 as completed, with the value $2.
+pub(crate) fn complete() -> String {
+    let totals = TOTALS.replace("{run}", "$1").replace("{unknown}", "true");
+    format!(
+        "update batchwright_run set state = 'completed', value = $2::json, ended_at = clock_timestamp(), read = done.read,
+            written = done.written, rejected = aside.rejected, in_doubt = aside.in_doubt, left_out = ended.left_out
+        from {totals} where run = $1"
+    )
+}
+
+/// The runs that are like this. What is asked for is in the text, because one statement for all questions would be as slow as the
+/// slowest of them. $1 is the job, $2 the key, $3 for how many seconds nobody may have worked on it, $4 how many seconds ago it has to
+/// have ended, $5 how many there are at most, and $6 how many seconds ago it can have been completed at most.
+pub(crate) fn runs(query: &RunQuery) -> String {
+    let (is_alive, state) = (is_alive!(), query.is_open().then_some("state = 'open'"));
+    // It is as old as its last sign of life, and one that nobody has started is as old as the run. A start that was refused has not worked.
+    let idle = query.idle_for().map(|_| {
+        concat!(
+            "created_at <= clock_timestamp() - make_interval(secs => $3) and not exists (
+                select from batchwright_start b where b.run = r.run and b.ending is distinct from 'refused'
+                    and (",
+            is_alive!(),
+            " or greatest(b.seen_at, b.ended_at) > clock_timestamp() - make_interval(secs => $3))
+            )"
+        )
+    });
+    // An older version has completed it without its numbers.
+    let unclean = "state = 'completed' and (
+        coalesce(rejected + in_doubt > 0, exists (select from batchwright_reject x where x.run = r.run))
+        or coalesce(left_out > 0, exists (select from batchwright_step s where s.run = r.run and s.failure is not null))
+    )";
+    let these = [
+        query.of_job().map(|_| "job = $1"),
+        query.of_key().map(|_| "key = $2"),
+        state,
+        idle,
+        query.is_unclean().then_some(unclean),
+        query.completed_for().map(
+            |_| "state = 'completed' and ended_at >= clock_timestamp() - make_interval(secs => $6)",
+        ),
+        query
+            .ended_for()
+            .map(|_| "ended_at < clock_timestamp() - make_interval(secs => $4)"),
+    ];
+    let these: Vec<_> = these.into_iter().flatten().chain(["true"]).collect();
+    with_details(&these.join(" and "), "run desc", is_alive)
+}
+
+/// The last round of the run with the job $1 and the key $2, like an answer to [`runs`].
+pub(crate) fn find() -> String {
+    with_details("job = $1 and key = $2", "round desc", is_alive!())
+}
+
+/// The first $5 of these runs, with their starts and what was done in them.
+fn with_details(these: &str, order: &str, is_alive: &str) -> String {
     let times = [
         "r.created_at",
         "r.ended_at",
         "s.began_at",
         "s.seen_at",
         "s.ended_at",
+        "r.unblocked_at",
     ];
-    let [created, ended, start_began, start_seen, start_ended] = times.map(micros);
+    let [
+        created,
+        ended,
+        start_began,
+        start_seen,
+        start_ended,
+        unblocked,
+    ] = times.map(micros);
+    let totals = totals_of_r();
+    format!(
+        "select r.run, r.job, r.key, r.round, r.state, r.params::text, r.value::text, {created}, {ended}, {ITS_TOTALS}, a.at_work, a.starts,
+            s.start, s.host, {start_began}, {start_seen}, {start_ended}, s.is_alive, s.ending, s.failure, {unblocked}
+        from (select * from batchwright_run r where {these} order by {order} limit $5) as r
+        cross join lateral (
+            select count(*) as starts, count(*) filter (where {is_alive}) as at_work from batchwright_start b where b.run = r.run
+        ) as a left join lateral (
+            select *, {is_alive} as is_alive from batchwright_start b where b.run = r.run
+            order by is_alive desc, case when {is_alive} then seen_at end desc, began_at desc, start desc limit 1
+        ) as s on true cross join lateral {totals}
+        order by r.{order}"
+    )
+}
+
+/// The starts of the run $1, the last one first, and $2 at most.
+pub(crate) fn starts() -> String {
+    let [began, seen, ended] = ["began_at", "seen_at", "ended_at"].map(micros);
     let is_alive = is_alive!();
     format!(
-        "select r.run, r.job, r.key, r.round, r.state, r.params::text, r.value::text, {created}, {ended},
-            s.host, {start_began}, {start_seen}, {start_ended}, s.is_alive,
-            s.ending, s.failure
-        from (
-            select * from batchwright_run where ($1::text is null or job = $1) and (not $2 or state = 'open')
-            order by run desc limit $3
-        ) as r left join lateral (
-            select *, {is_alive} as is_alive from batchwright_start b where b.run = r.run
-            order by began_at desc, start desc limit 1
-        ) as s on true
-        order by r.run desc"
+        "select start, host, {began}, {seen}, {ended}, {is_alive}, ending, failure from batchwright_start b where run = $1
+        order by b.began_at desc, start desc limit $2"
     )
+}
+
+/// What the starts $1 have done for their steps.
+pub(crate) fn works() -> String {
+    let [began, seen, ended] = ["began_at", "seen_at", "ended_at"].map(micros);
+    format!(
+        "select start, step, {began}, {seen}, {ended}, ending, failure, parts::bigint, read, written, rejected, in_doubt, chunks, tries,
+            read_ms, work_ms, write_ms, save_ms, wait_ms
+        from batchwright_work w where start = any($1) order by w.began_at, step"
+    )
+}
+
+/// Writes down what the start $2 of the run $1 has done for the steps $3, unless it has ended or the run does not know it. A row that is
+/// there gets the new numbers, but the start has come to the step when it did so the first time.
+pub(crate) const NOTE: &str = "
+insert into batchwright_work (
+    run, start, step, began_at, seen_at, ended_at, ending, failure, parts, read, written, rejected, in_doubt, chunks, tries,
+    read_ms, work_ms, write_ms, save_ms, wait_ms
+)
+select b.run, b.start, x.step, clock_timestamp() - make_interval(secs => x.began), clock_timestamp(),
+    clock_timestamp() - make_interval(secs => x.ended), x.ending, x.failure, x.parts, x.read, x.written, x.rejected, x.in_doubt,
+    x.chunks, x.tries, x.read_ms, x.work_ms, x.write_ms, x.save_ms, x.wait_ms
+from batchwright_start b, unnest(
+    $3, $4::float8[], $5::float8[], $6::text[], $7::text[], $8::int[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
+    $13::bigint[], $14::bigint[], $15::bigint[], $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[]
+) as x (
+    step, began, ended, ending, failure, parts, read, written, rejected, in_doubt, chunks, tries, read_ms, work_ms, write_ms, save_ms,
+    wait_ms
+)
+where b.start = $2 and b.run = $1 and b.ended_at is null
+order by x.step
+on conflict (start, step) do update set seen_at = excluded.seen_at, ended_at = excluded.ended_at, ending = excluded.ending,
+    failure = excluded.failure, parts = excluded.parts, read = excluded.read, written = excluded.written, rejected = excluded.rejected,
+    in_doubt = excluded.in_doubt, chunks = excluded.chunks, tries = excluded.tries, read_ms = excluded.read_ms,
+    work_ms = excluded.work_ms, write_ms = excluded.write_ms, save_ms = excluded.save_ms, wait_ms = excluded.wait_ms";
+
+/// What time it is for the server.
+pub(crate) fn now() -> String {
+    format!("select {}", micros("clock_timestamp()"))
 }
 
 /// The steps of the run $1. A part is given up if its owners vanished $2 times.
@@ -470,11 +654,14 @@ pub(crate) fn steps() -> String {
     let vanished = VANISHED.replace("{inside}", INSIDE).replace("$4", "0");
     format!(
         "select s.step, s.parts::bigint, s.failure, {created}, p.done, p.read, p.written, p.rejected, p.in_doubt, {saved},
-            l.owned, l.given_up
+            l.owned, l.given_up, p.files::text
         from batchwright_step s cross join lateral (
             select count(*) filter (where done) as done, coalesce(sum(read), 0)::bigint as read,
                 coalesce(sum(written), 0)::bigint as written, coalesce(sum(rejected), 0)::bigint as rejected,
-                coalesce(sum(in_doubt), 0)::bigint as in_doubt, max(saved_at) as saved_at
+                coalesce(sum(in_doubt), 0)::bigint as in_doubt, max(saved_at) as saved_at,
+                json_agg(json_build_array(part, sending) order by part) filter (
+                    where not done and sending -> 'file' is not null
+                ) as files
             from batchwright_part where run = s.run and step = s.step
         ) as p cross join lateral (
             select count(*) filter (where is_owned) as owned,
@@ -492,7 +679,7 @@ pub(crate) fn steps() -> String {
 pub(crate) fn rejects() -> String {
     let created = micros("created_at");
     format!(
-        "select step, part, position::text, kind, reason, {created} from batchwright_reject
+        "select step, part, position::text, kind, reason, {created}, item from batchwright_reject
         where run = $1 order by id offset $2 limit $3"
     )
 }

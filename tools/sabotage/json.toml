@@ -1,0 +1,75 @@
+# Changes to json.rs, and to how serde_json reads numbers, for tools/sabotage.py.
+
+[[change]]
+rule = 'R3'
+what = 'an infinite number among the parameters is kept as nothing'
+file = 'crates/batchwright/src/json.rs'
+find = '''
+    check(value)?;
+    serde_json::to_value(value)'''
+replace = '    serde_json::to_value(value)'
+test = 'batchwright-testkit::runs::r3_parameters_that_cannot_be_kept_are_refused'
+
+[[change]]
+rule = 'R7'
+what = 'a result that cannot be read back is stored all the same'
+file = 'crates/batchwright/src/json.rs'
+find = 'Ok(there_and_back(value)?.0)'
+replace = 'checked(value)'
+test = 'batchwright-testkit::steps::r7_a_result_that_cannot_be_read_back_is_refused'
+
+[[change]]
+rule = 'R7'
+what = 'a result is read back from its text, which the next start does not have'
+file = 'crates/batchwright/src/json.rs'
+find = '''
+    let back: Value = serde_json::from_str(&stored.to_string())?;
+    Ok((stored, serde_json::from_value(back)?))'''
+replace = '''
+    let back = serde_json::from_str(&stored.to_string())?;
+    Ok((stored, back))'''
+test = 'batchwright-testkit::steps::r7_a_result_that_cannot_be_read_back_is_refused'
+
+[[change]]
+rule = 'R7'
+what = 'a number changes on its way through the database'
+file = 'Cargo.toml'
+find = 'features = ["float_roundtrip", "raw_value"] }'
+replace = 'features = ["raw_value"] }'
+test = 'batchwright::postgres::r2_a_completed_run_keeps_its_value'
+
+[[change]]
+rule = 'R22'
+what = 'an item in doubt is a new one if the fields of its position have another order'
+file = 'crates/batchwright/src/json.rs'
+find = 'fields.sort_by_key(|(name, _)| *name);'
+replace = 'fields.sort_by_key(|(name, _)| name.is_empty());'
+test = 'batchwright-testkit::sending::r22_an_item_in_doubt_is_found_whatever_order_its_fields_have'
+
+[[change]]
+rule = 'R22'
+what = 'a note can be deeper than anybody can read'
+file = 'crates/batchwright/src/json.rs'
+find = 'const DEEPEST: usize = 100;'
+replace = 'const DEEPEST: usize = 126;'
+test = 'batchwright-testkit::sending::r22_the_note_can_be_read_whatever_the_positions_are'
+
+[[change]]
+rule = 'R26'
+what = 'a position that comes back as another one is saved'
+file = 'crates/batchwright/src/json.rs'
+find = 'match back == *position {'
+replace = 'match back == *position || true {'
+test = 'batchwright-testkit::sources::r26_a_position_that_comes_back_as_another_one_ends_the_step_wherever_it_is'
+
+[[change]]
+rule = 'R26'
+what = 'a position is read back from its text, which the next start does not have'
+file = 'crates/batchwright/src/json.rs'
+find = '''
+    let back: Value = serde_json::from_str(&stored.to_string())?;
+    Ok((stored, serde_json::from_value(back)?))'''
+replace = '''
+    let back = serde_json::from_str(&stored.to_string())?;
+    Ok((stored, back))'''
+test = 'batchwright-testkit::sources::r26_a_position_that_the_next_start_could_not_read_ends_the_step'

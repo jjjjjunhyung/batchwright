@@ -1,0 +1,135 @@
+# Changes to progress.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears how far a start has come'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+                its.tells_how_far(&mut before);
+'''
+replace = '''
+                before.clear();
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'a start that waits for another process says that it is at work'
+file = 'crates/batchwright/src/progress.rs'
+find = 'if !is_called && !self.works_on(&step) {'
+replace = 'if !is_called && false {'
+test = 'batchwright-testkit::events::r32_a_start_that_waits_is_not_at_work'
+
+[[change]]
+rule = 'R32'
+what = 'the speed of a step is that since its beginning'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+            before.insert(step, (read, now));
+'''
+replace = '''
+            drop((step, read));
+'''
+test = 'batchwright-testkit::events::r32_a_start_says_how_far_it_has_come'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears that nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'let look = Instant::now() + its.tells_what_is_quiet();'
+replace = 'let look = Instant::now() + EVERY;'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'
+
+[[change]]
+rule = 'R32'
+what = 'one hears all the time that nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'lock(&part.told).replace(since) == Some(since)'
+replace = 'lock(&part.told).replace(since).is_some_and(|_| false)'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'
+
+[[change]]
+rule = 'R32'
+what = 'one hears of each part around the one for which nothing is saved'
+file = 'crates/batchwright/src/progress.rs'
+find = 'if is_around || lock'
+replace = 'if false && is_around || lock'
+test = 'batchwright-testkit::events::r32_a_start_says_that_nothing_was_saved_for_a_while'
+
+[[change]]
+rule = 'R38'
+what = 'a watch that panics is called again and again'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+            self.is_unwatched.store(true, Relaxed);
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_a_watch_that_panics_is_not_called_any_more'
+
+[[change]]
+rule = 'R38'
+what = 'a watch that panics ends the part'
+file = 'crates/batchwright/src/progress.rs'
+find = 'let told = catch_unwind(AssertUnwindSafe(|| watch(&progress)));'
+replace = 'let told: Result<(), Box<dyn std::any::Any + Send>> = Ok(watch(&progress));'
+test = 'batchwright-testkit::history::r38_a_watch_that_panics_is_not_called_any_more'
+
+[[change]]
+rule = 'R38'
+what = 'nobody hears how often something was tried again'
+file = 'crates/batchwright/src/progress.rs'
+find = 'more.times.tries = 1;'
+replace = 'more.times.tries = 0;'
+test = 'batchwright-testkit::history::r38_whoever_adds_the_numbers_up_has_all_that_was_done'
+
+[[change]]
+rule = 'R38'
+what = 'a row that could not be written does not come again'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+        self.steps.not_noted(&work);
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_a_row_that_could_not_be_written_comes_again'
+
+[[change]]
+rule = 'R38'
+what = 'each error of the history is a warning'
+file = 'crates/batchwright/src/progress.rs'
+find = 'if !self.has_told_of_history.swap(true, Relaxed) {'
+replace = 'if self.has_told_of_history.swap(true, Relaxed) || true {'
+test = 'batchwright-testkit::history::r38_nothing_depends_on_the_history'
+
+[[change]]
+rule = 'R38'
+what = 'what cannot work is tried with each heartbeat'
+file = 'crates/batchwright/src/progress.rs'
+find = '''
+            self.is_forgotten.store(true, Relaxed);
+'''
+replace = ''
+test = 'batchwright-testkit::history::r38_nothing_depends_on_the_history'
+
+[[change]]
+rule = 'R38'
+what = 'the end of a start waits for the history'
+file = 'crates/batchwright/src/progress.rs'
+find = 'let noted = timeout(limit, noted).await;'
+replace = 'let noted = timeout(limit * 20, noted).await;'
+test = 'batchwright-testkit::history::r38_nothing_depends_on_the_history'
+
+[[change]]
+rule = 'R38'
+what = 'an older row can come last'
+file = 'crates/batchwright/src/progress.rs'
+find = 'let _one = self.noting.lock().await;'
+replace = 'let _one = self.noting.try_lock();'
+test = 'batchwright-testkit::history::r38_the_last_row_is_the_newest_one'
+
+[[change]]
+rule = 'R31'
+what = 'the function that watches the job gets the key that others see'
+file = 'crates/batchwright/src/progress.rs'
+find = 'key: self.key.clone(),'
+replace = 'key: crate::shared::shown(&self.mask_data, &self.key),'
+test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'

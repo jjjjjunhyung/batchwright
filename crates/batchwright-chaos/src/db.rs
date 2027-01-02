@@ -41,12 +41,41 @@ pub trait Db: Clone + Send + Sync + 'static {
 
     /// The transactions that the processes of a case have left open, each by a name of its own. They
     /// can hold up others until the server ends them.
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>>;
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>>;
 
     /// Ends the connections of this name, or those of all processes.
     async fn end_connections(&self, name: Option<&str>) -> Result<()>;
     /// What the database is doing for a case, for a person to read.
     async fn look(&self, case: &Case) -> Result<String>;
+
+    /// The address of the database that the tests use on this server.
+    #[cfg(test)]
+    async fn for_tests(server: &str) -> Result<String> {
+        Ok(server.to_owned())
+    }
+}
+
+/// A transaction that a process has left open.
+#[derive(Debug)]
+pub struct Left {
+    /// The name of the process, as its connections have it.
+    pub by: String,
+    /// What the database says about it.
+    pub about: String,
+    /// Whether it can have only begun, which is in nobody's way. Then the database does not say more, and the log of the process has to.
+    pub may_have_only_begun: bool,
+}
+
+impl Left {
+    /// From a name for it, that of the process and what the database says, if that only shows transactions in which something was done.
+    pub fn of((name, by, about): (String, String, String)) -> (String, Self) {
+        let left = Left {
+            by,
+            about,
+            may_have_only_begun: false,
+        };
+        (name, left)
+    }
 }
 
 /// What the tables of the engine say about a run.
@@ -88,10 +117,10 @@ pub fn counts(read: i64, written: i64, rejected: i64, in_doubt: i64) -> Counts {
     counts
 }
 
-/// For the parent, whose own connections can be ended as well.
+/// For the parent, whose own connections can be ended as well. Somebody can also have ended the server, which takes its time until it is back.
 pub async fn insist<T>(mut ask: impl AsyncFnMut() -> Result<T>) -> Result<T> {
     let mut last: Option<BoxError> = None;
-    for _ in 0..40 {
+    for _ in 0..240 {
         match tokio::time::timeout(Duration::from_secs(10), ask()).await {
             Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(e)) => last = Some(e),

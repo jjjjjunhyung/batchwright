@@ -313,3 +313,13 @@ async fn spring_5686_a_retry_does_not_go_past_the_limit() {
         assert!(!first.get());
     }
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        spring_5210_looking_for_the_bad_item_writes_nothing_twice
+        spring_5361_a_rejected_item_does_not_spoil_the_ones_after_it
+        spring_5558_a_failure_while_looking_for_the_bad_item_loses_nothing
+        spring_5686_a_retry_does_not_go_past_the_limit
+    }
+}
