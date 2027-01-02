@@ -238,6 +238,15 @@ impl<S: Store> Store for Traced<S> {
         self.0.has_savepoints()
     }
 
+    fn begin_with_savepoint<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<S::Tx>> {
+        Box::pin(async move {
+            let going = LOG.begin("begin_with_savepoint", part(claim));
+            let tx = self.0.begin_with_savepoint(claim).await;
+            going.end(tx.as_ref().map(|_| ()));
+            tx
+        })
+    }
+
     fn savepoint<'a>(&'a self, tx: &'a mut S::Tx) -> Fut<'a, Result<(), CommitError>> {
         traced("savepoint", "", self.0.savepoint(tx))
     }
