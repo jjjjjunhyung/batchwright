@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
 
 pub use ahead::{Ahead, AheadReader};
 pub use compute::{Compute, ComputeReader};
@@ -216,7 +215,7 @@ where
     R: Future<Output = Result<Vec<T>>>,
 {
     Pages {
-        name: name.into().into(),
+        name: name.into(),
         fetch,
         key,
         of: None,
@@ -226,7 +225,7 @@ where
 /// Made by [`pages`].
 #[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Pages<T, K, F> {
-    name: Arc<str>,
+    name: String,
     fetch: F,
     key: fn(&T) -> K,
     /// What the query asks for, in words.
@@ -257,7 +256,7 @@ impl<T, K, F> Pages<T, K, F> {
 impl<T, K, F: Clone> Clone for Pages<T, K, F> {
     fn clone(&self) -> Self {
         Pages {
-            name: Arc::clone(&self.name),
+            name: self.name.clone(),
             fetch: self.fetch.clone(),
             key: self.key,
             of: self.of.clone(),
@@ -341,7 +340,7 @@ where
     const SURE: bool = true;
 
     async fn describe(&self) -> Result<Value> {
-        Ok(json!({ "key": &*self.name }))
+        Ok(json!({ "key": self.name }))
     }
 
     fn settings(&self) -> Value {
