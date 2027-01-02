@@ -134,6 +134,9 @@ class Documents(unittest.TestCase):
             for name in ["MySQL", "MariaDB"]:
                 for version in re.findall(rf"\b{name} (\d+\.\d+)", text):
                     self.assertIn(version, tested[name], path)
+        kubernetes = one(r"rancher/k3s:v(\d+\.\d+)", read(ROOT / "examples/cronjob/k8s/try.sh"))
+        for path in [ROOT / "docs/production.md", ROOT / "examples/README.md"]:
+            self.assertEqual(one(r"Kubernetes (\d+\.\d+)", read(path)), kubernetes, path)
         for page in [ROOT / "README.md", CRATE / "src/lib.rs"]:
             row = one(r"(?m)^\| `mysql` \|(.*?)through", self.pages[page])
             self.assertEqual(set(re.findall(r"\d+\.\d+", row)), tested["MySQL"] | tested["MariaDB"], page)

@@ -6,5 +6,5 @@
   job of Spring Batch in Java and here.
 - [A page for production](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/production.md), for whoever looks
   after the jobs or their database: the rights of a role, PgBouncer and other proxies, TLS, connections, alarms,
-  backups, a failover and wrong clocks. All of it was tried.
+  backups, a failover and wrong clocks. It says with which versions it was tried.
 - The examples of the README, of the guide and of the functions are run on real databases by the tests, so they work.

@@ -5,8 +5,8 @@ is in [the chapter about running a job](https://docs.rs/batchwright/latest/batch
 its signals, a program that makes up for the nights that were missed, and what to do on the morning after a failure.
 This page is about everything around the program.
 
-All of it was tried, with PostgreSQL 18.7, MySQL 8.4.13, MariaDB 11.8.10 and MongoDB 6.0. Where something was tried with
-one of them only, or with another version, it says so.
+It was tried with PostgreSQL 18.7, MySQL 8.4.13, MariaDB 11.8.10 and MongoDB 6.0. Where something was tried with one of
+them only, with another version, or not at all, it says so.
 
 ## Before the first night
 
@@ -126,8 +126,8 @@ come from, and how many a job needs.
 
 The guide has [a CronJob](https://docs.rs/batchwright/latest/batchwright/guide/running/#a-cronjob) to copy. [The example
 `cronjob`](../examples/cronjob) is a whole one: the program, its image, the user with few rights, and [a
-script](../examples/cronjob/k8s/try.sh) that starts a Kubernetes in a container, takes the machine and the database away
-in the middle, and looks at what becomes of the job. These belong together:
+script](../examples/cronjob/k8s/try.sh) that starts a Kubernetes 1.37 in a container, takes the machine and the database
+away in the middle, and looks at what becomes of the job. These belong together:
 
 | | |
 |---|---|
@@ -211,7 +211,7 @@ process went on there, and at the end each of the 1.5 million rows was there onc
 But nobody can take back what went out in that time. The database does not know of it any more, so it goes out again. If
 this must not happen, let the database wait for the standby at each commit, in PostgreSQL with
 `synchronous_standby_names`. In the same trial nothing was lost then. In MongoDB each save waits for the majority of the
-servers by itself.
+servers by itself. But a failover of MongoDB, MySQL or MariaDB was not tried.
 
 Do not let a job read from a standby that is behind. A row that is not there yet is passed over, and nobody notices.
 
