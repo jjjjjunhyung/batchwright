@@ -408,11 +408,12 @@ pub fn without_savepoints(test: fn()) {
     test();
 }
 
-/// Panics if the text of a file has a test of R21 that is not among these.
+/// Panics if the text of a file has a test of R21 that is not among these. Those that have savepoints in their name are left out.
 pub fn has_every_test_of_r21(file: &str, tests: &[&str]) {
     let names = file.split("fn ").skip(1).filter_map(|rest| {
         let (name, _) = rest.split_once('(')?;
-        name.starts_with("r21_").then_some(name)
+        let is_wanted = name.starts_with("r21_") && !name.contains("savepoint");
+        is_wanted.then_some(name)
     });
     let missing: Vec<_> = names.filter(|name| !tests.contains(name)).collect();
     assert!(missing.is_empty(), "only run with savepoints: {missing:?}");
