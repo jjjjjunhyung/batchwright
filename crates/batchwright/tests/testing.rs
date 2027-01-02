@@ -303,7 +303,7 @@ async fn r39_finds_a_clock_in_the_key() {
     has(&found.await, &["left: [1, 2, 1, 2, 3, 4, 5]", when]);
 }
 
-/// The crash comes to the same place, although that has another name each time.
+/// The crash comes to the same place, although that has another name each time. The text has the name that it had then.
 #[tokio::test(start_paused = true)]
 async fn r39_finds_a_clock_in_the_name_of_a_step() {
     let found = found(async |crash| {
@@ -315,11 +315,14 @@ async fn r39_finds_a_clock_in_the_name_of_a_step() {
         let _ = crash.run(async || start(&store, job).await).await?;
         Ok(())
     });
-    let (why, when) = (
-        "is new to this run, but an earlier start left step `load ",
-        "was added to the run.",
+    let (found, why) = (
+        found.await,
+        "is new to this run, but an earlier start left step ",
     );
-    has(&found.await, &[why, when]);
+    let step = found.split_once(why).expect("something else").1;
+    let step = step.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    let when = format!("the process died right after {step} was added to the run.");
+    has(&found, &["step `load ", &when]);
 }
 
 /// The input goes away although the step has not come to its end. No crash shows that, because after one nothing of the program goes on.

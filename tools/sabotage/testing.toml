@@ -383,3 +383,35 @@ replace = '''
         yield_now().await;
 '''
 test = 'batchwright::testing::r39_finds_a_run_that_takes_the_half_for_all'
+
+[[change]]
+rule = 'R39'
+what = 'a crash is called what was planned, and not what has come about'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            Plan::Trouble(Trouble { fault, .. }) => Some(Trouble { fault: *fault, at }),
+'''
+replace = '''
+            Plan::Trouble(planned) => Some(planned.clone()).filter(|_| at.start > 0),
+'''
+test = 'batchwright::testing::r39_finds_a_clock_in_the_name_of_a_step'
+
+[[change]]
+rule = 'R39'
+what = 'chunks can be asked for none at all'
+file = 'crates/batchwright/src/testing.rs'
+find = 'if chunks == 0 {'
+replace = 'if chunks == u64::MAX {'
+test = 'batchwright::testing::r39_chunks_says_what_goes_wrong'
+
+[[change]]
+rule = 'R39'
+what = 'the crashes come in the order of the moments, and not the easiest to understand first'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        some.sort_by_key(|trouble| trouble.fault);
+'''
+replace = '''
+        some.sort_by_key(|trouble| trouble.at.start);
+'''
+test = 'batchwright::testing::r39_something_goes_wrong_at_every_moment'
