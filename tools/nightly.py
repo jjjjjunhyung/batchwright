@@ -254,16 +254,15 @@ class MySQL:
     address = PostgreSQL.address
 
     def call(self, program, *args, **how):
-        user = [f"--user={self.parts.username or 'root'}", *self.options]
-        password = {"MYSQL_PWD": urllib.parse.unquote(self.parts.password or "")}
+        args = [f"--user={self.parts.username or 'root'}", *self.options, *args]
+        # The client programs look for the password there.
+        env = {**os.environ, "MYSQL_PWD": urllib.parse.unquote(self.parts.password or "")}
         if self.container:
             # Inside it the server has its usual port.
-            names = [part for name in password for part in ("-e", name)]
-            command = ["docker", "exec", "-i", *names, self.container, program, *user, *args]
+            command = ["docker", "exec", "-i", "-e", "MYSQL_PWD", self.container, program, *args]
         else:
-            place = [f"--host={self.server[0]}", f"--port={self.server[1]}", "--protocol=tcp"]
-            command = [program, *place, *user, *args]
-        return subprocess.run(command, check=True, env={**os.environ, **password}, **how)
+            command = [program, f"--host={self.server[0]}", f"--port={self.server[1]}", "--protocol=tcp", *args]
+        return subprocess.run(command, check=True, env=env, **how)
 
     def ask(self, sql, database=DATABASE):
         """The rows of an answer. None of these texts has a tab or the end of a line in it."""
