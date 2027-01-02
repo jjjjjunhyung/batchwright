@@ -194,7 +194,7 @@ a step of its own.
 | Feature | Database |
 |---|---|
 | `postgres` | PostgreSQL 13 to 19, through [sqlx](https://crates.io/crates/sqlx) 0.9. Needs Rust 1.94 |
-| `mysql` | MySQL 8.4 and MariaDB 11.8, also through sqlx 0.9. Needs Rust 1.94 |
+| `mysql` | MySQL 8.4 and 9.7, and MariaDB 11.8 and 12.3, also through sqlx 0.9. Needs Rust 1.94 |
 | `mongodb` | MongoDB 6.0 to 9.0 with transactions, so a replica set or a sharded cluster, through the [official driver](https://crates.io/crates/mongodb) 3. Needs Rust 1.94.1 |
 | none | the memory of the program, with `batchwright::memory`. For tests, and for jobs that nobody has to carry on after a crash. Needs Rust 1.85 |
 

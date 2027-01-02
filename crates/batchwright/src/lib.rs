@@ -104,7 +104,7 @@
 //! | Feature | | Needs |
 //! |---|---|---|
 //! | `postgres` | keeps the runs in PostgreSQL 13 to 19, through sqlx 0.9: [`postgres`] | Rust 1.94 |
-//! | `mysql` | the same in MySQL 8.4 or MariaDB 11.8, also through sqlx 0.9: [`mysql`] | Rust 1.94 |
+//! | `mysql` | the same in MySQL 8.4 and 9.7 or MariaDB 11.8 and 12.3, also through sqlx 0.9: [`mysql`] | Rust 1.94 |
 //! | `mongodb` | the same in MongoDB 6.0 to 9.0, through the official driver 3: [`mongodb`] | Rust 1.94.1 |
 //! | `csv`, on by default | reads files with delimiters, and those whose columns have a fixed width. The other formats need no feature | Rust 1.85 |
 //! | `signal`, on by default | [`Job::stop_on_signals`] | Rust 1.85 |
