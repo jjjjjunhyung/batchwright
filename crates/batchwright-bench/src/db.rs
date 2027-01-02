@@ -28,7 +28,11 @@ pub trait Db: Clone + Send + Sync + 'static {
     /// Which database this is, as its address begins.
     const SCHEME: &str;
 
-    async fn connect(address: &str) -> Result<Self>;
+    /// Everything is in a database with this name. It is made on the server with this address if it is not there.
+    async fn connect(address: &str, name: &str) -> Result<Self>;
+    /// Removes the database with all that is in it.
+    #[cfg(test)]
+    async fn remove(self) -> Result<()>;
     fn store(&self) -> &Self::Store;
     fn link(tx: &mut Self::Tx) -> &mut Self::Link;
     async fn hand(&self) -> Result<Self::Hand>;

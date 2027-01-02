@@ -7,8 +7,8 @@
 //!
 //! The address is that of any database, such as `postgres://postgres:secret@127.0.0.1:5432/postgres`,
 //! `mysql://root@127.0.0.1:3306/mysql` (also for MariaDB) or `mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs`. This
-//! makes the schema `bench` there, and in the others the database `batchwright_bench`. For numbers that somebody reads the server has to
-//! wait for the disk at each commit, as servers do unless told otherwise: `WAIT_FOR_DISK=1 tools/databases.sh` starts such ones.
+//! makes the database `batchwright_bench` on that server. For numbers that somebody reads the server has to wait for the disk at each
+//! commit, as servers do unless told otherwise: `WAIT_FOR_DISK=1 tools/databases.sh` starts such ones.
 //!
 //! The job and the loop take turns, so that whatever else the computer does holds up both. This prints a table for the README, with
 //! the middle one of the times, and between which two the middle half of them lies. With `--json` all single times go to a file. With
@@ -147,7 +147,7 @@ async fn compare() -> Result<bool> {
 }
 
 async fn measure<D: Db>(options: &Options) -> Result<Results> {
-    let db = D::connect(&options.address).await?;
+    let db = D::connect(&options.address, "batchwright_bench").await?;
     let database = db.name().await?;
     let sizes = Sizes::USUAL;
     let mut bench = Bench::new(db, sizes).await?;
@@ -236,14 +236,21 @@ mod tests {
             calls: 130,
             parts: 20,
         };
-        let db = D::connect(&address).await.expect("the server is there");
-        let mut bench = Bench::new(db, sizes).await.expect("the tables are made");
+        // Others can run the same tests on this server.
+        let name = batchwright_testkit::conformance::new_name();
+        let db = D::connect(&address, &name);
+        let db = db.await.expect("the server is there");
+        let mut bench = Bench::new(db.clone(), sizes)
+            .await
+            .expect("the tables are made");
         for case in Case::ALL {
             for is_job in [false, true] {
                 let measured = bench.measure(case, is_job).await;
-                measured.unwrap_or_else(|e| panic!("{case:?}, as a job: {is_job}: {e}"));
+                measured.unwrap_or_else(|e| panic!("{case:?}, as a job: {is_job}: {e:?}"));
             }
         }
+        drop(bench);
+        db.remove().await.expect("the database is removed");
     }
 
     #[tokio::test]

@@ -3,13 +3,12 @@
 use crate::db::{Db, Hand, REFUSED, Row};
 use batchwright::postgres::{Pg, PgTx, pool_options, rows};
 use batchwright::{Result, Source};
-use sqlx::postgres::{PgConnection, PgPool, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgRow};
 use sqlx::{AssertSqlSafe as Sql, Connection as _, FromRow, Row as _};
 
-/// Everything is in a schema of its own, `bench`, so that nothing else in the database is touched.
 #[derive(Clone)]
 pub struct Postgres {
-    address: String,
+    options: PgConnectOptions,
     store: Pg,
 }
 
@@ -65,12 +64,32 @@ impl Db for Postgres {
 
     const SCHEME: &str = "postgres";
 
-    async fn connect(address: &str) -> Result<Self> {
-        let pool = pool_options().max_connections(10).connect(address).await?;
+    async fn connect(address: &str, name: &str) -> Result<Self> {
+        let options: PgConnectOptions = address.parse()?;
+        let mut server = PgConnection::connect_with(&options).await?;
+        let there = sqlx::query("select from pg_database where datname = $1").bind(name);
+        if there.fetch_optional(&mut server).await?.is_none() {
+            sqlx::raw_sql(Sql(format!("create database {name}")))
+                .execute(&mut server)
+                .await?;
+        }
+        let options = options.database(name);
+        let pool = pool_options().max_connections(10);
+        let pool = pool.connect_with(options.clone()).await?;
         Ok(Postgres {
-            address: address.into(),
-            store: Pg::new(pool).schema("bench"),
+            options,
+            store: Pg::new(pool),
         })
+    }
+
+    #[cfg(test)]
+    async fn remove(self) -> Result<()> {
+        let name = self.options.get_database().expect("it has one");
+        let drop = Sql(format!("drop database {name} with (force)"));
+        let options = self.options.clone().database("postgres");
+        let mut server = PgConnection::connect_with(&options).await?;
+        sqlx::raw_sql(drop).execute(&mut server).await?;
+        Ok(())
     }
 
     fn store(&self) -> &Pg {
@@ -82,7 +101,8 @@ impl Db for Postgres {
     }
 
     async fn hand(&self) -> Result<Connection> {
-        Ok(Connection(PgConnection::connect(&self.address).await?))
+        let connection = PgConnection::connect_with(&self.options).await?;
+        Ok(Connection(connection))
     }
 
     async fn name(&self) -> Result<String> {
@@ -94,16 +114,16 @@ impl Db for Postgres {
 
     async fn prepare(&self, source: &[Row]) -> Result<()> {
         self.store.prepare().await?;
-        let tables = "drop table if exists bench.source;
-            create table bench.source (id bigint primary key, amount bigint not null)";
+        let tables = "drop table if exists source;
+            create table source (id bigint primary key, amount bigint not null)";
         sqlx::raw_sql(tables).execute(self.pool()).await?;
         let (ids, amounts) = columns(source);
-        sqlx::query("insert into bench.source select * from unnest($1::bigint[], $2::bigint[])")
+        sqlx::query("insert into source select * from unnest($1::bigint[], $2::bigint[])")
             .bind(ids)
             .bind(amounts)
             .execute(self.pool())
             .await?;
-        sqlx::raw_sql("vacuum analyze bench.source")
+        sqlx::raw_sql("vacuum analyze source")
             .execute(self.pool())
             .await?;
         Ok(())
@@ -111,10 +131,10 @@ impl Db for Postgres {
 
     async fn clear(&self) -> Result<()> {
         let sql = format!(
-            "drop table if exists bench.written, bench.place, bench.bad;
-             create table bench.written (id bigint primary key, amount bigint not null check (amount <> {REFUSED}));
-             create table bench.place (what text primary key, at bigint not null);
-             create table bench.bad (id bigint primary key, reason text not null)"
+            "drop table if exists written, place, bad;
+             create table written (id bigint primary key, amount bigint not null check (amount <> {REFUSED}));
+             create table place (what text primary key, at bigint not null);
+             create table bad (id bigint primary key, reason text not null)"
         );
         sqlx::raw_sql(Sql(sql)).execute(self.pool()).await?;
         // Otherwise it does this when it wants to, and one of the two has to wait for it.
@@ -123,23 +143,23 @@ impl Db for Postgres {
     }
 
     async fn written(&self) -> Result<(i64, i64)> {
-        let written = "select count(*), coalesce(sum(amount), 0)::bigint from bench.written";
+        let written = "select count(*), coalesce(sum(amount), 0)::bigint from written";
         Ok(sqlx::query_as(written).fetch_one(self.pool()).await?)
     }
 
     fn rows(&self) -> impl Source<Item = Row> {
-        rows(&self.store, "select id, amount from bench.source").key("id")
+        rows(&self.store, "select id, amount from source").key("id")
     }
 
     async fn page(&self, after: i64, rows: usize) -> Result<Vec<Row>> {
-        let page = "select id, amount from bench.source where id > $1 order by id limit $2";
+        let page = "select id, amount from source where id > $1 order by id limit $2";
         let page = sqlx::query_as(page).bind(after).bind(rows as i64);
         Ok(page.fetch_all(self.pool()).await?)
     }
 
     async fn insert(&self, link: &mut PgConnection, rows: &[Row]) -> Result<()> {
         let (ids, amounts) = columns(rows);
-        sqlx::query("insert into bench.written select * from unnest($1::bigint[], $2::bigint[])")
+        sqlx::query("insert into written select * from unnest($1::bigint[], $2::bigint[])")
             .bind(ids)
             .bind(amounts)
             .execute(link)
@@ -148,13 +168,14 @@ impl Db for Postgres {
     }
 
     async fn save(&self, link: &mut PgConnection, what: &str, at: i64) -> Result<()> {
-        let save = "insert into bench.place values ($1, $2) on conflict (what) do update set at = excluded.at";
+        let save =
+            "insert into place values ($1, $2) on conflict (what) do update set at = excluded.at";
         sqlx::query(save).bind(what).bind(at).execute(link).await?;
         Ok(())
     }
 
     async fn saved(&self, link: &mut PgConnection, what: &str) -> Result<i64> {
-        let saved = sqlx::query_scalar("select at from bench.place where what = $1").bind(what);
+        let saved = sqlx::query_scalar("select at from place where what = $1").bind(what);
         Ok(saved.fetch_optional(link).await?.unwrap_or(0))
     }
 
@@ -170,7 +191,7 @@ impl Db for Postgres {
             };
             hand.run("rollback to savepoint here").await?;
             if let [row] = rows {
-                sqlx::query("insert into bench.bad values ($1, $2)")
+                sqlx::query("insert into bad values ($1, $2)")
                     .bind(row.id)
                     .bind(reason.to_string())
                     .execute(hand.link())

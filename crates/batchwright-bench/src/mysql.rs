@@ -6,7 +6,6 @@ use batchwright::{Result, Source};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlRow};
 use sqlx::{AssertSqlSafe as Sql, Connection as _, FromRow, QueryBuilder, Row as _};
 
-/// Everything is in a database of its own, `batchwright_bench`.
 #[derive(Clone)]
 pub struct MySql {
     options: MySqlConnectOptions,
@@ -71,19 +70,26 @@ impl Db for MySql {
 
     const SCHEME: &str = "mysql";
 
-    async fn connect(address: &str) -> Result<Self> {
+    async fn connect(address: &str, name: &str) -> Result<Self> {
         let options: MySqlConnectOptions = address.parse()?;
         let mut server = MySqlConnection::connect_with(&options).await?;
-        sqlx::raw_sql("create database if not exists batchwright_bench")
-            .execute(&mut server)
-            .await?;
-        let options = options.database("batchwright_bench");
+        let create = Sql(format!("create database if not exists {name}"));
+        sqlx::raw_sql(create).execute(&mut server).await?;
+        let options = options.database(name);
         let pool = pool_options().max_connections(10);
         let pool = pool.connect_with(options.clone()).await?;
         Ok(MySql {
             options,
             store: Mysql::new(pool),
         })
+    }
+
+    #[cfg(test)]
+    async fn remove(self) -> Result<()> {
+        let name = self.options.get_database().expect("it has one");
+        let drop = Sql(format!("drop database {name}"));
+        sqlx::raw_sql(drop).execute(self.pool()).await?;
+        Ok(())
     }
 
     fn store(&self) -> &Mysql {
