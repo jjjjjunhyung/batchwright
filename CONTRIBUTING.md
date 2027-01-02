@@ -106,7 +106,7 @@ cargo clippy -p batchwright --all-targets --no-default-features -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
 python3 tools/sabotage.py --fits        # the texts that the list wants to change are still there
 python3 tools/release_notes.py          # the changelog and changes/ can be used for a release
-python3 -m unittest discover tools
+python3 -m unittest discover tools      # the tools, and the links, numbers and versions in the documents
 ```
 
 What you send in is licensed like the rest, under the MIT license and the Apache License 2.0.

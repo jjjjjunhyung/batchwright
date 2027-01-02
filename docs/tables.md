@@ -301,7 +301,7 @@ grant delete on batchwright_run to shop_batch;
 ```
 
 What the functions of a job do with other tables comes on top of it. Do not forget the grants after an addition that makes a new
-table: with `alter default privileges` the role gets them by itself. This is what each call needs: to select (S), insert (I), update
+table: with [`alter default privileges`](production.md#the-tables-and-their-rights) the role gets them by itself. This is what each call needs: to select (S), insert (I), update
 (U) and delete (D) rows of `batchwright_version` and the others:
 
 | Call | version | run | start | step | part | lease | reject | work |
