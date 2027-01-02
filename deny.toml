@@ -1,0 +1,12 @@
+# What `cargo deny check advisories` fails at, see .github/workflows/dependencies.yml: anything about which https://rustsec.org has
+# an advisory, also if that only says that nobody takes care of it any more, and a version that was taken back.
+[advisories]
+version = 2
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # An entry needs a reason. If there is a repaired version, `cargo update -p <name>` brings in only that one. A plain
+    # `cargo update` would take others back, because it only takes what goes together with Rust 1.85.
+    { crate = "batchwright@0.1.0", reason = "crates/batchwright-upgrade works with it, also if it is taken back" },
+]

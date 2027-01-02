@@ -1,0 +1,38 @@
+name: Tell
+
+# Opens an issue if something fails that nobody looks at, such as what runs at night. As long as that one is open there is no
+# other with the same title, however often it fails.
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: What has happened. It is always the same for the same job.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  issue:
+    name: issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      # No action here, not even the checkout: it would get the token too.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ inputs.title }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Anybody can open an issue with this title, so it has to be one of ours.
+          open="$(gh api --method GET "repos/$GITHUB_REPOSITORY/issues" -f state=open -f creator='github-actions[bot]' \
+            -F per_page=100 --jq 'map(select(.title == env.TITLE)) | .[0].html_url // ""')"
+          if [ -n "$open" ]; then
+            echo "$open says it already"
+            exit
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "It was $RUN, with the commit $GITHUB_SHA.
+
+          Close this issue when it is repaired. As long as it is open nobody is told again."
