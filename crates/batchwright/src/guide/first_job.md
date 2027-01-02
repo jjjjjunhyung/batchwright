@@ -275,7 +275,7 @@ Starts, the last one first
       load   completed after 37.8 s, 880,000 read, 880,000 written. 29.3 s waiting, 8.3 s writing or
              sending
       total  completed after 83 ms. 82 ms in its function
-  2026-12-28 04:04:20 UTC (49 seconds ago): vanished after 10.0 s
+  2026-12-28 04:04:20 UTC (49 seconds ago): vanished after 11.5 s
       process 45877, start 4545960780020585517
       load  left after 10.0 s, 973,000 read, 972,999 written, 1 set aside. 9.7 s writing or sending,
             181 ms reading

@@ -1802,7 +1802,7 @@ test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
 rule = 'R33'
 what = 'an item is in doubt by the clock of the program, which is wrong by two hours'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'let now = *part.get_datetime("now")?;'
+find = 'let now = DateTime::from_system_time(self.time_there().await?);'
 replace = 'let now = DateTime::from_millis(DateTime::now().timestamp_millis() - 7_200_000);'
 test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
 
@@ -1813,3 +1813,24 @@ file = 'crates/batchwright/src/mongodb.rs'
 find = '"$set": { "ready": true }, "$unset": { "inputs": "" }, "$currentDate": { "created_at": true },'
 replace = '"$set": { "ready": true }, "$unset": { "inputs": "" },'
 test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
+
+[[change]]
+rule = 'R22'
+what = 'two who record the same items in doubt mix up their order'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        for part in noted {
+            let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
+            let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
+            // By now the rows of the parts before this one are there, whoever has written them. So the items stay in the order of their parts.
+            let now = DateTime::from_system_time(self.time_there().await?);
+'''
+replace = '''
+        let now = DateTime::from_system_time(self.time_there().await?);
+        for part in noted {
+            let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
+            let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
+'''
+test = 'batchwright::mongodb::r22_two_who_record_the_same_items_keep_their_order'

@@ -5808,8 +5808,8 @@ pub async fn r34_a_file_that_was_begun_leaves_no_item_in_doubt<D: Database>(db: 
 }
 
 /// Four parts have noted something: one how much of its file is written, one that only the name of it is missing, one that somebody else
-/// writes the same file, and one which items it sends. The first one has been given back, and the files of a part that is done are of no
-/// interest. Another step has none.
+/// writes the same file, and one which items it sends. Nobody works on the first one any more, and the files of a part that is done are of
+/// no interest. Another step has none.
 pub async fn r34_an_operator_sees_how_far_a_file_is<D: Database>(db: &D) {
     let start = Start::new(db, "key").await;
     let (files, other) = (start.split("files", 6).await, start.split("other", 1).await);
@@ -5834,20 +5834,15 @@ pub async fn r34_an_operator_sees_how_far_a_file_is<D: Database>(db: &D) {
         sending: Some(sending.clone()),
         ..Save::default()
     };
-    for (n, noted) in notes.iter().enumerate() {
+    let mut claims = vec![];
+    for noted in &notes {
         let mut claim = start.own(&files, LONG).await;
-        assert_eq!(claim.part as usize, n);
+        assert_eq!(claim.part as usize, claims.len());
         start.save(&mut claim, number(), save(noted)).await;
-        match n {
-            0 => start.release(&claim).await,
-            4 => start.save(&mut claim, number(), done()).await,
-            _ => {}
-        }
-        if n == 0 {
-            // So that the next one gets another part.
-            start.own(&files, LONG).await;
-        }
+        claims.push(claim);
     }
+    start.release(&claims[0]).await;
+    start.save(&mut claims[4], number(), done()).await;
     start.own(&other, LONG).await;
     let steps = insist(&start.store, async || {
         Ok(start.store.steps(start.run).await?)

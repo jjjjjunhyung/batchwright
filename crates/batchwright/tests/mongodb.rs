@@ -3593,6 +3593,55 @@ fn r4_whoever_hears_that_a_step_has_failed_gets_its_last_counts() {
     });
 }
 
+/// Two processes end the same step, and both record what was sent. One of them stands still before the item of the first part, and the other
+/// one behind it. So each has one item in the table, and they are in the order of their parts all the same.
+#[test]
+fn r22_two_who_record_the_same_items_keep_their_order() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = parts(&store, 2).await;
+        for item in [3, 4] {
+            let claim = own(&store, &at, start, LONG).await;
+            let sends = Save {
+                seq: 1,
+                sending: Some(json!({ "maybe": [item] })),
+                ..Save::default()
+            };
+            let tx = store.begin(&claim).await.expect("no transaction");
+            let saved = store.commit(tx, &claim, &sends).await;
+            saved.expect("it is the owner");
+        }
+        let (client, records) = db.line("batchwright_reject").await;
+        let one = db.store_of(&client);
+        let (client, counts) = db.line("in_doubt").await;
+        let other = db.store_of(&client);
+        let mut one = pin!(one.fail(&at, start, "it is broken", &[]));
+        let mut other = pin!(other.fail(&at, start, "it is broken", &[]));
+        records.hold();
+        tokio::select! {
+            _ = &mut one => panic!("it has something to record"),
+            () = records.holds() => {}
+        }
+        // Until there is another time on the clock of the server.
+        sleep(SHORT / 10).await;
+        counts.hold();
+        tokio::select! {
+            _ = &mut other => panic!("it has something to record"),
+            () = counts.holds() => {}
+        }
+        records.go();
+        one.await.expect("the step cannot be ended");
+        counts.go();
+        other.await.expect("the step cannot be ended");
+        let recorded = store.rejects(at.run, 0, 10).await.expect("no answer");
+        let recorded: Vec<_> = recorded
+            .iter()
+            .map(|item| (item.part, &item.position))
+            .collect();
+        assert_eq!(recorded, [(0, &json!(3)), (1, &json!(4))]);
+    });
+}
+
 /// A late call takes a part of a run that was given up, and gives it back at once. Its owner is frozen in a transaction, and
 /// whoever gives the run up still has to find that one.
 #[test]

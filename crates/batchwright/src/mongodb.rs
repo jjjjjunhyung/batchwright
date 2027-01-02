@@ -931,24 +931,31 @@ impl Mongo {
         Ok(())
     }
 
+    /// What time it is for the server.
+    async fn time_there(&self) -> Result<SystemTime> {
+        let admin = self.client.database("admin");
+        let hello = admin.run_command(doc! { "hello": 1 });
+        time(&hello.selection_criteria(primary()).await?, "localTime")
+    }
+
     /// Records the items of these parts that may have been sent (R22). The parts only change by those who do the same. So
     /// the name of a row is the same for all of them, and the note goes away after that, together with the count.
     async fn record_doubts(&self, run: i64, undone: &Document) -> Result<()> {
         let (parts, rejects) = (self.of("part"), self.of("reject"));
         let mut noted = undone.clone();
         noted.insert("sending", doc! { "$type": "string" });
-        let noted = [
-            doc! { "$match": noted },
-            doc! { "$sort": { "step": 1, "part": 1 } },
-            doc! { "$project": { "step": 1, "part": 1, "sending": 1, "now": "$$NOW" } },
-        ];
-        let noted = parts.aggregate(noted).read_concern(ReadConcern::local());
+        let noted = parts
+            .find(noted)
+            .sort(doc! { "step": 1, "part": 1 })
+            .projection(doc! { "step": 1, "part": 1, "sending": 1 })
+            .read_concern(ReadConcern::local());
         let noted: Vec<_> = noted.await?.try_collect().await?;
         for part in noted {
             let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
             let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
             let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
-            let now = *part.get_datetime("now")?;
+            // By now the rows of the parts before this one are there, whoever has written them. So the items stay in the order of their parts.
+            let now = DateTime::from_system_time(self.time_there().await?);
             let rows = reject_rows(run, step, number, now, &in_doubt).enumerate();
             let rows = rows.map(|(place, mut row)| {
                 row.insert("_id", format!("{id}/{place:06}"));
@@ -2975,11 +2982,7 @@ impl Store for Mongo {
     }
 
     fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
-        let now = async {
-            let admin = self.client.database("admin");
-            let hello = admin.run_command(doc! { "hello": 1 });
-            time(&hello.selection_criteria(primary()).await?, "localTime")
-        };
+        let now = self.time_there();
         Box::pin(async { limited(now).await.map_err(|e| error("ask for the time", e)) })
     }
 
