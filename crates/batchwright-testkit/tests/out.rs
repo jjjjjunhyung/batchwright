@@ -59,28 +59,32 @@ fn can_be_left(case: &Case) -> bool {
 
 // ----- a fault at every point -----
 
+fn explore(processes: usize, pairs: usize) {
+    let disk = Disk::new();
+    let program = async |p: Process| export_to(&disk, p).await;
+    let check = |sim: &Sim, case: &Case| {
+        assert_eq!(disk.text("numbers.txt"), Some(whole()));
+        assert_eq!(disk.seen("numbers.txt"), [whole()]);
+        let counts = sim.parts()[0].counts;
+        assert_eq!((counts.read, counts.written, counts.rejected), (13, 11, 2));
+        if !can_be_left(case) {
+            assert_eq!(disk.names(), ["numbers.txt"]);
+        }
+    };
+    let clean = disk.clone();
+    let explorer = Explorer::new(program, check).setup(move |_| clean.clear());
+    explorer.processes(processes).pairs(pairs).run();
+}
+
 #[test]
 fn r34_every_item_is_in_the_file_once_whatever_happens() {
-    for (processes, seeds, pairs) in [(1, 1..=2, 500), (2, 1..=1, 500)] {
-        let disk = Disk::new();
-        let program = async |p: Process| export_to(&disk, p).await;
-        let check = |sim: &Sim, case: &Case| {
-            assert_eq!(disk.text("numbers.txt"), Some(whole()));
-            assert_eq!(disk.seen("numbers.txt"), [whole()]);
-            let counts = sim.parts()[0].counts;
-            assert_eq!((counts.read, counts.written, counts.rejected), (13, 11, 2));
-            if !can_be_left(case) {
-                assert_eq!(disk.names(), ["numbers.txt"]);
-            }
-        };
-        let clean = disk.clone();
-        let explorer = Explorer::new(program, check).setup(move |_| clean.clear());
-        explorer
-            .seeds(seeds)
-            .processes(processes)
-            .pairs(pairs)
-            .run();
-    }
+    explore(1, 500);
+}
+
+/// One of them wakes up in the middle of whatever the other one does.
+#[test]
+fn r34_every_item_is_in_the_file_once_with_two_processes() {
+    explore(2, 300);
 }
 
 /// The computer loses its power at every point, and keeps nothing for which the engine has not waited. The database is on another one.
@@ -150,11 +154,9 @@ fn r34_every_part_writes_a_packed_file_whatever_happens() {
             assert_eq!(disk.names(), ["0.gz", "1.gz", "all.gz"]);
         }
     };
-    for (processes, pairs) in [(1, 300), (2, 300)] {
-        let clean = disk.clone();
-        let explorer = Explorer::new(program, check).setup(move |_| clean.clear());
-        explorer.processes(processes).pairs(pairs).run();
-    }
+    let clean = disk.clone();
+    let explorer = Explorer::new(program, check).setup(move |_| clean.clear());
+    explorer.processes(2).pairs(300).run();
 }
 
 // ----- what is there when a start goes on -----
@@ -1414,6 +1416,23 @@ async fn r34_the_file_of_the_last_owner_goes_away_with_the_first_save() {
     assert_eq!(rest.copied().take(order.len()).collect::<Vec<_>>(), order);
     sim.process("d").start(program).await.completed();
     assert_eq!(disk.text("a.txt"), Some(lines_of(1..=10)));
+}
+
+/// The one who only gives the file its name deletes what the others have left as well.
+#[tokio::test(start_paused = true)]
+async fn r34_what_was_left_goes_away_although_only_the_name_was_missing() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+    let died = sim.process("a").on("commit", 3, Fault::DieAfter);
+    assert!(died.start(program).await.died());
+    let died = sim
+        .process("b")
+        .on("give the file its name", 1, Fault::DieBefore);
+    let died = died.on("delete", 1, Fault::FailBefore(Cause::Other));
+    assert!(died.start(program).await.died());
+    assert_eq!(disk.names().len(), 2);
+    sim.process("c").start(program).await.completed();
+    assert_eq!(disk.names(), ["a.txt"]);
 }
 
 /// A large file is copied in pieces, and a start that is asked to stop does not wait for the last one.

@@ -260,6 +260,15 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         })
     }
 
+    /// Why this part cannot do anything else with its items, if it has begun a file (R34).
+    pub(super) fn wrote_a_file(&self) -> Option<&'static str> {
+        let note = self.held.claim.sending.as_ref()?;
+        note.get("file")?;
+        Some(
+            "an earlier start began to write its items into a file, and now they go somewhere else",
+        )
+    }
+
     /// The items that an earlier start may have sent, from its note, and those behind the position with which it was done.
     #[allow(clippy::type_complexity)]
     pub(super) fn noted<K: Serialize + DeserializeOwned>(
@@ -269,8 +278,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             return Ok(<_>::default());
         };
         check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;
-        if note.get("file").is_some() {
-            return Err(self.error(ErrorKind::Changed, WROTE_A_FILE));
+        if let Some(what) = self.wrote_a_file() {
+            return Err(self.error(ErrorKind::Changed, what));
         }
         let places = |name| {
             let noted = note.get(name).and_then(Value::as_array);
@@ -369,10 +378,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         Ok(())
     }
 }
-
-/// Why a part cannot do anything else with its items.
-pub(super) const WROTE_A_FILE: &str =
-    "an earlier start began to write its items into a file, and now they go somewhere else";
 
 /// How many more items may be set aside after those that are saved (R21).
 #[derive(Debug, Clone, Copy)]

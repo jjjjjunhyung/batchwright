@@ -1,7 +1,7 @@
 //! Writes the items of a chunk in one transaction, and looks for those that the database refuses (R16, R21).
 
 use super::fill::Intake;
-use super::flow::{Flow, WROTE_A_FILE, is_bad, is_fatal};
+use super::flow::{Flow, is_bad, is_fatal};
 use super::piece::{Chunk, Cut};
 use super::{Doubt, Process, Reading, Uses};
 use crate::error::{BoxError, Error, ErrorKind, Result, has};
@@ -44,15 +44,10 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
                 let _busy = held.shared.busy();
                 held.has_no_steps().await?;
                 let mut flow = Flow::new(&held, sizes);
-                if let Some(note) = &held.claim.sending {
-                    let what = match note.get("file") {
-                        Some(_) => WROTE_A_FILE,
-                        None => {
-                            "an earlier start sent its items, and now they are written. Some may have been sent \
-                             without a note about it"
-                        }
-                    };
-                    return Err(flow.error(ErrorKind::Changed, what));
+                if held.claim.sending.is_some() {
+                    let what = "an earlier start sent its items, and now they are written. Some may have been sent \
+                                without a note about it";
+                    return Err(flow.error(ErrorKind::Changed, flow.wrote_a_file().unwrap_or(what)));
                 }
                 let intake = Intake::new(&flow, &source, &process, keep);
                 flow.write(intake, &write).await?;
