@@ -97,6 +97,10 @@ name = "operate_postgres"
 required-features = ["postgres"]
 
 [[example]]
+name = "import_mysql"
+required-features = ["csv", "mysql"]
+
+[[example]]
 name = "import_mongodb"
 required-features = ["csv", "mongodb"]
 
