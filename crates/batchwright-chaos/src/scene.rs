@@ -28,6 +28,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 /// How long it may take after the last bad thing until the run is completed, and then until all
 /// processes have ended. The longest lease of a part that lost 4 owners is 32 seconds.
 const LIMIT: Duration = Duration::from_secs(40);
+/// As long as the last process was about to save something a moment ago, the disk or the computer is only slow.
+const MOMENT: Duration = Duration::from_secs(5);
 /// How long to wait after that, to see whether it ends at all.
 const LAST_LIMIT: Duration = Duration::from_secs(150);
 
@@ -118,6 +120,8 @@ struct Scene<'a, D> {
     completed: AtomicBool,
     /// When the last bad thing was over, or the run was completed.
     calm: Mutex<Instant>,
+    /// When a process was about to save something the last time.
+    saves: Mutex<Instant>,
     /// The ids of the processes that have not ended.
     alive: Mutex<BTreeMap<usize, u32>>,
     /// Those of the processes. They stay open until the end, because a commit can still be on its way
@@ -156,6 +160,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
         next: AtomicUsize::new(0),
         completed: AtomicBool::new(false),
         calm: Mutex::new(Instant::now()),
+        saves: Mutex::new(Instant::now()),
         alive: Mutex::default(),
         relays: Mutex::default(),
         story: Mutex::default(),
@@ -282,8 +287,9 @@ impl<D: Db> Scene<'_, D> {
     /// Comes back if it takes much too long.
     async fn watch(&self) {
         let calm = || self.calm.lock().unwrap().elapsed();
-        while calm() < LIMIT {
-            sleep(LIMIT.saturating_sub(calm())).await;
+        let saves = || self.saves.lock().unwrap().elapsed();
+        while calm() < LAST_LIMIT && (calm() < LIMIT || saves() < MOMENT) {
+            sleep(LIMIT.saturating_sub(calm()).max(MOMENT / 10)).await;
         }
         self.look().await;
         while calm() < LAST_LIMIT {
@@ -391,6 +397,9 @@ impl<D: Db> Scene<'_, D> {
                     if let Some(json) = line.strip_prefix("told ") {
                         told = serde_json::from_str(json).ok();
                         continue;
+                    }
+                    if line == "commit" {
+                        *self.saves.lock().unwrap() = Instant::now();
                     }
                     let turn = seen.entry(line.clone()).or_default();
                     *turn += 1;
@@ -513,9 +522,11 @@ impl<D: Db> Scene<'_, D> {
         let path = self.tools.folder.join(format!("{}.look", self.case().name));
         let _ = fs::write(&path, text);
         let who: Vec<_> = alive.keys().collect();
+        let calm = self.calm.lock().unwrap().elapsed();
         self.wrong(format!(
-            "{LIMIT:?} after the last harm the processes {who:?} still work, {when}. See the lines with `!` in \
+            "{} s after the last harm the processes {who:?} still work, {when}. See the lines with `!` in \
              their logs, and {}",
+            calm.as_secs(),
             path.display()
         ));
     }

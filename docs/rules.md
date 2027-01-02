@@ -312,12 +312,12 @@ no answer, whatever it goes to, and what the job marks with `passing`. It does n
   database that stays away then, the time of the job counts, because without the note the items would be in doubt.
 
 That a call got no answer has to be in the error in a way that the engine knows. It knows an `io::Error` that says that
-a connection was refused or lost, that there is no way to a host, that its name was not found or that it took too long,
-the time limit of tokio (`timeout`), what the drivers of the databases say, and two messages of HTTP clients: the one
-of hyper if a server closes the connection before it has answered, and the one of reqwest after its time limit. Every
-other client has errors of its own. So let a function mark all errors of such a call: `.map_err(passing)`. The other way
-round, the call can have failed because of the item, such as a host that only this one names. Then the function returns
-the error as a text, `.map_err(|e| e.to_string())`, in which the engine finds nothing.
+a connection was refused or lost, that there is no way to a host or no free port for the connection, that its name was not
+found or that it took too long, the time limit of tokio (`timeout`), what the drivers of the databases say, and two messages
+of HTTP clients: the one of hyper if a server closes the connection before it has answered, and the one of reqwest after its
+time limit. Every other client has errors of its own. So let a function mark all errors of such a call: `.map_err(passing)`.
+The other way round, the call can have failed because of the item, such as a host that only this one names. Then the function
+returns the error as a text, `.map_err(|e| e.to_string())`, in which the engine finds nothing.
 
 What the database says passes is tried again after 10 milliseconds, then after twice as long each time, and after 5 seconds at
 most, whoever has asked the database. Everything else waits for 0.2 seconds, then for four times as long each time, and for 30

@@ -1011,6 +1011,8 @@ async fn r19_a_call_without_an_answer_is_made_again_whoever_says_so() {
     let nowhere = || ("no-such-host.invalid", 80).to_socket_addrs().map(drop);
     let kinds = [
         io::ErrorKind::HostUnreachable,
+        // Whoever makes a connection for each item can use up the ports of his computer. They are free again after a while.
+        io::ErrorKind::AddrNotAvailable,
         io::ErrorKind::NetworkUnreachable,
         io::ErrorKind::NetworkDown,
         io::ErrorKind::TimedOut,

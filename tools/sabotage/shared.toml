@@ -367,6 +367,14 @@ test = 'batchwright-testkit::chunks::r19_a_start_that_has_lost_its_database_ends
 
 [[change]]
 rule = 'R19'
+what = 'an item is set aside because the computer has no free port'
+file = 'crates/batchwright/src/shared.rs'
+find = '        AddrNotAvailable,'
+replace = ''
+test = 'batchwright-testkit::chunks::r19_a_call_without_an_answer_is_made_again_whoever_says_so'
+
+[[change]]
+rule = 'R19'
 what = 'a host without a way to it counts against the item'
 file = 'crates/batchwright/src/shared.rs'
 find = '''

@@ -35,6 +35,8 @@
 
 ### Fixed
 
+- An item was set aside if the computer had no free port for its call, as after some ten thousand connections in half a
+  minute. Now this passes, like a host that cannot be reached.
 - A source that gives two records in a row the same position lost one of them if a start went on between the two, and
   nobody heard of it. Now every such start ends with an error. For that the engine reads one record more from a source
   of your own before it saves a chunk.

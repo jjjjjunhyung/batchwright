@@ -351,7 +351,7 @@ pub(crate) fn chain(
 /// The engine then does what it does for a lost connection to the database: it tries again
 /// for as long as the [`patience`](crate::Job::patience) of the job, with growing [`pauses`](crate::Job::pauses), and
 /// no item is blamed. It knows such errors of the database itself, every [`io::Error`] that says that a
-/// connection was refused or lost, that there is no way to a host or that it took too long, and the time limit of
+/// connection was refused or lost, that there is no way to a host or no free port for it, or that it took too long, and the time limit of
 /// `tokio::time::timeout`. This is for the others: a service that is busy, and the errors of an HTTP client. Many of
 /// those have a type of their own that says nothing to the engine.
 ///

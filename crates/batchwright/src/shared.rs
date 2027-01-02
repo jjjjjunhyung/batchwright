@@ -1150,8 +1150,8 @@ fn of_the_database(kind: ErrorKind, what: &str, error: BoxError) -> Error {
     }
 }
 
-/// Whether a call got no answer, no matter to what: the connection was refused or lost, there was no way to the host, or it
-/// took too long.
+/// Whether a call got no answer, no matter to what: the connection was refused or lost, there was no way to the host or no free port
+/// for it, or it took too long.
 fn got_no_answer(error: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind::*;
     let lost = [
@@ -1162,6 +1162,7 @@ fn got_no_answer(error: &(dyn std::error::Error + 'static)) -> bool {
         BrokenPipe,
         TimedOut,
         UnexpectedEof,
+        AddrNotAvailable,
         HostUnreachable,
         NetworkUnreachable,
         NetworkDown,
