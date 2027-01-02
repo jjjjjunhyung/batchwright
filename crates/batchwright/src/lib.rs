@@ -59,6 +59,8 @@
 //! - `csv`, on by default: reads files with delimiters, and those whose columns have a fixed width. The other formats need no
 //!   feature.
 //! - `signal`, on by default: [`Job::stop_on_signals`].
+//! - `cli`: the program `batchwright`, which looks at the runs in any of these databases and changes them. It is for
+//!   `cargo install`. A program of yours has the same commands without a feature, see [`operate`].
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
 //! repository, each with a number.
