@@ -35,7 +35,7 @@ What happens to an item in doubt is your decision. There are two ways:
 
 Take `Resend` if the other side notices that it has the item already. Many services take a key with each request for this, often in the HTTP
 header `Idempotency-Key`. If a request comes with a key that the service knows, it does nothing, and gives the same answer as the first
-time. So "at least once" becomes "once".
+time. Such a request is called **idempotent**: if it is sent twice, this has the same effect as sending it once.
 
 This program needs no database, so you can try it. Every third answer of its bank gets lost:
 
@@ -167,8 +167,8 @@ async fn send(cx: Cx<()>, file: &str) -> Result<()> {
 first one. Nothing is lost by that: the item is recorded, and the next start goes on behind it. But a night in which fifty answers get lost
 could need fifty more starts.
 
-The items in doubt are in the table `batchwright_reject`, each with the error. `batch rejects mails 2026-12-27` shows them. Somebody has to
-find out for each of them whether it has arrived.
+The items in doubt are in the table `batchwright_reject`, each with the error. The command [`rejects`](crate::guide::running#the-commands)
+shows them. Somebody has to find out for each of them whether it has arrived.
 
 # One call for many items
 
