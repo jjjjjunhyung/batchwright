@@ -112,8 +112,7 @@ async fn each_message_counts_once_whoever_is_killed() {
     let all = ALL * (ALL - 1) / 2 + 3 * 1_000_000;
     signal("KILL", &mut work(), async || sum().await > first).await;
     assert!(sum().await < all, "that was too late");
-    // It goes on with the messages of the one that was killed. In the same second it would have the same key anyway.
-    sleep(Duration::from_secs(1)).await;
+    // It goes on with the messages of the one that was killed.
     run(&mut work()).await.with(0);
     assert_eq!(sum().await, all);
     let set_aside = "select count(*) from batchwright_reject where item = 'not a payment'";

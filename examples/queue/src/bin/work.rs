@@ -95,7 +95,7 @@ async fn run() -> Result<(), Error> {
     let open = store.runs(&RunQuery::new().job(JOB).open()).await?;
     let open = open.into_iter().rev().map(|run| run.key);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.unwrap_or_default().as_secs().to_string();
+    let now = now.unwrap_or_default().as_millis().to_string();
     for key in open.chain([now]) {
         let job = Job::new(JOB, key).stop_on_signals();
         let job = job.stop_within(Duration::from_secs(25));
