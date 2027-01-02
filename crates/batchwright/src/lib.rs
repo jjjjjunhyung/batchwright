@@ -115,8 +115,8 @@
 //!
 //! # Where to read on
 //!
-//! The [guide](guide/index.html) begins with the words that have a meaning of their own here. Its chapters are about the first job, reading and
-//! writing tables, sending things outside, choosing the settings, running it, and coming from Spring Batch.
+//! [This guide](guide/index.html) begins with the words that have a meaning of their own here. Its chapters are about the first job, reading
+//! and writing tables, sending things outside, choosing the settings, running it, and coming from Spring Batch.
 //!
 //! The repository has the [rules] that the engine follows, each with a number such as R12 and with tests, the [tables] with what to ask them, what
 //! stays the same in [all versions 1.x][stability], and a [comparison with Spring Batch][spring-batch].
