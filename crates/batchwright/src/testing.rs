@@ -315,7 +315,7 @@ pub async fn at_every_crash(test: impl AsyncFn(Crash) -> Result<()>) -> usize {
             let alone = format!(
                 "`at_crash({number}, ..)` in place of `at_every_crash(..)` runs this one alone."
             );
-            fails(&failed, &format!("{}\n{alone}", says(number, all, &case)));
+            fails(failed, &format!("{}\n{alone}", says(number, all, &case)));
         }
     }
     crashes
@@ -332,12 +332,13 @@ pub async fn at_crash(number: usize, test: impl AsyncFn(Crash) -> Result<()>) {
         .checked_sub(1)
         .and_then(|at| troubles.into_iter().nth(at))
     else {
-        panic!("there are {all} crashes in this test, and none has the number {number}");
+        let why = format!("there are {all} crashes in this test, and none has the number {number}");
+        fails(Failed::Said(why), "");
     };
     let (case, failed) = attempt(&test, number, Plan::Trouble(trouble), limit).await;
     let what = says(number, all, &case);
     match failed {
-        Some(failed) => fails(&failed, &what),
+        Some(failed) => fails(failed, &what),
         None => println!("{what}"),
     }
 }
@@ -353,12 +354,12 @@ async fn without_a_crash(test: &impl AsyncFn(Crash) -> Result<()>) -> (Vec<Troub
             what += " The clock of this test is paused (`start_paused`). A database does not go together with that: as soon as somebody waits \
                      for an answer, all time limits are over.";
         }
-        fails(&failed, &what);
+        fails(failed, &what);
     }
     let troubles = case.troubles();
     if troubles.is_empty() {
         let why = "the test has not started a program. It has to call `run` of the crash that it gets, and to await that";
-        fails(&Failed::Said(why.into()), "");
+        fails(Failed::Said(why.into()), "");
     }
     (troubles, usual.max(case.longest() * 20))
 }
@@ -427,15 +428,19 @@ fn says(number: usize, of: usize, case: &Case) -> String {
 }
 
 /// Ends the test. Not with `panic!`, which would name a line in this file.
-fn fails(failed: &Failed, what: &str) -> ! {
-    let (Failed::Said(why) | Failed::Shown(why)) = failed;
-    let all = format!("{why}\n\n{what}");
-    let all = all.trim_start();
-    match failed {
-        Failed::Said(_) => eprintln!("\n{all}"),
-        Failed::Shown(_) => eprintln!("\n{what}"),
-    }
-    resume_unwind(Box::new(all.to_string()))
+fn fails(failed: Failed, what: &str) -> ! {
+    let with_all = |why: &str| format!("{why}\n\n{what}").trim_end().to_string();
+    let all = match failed {
+        Failed::Said(why) => {
+            eprintln!("\n{}", with_all(&why));
+            with_all(&why)
+        }
+        Failed::Shown(why) => {
+            eprintln!("\n{what}");
+            with_all(&why)
+        }
+    };
+    resume_unwind(Box::new(all))
 }
 
 /// Runs a step or a few in a run of their own, and ends that after so many chunks. So one chunk can be tested, on the database that the
