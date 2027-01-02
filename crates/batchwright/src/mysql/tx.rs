@@ -1,7 +1,7 @@
 //! The transactions in which the functions of a job work, and what became of them.
 
 use super::answers::{int, is_true};
-use super::calls::record;
+use super::calls::{can_be_sent, record};
 use super::connections::{Answer, Answers, Asked, Lent, ROLLBACK, ask, ask_all, end_session};
 use super::errors::{has_met_another, has_no_savepoint, is_end, of_the_engine};
 use super::statements::{self, BEGUN, COMMITTED, SAVE, SAVEPOINT, UNDONE, lock_of, text};
@@ -326,18 +326,28 @@ impl Mysql {
     ) -> Result<(), CommitError> {
         let refused = |e: sqlx::Error| CommitError::Refused(of_the_engine(e.into()));
         let number = |n: u64| i64::try_from(n).map_err(|e| CommitError::Refused(e.into()));
-        let text = |value: &Option<Value>| value.as_ref().map(Value::to_string);
         let (at, counts) = (&claim.at, save.counts);
-        let query = known.query(SAVE).bind(save.seq).bind(text(&save.position));
-        let query = query.bind(text(&save.source)).bind(text(&save.settings));
-        let query = query.bind(text(&save.sending));
+        let most_bytes = tx.connection.made.most_bytes;
+        let texts = [
+            &save.position,
+            &save.source,
+            &save.settings,
+            &save.sending,
+            &save.output,
+        ];
+        let texts = texts.map(|value| value.as_ref().map(Value::to_string));
+        let bytes = texts.iter().flatten().map(String::len).sum();
+        can_be_sent(bytes, most_bytes).map_err(CommitError::Refused)?;
+        let [position, source, settings, sending, output] = texts;
+        let query = known.query(SAVE).bind(save.seq).bind(position);
+        let query = query.bind(source).bind(settings).bind(sending);
         let query = query
             .bind(number(counts.read)?)
             .bind(number(counts.written)?);
         let query = query
             .bind(number(counts.rejected)?)
             .bind(number(counts.in_doubt)?);
-        let query = query.bind(text(&save.output)).bind(save.done);
+        let query = query.bind(output).bind(save.done);
         let query = query.bind(at.run).bind(&*at.step).bind(claim.part);
         let query = query.bind(claim.owner).bind(save.seq - 1);
         let saved = query.execute(&mut **tx).await.map_err(refused)?;
@@ -346,7 +356,6 @@ impl Mysql {
         }
         let rejects = save.rejects.iter().cloned();
         let rejects = rejects.map(|reject| (at.clone(), claim.part, reject));
-        let most_bytes = tx.connection.made.most_bytes;
         record(known, tx, most_bytes, rejects)
             .await
             .map_err(refused)?;

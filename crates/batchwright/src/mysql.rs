@@ -43,7 +43,7 @@ use answers::{
     work_info,
 };
 use calls::Locked;
-use connections::{CONNECT, Connections, ask};
+use connections::{CONNECT, Connections, Lent, ask};
 pub use each::each;
 pub(crate) use errors::cause;
 use errors::{NO_TABLE, TWICE, error, has_met_another, number, number_of, of_the_engine};
@@ -336,7 +336,7 @@ impl Mysql {
     async fn within<T>(
         &self,
         begin: &[&str],
-        work: impl AsyncFnOnce(&Known, &mut MySqlConnection) -> Result<T>,
+        work: impl AsyncFnOnce(&Known, &mut Lent) -> Result<T>,
     ) -> Result<T> {
         let known = self.known().await?;
         let (mut tx, _) = self.connections.lend(&begin.join("; ")).await?;
@@ -545,7 +545,8 @@ impl Store for Mysql {
     ) -> Fut<'a, Result<Vec<String>>> {
         Box::pin(async move {
             let finished = self.within(&BEGIN, async |known, tx| {
-                Self::finish_in(known, tx, run, start, ending, begun).await
+                let most_bytes = tx.made.most_bytes;
+                Self::finish_in(known, tx, (run, start), ending, begun, most_bytes).await
             });
             finished.await.map_err(of_the_engine)
         })
@@ -801,7 +802,7 @@ impl Store for Mysql {
                 let query = known.query(&format!(
                     "insert into batchwright_run (job, `key`, round, created_at) values (?, ?, {round}, utc_timestamp(6))"
                 ));
-                query.bind(job).bind(key).execute(tx).await?;
+                query.bind(job).bind(key).execute(&mut **tx).await?;
                 Ok(())
             }))
         });

@@ -158,3 +158,86 @@ fn of_line(error: &io::Error) -> Option<String> {
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind as Kind;
+
+    #[test]
+    fn only_errors_of_the_database_are_judged() {
+        let lost = || io::Error::from(ErrorKind::ConnectionReset);
+        assert_eq!(cause(&sqlx::Error::Io(lost())), Some(Cause::Passing));
+        assert_eq!(cause(&lost()), None);
+        let around = Error::new(Kind::Function, "no rows").because(sqlx::Error::PoolTimedOut);
+        assert_eq!(cause(&around), Some(Cause::Passing));
+    }
+
+    #[test]
+    fn a_statement_with_too_few_values_is_not_tried_again() {
+        let few = "query expected 2 parameters but 1 were provided";
+        let cause_of = |text: &str| cause(&sqlx::Error::Protocol(text.into()));
+        assert_eq!(cause_of(few), Some(Cause::Other));
+        assert_eq!(cause_of("unexpected packet"), Some(Cause::Passing));
+    }
+
+    /// The server cannot say that a statement is too large, so the error names it as a reason.
+    #[test]
+    fn a_lost_connection_says_what_can_be_wrong() {
+        let said = |kind| words(&sqlx::Error::Io(io::Error::from(kind)));
+        let cut = said(ErrorKind::BrokenPipe).expect("there is something to say");
+        assert!(
+            cut.contains("broken pipe") && cut.contains("`max_allowed_packet`"),
+            "{cut}"
+        );
+        assert_eq!(said(ErrorKind::ConnectionRefused), None);
+    }
+
+    /// Each with the state that the servers give it, which says little. The tests on real servers make most of these.
+    #[test]
+    fn numbers_tell_whose_fault_it_is() {
+        use Cause::{Data, Other, Passing};
+        for (number, state, cause) in [
+            (1213, "40001", Passing),
+            (1205, "HY000", Passing),
+            (1020, "HY000", Passing),
+            (1040, "08004", Passing),
+            (1053, "08S01", Passing),
+            (1114, "HY000", Passing),
+            (1290, "HY000", Passing),
+            (1317, "70100", Passing),
+            (1615, "HY000", Passing),
+            (1792, "25006", Passing),
+            (1836, "HY000", Passing),
+            (1927, "70100", Passing),
+            (3101, "40000", Passing),
+            (3572, "HY000", Passing),
+            (4031, "HY000", Passing),
+            (1062, "23000", Data),
+            (1048, "23000", Data),
+            (1153, "08S01", Data),
+            (1264, "22003", Data),
+            (1292, "22007", Data),
+            (1364, "HY000", Data),
+            (1366, "HY000", Data),
+            (1406, "22001", Data),
+            (1452, "23000", Data),
+            (1644, "45000", Data),
+            (3819, "HY000", Data),
+            (4025, "23000", Data),
+            (1052, "23000", Other),
+            (1054, "42S22", Other),
+            (1064, "42000", Other),
+            (1136, "21S01", Other),
+            (1142, "42000", Other),
+            (1146, "42S02", Other),
+            (1305, "42000", Other),
+            (1568, "25001", Other),
+            // A statement of the job that is over its time limit is too slow the next time as well.
+            (1969, "70100", Other),
+            (3024, "HY000", Other),
+        ] {
+            assert_eq!(of_number(number, Some(state)), cause, "{number}");
+        }
+    }
+}

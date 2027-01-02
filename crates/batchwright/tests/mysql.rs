@@ -51,6 +51,7 @@ on_both! {
     the_queries_in_the_documentation_work
     the_role_in_the_documentation_has_enough_rights
     r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables
+    r11_a_take_that_sees_a_part_in_no_answer_looks_again
     r38_a_note_that_waits_does_not_hold_up_the_heartbeat
     r11_the_engine_needs_no_connection_of_the_job
     r11_the_engine_has_two_connections_more_than_the_pool_may_have
@@ -103,6 +104,8 @@ on_both! {
     r21_each_can_be_inside_of_another_one
     r20_the_function_for_each_item_leaves_the_transaction_open
     r20_a_temporary_table_does_not_reach_the_next_function
+    r31_a_result_that_is_too_large_for_the_server_says_so
+    the_engine_works_whatever_the_modes_of_the_session_are
 }
 
 /// These take the time that they need.
@@ -793,6 +796,50 @@ async fn r11_a_take_reads_few_rows_whatever_the_server_knows_about_the_tables(db
         let read = rows_read(&store).await - before;
         // The answers to `show status` are some hundred rows themselves.
         assert!(read < 15_000, "{known}: {read} rows were read to take 50");
+    }
+}
+
+/// A take asks several questions, and somebody can take a part between two of them. Here the part is not there yet for the first questions, and
+/// the last one waits until it is. Then it is neither done, nor has anybody given it up, nor is the run closed.
+async fn r11_a_take_that_sees_a_part_in_no_answer_looks_again(db: &My) {
+    let store = db.process().await;
+    for (key, given_up) in [("one", false), ("another", true)] {
+        let (at, start) = start_with(&store, key, "step", 2).await;
+        if given_up {
+            let lost = format!(
+                "update batchwright_lease set vanished = 5 where run = {} and part = 0",
+                at.run
+            );
+            db.run(lost).await;
+        } else {
+            take_some(&store, &(at.clone(), start), &[], 1).await;
+            db.run(format!(
+                "update batchwright_part set done = 1 where run = {} and part = 0",
+                at.run
+            ))
+            .await;
+        }
+        let its = format!("where run = {} and part = 1", at.run);
+        db.run(format!(
+            "create table kept_{key} as select * from batchwright_part {its}; delete from batchwright_part {its}"
+        ))
+        .await;
+        let mut other = db.begin("lock tables batchwright_step write").await;
+        let owner = NUMBERS.fetch_add(1, Relaxed);
+        let comes = async {
+            db.another_waits(&[]).await;
+            db.run(format!(
+                "insert into batchwright_part select * from kept_{key}"
+            ))
+            .await;
+            let unlocked = sqlx::raw_sql("unlock tables").execute(&mut other).await;
+            unlocked.expect("no end");
+        };
+        let (taken, ()) = join(store.take(&at, start, owner, MINUTE, &[], &[]), comes).await;
+        match taken.expect("no answer") {
+            Take::Part(claim) => assert_eq!(claim.part, 1),
+            other => panic!("given up: {given_up}, the part is free, but `take` says {other:?}"),
+        }
     }
 }
 
@@ -2889,4 +2936,112 @@ async fn r20_a_temporary_table_does_not_reach_the_next_function(db: &My) {
     // The one that cleans up after itself loses its connection only if it has failed in the middle.
     assert!(sessions_used[0] > sessions_used[1], "{sessions_used:?}");
     assert_eq!(db.ask("select count(*) from orders").await, 4 * 57);
+}
+
+/// The server would close the connection while they are on their way, so the start would try that again and again. Here the next one says the
+/// same, and the text is not too large for the one after that.
+async fn r31_a_result_that_is_too_large_for_the_server_says_so(db: &My) {
+    let most = db
+        .ask("select cast(@@global.max_allowed_packet as signed)")
+        .await;
+    let store = db.process().await;
+    let text = |length: i64| "x".repeat(usize::try_from(length).unwrap_or_default());
+    for what in ["a result", "an input", "the value of the job"] {
+        let start = async |length: i64| {
+            let of = |it: &str| text(if what == it { length } else { 1 });
+            let work = async |cx: Cx<MysqlTx>| {
+                let result = cx.step("result").run(async |_| Ok(of("a result"))).await?;
+                let parts = cx.step("parts").parts(async || Ok(vec![of("an input")]));
+                let each = async |part: Part<MysqlTx>, input: String| {
+                    assert_eq!(input.len(), of("an input").len());
+                    Ok(part.tx(async |_| Ok(())).await?)
+                };
+                parts.each(1, each).await?;
+                assert_eq!(result.len(), of("a result").len());
+                Ok(of("the value of the job"))
+            };
+            let job = Job::new("job", what).patience(2 * SECOND);
+            job.run(&store, work).await.map(|report| report.value.len())
+        };
+        for _ in 1..=2 {
+            let error = start(most).await.expect_err(what);
+            assert_eq!(error.kind(), ErrorKind::Misuse, "{what}: {error:?}");
+            assert!(
+                format!("{error:?}").contains("max_allowed_packet"),
+                "{what}: {error:?}"
+            );
+        }
+        start(most - 100_000).await.expect(what);
+    }
+}
+
+/// A server or a pool can set many of them, and some change what a statement means. The engine makes all of its calls, and a step inside of a
+/// part is there as well. The last ones are only known to MariaDB.
+async fn the_engine_works_whatever_the_modes_of_the_session_are(db: &My) {
+    let mut all = vec![
+        "set session sql_mode = ''",
+        "set session sql_mode = 'ANSI'",
+        "set session sql_mode = 'TRADITIONAL,ONLY_FULL_GROUP_BY'",
+        "set session sql_mode = 'NO_BACKSLASH_ESCAPES,HIGH_NOT_PRECEDENCE,NO_UNSIGNED_SUBTRACTION,NO_AUTO_VALUE_ON_ZERO,PAD_CHAR_TO_FULL_LENGTH'",
+        "set session sql_safe_updates = 1",
+        "set session autocommit = 0",
+        "set session completion_type = 'CHAIN'",
+        "set session sql_select_limit = 1000",
+        "set session time_zone = '+09:00', session lc_time_names = 'ko_KR'",
+        "set session group_concat_max_len = 4, session div_precision_increment = 0",
+        "set session collation_connection = 'utf8mb4_bin'",
+    ];
+    if db.is_maria {
+        all.extend([
+            "set session sql_mode = 'ORACLE'",
+            "set session sql_mode = 'MSSQL'",
+            "set session sql_mode = 'SIMULTANEOUS_ASSIGNMENT,TIME_ROUND_FRACTIONAL'",
+        ]);
+    }
+    for (number, set) in all.into_iter().enumerate() {
+        let store = db.store(sessions(set));
+        store
+            .prepare()
+            .await
+            .unwrap_or_else(|e| panic!("{set}: {e:?}"));
+        for (call, _) in rights_of_calls() {
+            let key = format!("{call} {number}");
+            let run = run_for_calls(&store, &key).await;
+            let run = run.unwrap_or_else(|e| panic!("{set}: {call}: {e:?}"));
+            if ["again(..)", "delete(..)"].contains(&&*call) {
+                store.abandon("job", &key).await.expect(&call);
+            }
+            let fresh = format!("new {key}");
+            let key = if call == "a start" { &fresh } else { &key };
+            let made = make_call(&store, &call, key, run).await;
+            made.unwrap_or_else(|e| panic!("{set}: {call}: {e:?}"));
+        }
+        db.run("delete from `rows`").await;
+        let work = async |cx: Cx<MysqlTx>| {
+            let parts = cx.step("parts").parts(async || Ok(vec![0, 10]));
+            let each = async |part: Part<MysqlTx>, first: i64| {
+                let load = part
+                    .step("load")
+                    .read(records(first + 1..=first + 5))
+                    .chunks(2);
+                let load = load.write(async |tx: &mut MysqlTx, ids: &[i64]| {
+                    for id in ids {
+                        db.put(tx, *id).await?;
+                    }
+                    Ok(())
+                });
+                load.await?;
+                Ok(())
+            };
+            parts.each(2, each).await?;
+            Ok(())
+        };
+        let done = Job::new("whole", number as i64).run(&store, work).await;
+        let _ = done.unwrap_or_else(|e| panic!("{set}: {e:?}"));
+        assert_eq!(
+            db.rows().await,
+            [1, 2, 3, 4, 5, 11, 12, 13, 14, 15],
+            "{set}"
+        );
+    }
 }

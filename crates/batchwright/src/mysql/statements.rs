@@ -217,6 +217,16 @@ pub(crate) fn has_fresh(run: i64, step: &str) -> String {
     )
 }
 
+/// Whether the step has a part that is not done beside these.
+pub(crate) fn others_open(run: i64, step: &str, parts: &[i32]) -> String {
+    format!(
+        "select exists (select 1 from {} where l.run = {run} and l.step = {} and l.part not in ({}))",
+        open("primary"),
+        text(step),
+        list(parts, "-1")
+    )
+}
+
 /// Of these steps those that are there and not only another name, and whether one of their parts is not done.
 pub(crate) fn steps_of(run: i64, steps: &[String]) -> String {
     format!(
@@ -600,30 +610,32 @@ on duplicate key update seen_at = values(seen_at), ended_at = values(ended_at), 
 
 /// What a step came to, and how many of its parts are done. No row if it is not there.
 pub(crate) fn done(run: i64, step: &str) -> String {
+    let step = text(step);
     format!(
-        "select s.parts, count(p.part), cast(coalesce(sum(p.done), 0) as signed), min(p.output), {}, s.failure, s.renamed_to
-        from batchwright_step s left join batchwright_part p on p.run = s.run and p.step = s.step
-        where s.run = {run} and s.step = {} group by s.run, s.step",
-        sums(),
-        text(step)
+        "select s.parts, p.parts, p.done, p.output, {SUMMED}, s.failure, s.renamed_to
+        from batchwright_step s left join (
+            select count(*) as parts, cast(coalesce(sum(done), 0) as signed) as done, min(output) as output, {SUMS}
+            from batchwright_part where run = {run} and step = {step}
+        ) p on true
+        where s.run = {run} and s.step = {step}"
     )
 }
 
-/// The counts of the parts `p`.
-fn sums() -> String {
-    let sums = ["`read`", "written", "rejected", "in_doubt"]
-        .map(|name| format!("cast(coalesce(sum(p.{name}), 0) as signed)"));
-    list(sums, "")
-}
+/// The counts of several parts, and the names that they get here.
+const SUMS: &str = "cast(coalesce(sum(`read`), 0) as signed) as `read`, cast(coalesce(sum(written), 0) as signed) as written,
+    cast(coalesce(sum(rejected), 0) as signed) as rejected, cast(coalesce(sum(in_doubt), 0) as signed) as in_doubt";
+const SUMMED: &str = "p.`read`, p.written, p.rejected, p.in_doubt";
 
-/// The steps of the run, without what is known about their leases.
+/// The steps of the run, without what is known about their leases. The parts are added up by themselves, because with some modes of the
+/// session a server takes no column beside a sum.
 pub(crate) fn steps(run: i64) -> String {
-    let [created, saved] = ["s.created_at", "max(p.saved_at)"].map(since_1970);
+    let [created, saved] = ["s.created_at", "max(saved_at)"].map(since_1970);
     format!(
-        "select s.step, s.parts, s.failure, {created}, cast(coalesce(sum(p.done), 0) as signed), {}, {saved}
-        from batchwright_step s left join batchwright_part p on p.run = s.run and p.step = s.step
-        where s.run = {run} and s.renamed_to is null group by s.run, s.step order by s.created_at, s.step",
-        sums()
+        "select s.step, s.parts, s.failure, {created}, p.done, {SUMMED}, p.saved
+        from batchwright_step s left join (
+            select step, cast(sum(done) as signed) as done, {SUMS}, {saved} as saved from batchwright_part where run = {run} group by step
+        ) p on p.step = s.step
+        where s.run = {run} and s.renamed_to is null order by s.created_at, s.step"
     )
 }
 

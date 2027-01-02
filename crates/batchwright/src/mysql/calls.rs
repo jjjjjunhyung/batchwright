@@ -53,10 +53,22 @@ impl Locked {
     }
 }
 
+/// Refuses texts that the server does not take. It would close the connection while they are on their way, which looks like any lost one.
+pub(super) fn can_be_sent(bytes: usize, most_bytes: usize) -> Result<()> {
+    // The rest of the statement has its place as well.
+    if bytes + 20_000 <= most_bytes {
+        return Ok(());
+    }
+    Err(misuse(format!(
+        "what is to be stored has {bytes} bytes together, and the database takes {most_bytes} at once (`max_allowed_packet`)"
+    )))
+}
+
 /// Writes rows with data in them, in as many statements as it takes. What one may have is limited by the server.
 struct Rows {
     /// Everything up to the word `values`.
     head: String,
+    /// What one message can have.
     most_bytes: usize,
     rows: Vec<(String, Vec<Option<String>>)>,
     bytes: usize,
@@ -69,8 +81,7 @@ impl Rows {
     fn new(head: String, most_bytes: usize) -> Self {
         Rows {
             head,
-            // The statement has more in it than the values.
-            most_bytes: most_bytes / 2,
+            most_bytes,
             rows: vec![],
             bytes: 0,
         }
@@ -84,9 +95,11 @@ impl Rows {
         values: Vec<Option<String>>,
     ) -> Result<(), sqlx::Error> {
         let bytes = row.len() + values.iter().flatten().map(String::len).sum::<usize>();
+        can_be_sent(bytes, self.most_bytes).map_err(sqlx::Error::Encode)?;
         let bound: usize = self.rows.iter().map(|(_, values)| values.len()).sum();
+        // The statement has more in it than the values.
         let is_full = self.rows.len() >= Self::MOST
-            || self.bytes + bytes > self.most_bytes
+            || self.bytes + bytes > self.most_bytes / 2
             || bound + values.len() > usize::from(u16::MAX);
         if is_full && !self.rows.is_empty() {
             self.write(connection).await?;
@@ -481,10 +494,10 @@ impl Mysql {
     pub(super) async fn finish_in(
         known: &Known,
         tx: &mut MySqlConnection,
-        run: i64,
-        start: i64,
+        (run, start): (i64, i64),
         ending: &Ending,
         begun: &[String],
+        most_bytes: usize,
     ) -> Result<Vec<String>> {
         // From here on nobody can split a step, so what is done stays all there is.
         let sql = format!(
@@ -515,8 +528,10 @@ impl Mysql {
                     if !undone.is_empty() {
                         return Ok(undone.into_iter().map(|step| step.step).collect());
                     }
+                    let value = value.to_string();
+                    can_be_sent(value.len(), most_bytes)?;
                     let query = known.query(&statements::complete(run)).persistent(false);
-                    query.bind(value.to_string()).execute(&mut *tx).await?;
+                    query.bind(value).execute(&mut *tx).await?;
                 }
                 ("completed", None)
             }

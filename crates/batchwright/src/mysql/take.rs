@@ -82,6 +82,9 @@ impl Used {
 impl Mysql {
     /// Nothing if somebody else was faster. Begins and ends its transaction itself, because that goes together with its first and its last
     /// question.
+    ///
+    /// Each statement sees what was committed by then. So a part that somebody takes between two of them can be missing in both answers, and
+    /// that there is nothing left has to come out of one statement.
     pub(super) async fn try_to_take(
         &self,
         known: &Known,
@@ -110,7 +113,7 @@ impl Mysql {
         let looked = async {
             let (Some(state), Some(_)) = (answers[state].rows.first(), answers[works].rows.first())
             else {
-                return Ok(Err(Take::Closed));
+                return Ok(Err(Some(Take::Closed)));
             };
             let is_open = words(state, 0)? == "open";
             let used = answers[used].rows.iter().map(Used::of);
@@ -126,7 +129,7 @@ impl Mysql {
                 if !free.is_empty() {
                     return Ok(match lost.is_empty() {
                         true => Ok(free),
-                        false => Err(Take::Undone(lost)),
+                        false => Err(Some(Take::Undone(lost))),
                     });
                 }
             }
@@ -134,33 +137,34 @@ impl Mysql {
             let is_there = !answers[this].rows.is_empty();
             Ok(Err(if is_there && used.is_empty() && !has_fresh {
                 let done = Self::done_on(known, &mut tx, at).await?;
-                done.map_or(Take::Closed, Take::Done)
+                let done = done.map(Take::Done);
+                done.or((!is_open).then_some(Take::Closed))
             } else if !is_open {
-                Take::Closed
+                Some(Take::Closed)
             } else if !is_there {
-                Take::NotSplit
-            } else {
-                let is_wanted = |one: &&Used| !except.contains(&one.part);
+                Some(Take::NotSplit)
+            } else if used.iter().any(|one| !one.is_free) {
                 // One of the others could be there in a moment, if only this call has not seen it.
-                let others = used.iter().any(|one| !one.is_free);
-                let given_up = used.iter().filter(|one| one.is_free).filter(is_wanted);
-                match others {
-                    true if lost.is_empty() => Take::Wait,
-                    true => Take::Undone(lost),
-                    false => {
-                        let mut given_up: Vec<_> = given_up.map(|one| one.part).collect();
-                        given_up.sort_unstable();
-                        Take::Left(given_up)
-                    }
-                }
+                Some(match lost.is_empty() {
+                    true => Take::Wait,
+                    false => Take::Undone(lost),
+                })
+            } else {
+                let mut given_up: Vec<_> = used.iter().map(|one| one.part).collect();
+                given_up.retain(|part| !except.contains(part));
+                given_up.sort_unstable();
+                let known_ones = [&given_up, except].concat();
+                let others = known.sql(&statements::others_open(run, step, &known_ones));
+                let is_all = !is_true(&ask(&mut tx, others).await?[0].rows[0], 0)?;
+                is_all.then_some(Take::Left(given_up))
             }))
         };
-        let looked: Result<Result<Vec<Way>, Take>> = looked.await;
+        let looked: Result<Result<Vec<Way>, Option<Take>>> = looked.await;
         let free = match looked {
             Ok(Ok(free)) => free,
             other => {
                 tx.rollback().await;
-                return other.map(|take| take.err());
+                return other.map(|take| take.err().flatten());
             }
         };
         let taken = Self::take_one(known, &mut tx, at, (start, owner, lease), &free).await;
