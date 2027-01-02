@@ -1189,6 +1189,51 @@ async fn r34_each_save_is_a_packed_file() {
     assert_eq!(bytes, members.concat());
 }
 
+/// One half of the file would be packed, and the other one not. Nobody could read that, so a program that does this now is refused in every
+/// start. Once everything is written nothing comes into the file any more.
+#[tokio::test(start_paused = true)]
+async fn r28_a_file_is_not_packed_in_one_half_only() {
+    for first in [false, true] {
+        let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+        let program = async |p: Process, is_packed: bool| {
+            let file = disk.file(&p, "a.gz");
+            let file = if is_packed { file.pack(gzip) } else { file };
+            numbers(&p, file, 1..=10, &called).await
+        };
+        let as_it_began = async |p: Process| program(p, first).await;
+        let changed = async |p: Process| program(p, !first).await;
+        let died = sim.process("a").on("commit", 2, Fault::DieAfter);
+        assert!(died.start(as_it_began).await.died());
+        let (names, calls) = (disk.names(), called.load(Relaxed));
+        let note = sim.parts()[0].sending.clone().unwrap();
+        assert_eq!(
+            note["file"]["packed"],
+            if first { json!(true) } else { json!(null) }
+        );
+        for start in ["b", "c"] {
+            let error = sim.process(start).start(changed).await.error();
+            assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+            assert!(
+                format!("{error:?}").contains("only packed in one half"),
+                "{error:?}"
+            );
+            assert_eq!((disk.names(), called.load(Relaxed)), (names.clone(), calls));
+        }
+        let died = sim
+            .process("d")
+            .on("give the file its name", 1, Fault::DieBefore);
+        assert!(died.start(as_it_began).await.died());
+        sim.process("e").start(changed).await.completed();
+        let bytes = disk.bytes("a.gz").unwrap();
+        let text = if first {
+            std::io::read_to_string(MultiGzDecoder::new(&bytes[..])).unwrap()
+        } else {
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(text, lines_of(1..=10));
+    }
+}
+
 // ----- settings of the step -----
 
 /// The third bad item is one too many. What was read before it is in the file, so every start ends at the same one, and with a higher limit

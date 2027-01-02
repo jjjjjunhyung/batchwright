@@ -344,7 +344,7 @@ pub struct Work {
 const NOTED: [&str; 3] = ["maybe", "settled", "file"];
 
 /// What can be there about the file.
-const OF_A_FILE: [&str; 5] = ["name", "bytes", "fingerprint", "whole", "same_as"];
+const OF_A_FILE: [&str; 6] = ["name", "bytes", "fingerprint", "packed", "whole", "same_as"];
 
 /// Refuses a [note](Claim::sending) with something in it that this version does not know. A newer one has written that, and whoever
 /// passes over it does something twice, or not at all (R6).

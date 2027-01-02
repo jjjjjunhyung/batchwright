@@ -484,7 +484,8 @@ What nobody needs any more is deleted: the files of earlier owners once a later 
 Nothing else in the folder is touched. So what a run has left that was given up stays there (R5), as does a file whose step was left out
 (R4). One can also be left if a process dies at the wrong moment or the database has forgotten who has written it.
 
-With `pack` each save is a packed file, and all of them one behind the other have to be one as well, as with gzip and zstd.
+With `pack` each save is a packed file, and all of them one behind the other have to be one as well, as with gzip and zstd. A part that has
+begun to write without it does not go on with it, or the other way round (R28).
 
 ## Sources
 

@@ -317,6 +317,7 @@ impl<'a, Tx: Send + 'static> Files<'a, Tx> {
             name: name.into(),
             bytes: end,
             fingerprint: own.next.text(),
+            packed: self.of.is_packed(),
             ..Written::default()
         })
     }
@@ -407,7 +408,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     ) -> Result<Files<'a, Tx>, Error> {
         let (held, (folder, name)) = (self.held, place);
         let names = Names::new(name, &held.claim);
-        let saved = self.written(&names, name, other).await?;
+        let saved = self.written(of, &names, name, other).await?;
         let other = saved.as_ref().and_then(|saved| saved.same_as.clone());
         if let Some(other) = other {
             let what = format!(
@@ -438,6 +439,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     /// What an earlier owner has noted about the file. Refuses a part that has done something else so far, or has begun another file.
     async fn written(
         &mut self,
+        of: &OutFile,
         names: &Names,
         name: &OsStr,
         other: Option<&str>,
@@ -468,6 +470,20 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 );
                 return Err(self.error(ErrorKind::Changed, what));
             }
+        }
+        let half = noted
+            .as_ref()
+            .filter(|noted| noted.bytes > 0 && !noted.whole);
+        if let Some(half) = half.filter(|half| half.packed != of.is_packed()) {
+            let (first, now) = match half.packed {
+                true => ("with", "without"),
+                false => ("without", "with"),
+            };
+            let what = format!(
+                "it began to write its file {first} `pack`, and now that goes on {now} it. Nobody can read a file that is only packed in one \
+                 half. Go on as it began, or give the run up with `abandon` and begin it anew with `again`"
+            );
+            return Err(self.error(ErrorKind::Changed, what));
         }
         let is_known = noted.as_ref().is_some_and(|noted| noted.same_as.is_some());
         if let Some(other) = other.filter(|_| !is_known) {

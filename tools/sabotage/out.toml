@@ -509,6 +509,22 @@ replace = 'claim.seq == 0'
 test = 'batchwright-testkit::out::r28_a_part_that_was_refused_is_still_asked_how_much_there_is'
 
 [[change]]
+rule = 'R28'
+what = 'one half of a file is packed, and the other one not'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = 'half.packed != of.is_packed()'
+replace = 'half.packed == of.is_packed() && half.name.is_empty()'
+test = 'batchwright-testkit::out::r28_a_file_is_not_packed_in_one_half_only'
+
+[[change]]
+rule = 'R28'
+what = 'a file that is whole gets no name because the rest would be packed in another way'
+file = 'crates/batchwright/src/chunk/out.rs'
+find = '.filter(|noted| noted.bytes > 0 && !noted.whole);'
+replace = '.filter(|noted| noted.bytes > 0);'
+test = 'batchwright-testkit::out::r28_a_file_is_not_packed_in_one_half_only'
+
+[[change]]
 rule = 'R34'
 what = 'an input without items makes no packed file'
 file = 'crates/batchwright/src/files/out.rs'

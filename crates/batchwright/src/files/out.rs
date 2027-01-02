@@ -190,7 +190,8 @@ impl OutFile {
     /// `gzip`, `zstd` and most other programs read such a file like any other. In Rust the `MultiGzDecoder` of `flate2` does, and its
     /// `GzDecoder` only reads the first member. For the sources of this crate see [`unpack`](crate::Csv::unpack).
     ///
-    /// The function works on a thread of its own, and the parts of a step pack at the same time.
+    /// The function works on a thread of its own, and the parts of a step pack at the same time. A run that has begun to write a file without
+    /// it does not go on with it, or the other way round, because nobody could read a file that is only packed in one half.
     pub fn pack(mut self, pack: impl Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync + 'static) -> Self {
         self.pack = Some(Arc::new(pack));
         self
@@ -246,6 +247,10 @@ impl OutFile {
             }
             _ => Ok(bytes),
         }
+    }
+
+    pub(crate) fn is_packed(&self) -> bool {
+        self.pack.is_some()
     }
 
     /// The folder, and the name that the file gets in there. `None` if the path has no name at its end.
@@ -307,6 +312,9 @@ pub(crate) struct Written {
     pub bytes: u64,
     /// What these bytes are.
     pub fingerprint: String,
+    /// Whether they are packed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
     /// Whether nothing comes after them any more.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub whole: bool,
