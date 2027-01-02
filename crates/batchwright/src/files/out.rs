@@ -72,8 +72,9 @@ use tracing::debug;
 /// # The name
 ///
 /// - Each part of a step and each run needs a file of its own. So put the [number](crate::Part::number) of the part into the name, and
-///   something of the key of the run. Two parts of a start with the same file are refused. Nobody notices it if two runs write the same one,
-///   and the last one counts.
+///   something of the key of the run. A name from the data alone, such as that of a shop, can be there twice. Two parts with the same file are
+///   refused if one process works on both of them. Otherwise nobody notices it, and only the rows of the last one are left. So it is with two
+///   runs.
 /// - It has to be the same one in every start of the run. A date comes from the key, and not from the clock: after midnight the next start would
 ///   ask for another file, which is refused.
 /// - A relative path begins in the folder in which the program is when [`new`](Self::new) is called. A start by hand from another folder does not
