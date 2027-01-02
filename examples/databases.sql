@@ -2,6 +2,9 @@
 create database avro;
 \connect avro
 \i /examples/avro/tables.sql
+create database export;
+\connect export
+\i /examples/export/tables.sql
 create database kafka;
 \connect kafka
 \i /examples/kafka/tables.sql

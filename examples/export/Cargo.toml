@@ -1,0 +1,25 @@
+[package]
+name = "export-file"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "export-file"
+
+[dependencies]
+# For `archive`, which only stands for somebody else's.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+batchwright.workspace = true
+flate2 = "1.1"
+# With `rustls` as well if the other side wants TLS.
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+serde.workspace = true
+sqlx = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["fs"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+kit.workspace = true
+
+[lints]
+workspace = true
