@@ -1278,6 +1278,121 @@ async fn r39_what_the_job_has_done_is_kept_short() {
     );
 }
 
+/// What else a job does, and how that is called.
+#[tokio::test(start_paused = true)]
+async fn r39_other_moments_have_their_words() {
+    let seen = RefCell::new(vec![]);
+    at_every_crash(async |crash| {
+        seen.borrow_mut().push(crash.to_string());
+        let (store, sent, is_busy) = (Memory::new(), Receiver::default(), Cell::new(true));
+        let job = async |cx: In| {
+            let prices = async |_: &mut MemoryTx| Err("there are no prices today".into());
+            if let Err(error) = cx.step("prices").tx::<(), _>(prices).await {
+                cx.go_on_without(error).await?;
+            }
+            let sends = cx.step("send").read(list("numbers", vec![1, 2, 3]));
+            let send = async |rows: &[i64], _| {
+                if is_busy.replace(false) {
+                    return Err(passing(not_sent("it is busy")));
+                }
+                sent.gets(rows[0]).await
+            };
+            sends.chunks(3).send(Resend, send).await?;
+            Ok(())
+        };
+        let _ = crash.run(async || start(&store, job).await).await?;
+        Ok(())
+    })
+    .await;
+    let seen = seen.into_inner();
+    for crash in [
+        "the process died right before `prices` was given back",
+        "the process died right after it was noted that the job goes on without `prices`",
+        "the process died right after it was saved how far `send` has come",
+        "the process died right after it was noted that the 1st chunk of `send` goes out, the 2nd time",
+    ] {
+        assert!(seen.iter().any(|seen| seen == crash), "{crash}: {seen:#?}");
+    }
+}
+
+/// So a crash can be run alone, and comes at the same moment with the same that has happened before. Nothing is left to chance, also not the
+/// random part of a pause.
+#[tokio::test(start_paused = true)]
+async fn r39_the_same_crash_takes_the_same_way() {
+    let all = async || {
+        let seen = RefCell::new(vec![]);
+        at_every_crash(async |crash| {
+            let (store, rows, calls) = (Memory::new(), Fake::new(), Cell::new(0));
+            let job = async |cx: In| {
+                let parts = cx.step("files").parts(async || Ok(vec![10, 20, 30]));
+                let each = async |part: Part<MemoryTx>, first: i64| {
+                    let new = part.read(list("rows", vec![first, first + 1, first + 2]));
+                    let new = new.chunks(2).at_once(2).map(async |row: i64| {
+                        calls.set(calls.get() + 1);
+                        sleep(Duration::from_millis(row as u64)).await;
+                        match calls.get() % 5 {
+                            0 => Err(passing("it is busy")),
+                            _ => Ok(row),
+                        }
+                    });
+                    new.write(async |tx, new| rows.write(tx, new).await).await?;
+                    Ok(())
+                };
+                parts.each(2, each).await?;
+                Ok(())
+            };
+            let began = Instant::now();
+            let _ = crash.run(async || start(&store, job).await).await?;
+            let its = (crash.to_string(), began.elapsed(), rows.all());
+            seen.borrow_mut().push(its);
+            Ok(())
+        })
+        .await;
+        seen.into_inner()
+    };
+    let (first, second) = (all().await, all().await);
+    assert!(first.len() > 40, "{}", first.len());
+    for (first, second) in first.iter().zip(&second) {
+        assert_eq!(first, second);
+    }
+}
+
+/// As with a real one. Nothing is written any more by a job that nobody has waited for.
+#[tokio::test]
+async fn r39_a_process_ends_with_its_program() {
+    let text = found(async |crash| {
+        let (store, rows) = (Memory::new(), Fake::new());
+        let program = async || {
+            let (began, mut has_begun) = tokio::sync::watch::channel(false);
+            let rows = rows.clone();
+            let job = async move |cx: In| {
+                let new = cx
+                    .step("load")
+                    .read(list("rows", (0..1000).collect::<Vec<i64>>()));
+                let write = async |tx: &mut MemoryTx, new: &[i64]| {
+                    began.send_replace(true);
+                    sleep(Duration::from_millis(5)).await;
+                    rows.write(tx, new).await
+                };
+                new.chunks(1).write(write).await?;
+                Ok(())
+            };
+            let job = Job::new("import", 1).spawn(&store, job);
+            has_begun.wait_for(|has_begun| *has_begun).await?;
+            drop(job);
+            Ok::<_, batchwright::BoxError>(())
+        };
+        crash.run(program).await?;
+        let before = rows.all().len();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(rows.all().len(), before);
+        assert_eq!(store.find("import", "1").await?.ok_or("no run")?.at_work, 0);
+        assert_eq!(before, 1000, "not all");
+        Ok(())
+    });
+    has(&text.await, &["not all", "This was without any crash."]);
+}
+
 // What is no test of a job.
 
 #[tokio::test(start_paused = true)]

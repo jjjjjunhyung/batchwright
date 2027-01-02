@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::future::ready;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -22,6 +23,8 @@ pub(super) struct Watched<Tx: Send + 'static> {
     process: Arc<Process>,
     job: String,
     start: i64,
+    /// Whether it is noted how the start has ended. Then it has no part any more.
+    has_ended: AtomicBool,
     /// What each owner number of this start is for.
     owners: Mutex<BTreeMap<i64, Act>>,
     /// The steps that it has added to the run and not come to since.
@@ -37,6 +40,7 @@ impl<Tx: Send + 'static> Watched<Tx> {
             process,
             job: shared.job.clone(),
             start: shared.start,
+            has_ended: AtomicBool::new(false),
             owners: Mutex::default(),
             added: Mutex::default(),
             begun: Mutex::default(),
@@ -76,8 +80,11 @@ impl<Tx: Send + 'static> Watched<Tx> {
 }
 
 impl<Tx: Send + 'static> Leases for Watched<Tx> {
-    fn run_out(&self) -> Fut<'_, ()> {
+    fn run_out(&self) -> Fut<'_, bool> {
         Box::pin(async {
+            if self.has_ended.load(Relaxed) {
+                return false;
+            }
             // A last heartbeat, with the shortest time that every store can count.
             let soon = Duration::from_millis(1);
             let owners: Vec<_> = lock(&self.owners).keys().map(|its| (*its, soon)).collect();
@@ -86,6 +93,7 @@ impl<Tx: Send + 'static> Leases for Watched<Tx> {
                 let beat = self.store.beat(self.start, soon, &owners);
                 let _ = timeout(Duration::from_secs(10), beat).await;
             }
+            true
         })
     }
 }
@@ -116,7 +124,11 @@ impl<Tx: Send + 'static> Store for Watched<Tx> {
     ) -> Fut<'a, Result<Vec<String>>> {
         let finish = self.store.finish(run, start, ending, begun);
         let act = Act::ended(&self.job, ending);
-        Box::pin(self.process.does(act, finish, Vec::is_empty))
+        let is_noted = |undone: &Vec<String>| {
+            self.has_ended.fetch_or(undone.is_empty(), Relaxed);
+            undone.is_empty()
+        };
+        Box::pin(self.process.does(act, finish, is_noted))
     }
 
     fn unfinished<'a>(

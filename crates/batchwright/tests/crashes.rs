@@ -213,7 +213,7 @@ async fn r39_mongodb_undoes_what_the_dead_has_not_saved() -> Result<()> {
             let sum = async |tx: &mut MongoTx| {
                 let all = doc! { "$group": { "_id": null, "sum": { "$sum": "$_id" } } };
                 let mut sums = rows.aggregate([all]).session(&mut **tx).await?;
-                let sum = sums.next(&mut **tx).await.ok_or("no rows")??;
+                let sum = sums.next(tx).await.ok_or("no rows")??;
                 Ok(sum.get_i64("sum")?)
             };
             let write = async |tx: &mut MongoTx, new: &[i64]| {

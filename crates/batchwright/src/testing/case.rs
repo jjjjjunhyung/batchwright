@@ -39,9 +39,9 @@ struct Moment {
     start: usize,
     when: When,
     act: Act,
-    /// How many moments of this kind the start has come to, with this one.
+    /// How often the start has done something of this kind, with this time.
     nth: u64,
-    /// The same for this one alone, which can come again.
+    /// The same for this act alone, or how often its function has waited.
     times: u64,
 }
 
@@ -49,7 +49,10 @@ impl Moment {
     /// Whether this is the same moment in another case. Not by the names, because these can have a random number or a time in them, and then
     /// the crash has to come all the same. And of several parts at once it can be another one that comes first.
     fn is(&self, other: &Moment) -> bool {
-        let kind = |at: &Moment| (at.start, at.when, at.act.what, at.nth);
+        let kind = |at: &Moment| {
+            let wait = (at.when == When::Since).then_some(at.times);
+            (at.start, at.when, at.act.what, at.nth, wait)
+        };
         kind(self) == kind(other)
     }
 }
@@ -93,11 +96,11 @@ pub(super) struct Case {
 struct SoFar {
     starts: usize,
     moments: Vec<Moment>,
-    /// How many moments of each kind this start has come to, and how often to each.
+    /// How many things of each kind this start has done, and how often each one.
     kinds: HashMap<(When, What), u64>,
     times: HashMap<(When, Act), u64>,
-    /// What the functions have begun with that work now.
-    at_work: Vec<Act>,
+    /// What the functions have begun with that work now, and how often the start has done something of this kind.
+    at_work: Vec<(Act, u64)>,
     /// How many chunks of each part are saved, and whether it is noted that the next one goes out.
     parts: HashMap<Which, (u64, bool)>,
     chunks: u64,
@@ -112,15 +115,19 @@ struct SoFar {
 
 impl SoFar {
     /// Comes to a moment, and says which one it is.
-    fn come(&mut self, when: When, act: &Act) -> Moment {
-        let nth = self.kinds.entry((when, act.what)).or_default();
+    fn come(&mut self, when: When, act: &Act, nth: Option<u64>) -> Moment {
+        let nth = nth.unwrap_or_else(|| {
+            let nth = self.kinds.entry((when, act.what)).or_default();
+            *nth += 1;
+            *nth
+        });
         let times = self.times.entry((when, act.clone())).or_default();
-        (*nth, *times) = (*nth + 1, *times + 1);
+        *times += 1;
         let moment = Moment {
             start: self.starts,
             when,
             act: act.clone(),
-            nth: *nth,
+            nth,
             times: *times,
         };
         self.moments.push(moment.clone());
@@ -183,13 +190,13 @@ impl Case {
         so_far.went_wrong.is_none() && !moments.any(|moment| moment.when == When::After)
     }
 
-    /// What was planned to go wrong, and when that was in this case if it has happened.
+    /// What has gone wrong, if it has. With several parts at once it can have been at another one of them than planned.
     pub fn trouble(&self) -> Option<Trouble> {
-        let Plan::Trouble(Trouble { fault, at }) = &self.plan else {
-            return None;
-        };
-        let at = lock(&self.so_far).went_wrong.clone().unwrap_or(at.clone());
-        Some(Trouble { fault: *fault, at })
+        let at = lock(&self.so_far).went_wrong.clone()?;
+        match &self.plan {
+            Plan::Trouble(Trouble { fault, .. }) => Some(Trouble { fault: *fault, at }),
+            _ => None,
+        }
     }
 
     /// How many chunks of a part are saved, and whether it is noted that the next one goes out.
@@ -211,8 +218,9 @@ impl Case {
     /// The job is about to do this.
     pub fn before(&self, act: &Act) -> Goes {
         let mut so_far = lock(&self.so_far);
-        so_far.at_work.retain(|other| !act.is_after(other));
-        self.goes(&mut so_far, When::Before, act)
+        so_far.at_work.retain(|(other, _)| !act.is_after(other));
+        let moment = so_far.come(When::Before, act, None);
+        self.goes(&mut so_far, moment)
     }
 
     /// Nothing came of that. The job may be about to do the same again.
@@ -230,10 +238,11 @@ impl Case {
     /// The job has done this.
     pub fn after(&self, act: &Act) -> Goes {
         let mut so_far = lock(&self.so_far);
+        let moment = so_far.come(When::After, act, None);
         if let What::Took | What::Noted = act.what {
-            so_far.at_work.push(act.clone());
+            so_far.at_work.push((act.clone(), moment.nth));
         }
-        let goes = self.goes(&mut so_far, When::After, act);
+        let goes = self.goes(&mut so_far, moment);
         match self.plan {
             Plan::Chunks(chunks) if so_far.chunks >= chunks => Goes::Dies,
             _ => goes,
@@ -243,18 +252,18 @@ impl Case {
     /// The program waits, and not for an answer of its store.
     pub fn waits(&self) -> Goes {
         let mut so_far = lock(&self.so_far);
-        match so_far.at_work.last().cloned() {
-            Some(act) => self.goes(&mut so_far, When::Since, &act),
-            None => Goes::On,
-        }
+        let Some((act, nth)) = so_far.at_work.last().cloned() else {
+            return Goes::On;
+        };
+        let moment = so_far.come(When::Since, &act, Some(nth));
+        self.goes(&mut so_far, moment)
     }
 
-    fn goes(&self, so_far: &mut SoFar, when: When, act: &Act) -> Goes {
-        let moment = so_far.come(when, act);
+    fn goes(&self, so_far: &mut SoFar, moment: Moment) -> Goes {
         let Plan::Trouble(trouble) = &self.plan else {
             return Goes::On;
         };
-        if so_far.went_wrong.is_some() || !trouble.at.is(&moment) {
+        if !trouble.at.is(&moment) {
             return Goes::On;
         }
         so_far.went_wrong = Some(moment);

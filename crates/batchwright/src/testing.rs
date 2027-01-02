@@ -257,16 +257,17 @@ impl Crash {
 
 /// Runs a test again and again, and each time something else goes wrong in it. See the [module](self) for what that is, and for an example.
 ///
-/// The first time nothing goes wrong, and it notes at which moments something can. Returns how many these are. Panics at the first one after
-/// which the test does not pass, and says which one it was.
+/// The first time nothing goes wrong, and it notes at which moments something can. Returns how many crashes there were then. Panics at the
+/// first one after which the test does not pass, and says which one it was.
 ///
 /// The test gets a [`Crash`], hands its program to [`run`](Crash::run) of that, and looks at what is there when this comes back. It makes its store
 /// anew each time, or starts another run, and everything else that the program changes as well.
 pub async fn at_every_crash(test: impl AsyncFn(Crash) -> Result<()>) -> usize {
     let (troubles, limit) = without_a_crash(&test).await;
-    let all = troubles.len();
+    let (all, mut crashes) = (troubles.len(), 0);
     for (number, trouble) in (1..).zip(troubles) {
         let (case, failed) = attempt(&test, number, Plan::Trouble(trouble), limit).await;
+        crashes += usize::from(case.trouble().is_some());
         if let Some(failed) = failed {
             let alone = format!(
                 "`at_crash({number}, ..)` in place of `at_every_crash(..)` runs this one alone."
@@ -274,7 +275,7 @@ pub async fn at_every_crash(test: impl AsyncFn(Crash) -> Result<()>) -> usize {
             fails(&failed, &format!("{}\n{alone}", says(number, all, &case)));
         }
     }
-    all
+    crashes
 }
 
 /// Runs a test as [`at_every_crash`] does, but only without a crash and with the one that has this number. It is for a look at one that the
@@ -372,13 +373,14 @@ fn message(panic: &(dyn Any + Send)) -> String {
 
 /// What has happened in a case.
 fn says(number: usize, of: usize, case: &Case) -> String {
-    let trouble = case
-        .trouble()
-        .map_or_else(String::new, |trouble| trouble.to_string());
-    format!(
-        "This was crash {number} of {of}: {trouble}.\n{}",
-        case.story()
-    )
+    let what = match case.trouble() {
+        Some(trouble) => format!(": {trouble}."),
+        None => {
+            ", but the job has done something else than before, and has not come to that moment."
+                .into()
+        }
+    };
+    format!("This was crash {number} of {of}{what}\n{}", case.story())
 }
 
 /// Ends the test. Not with `panic!`, which would name a line in this file.

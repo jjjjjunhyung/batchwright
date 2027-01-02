@@ -38,10 +38,10 @@ struct Started {
     stop: Arc<Flag>,
 }
 
-/// What a dead process leaves in the database.
+/// What a process leaves in the database.
 pub(super) trait Leases: Send + Sync {
-    /// Nobody renews its leases any more, so they run out. This makes it happen now.
-    fn run_out(&self) -> Fut<'_, ()>;
+    /// Nobody renews its leases any more, so they run out. This lets it happen now. Returns whether there can be one.
+    fn run_out(&self) -> Fut<'_, bool>;
 }
 
 impl Process {
@@ -63,14 +63,17 @@ impl Process {
     /// Runs a program. Returns nothing if the process dies, once all is as it would be some time later.
     pub(super) async fn live<T>(self: &Arc<Self>, program: impl Future<Output = T>) -> Option<T> {
         let ended = self.work(program).await;
-        if ended.is_none() {
-            self.gone.set();
-            self.all_answers().await;
-            let jobs = std::mem::take(&mut *lock(&self.jobs));
-            for job in jobs {
-                job.store.run_out().await;
-            }
-            // By then that time is over, also by a clock that only counts milliseconds.
+        // A process also ends with its program. Then a job in a thread of its own is cut off if nobody has waited for it.
+        self.died.set();
+        self.gone.set();
+        self.all_answers().await;
+        let jobs = std::mem::take(&mut *lock(&self.jobs));
+        let mut has_leases = false;
+        for job in jobs {
+            has_leases |= job.store.run_out().await;
+        }
+        if has_leases {
+            // By then they are over, also by a clock that only counts milliseconds.
             sleep(Duration::from_millis(3)).await;
         }
         ended
