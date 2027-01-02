@@ -77,6 +77,7 @@ mod json;
 pub mod memory;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
+pub mod operate;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod progress;

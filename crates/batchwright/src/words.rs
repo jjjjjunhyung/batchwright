@@ -69,6 +69,17 @@ pub(crate) fn ago(time: Duration) -> String {
     format!("{} {what} ago", number(count))
 }
 
+/// A time that somebody has set: `26 hours`, `90 seconds`
+pub(crate) fn span(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let units = [(86_400, "day"), (3600, "hour"), (60, "minute")];
+    let unit = units
+        .iter()
+        .find(|(unit, _)| seconds > 0 && seconds % unit == 0);
+    let (unit, name) = unit.unwrap_or(&(1, "second"));
+    many(seconds / unit, name)
+}
+
 /// A time of day, and where it is that time: `2026-12-27 03:12:05 UTC`
 pub(crate) fn at(time: SystemTime) -> String {
     let Civil { date, time, .. } = Civil::of(time);
@@ -200,6 +211,17 @@ mod tests {
         ];
         for (seconds, text) in since {
             assert_eq!(ago(Duration::from_secs(seconds)), text);
+        }
+        let set = [
+            (0, "0 seconds"),
+            (1, "1 second"),
+            (90, "90 seconds"),
+            (60, "1 minute"),
+            (93_600, "26 hours"),
+            (604_800, "7 days"),
+        ];
+        for (seconds, text) in set {
+            assert_eq!(span(Duration::from_secs(seconds)), text);
         }
     }
 

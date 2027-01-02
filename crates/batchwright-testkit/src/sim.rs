@@ -722,6 +722,22 @@ impl Sim {
         state
     }
 
+    /// What an operator asks for, and a start as well.
+    async fn reads<T>(
+        &self,
+        what: String,
+        read: impl Fn(&mut State) -> T,
+        show: impl Fn(&T) -> String,
+    ) -> Result<T, Error> {
+        self.state().version()?;
+        let name = format!("read {what}");
+        let answer = self.call(what, |s| Ok(read(s)), |_, answer| show(answer));
+        answer.await.map_err(|e| {
+            let cause = self.cause(&*e);
+            failed_call(&name, e, cause)
+        })
+    }
+
     /// One call to the database. The effect takes place at one instant.
     async fn call<T>(
         &self,
@@ -1335,6 +1351,13 @@ impl State {
     fn is_owner(&mut self, claim: &Claim) -> bool {
         let part = self.tables.part(claim.at.run, &claim.at.step, claim.part);
         part.is_some_and(|p| p.owner == claim.owner)
+    }
+
+    /// The same for a call that is not made by the engine, also while the database cannot be reached.
+    fn answers_an_operator(&self) -> Result<(), Error> {
+        let away = |e| failed_call("ask the database", Box::new(e), Some(Cause::Passing));
+        self.reach().map_err(away)?;
+        self.version()
     }
 
     /// Refuses tables that this version does not know, and those in which something is missing (R6).
@@ -2412,7 +2435,11 @@ impl Store for Sim {
     }
 
     fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
-        Box::pin(ready(Ok(time(self.state().now()))))
+        Box::pin(async move {
+            let s = self.state();
+            s.answers_an_operator()?;
+            Ok(time(s.now()))
+        })
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
@@ -2473,55 +2500,50 @@ impl Store for Sim {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
-            s.version().map(|()| s.run_infos(query))
+            s.answers_an_operator()?;
+            Ok(s.run_infos(query))
         })
     }
 
     fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
-        Box::pin(async move {
-            let s = self.state();
-            s.version()?;
-            let rounds = s
-                .tables
-                .runs
-                .iter()
-                .filter(|r| r.job == job && r.key == key);
+        let find = move |s: &mut State| {
+            let runs = s.tables.runs.iter();
+            let rounds = runs.filter(|r| r.job == job && r.key == key);
             let last = rounds.max_by_key(|r| r.round);
-            Ok(last.map(|run| s.run_info(run)))
-        })
+            last.map(|run| s.run_info(run))
+        };
+        let show = |run: &Option<RunInfo>| match run {
+            Some(run) => format!("run {}", run.run),
+            None => "none".into(),
+        };
+        Box::pin(self.reads(format!("find {job}/{key}"), find, show))
     }
 
     fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
-        Box::pin(async move {
-            let s = self.state();
-            s.version().map(|()| s.start_infos(run, limit))
-        })
+        let read = move |s: &mut State| s.start_infos(run, limit);
+        let show = |starts: &Vec<StartInfo>| format!("{} of them", starts.len());
+        Box::pin(self.reads("starts".into(), read, show))
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
-        Box::pin(async move {
-            self.state().version()?;
-            let read = |s: &mut State| Ok(s.step_infos(run));
-            let show = |_: &mut _, steps: &Vec<StepInfo>| format!("{} of them", steps.len());
-            let steps = self.call("steps".into(), read, show).await;
-            steps.map_err(|e| {
-                let cause = self.cause(&*e);
-                failed_call("read the steps", e, cause)
-            })
-        })
+        let read = move |s: &mut State| s.step_infos(run);
+        let show = |steps: &Vec<StepInfo>| format!("{} of them", steps.len());
+        Box::pin(self.reads("steps".into(), read, show))
     }
 
     fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>> {
         Box::pin(async move {
             let s = self.state();
-            s.version().map(|()| s.reject_infos(run, skip, limit))
+            s.answers_an_operator()?;
+            Ok(s.reject_infos(run, skip, limit))
         })
     }
 
     fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>> {
         Box::pin(async move {
             let mut s = self.state();
-            s.version().map(|()| s.delete(ended))
+            s.answers_an_operator()?;
+            Ok(s.delete(ended))
         })
     }
 }
