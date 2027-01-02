@@ -111,7 +111,7 @@ required-features = ["testing"]
 
 [[test]]
 name = "crashes"
-required-features = ["postgres", "mongodb", "testing"]
+required-features = ["postgres", "mysql", "mongodb", "testing"]
 
 [[example]]
 name = "import_postgres"
