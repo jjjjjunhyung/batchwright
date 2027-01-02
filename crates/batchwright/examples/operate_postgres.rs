@@ -16,7 +16,7 @@
 
 use batchwright::operate::operate;
 use batchwright::postgres::{Pg, PgTx};
-use batchwright::{Cx, Job, Result, list};
+use batchwright::{Cx, Error, Job, Result, list};
 use std::process::ExitCode;
 
 /// In place of a job that does something.
@@ -35,26 +35,31 @@ async fn import(cx: Cx<PgTx>) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode> {
-    let store = Pg::connect(&std::env::var("DATABASE_URL")?).await?;
+async fn run() -> Result<ExitCode, Error> {
+    let address = std::env::var("DATABASE_URL").expect("DATABASE_URL says where the runs are");
+    let store = Pg::connect(&address).await?;
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
     if command == "batch" {
         return Ok(operate(&store, args).await);
     }
-    let day = args.next().filter(|_| command == "import");
-    let day = day.ok_or("usage: import <day> | batch <command>")?;
+    let Some(day) = args.next().filter(|_| command == "import") else {
+        eprintln!("usage: import <day> | batch <command>");
+        return Ok(ExitCode::from(64));
+    };
     // After five starts that came to nothing somebody has to look at it, and calls `shop batch unblock import 2026-12-27`.
     let job = Job::new("import", day).max_starts(5);
-    match job.run(&store, import).await {
-        Ok(report) => {
-            println!("{report}");
-            Ok(ExitCode::SUCCESS)
-        }
+    println!("{}", job.run(&store, import).await?);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("{e:?}");
-            Ok(e.exit_code().into())
+            e.exit_code().into()
         }
     }
 }
