@@ -109,17 +109,18 @@ The address says whether the connection is encrypted, and whether the program lo
 If the address of PostgreSQL, MySQL or MariaDB says nothing, sqlx takes TLS if the server offers it. If not, it goes on
 without it and does not say so. `sslmode=require` and `ssl-mode=REQUIRED` want TLS, but take any certificate.
 
-For all of this the program has to turn on TLS in sqlx. With the feature `tls-rustls` it knows the authorities that a
-browser knows, and with `tls-rustls-ring-native-roots` those of the computer. The driver of MongoDB has TLS already. So
-has the program `batchwright`. It refuses the address of another computer that says nothing about TLS.
+For all of this the program has to turn on TLS in sqlx. Otherwise it says `SQLx was built without TLS support enabled`.
+With the feature `tls-rustls` it knows the authorities that a browser knows, and with `tls-rustls-ring-native-roots`
+those of the computer. The driver of MongoDB has TLS already. So has the program `batchwright`. It refuses the address
+of another computer that says nothing about TLS.
 
 ## Connections
 
 A process has up to 24 connections to PostgreSQL, MySQL or MariaDB, and about as many to MongoDB. It only opens those
-that it needs. Three pods with the same job can have 72, and PostgreSQL allows 100 in all unless it is set otherwise.
-With `max_transactions(4)` and a pool of 5 a process has 13. [The chapter about the
-settings](https://docs.rs/batchwright/latest/batchwright/guide/settings/#how-many-connections) says where they come
-from, and how many a job needs.
+that it needs. Three pods with the same job can have 72. PostgreSQL allows 100 in all, and MySQL and MariaDB allow 151,
+unless `max_connections` says something else. With `max_transactions(4)` and a pool of 5 a process has 13. [The chapter
+about the settings](https://docs.rs/batchwright/latest/batchwright/guide/settings/#how-many-connections) says where they
+come from, and how many a job needs.
 
 ## In Kubernetes
 

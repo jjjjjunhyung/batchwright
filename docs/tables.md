@@ -12,6 +12,9 @@ number. `UPGRADES` in `postgres` is for the tables of 0.0.1.
 In PostgreSQL the tables are in the first schema of the `search_path`, or in another one:
 `Pg::connect(address).await?.schema("batch")`. `prepare` makes that one as well.
 
+What else there is to know for whoever looks after the database is in [production.md](production.md): poolers, TLS, connections, backups
+and a failover.
+
 ## Older and newer versions of the crate
 
 Within 1.x nothing is taken away from the tables and nothing gets another meaning. There are only additions: a table, a column, a
