@@ -243,8 +243,8 @@ class MySQL:
     port = 3306
     since = (1, 0, 0)
     features = ("mysql", "batchwright/mysql")
-    # How its client programs are called.
-    client, dump = "mysql", "mysqldump"
+    # How its client programs are called, and what each of them is told.
+    client, dump, options = "mysql", "mysqldump", ()
 
     def __init__(self, address, container):
         self.parts = urllib.parse.urlsplit(address)
@@ -254,7 +254,7 @@ class MySQL:
     address = PostgreSQL.address
 
     def call(self, program, *args, **how):
-        user = [f"--user={self.parts.username or 'root'}"]
+        user = [f"--user={self.parts.username or 'root'}", *self.options]
         password = {"MYSQL_PWD": urllib.parse.unquote(self.parts.password or "")}
         if self.container:
             # Inside it the server has its usual port.
@@ -297,6 +297,8 @@ class MySQL:
 class MariaDB(MySQL):
     scheme = "mariadb"
     client, dump = "mariadb", "mariadb-dump"
+    # Without a password each call would say that it does not look at the certificate.
+    options = ("--skip-ssl-verify-server-cert",)
 
 
 class MongoDB:
