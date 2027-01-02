@@ -21,6 +21,5 @@
 
 ### Fixed
 
-- `pages` lost rows if its query has no `order by` or has the same key twice, and the run was completed. Only the first
-  start ended with an error, and the next one, or another process, went on behind the mistake. Now every start ends with
-  this error, before it uses an item of such a page. Not every mistake can be seen (R27).
+- `pages` lost rows if its query has no `order by` or has the same key twice, and the run was completed. Now every start
+  ends with an error, before it uses an item of such a page. Not every mistake can be seen (R27).

@@ -23,9 +23,9 @@
 
 ### Changed
 
-- The lines of the log are meant for alarms now. Rule R32 has all of them with their levels and fields, and says which
-  stay the same in all versions 1.x. A step that an earlier start has done is not said to be done once more, and `tries
-  again` is only a warning once the same thing has failed for a second.
+- An alarm can go by the log now: the four lines that say how a start has ended stay the same in all versions 1.x (R32).
+  A step that an earlier start has done is not said to be done once more, and `tries again` is only a warning once the
+  same thing has failed for a second.
 - PostgreSQL ends a statement in a transaction of the job within two seconds if the process was killed or the function
   was cut off, and not only after a lease. So its locks are gone sooner. Version 13 cannot do this.
 - An error or a `mask` whose own code panics does not end anything any more. The text says that it cannot be shown.

@@ -23,7 +23,9 @@ The engine is written from rules. So a change to what it does goes through four 
 |---|---|
 | `crates/batchwright` | the crate. Its folder `tests` needs real databases |
 | `crates/batchwright-testkit` | most of the tests, and what they need: a database that only exists in memory, and can die, freeze or lose its last commits at every call. And the checks that every database has to pass |
+| `crates/batchwright-guide` | runs the examples of the documentation on real databases, as they are printed |
 | `crates/batchwright-chaos` | kills, freezes and cuts off real processes on real databases, and counts what is left |
+| `crates/batchwright-orders` | lets a few processes work on MongoDB in orders that come from a seed |
 | `crates/batchwright-upgrade` | lets processes with this version and with 0.1.0 share their runs, and kills them. A workspace of its own |
 | `crates/batchwright-nightly` | the job of the workflow that loads real data every night while its processes are killed |
 | `crates/batchwright-bench` | compares jobs with loops that were written by hand |
@@ -86,7 +88,9 @@ How to use the programs in `batchwright-chaos`, `batchwright-upgrade` and `batch
 - **A line in `changes/`** if a user notices it. Take a file with a name of your own there, such as `changes/csv.md`,
   with a list below `### Added`, `### Changed` or `### Fixed`. `python3 tools/changelog.py` shows what becomes of it.
   Nobody writes into CHANGELOG.md before a release.
-- **The documentation of the function**, with an example that is compiled, and runs if it needs no database.
+- **The documentation of the function**, with an example that is compiled, and runs if it needs no database. Examples
+  for a database get a test in `crates/batchwright-guide`, which runs them as they are printed. The same goes for the
+  guide.
 - **Words like those that are there.** Simple English and short sentences, for readers whose first language is another
   one. A comment says why, and not what the code says already.
 
