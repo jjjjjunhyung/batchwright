@@ -415,3 +415,16 @@ replace = '''
         some.sort_by_key(|trouble| trouble.at.start);
 '''
 test = 'batchwright::testing::r39_something_goes_wrong_at_every_moment'
+
+[[change]]
+rule = 'R39'
+what = 'a call of the engine does not reach the store of the job'
+file = 'crates/batchwright/src/testing/watched.rs'
+find = '''
+        self.store.room(is_urgent)
+'''
+replace = '''
+        let _ = is_urgent;
+        Box::pin(ready(Room::default()))
+'''
+test = 'batchwright::testing::r39_every_call_reaches_the_store_of_the_job'

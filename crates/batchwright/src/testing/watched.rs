@@ -77,6 +77,18 @@ impl<Tx: Send + 'static> Watched<Tx> {
         }
         taken
     }
+
+    /// Begins a transaction. For one in which a chunk is written this is the moment after all its items were read.
+    async fn writes(&self, claim: &Claim, begin: Fut<'_, Result<Tx>>) -> Result<Tx> {
+        let process = &self.process;
+        let (chunks, _) = process.case.of_part(claim);
+        let act = Act {
+            chunk: chunks + 1,
+            ..Act::of_part(What::Written, claim)
+        };
+        process.meets(process.case.before(&act)).await;
+        process.asks(begin).await
+    }
 }
 
 impl<Tx: Send + 'static> Leases for Watched<Tx> {
@@ -267,17 +279,7 @@ impl<Tx: Send + 'static> Store for Watched<Tx> {
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<Tx>> {
-        let begin = self.store.begin(claim);
-        Box::pin(async move {
-            let process = &self.process;
-            let (chunks, _) = process.case.of_part(claim);
-            let act = Act {
-                chunk: chunks + 1,
-                ..Act::of_part(What::Written, claim)
-            };
-            process.meets(process.case.before(&act)).await;
-            process.asks(begin).await
-        })
+        Box::pin(self.writes(claim, self.store.begin(claim)))
     }
 
     fn gone<'a>(&'a self, tx: &Tx) -> Fut<'a, BoxError> {

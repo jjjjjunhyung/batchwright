@@ -1574,6 +1574,26 @@ async fn r39_a_database_on_a_paused_clock_is_named() {
     assert!(!text.await.contains(hint));
 }
 
+/// A test has a store around the one of the job. If that has a new call that does something else when nobody has written it, the job would be
+/// tested with another store than it has. The compiler only says so of calls without a body.
+#[test]
+fn r39_every_call_reaches_the_store_of_the_job() {
+    const STORE: &str = include_str!("../src/store.rs");
+    const AROUND: &str = include_str!("../src/testing/watched.rs");
+    let (_, calls) = STORE.split_once("pub trait Store").expect("no trait");
+    let (calls, _) = calls.split_once("\n}\n").expect("no end");
+    let calls = calls
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("fn "));
+    let names = calls.map(|line| line.split(['<', '(']).next().unwrap_or(line));
+    let names: Vec<_> = names.collect();
+    assert!(names.contains(&"commit") && names.len() > 30, "{names:?}");
+    for name in names {
+        let calls = format!("self.store.{name}(");
+        assert!(AROUND.contains(&calls), "`{name}` does not reach it");
+    }
+}
+
 /// The same with the store of the test kit, which takes its time for each call and locks the rows of an open transaction.
 #[tokio::test(start_paused = true)]
 async fn r39_any_store_can_be_used() {
