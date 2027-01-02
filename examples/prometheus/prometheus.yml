@@ -1,0 +1,7 @@
+global: { scrape_interval: 15s }
+rule_files: [alerts.yml]
+scrape_configs:
+  - job_name: pushgateway
+    # Otherwise the labels of this job would take the place of those that were pushed.
+    honor_labels: true
+    static_configs: [{ targets: ["pushgateway:9091"] }]

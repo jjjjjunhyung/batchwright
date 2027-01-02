@@ -1,0 +1,22 @@
+[package]
+name = "kafka-partitions"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+batchwright.workspace = true
+# Builds librdkafka, for which it needs a C compiler and make.
+rdkafka = "0.40"
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+kit.workspace = true
+
+[lints]
+workspace = true

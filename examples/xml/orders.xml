@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<orders>
+    <order id="1"><customer>Kim</customer><amount>1200</amount></order>
+    <order id="2"><customer>Lee &amp; Sons</customer><amount>950</amount></order>
+    <order id="3"><customer>Park</customer><amount>a lot</amount></order>
+    <order id="4"><customer>Choi</customer><amount>40</amount></order>
+</orders>

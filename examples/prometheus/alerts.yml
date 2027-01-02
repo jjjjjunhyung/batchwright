@@ -1,0 +1,18 @@
+# For `rule_files` of Prometheus. The name of each job that has to run stands here, because nobody hears of one that was never started.
+groups:
+  - name: batch
+    rules:
+      # For a job that runs every night. It has failed, it hangs, or nobody has started it.
+      - alert: BatchIsLate
+        expr: >
+          time() - batch_last_completed_timestamp_seconds{batch="load-orders"} > 26 * 3600
+          or absent(batch_last_completed_timestamp_seconds{batch="load-orders"})
+        for: 10m
+        annotations:
+          summary: The last run of {{ $labels.batch }} that was completed is too old.
+
+      # A run is completed without the items that the job may set aside. Somebody has to look at them all the same.
+      - alert: BatchLeftItemsOut
+        expr: batch_last_completed_items{became=~"rejected|in_doubt"} > 0
+        annotations:
+          summary: "The last run of {{ $labels.batch }} has left out {{ $value }} items: {{ $labels.became }}."

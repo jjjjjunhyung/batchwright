@@ -1,0 +1,33 @@
+# promtool test rules alerts.test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 10m
+tests:
+  # Completed after two hours, and then never again. One item was set aside.
+  - interval: 1h
+    input_series:
+      - series: batch_last_completed_timestamp_seconds{batch="load-orders"}
+        values: "_x1 7200x40"
+      - series: batch_last_completed_items{batch="load-orders", became="rejected"}
+        values: "_x1 1x40"
+      - series: batch_last_completed_items{batch="load-orders", became="written"}
+        values: "_x1 99x40"
+    alert_rule_test:
+      - { eval_time: 27h, alertname: BatchIsLate, exp_alerts: [] }
+      - eval_time: 29h
+        alertname: BatchIsLate
+        exp_alerts:
+          - exp_labels: { batch: load-orders }
+            exp_annotations: { summary: The last run of load-orders that was completed is too old. }
+      - eval_time: 3h
+        alertname: BatchLeftItemsOut
+        exp_alerts:
+          - exp_labels: { batch: load-orders, became: rejected }
+            exp_annotations: { summary: "The last run of load-orders has left out 1 items: rejected." }
+  # It was never completed.
+  - interval: 1h
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: BatchIsLate
+        exp_alerts:
+          - exp_labels: { batch: load-orders }
+            exp_annotations: { summary: The last run of load-orders that was completed is too old. }
