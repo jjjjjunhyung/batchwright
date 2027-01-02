@@ -499,6 +499,7 @@ impl<D: Db> Scene<'_, D> {
 
     /// Writes down what everybody is doing, because they should be done by now.
     async fn look(&self) {
+        let calm = self.calm.lock().unwrap().elapsed();
         let when = match self.completed.load(Relaxed) {
             true => "although the run is completed",
             false => "and the run is not completed",
@@ -522,7 +523,6 @@ impl<D: Db> Scene<'_, D> {
         let path = self.tools.folder.join(format!("{}.look", self.case().name));
         let _ = fs::write(&path, text);
         let who: Vec<_> = alive.keys().collect();
-        let calm = self.calm.lock().unwrap().elapsed();
         self.wrong(format!(
             "{} s after the last harm the processes {who:?} still work, {when}. See the lines with `!` in \
              their logs, and {}",
