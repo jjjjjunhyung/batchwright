@@ -667,8 +667,9 @@ first (`Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse`). It is 1 for the o
 ## Watching and operating
 
 **R32. A start says what it does.** It does so through `tracing`, with the target `batchwright`. All of it is in a span `job` with the
-fields `job` and `key`, and what is about a part in a span `part` with `step` and `part` inside of that. The spans are there on every
-level. A time is a number of milliseconds, in a field whose name ends with `_ms`.
+fields `job` and `key`, and what is about a part in one span `part` with `step` and `part` inside of that. The spans are there on every
+level, and that of the start is closed when `Job::run` comes back. So a program that sends its spans away can end right after the job.
+A time is a number of milliseconds, in a field whose name ends with `_ms`.
 
 These four say how a start has ended, one of them for each start that has begun and for each one that was refused. Their words, levels
 and fields stay the same in all versions 1.x, and so do the fields `job`, `key`, `step` and `part`. So an alarm can go by them. More

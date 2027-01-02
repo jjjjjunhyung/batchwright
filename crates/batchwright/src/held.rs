@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, timeout};
-use tracing::{Instrument, Level, debug, enabled, error_span, warn};
+use tracing::{Instrument, Level, Span, debug, enabled, error_span, warn};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
@@ -285,7 +285,12 @@ impl<Tx: Send + 'static> Held<Tx> {
             worked.as_mut().poll(cx)
         });
         let (step, part) = (&*self.claim.at.step, self.claim.part);
-        let worked = worked.instrument(error_span!("part", step, part)).await;
+        // The function of a part and the work that it does there are about the same part. In a task of its own that has no span yet.
+        let span = match is_inside && !Span::current().is_none() {
+            true => Span::none(),
+            false => error_span!("part", step, part),
+        };
+        let worked = worked.instrument(span).await;
         let worked = worked.map_err(|e| match e.kind() {
             // It is about something else, such as another job that the function has run. If this counted as the end of the work here,
             // the part would be taken again and again.
