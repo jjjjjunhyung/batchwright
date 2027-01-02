@@ -767,8 +767,9 @@ first (`Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse`). It is 1 for the o
 ## Watching and operating
 
 **R32. A start says what it does.** It does so through `tracing`, with the target `batchwright`. All of it is in a span `job` with the
-fields `job` and `key`, and what is about a part in a span `part` with `step` and `part` inside of that. The spans are there on every
-level. A time is a number of milliseconds, in a field whose name ends with `_ms`.
+fields `job` and `key`, and what is about a part in one span `part` with `step` and `part` inside of that. The spans are there on every
+level, and that of the start is closed when `Job::run` comes back. So a program that sends its spans away can end right after the job.
+A time is a number of milliseconds, in a field whose name ends with `_ms`.
 
 These four say how a start has ended, one of them for each start that has begun and for each one that was refused. Their words, levels
 and fields stay the same in all versions 1.x, and so do the fields `job`, `key`, `step` and `part`. So an alarm can go by them. More
@@ -929,6 +930,9 @@ All of this is behind the feature `testing`. A program that is built without it 
   and in a packed file it is noticed.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
+- That a source gives other items behind the same position, such as one that reads from a queue. When items are read once more
+  after a passing error (R19), these others are worked on in their place, and the first ones are lost if the source has
+  acknowledged them (`saved`, R26).
 - That a query for pages has no `order by`, as long as the rows still seem to come in order. PostgreSQL gives a row behind all
   others once it was updated. If the key is further than this row by then, the row is not in the answer, and the run is
   completed without it. No test shows that, because nothing was updated there. The same goes for texts that are out of order

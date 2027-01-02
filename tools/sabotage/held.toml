@@ -843,3 +843,19 @@ file = 'crates/batchwright/src/held.rs'
 find = 'position.map(|position| self.shared.shown(position))'
 replace = 'position.cloned()'
 test = 'batchwright-testkit::starts::r31_the_key_and_the_positions_are_shown_as_the_job_wants_it'
+
+[[change]]
+rule = 'R32'
+what = 'the work of a part has a second span inside of that of its function'
+file = 'crates/batchwright/src/held.rs'
+find = 'match is_inside && !Span::current().is_none() {'
+replace = 'match is_inside && false {'
+test = 'batchwright-testkit::events::r32_a_part_has_one_span'
+
+[[change]]
+rule = 'R32'
+what = 'the work of a part in a task of its own has no span'
+file = 'crates/batchwright/src/held.rs'
+find = 'match is_inside && !Span::current().is_none() {'
+replace = 'match is_inside {'
+test = 'batchwright-testkit::events::r32_a_part_has_one_span'

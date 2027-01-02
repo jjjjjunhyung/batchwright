@@ -38,6 +38,9 @@ pub type Record<T, P> = (Result<T>, P);
 /// An error of its functions ends the step. If the same can work the next time, such as a call
 /// that got no answer, say so with [`passing`](crate::passing). Reading then begins again after
 /// the last record.
+///
+/// An [`io::Error`](std::io::Error) that says that the input ends too early (`UnexpectedEof`) is taken for a lost connection, and the same is
+/// tried for two minutes. For a file that was cut off return another one, such as `.map_err(|e| e.to_string())` (R19).
 #[diagnostic::on_unimplemented(
     message = "a step cannot read from `{Self}`",
     label = "this is no source",
@@ -114,6 +117,11 @@ pub trait Reader: Send {
     /// now, such as one that confirms messages. Unless it says something else, nothing happens.
     ///
     /// After a crash it can be missing, although everything was saved. An error is handled as one of [`next`](Self::next).
+    ///
+    /// This alone does not make a source of a queue. When the function of an item has failed with a [`passing`](crate::passing) error, the
+    /// source is opened once more behind an item that is not saved yet, and has to give the same items again (R19). A queue has only others
+    /// to give. They are worked on in place of the first ones, and those are confirmed and gone. So put the messages into a table first, as
+    /// the example [`queue`](https://github.com/jjjjjunhyung/batchwright/tree/main/examples/queue) does.
     fn saved(&mut self, position: &Self::Position) -> impl Future<Output = Result<()>> + Send {
         let _ = position;
         std::future::ready(Ok(()))

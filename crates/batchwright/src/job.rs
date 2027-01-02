@@ -5,8 +5,8 @@ use crate::json::{checked, stored};
 use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::report::Report;
 use crate::shared::{
-    Dice, JobAtWork, Mask, Pauses, Settings, Shared, asks, beat, millis, names, pause, refused,
-    shown, stopped, unavailable,
+    Dice, JobAtWork, Mask, Pauses, Settings, Shared, asks, beat, lock, millis, names, pause,
+    refused, shown, stopped, unavailable,
 };
 use crate::signals::Signals;
 use crate::step::{Cx, INSIDE};
@@ -22,12 +22,12 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Instrument, error_span, info};
 
@@ -406,7 +406,10 @@ impl Job {
         // On this level, because a program that only logs warnings has to hear which job they are about.
         let key = shown(&self.mask_data, &self.key);
         let span = error_span!("job", job = self.name, key);
-        self.run_here(store, work).instrument(span).await
+        let beside = Beside::default();
+        let ended = self.run_here(store, work, &beside).instrument(span).await;
+        beside.end().await;
+        ended
     }
 
     /// The same beside other things, such as the work of a server. The job gets a thread of its own, and works in the runtime
@@ -509,7 +512,12 @@ impl Job {
         Spawned { running, stop }
     }
 
-    async fn run_here<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
+    async fn run_here<S, T, W>(
+        self,
+        store: &S,
+        work: W,
+        beside: &Beside,
+    ) -> Result<Report<T>, Error>
     where
         S: Store + Clone,
         T: Serialize + DeserializeOwned,
@@ -565,26 +573,24 @@ impl Job {
         (shared.within, shared.dice) = (within, Dice::new(seed));
         #[cfg(feature = "testing")]
         crate::testing::begins(&mut shared);
-        let _stop = stop.map(|signal| {
+        if let Some(signal) = stop {
             let stop = Arc::clone(&shared.stop);
-            let wait = async move {
+            beside.add(async move {
                 signal.await;
                 info!("the program has asked this start to stop");
                 stop.set();
-            };
-            Task(tokio::spawn(wait.in_current_span()).abort_handle())
-        });
+            });
+        }
         // As long as this lives a signal finds a start that it can stop.
         let listens = signals.map(Signals::start).transpose()?;
-        let _signals = listens.as_ref().map(|listens| {
+        if let Some(listens) = &listens {
             let (stop, asked) = (Arc::clone(&shared.stop), listens.asked());
-            let wait = async move {
+            beside.add(async move {
                 let signal = asked.await;
                 info!(signal, "a signal has asked this start to stop");
                 stop.set();
-            };
-            Task(tokio::spawn(wait.in_current_span()).abort_handle())
-        });
+            });
+        }
         let start = shared.start;
         let tries = AtomicU32::new(0);
         let open = || {
@@ -698,12 +704,9 @@ impl Job {
         if let Err(e) = shared.asks_in_time(pin!(beat_once)).await {
             return shared.over(Err(e)).await;
         }
-        let beats = beat(Arc::downgrade(&shared), settings.lease).in_current_span();
-        let _beat = Task(tokio::spawn(beats).abort_handle());
-        let asks = asks(Arc::downgrade(&shared)).in_current_span();
-        let _asks = Task(tokio::spawn(asks).abort_handle());
-        let tells = tells(Arc::downgrade(&shared)).in_current_span();
-        let _tells = Task(tokio::spawn(tells).abort_handle());
+        beside.add(beat(Arc::downgrade(&shared), settings.lease));
+        beside.add(asks(Arc::downgrade(&shared)));
+        beside.add(tells(Arc::downgrade(&shared)));
         let ended = {
             let _at_work = JobAtWork(&shared);
             let cx = Cx(Arc::clone(&shared));
@@ -763,12 +766,30 @@ impl<T> Future for Spawned<T> {
 
 /// As much as the main thread of a program usually has. The other threads only have a quarter of it.
 const STACK: usize = 8 << 20;
-/// Ends when it is dropped.
-struct Task(AbortHandle);
 
-impl Drop for Task {
+/// What works beside the job, such as the heartbeat. It ends when this is dropped.
+#[derive(Default)]
+struct Beside(Mutex<Vec<JoinHandle<()>>>);
+
+impl Beside {
+    fn add(&self, work: impl Future<Output = ()> + Send + 'static) {
+        lock(&self.0).push(tokio::spawn(work.in_current_span()));
+    }
+
+    /// The same, and waits until nothing is left of it. Each of them holds the span of the job. If that was still open when `run` comes back,
+    /// it would get lost in a program that sends its spans away then and ends (R32).
+    async fn end(self) {
+        let all = std::mem::take(&mut *lock(&self.0));
+        all.iter().for_each(JoinHandle::abort);
+        for one in all {
+            let _ = one.await;
+        }
+    }
+}
+
+impl Drop for Beside {
     fn drop(&mut self) {
-        self.0.abort();
+        lock(&self.0).iter().for_each(JoinHandle::abort);
     }
 }
 

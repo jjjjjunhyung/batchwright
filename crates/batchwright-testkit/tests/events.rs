@@ -1,8 +1,8 @@
 //! What a start says while it works: R32 of docs/rules.md.
 
-use batchwright::memory::Memory;
+use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{Cause, Fut, Store};
-use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, passing};
+use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, list, passing};
 use batchwright_testkit::around::{Around, Hook, Silence};
 use batchwright_testkit::events::Events;
 use batchwright_testkit::process::{Fault, Process};
@@ -17,6 +17,7 @@ use tokio::time::sleep;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_core::span::Current;
 
 /// Writes 1 to 7 in chunks of 3. The service that is asked about 5 is busy so many times, and does not like 6.
 async fn import(p: Process, busy: &Cell<i32>) -> Result<Report<()>, Error> {
@@ -362,6 +363,114 @@ async fn r32_a_warning_says_which_job_it_is_about() {
     let has = |text: &str| lines.iter().any(|line| line.contains(text));
     assert!(has("an item is set aside"), "{lines:?}");
     assert!(has("SPAN job") && has("SPAN part"), "{lines:#?}");
+}
+
+/// Knows which span the thread is in, as whoever sends spans away does, and how often each of them is held.
+#[derive(Default)]
+struct Spans(
+    Mutex<Vec<(&'static Metadata<'static>, usize)>>,
+    Mutex<Vec<u64>>,
+);
+
+impl Spans {
+    /// How many spans of this name there were, and how many of these are still open.
+    fn count(&self, name: &str) -> (usize, usize) {
+        let all = self.0.lock().unwrap();
+        let of_it = all.iter().filter(|(about, _)| about.name() == name);
+        let open = of_it.clone().filter(|(_, held)| *held > 0);
+        (of_it.count(), open.count())
+    }
+
+    fn hold(&self, id: &Id, change: impl FnOnce(&mut usize)) -> usize {
+        let held = &mut self.0.lock().unwrap()[id.into_u64() as usize - 1].1;
+        change(held);
+        *held
+    }
+}
+
+impl Subscriber for Spans {
+    fn enabled(&self, about: &Metadata<'_>) -> bool {
+        about.is_span()
+    }
+    fn new_span(&self, span: &Attributes<'_>) -> Id {
+        let mut all = self.0.lock().unwrap();
+        all.push((span.metadata(), 1));
+        Id::from_u64(all.len() as u64)
+    }
+    fn clone_span(&self, id: &Id) -> Id {
+        self.hold(id, |held| *held += 1);
+        id.clone()
+    }
+    fn try_close(&self, id: Id) -> bool {
+        self.hold(&id, |held| *held -= 1) == 0
+    }
+    fn current_span(&self) -> Current {
+        match self.1.lock().unwrap().last() {
+            Some(id) => Current::new(
+                Id::from_u64(*id),
+                self.0.lock().unwrap()[*id as usize - 1].0,
+            ),
+            None => Current::none(),
+        }
+    }
+    fn enter(&self, id: &Id) {
+        self.1.lock().unwrap().push(id.into_u64());
+    }
+    fn exit(&self, _: &Id) {
+        self.1.lock().unwrap().pop();
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, _: &Event<'_>) {}
+}
+
+/// A program that sends its spans away when they are closed can end right after the job.
+#[tokio::test]
+async fn r32_the_span_of_a_start_is_closed_when_run_comes_back() {
+    let spans = Arc::new(Spans::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&spans));
+    let store = Memory::new();
+    for (key, fails) in [("good", false), ("bad", true), ("good", false)] {
+        let job = Job::new("import", key).stop_on(std::future::pending());
+        let work = async |cx: Cx<MemoryTx>| {
+            let work = async |_: &mut MemoryTx| if fails { Err("no".into()) } else { Ok(()) };
+            Ok(cx.step("load").tx(work).await?)
+        };
+        assert_eq!(job.run(&store, work).await.is_err(), fails);
+        assert_eq!(spans.count("job").1, 0, "{key}");
+    }
+    assert_eq!(spans.count("job").0, 3);
+}
+
+/// The function of a part has a span, and the work that it does there is about the same part. In a task of its own that one has no span
+/// around it, and needs another one.
+#[tokio::test]
+async fn r32_a_part_has_one_span() {
+    let spans = Arc::new(Spans::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&spans));
+    for (in_a_task, expected) in [(false, 3), (true, 6)] {
+        let before = spans.count("part").0;
+        let work = async |cx: Cx<MemoryTx>| {
+            let parts = cx.step("load").parts(async || Ok(vec![1_i64, 2, 3]));
+            let each = async |part: Part<MemoryTx>, n: i64| {
+                let work = async move {
+                    part.read(list("numbers", vec![n]))
+                        .write(async |_, _| Ok(()))
+                        .await
+                };
+                match in_a_task {
+                    true => tokio::task::spawn_local(work).await??,
+                    false => work.await?,
+                };
+                Ok(())
+            };
+            Ok(parts.each(2, each).await?)
+        };
+        let job = Job::new("import", in_a_task);
+        let run = async { job.run(&Memory::new(), work).await };
+        let _ = tokio::task::LocalSet::new().run_until(run).await.unwrap();
+        assert_eq!(spans.count("part").0 - before, expected);
+    }
 }
 
 /// Another process still works on the step under its old name, for almost an hour (R8).
