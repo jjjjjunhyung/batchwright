@@ -24,14 +24,16 @@ pub async fn job<D: Db>(cx: Cx<D::Tx>, db: &D, work: &Work) -> Result<Total> {
     let rows = cx.step("load").read(csv::<Count>(&work.file)).chunks(chunk);
     let load = async |tx: &mut D::Tx, rows: &[Count]| {
         db.insert(tx, day, rows).await?;
-        say("load", rows)
+        say("load", rows);
+        Ok(())
     };
     rows.write(load).await?;
 
     let rows = cx.step("sum").read(rows_of(db, day)).chunks(chunk);
     let sum = async |tx: &mut D::Tx, rows: &[Count]| {
         db.sum(tx, rows, Goes::In).await?;
-        say("sum", rows)
+        say("sum", rows);
+        Ok(())
     };
     rows.write(sum).await?;
 
@@ -43,7 +45,8 @@ pub async fn job<D: Db>(cx: Cx<D::Tx>, db: &D, work: &Work) -> Result<Total> {
         let forget = async |tx: &mut D::Tx, rows: &[Count]| {
             db.sum(tx, rows, Goes::Out).await?;
             db.remove(tx, &old, rows).await?;
-            say("forget", rows)
+            say("forget", rows);
+            Ok(())
         };
         rows.write(forget).await?;
         Ok(())
@@ -65,7 +68,6 @@ fn rows_of<D: Db>(db: &D, day: &str) -> impl Source<Item = Count, Position = i64
 }
 
 /// Tells tools/nightly.py how far this process is. The rows are written, and perhaps not saved yet.
-fn say(step: &str, rows: &[Count]) -> Result<()> {
+fn say(step: &str, rows: &[Count]) {
     println!("{step} {}", rows.len());
-    Ok(())
 }

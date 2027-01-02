@@ -23,7 +23,9 @@ mod postgres;
 use batchwright::Result;
 use cases::{Bench, Case, Sizes};
 use db::Db;
+use mongo::Mongodb;
 use numbers::Spread;
+use postgres::Postgres;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -109,28 +111,18 @@ async fn main() -> ExitCode {
 async fn compare() -> Result<bool> {
     let options = Options::read(std::env::args().skip(1))?;
     let results = match options.address.split(':').next() {
-        Some(postgres::Postgres::SCHEME | "postgresql") => {
-            measure::<postgres::Postgres>(&options).await?
-        }
-        Some(mongo::Mongodb::SCHEME) => measure::<mongo::Mongodb>(&options).await?,
+        Some(Postgres::SCHEME | "postgresql") => measure::<Postgres>(&options).await?,
+        Some(Mongodb::SCHEME) => measure::<Mongodb>(&options).await?,
         _ => return Err("the address has to begin with postgres:// or mongodb://".into()),
     };
     if let Some(path) = &options.json {
         std::fs::write(path, serde_json::to_string_pretty(&results)?)?;
     }
     results.print();
-    let slow = results.cases.iter();
-    let slow: Vec<_> = slow
-        .filter(|one| one.times_as_long.median > one.limit)
-        .collect();
-    for Measured {
-        what,
-        times_as_long,
-        limit,
-        ..
-    } in &slow
-    {
-        println!("SLOW: {what}: {times_as_long} times as long, and the limit is {limit}");
+    let slow = results.too_slow();
+    for one in &slow {
+        let (what, times, limit) = (&one.what, one.times_as_long, one.limit);
+        println!("SLOW: {what}: {times} times as long, and the limit is {limit:.2}");
     }
     Ok(slow.is_empty() || !options.checks)
 }
@@ -173,6 +165,12 @@ async fn measure<D: Db>(options: &Options) -> Result<Results> {
 }
 
 impl Results {
+    /// Those that took longer than they may, compared with the loop beside them.
+    fn too_slow(&self) -> Vec<&Measured> {
+        let is_slow = |one: &&Measured| one.times_as_long.median > one.limit;
+        self.cases.iter().filter(is_slow).collect()
+    }
+
     /// Two tables in Markdown.
     fn print(&self) {
         let one_thing = |one: &&Measured| one.case.is_about_one_thing();
@@ -228,12 +226,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_and_a_loop_do_the_same_in_postgresql() {
-        both_do_the_same::<postgres::Postgres>("BATCHWRIGHT_PG").await;
+        both_do_the_same::<Postgres>("BATCHWRIGHT_PG").await;
     }
 
     #[tokio::test]
     async fn a_job_and_a_loop_do_the_same_in_mongodb() {
-        both_do_the_same::<mongo::Mongodb>("BATCHWRIGHT_MONGODB").await;
+        both_do_the_same::<Mongodb>("BATCHWRIGHT_MONGODB").await;
+    }
+
+    /// Every case has a limit in each database, and what takes longer is found.
+    #[test]
+    fn what_is_too_slow() {
+        let measured = |case, scheme, times| Measured {
+            case,
+            what: String::new(),
+            by_hand: vec![],
+            job: vec![],
+            times_as_long: Spread::of([times]),
+            limit: limits::limit(scheme, case),
+            more_per_chunk: 0.0,
+        };
+        for scheme in [Postgres::SCHEME, Mongodb::SCHEME] {
+            let cases = Case::ALL.map(|case| measured(case, scheme, 1000.0));
+            let results = Results {
+                database: scheme.into(),
+                cases: cases.into(),
+            };
+            assert_eq!(results.too_slow().len(), Case::ALL.len());
+        }
+        let results = Results {
+            database: String::new(),
+            cases: vec![
+                measured(Case::Load, Postgres::SCHEME, 1.79),
+                measured(Case::Watch, Postgres::SCHEME, 1.79),
+            ],
+        };
+        let slow = results.too_slow();
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].case, Case::Watch);
     }
 
     #[test]
