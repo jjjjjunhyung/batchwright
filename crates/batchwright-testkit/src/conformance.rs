@@ -201,6 +201,7 @@ macro_rules! conformance {
             r11_a_take_that_was_cut_off_loses_no_part
             r11_a_slow_take_gets_the_part_of_a_quick_one
             r11_who_waits_for_the_last_part_sees_the_step_done
+            r11_a_take_is_right_whatever_happens_between_its_questions
             r11_a_lease_that_was_renewed_is_not_taken
             r11_a_beat_needs_no_connection_of_the_job
             r11_a_beat_does_not_wait_for_a_commit
@@ -273,6 +274,7 @@ macro_rules! conformance {
             r5_there_are_never_two_open_rounds
             r5_a_start_that_asks_again_works_in_the_next_round
             r7_only_a_step_with_one_part_has_a_result
+            r7_every_name_is_a_step_of_its_own
             r8_unfinished_steps_come_in_the_order_they_were_begun
             r8_unfinished_steps_inside_of_a_part_are_found
             r8_a_step_is_begun_under_one_of_its_names
@@ -998,28 +1000,33 @@ pub async fn r2_two_that_want_to_be_alone_never_both_work<D: Remote>(db: &D) {
     join_all(both).await;
 }
 
+/// Names that a database could take for the same one, or for something else.
+const ALIKE: [&str; 18] = [
+    "a",
+    "A",
+    "a ",
+    "a%",
+    "a_",
+    "a'",
+    "a\"",
+    "a\\",
+    "$a",
+    "a.b",
+    "a/b",
+    "\u{e9}",
+    "e\u{301}",
+    "\u{ff41}",
+    "ss",
+    "\u{df}",
+    "\u{d55c}",
+    "\u{1f980}",
+];
+
 /// Two runs are the same if job and key are the same, letter for letter.
 pub async fn r1_every_job_and_key_is_a_run_of_its_own<D: Database>(db: &D) {
     let store = db.process().await;
     let long = "k".repeat(200);
-    let names = [
-        "a",
-        "A",
-        "a ",
-        "a%",
-        "a_",
-        "a'",
-        "a\"",
-        "a\\",
-        "$a",
-        "a.b",
-        "a/b",
-        "\u{e9}",
-        "e\u{301}",
-        "\u{d55c}",
-        "\u{1f980}",
-        &long,
-    ];
+    let names: Vec<_> = ALIKE.into_iter().chain([&*long]).collect();
     let pairs: BTreeSet<_> = names.iter().flat_map(|n| [(*n, "a"), ("a", *n)]).collect();
     let runs = async || {
         let runs = pairs.iter().map(async |(job, key)| {
@@ -1838,6 +1845,33 @@ pub async fn r7_only_a_step_with_one_part_has_a_result<D: Database>(db: &D) {
     }
 }
 
+/// Two steps are the same if their names are the same, letter for letter, and so are two inside of a part.
+pub async fn r7_every_name_is_a_step_of_its_own<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let files = start.own_step("files", LONG).await;
+    let at_the_top = ALIKE.map(|name| (name.to_owned(), None));
+    let inside = ALIKE.map(|name| (format!("files[0] > {name}"), Some(&files)));
+    let steps: Vec<_> = at_the_top.into_iter().chain(inside).collect();
+    for (name, around) in &steps {
+        let lost = start.split_with(name, &[json!(name)], *around, &[]).await;
+        assert_eq!(lost, [""; 0], "this start has seen no step");
+    }
+    for (name, _) in &steps {
+        let mut claim = start.own(&start.at(name), LONG).await;
+        assert_eq!(claim.input, json!(name), "it is the part of another step");
+        let save = Save {
+            output: Some(json!(name)),
+            ..done()
+        };
+        start.save(&mut claim, number(), save).await;
+    }
+    for (name, _) in &steps {
+        let done = start.step_done(&start.at(name)).await;
+        let done = done.unwrap_or_else(|| panic!("`{name}` is not done"));
+        assert_eq!(done.output, json!(name), "it is the result of another step");
+    }
+}
+
 /// Names that a database could take for something else.
 const NAMES: [&str; 14] = [
     "z first",
@@ -2572,6 +2606,79 @@ pub async fn r11_who_waits_for_the_last_part_sees_the_step_done<D: Remote>(db: &
         wrong.len(),
         wrong[0]
     );
+}
+
+/// A take can ask several questions. Between any two of them somebody else splits the step, takes its only part and is done with it. What the
+/// take has seen of that can be old. But nobody has vanished, so it never says that the step is given up, or anything else that ends a start.
+pub async fn r11_a_take_is_right_whatever_happens_between_its_questions<D: Remote>(db: &D) {
+    const MOST: usize = 4;
+    let near = Start::new(db, "key").await;
+    let whens = (0..=MOST).flat_map(|split| (split..=MOST).map(move |taken| (split, taken)));
+    let whens =
+        whens.flat_map(|(split, taken)| (taken..=MOST).map(move |done| [split, taken, done]));
+    let whens: Vec<_> = whens.collect();
+    let mut wrong = vec![];
+    for some in whens.chunks(6) {
+        let answers = some.iter().map(|when| between_questions(&near, *when));
+        let answers = join_all(answers).await.into_iter().zip(some);
+        wrong.extend(answers.filter_map(|(answer, when)| {
+            let is_right = matches!(
+                answer,
+                Take::NotSplit | Take::Part(_) | Take::Wait | Take::Done(_)
+            );
+            (!is_right)
+                .then(|| format!("split, taken and done after {when:?} questions: {answer:?}"))
+        }));
+    }
+    assert_none(wrong);
+}
+
+/// What a take says if the only part of a new step is made, taken and done after so many of its questions.
+async fn between_questions<D: Remote>(near: &Start<'_, D>, when: [usize; 3]) -> Take {
+    for round in 0..10 {
+        let (store, line) = near.db.remote().await;
+        let far = Start::by(near.db, store, &near.key).await;
+        let at = near.at(&format!("{when:?} {round}"));
+        line.end_after(0, End::Frozen);
+        let mut take = far.store.take(&at, far.id, number(), LONG, &[], &[]);
+        let (mut passed, mut claim, mut answer) = (0, None, None);
+        for (what, when) in ["split", "take", "done"].into_iter().zip(when) {
+            if when > passed {
+                line.go_on(when - passed);
+                passed = when;
+            }
+            tokio::select! {
+                early = &mut take => answer = Some(early),
+                () = line.frozen() => {}
+            }
+            if answer.is_some() {
+                break;
+            }
+            match (what, &mut claim) {
+                ("split", _) => drop(near.split(&at.step, 1).await),
+                ("take", _) => {
+                    if let Take::Part(new) = near.look(&at).await {
+                        claim = Some(new);
+                    }
+                }
+                (_, Some(claim)) => near.save(claim, number(), done()).await,
+                // The other one was faster.
+                _ => {}
+            }
+        }
+        line.thaw();
+        let answer = match answer {
+            Some(answer) => answer,
+            None => take.await,
+        };
+        match answer {
+            Ok(answer) => return answer,
+            // The database does not wait without an end for a process that says nothing.
+            Err(e) if far.store.cause(&*e) == Some(Cause::Passing) => {}
+            Err(e) => panic!("`take` failed: {e}"),
+        }
+    }
+    panic!("no answer in ten tries");
 }
 
 /// A lease is renewed by the clock of the database, for the time asked for, and no other one.
@@ -4934,6 +5041,8 @@ struct State {
     left: Option<(usize, End)>,
     /// The connection with that request, once it was made.
     last: Option<usize>,
+    /// How often one that stood still was let go on.
+    turns: usize,
     open: Vec<Arc<TcpStream>>,
 }
 
@@ -5030,6 +5139,15 @@ impl Line {
         self.wire.changed.notify_all();
     }
 
+    /// Goes on with the request at which it stands still ([`End::Frozen`]), and then so many less one that come after it. Then it stands still
+    /// again.
+    fn go_on(&self, requests: usize) {
+        let mut state = self.wire.lock();
+        (state.left, state.last) = (Some((requests - 1, End::Frozen)), None);
+        state.turns += 1;
+        self.wire.changed.notify_all();
+    }
+
     /// Whether it came to that end. Nothing else comes through then.
     pub fn has_ended(&self) -> bool {
         self.wire.lock().last.is_some()
@@ -5112,8 +5230,10 @@ impl Wire {
                     state.cut();
                 }
                 if end == End::Frozen {
+                    let turn = state.turns;
                     drop(state);
-                    let is_frozen = |state: &State| state.left == Some((0, End::Frozen));
+                    let is_frozen =
+                        |state: &State| state.left == Some((0, End::Frozen)) && state.turns == turn;
                     state = self.wait_while(|state| is_frozen(state) && !state.cut);
                 }
             }

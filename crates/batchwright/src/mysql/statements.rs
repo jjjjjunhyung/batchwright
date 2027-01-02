@@ -208,22 +208,24 @@ pub(crate) fn fresh(run: i64, step: &str, except: &[i32]) -> String {
     )
 }
 
-/// Whether there is such a part, also one that the caller does not want.
-pub(crate) fn has_fresh(run: i64, step: &str) -> String {
+/// All that is left of a step, as it is at one moment: what [`used`] says, and one part that nobody has had and that has lost nobody, if there
+/// is one that the caller wants, and one that he does not want. Nothing if each part is done, or if there is none.
+///
+/// This has to be one statement. Between two of them somebody can split the step, take its part and be done with it.
+pub(crate) fn left(run: i64, step: &str, owner: i64, except: &[i32]) -> String {
+    let these = format!("l.step = {}", text(step));
+    let (open, except) = (open("free"), list(except, "-1"));
+    let new = |which: &str| {
+        format!(
+            "(select l.step, l.part, 0, 1, 0, l.seq, p.seq, p.owner, 0 from {open}
+            where l.run = {run} and {these} and l.owner = 0 and l.vanished = 0 and l.part {which} ({except}) limit 1)"
+        )
+    };
     format!(
-        "select exists (select 1 from {} where l.run = {run} and l.step = {} and l.owner = 0 and l.vanished = 0)",
-        open("free"),
-        text(step)
-    )
-}
-
-/// Whether the step has a part that is not done beside these.
-pub(crate) fn others_open(run: i64, step: &str, parts: &[i32]) -> String {
-    format!(
-        "select exists (select 1 from {} where l.run = {run} and l.step = {} and l.part not in ({}))",
-        open("primary"),
-        text(step),
-        list(parts, "-1")
+        "{} union all {} union all {}",
+        used(run, &these, owner),
+        new("not in"),
+        new("in")
     )
 }
 

@@ -84,7 +84,7 @@ impl Mysql {
     /// question.
     ///
     /// Each statement sees what was committed by then. So a part that somebody takes between two of them can be missing in both answers, and
-    /// that there is nothing left has to come out of one statement.
+    /// what is left has to come out of one statement.
     pub(super) async fn try_to_take(
         &self,
         known: &Known,
@@ -128,16 +128,17 @@ impl Mysql {
                     });
                 }
             }
-            // Most calls find a part, and do not have to ask for this.
+            // Most calls find a part, and do not have to ask for this. What was seen before can be over by now.
             let sql = format!(
-                "{}; select parts from batchwright_step where run = {run} and step = {}",
-                statements::has_fresh(run, step),
-                text(step)
+                "select parts from batchwright_step where run = {run} and step = {}; {}",
+                text(step),
+                statements::left(run, step, owner, except)
             );
             let answers = ask(&mut tx, known.sql(&sql)).await?;
-            let has_fresh = is_true(&answers[0].rows[0], 0)?;
-            let is_there = !answers[1].rows.is_empty();
-            Ok(Err(if is_there && used.is_empty() && !has_fresh {
+            let is_there = !answers[0].rows.is_empty();
+            let left = answers[1].rows.iter().map(Used::of);
+            let mut left = left.collect::<Result<Vec<_>>>()?;
+            Ok(Err(if is_there && left.is_empty() {
                 let done = Self::done_on(known, &mut tx, at).await?;
                 let done = done.map(Take::Done);
                 done.or((!is_open).then_some(Take::Closed))
@@ -145,19 +146,20 @@ impl Mysql {
                 Some(Take::Closed)
             } else if !is_there {
                 Some(Take::NotSplit)
-            } else if used.iter().any(|one| !one.is_free) {
+            } else if left.iter().any(|one| !one.is_free) {
                 // One of the others could be there in a moment, if only this call has not seen it.
                 Some(match lost.is_empty() {
                     true => Take::Wait,
                     false => Take::Undone(lost),
                 })
             } else {
-                let mut given_up: Vec<_> = used.iter().map(|one| one.part).collect();
-                given_up.retain(|part| !except.contains(part));
+                left.retain(|one| !except.contains(&one.part));
+                Used::add_what_is_inside(known, &mut tx, (run, owner), &mut left).await?;
+                // One of them could be taken by now.
+                let is_given_up = |one: &Used| one.vanished_for(owner) >= VANISHED_LIMIT;
+                let is_all = left.iter().all(is_given_up);
+                let mut given_up: Vec<_> = left.iter().map(|one| one.part).collect();
                 given_up.sort_unstable();
-                let known_ones = [&given_up, except].concat();
-                let others = known.sql(&statements::others_open(run, step, &known_ones));
-                let is_all = !is_true(&ask(&mut tx, others).await?[0].rows[0], 0)?;
                 is_all.then_some(Take::Left(given_up))
             }))
         };

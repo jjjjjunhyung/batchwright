@@ -344,11 +344,27 @@ test = 'batchwright::mysql::conformance::on_mysql::r11_only_the_owner_of_a_part_
 
 [[change]]
 rule = 'R11'
-what = 'MySQL: the run is closed for a start that has missed how somebody took the last part'
+what = 'MySQL: a part that nobody has had is not among what is left'
 file = 'crates/batchwright/src/mysql/take.rs'
-find = 'done.or((!is_open).then_some(Take::Closed))'
-replace = 'done.or(Some(Take::Closed))'
-test = 'batchwright::mysql::on_mysql::r11_a_take_that_sees_a_part_in_no_answer_looks_again'
+find = 'statements::left(run, step, owner, except)'
+replace = 'statements::used(run, &format!("l.step = {}", text(step)), owner)'
+test = 'batchwright::mysql::conformance::on_mysql::r11_take_says_what_is_left'
+
+[[change]]
+rule = 'R11'
+what = 'MySQL: what a take has seen first counts for what is left'
+file = 'crates/batchwright/src/mysql/take.rs'
+find = 'let mut left = left.collect::<Result<Vec<_>>>()?;'
+replace = 'let mut left = left.collect::<Result<Vec<_>>>().map(|_| used)?;'
+test = 'batchwright::mysql::on_mysql::r11_a_take_hears_that_an_owner_has_woken_up'
+
+[[change]]
+rule = 'R11'
+what = 'MySQL: a step that is split and done between two questions of a take is given up'
+file = 'crates/batchwright/src/mysql/take.rs'
+find = 'if is_there && left.is_empty() {'
+replace = 'if is_there && left.is_empty() && !used.is_empty() {'
+test = 'batchwright::mysql::conformance::on_mysql::r11_a_take_is_right_whatever_happens_between_its_questions'
 
 [[change]]
 rule = 'R13'
