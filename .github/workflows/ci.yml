@@ -41,9 +41,10 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # The changes themselves are tried by the workflow for it.
       - run: python3 tools/sabotage.py --fits
-      # The changelog and the README have the version in Cargo.toml, and the changelog is written in the way that a
-      # release needs.
+      # The changelog and the README have the version in Cargo.toml, and the changelog and the files in changes/ are
+      # written in the way that a release needs.
       - run: python3 tools/release_notes.py
+      - run: python3 -m unittest discover tools
 
   test:
     name: test

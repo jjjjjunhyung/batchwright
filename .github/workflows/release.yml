@@ -5,8 +5,12 @@ name: Release
 # becomes a GitHub release. No token is kept for it: this file and this environment have to be set as a trusted
 # publisher in the settings of the crate on crates.io. A version can be yanked later, but never replaced.
 #
-# Before that, main needs a commit with the new version in Cargo.toml, Cargo.lock, the README and the changelog.
-# Its checks have to pass, and so does `python3 tools/release_notes.py v0.0.2`.
+# Before that, main needs a commit with the new version in Cargo.toml, Cargo.lock, the README and the changelog, whose
+# section is made by `python3 tools/changelog.py 0.0.2`. Its checks have to pass, and so does
+# `python3 tools/release_notes.py v0.0.2`. The long checks of weekly.yml can be started by hand for it.
+#
+# A tag with a hyphen, such as v1.1.0-rc.1, is a candidate for those who want to try it. For crates.io and GitHub it is a
+# prerelease and never the latest version, and the README and the changelog of its commit stay as they are.
 #
 # A job that failed can be run again from the page of the run. If crates.io has the version though the job that
 # publishes it failed, only the GitHub release is missing: tools/release_notes.py prints its text.
@@ -100,5 +104,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ fromJSON(needs.package.outputs.notes) }}
         run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "$GITHUB_REF_NAME" --notes "$NOTES"
+            --verify-tag --title "$GITHUB_REF_NAME" --notes "$NOTES" "$@"
