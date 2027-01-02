@@ -386,6 +386,8 @@ async fn r35_a_row_without_a_key_ends_every_start(db: &My) {
     for (gap, keys) in [
         ("(100, null, 'b', '2027-01-01')", &["a", "b"][..]),
         ("(100, 1, null, '2027-01-01')", &["a", "b"]),
+        // This one would only come in a later page.
+        ("(100, 5, null, '2027-01-01')", &["a", "b"]),
         ("(100, 50, null, '2027-01-01')", &["b"]),
         ("(null, 50, 'c', '2027-01-01')", &["id"]),
         ("(100, 50, 'c', null)", &["day"]),

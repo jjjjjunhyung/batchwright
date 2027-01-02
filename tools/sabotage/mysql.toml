@@ -448,7 +448,7 @@ what = 'MySQL: the transaction of a process that is frozen stays open'
 file = 'crates/batchwright/src/mysql/statements.rs'
 find = 'set session autocommit = 0, session wait_timeout = {idle}"'
 replace = 'set session autocommit = 0, session wait_timeout = {idle}00"'
-test = 'batchwright::mysql::conformance::on_mysql::r15_a_process_that_is_frozen_is_in_nobodys_way'
+test = 'batchwright::mysql::on_mysql::r15_a_transaction_is_gone_when_its_function_waits_too_long'
 
 [[change]]
 rule = 'R15'
@@ -592,11 +592,19 @@ test = 'batchwright::mysql::conformance::on_mysql::r16_rejects_are_saved_with_th
 
 [[change]]
 rule = 'R18'
-what = 'MySQL: a commit is looked up while it may still be under way'
+what = 'MySQL: whoever looks up a commit does not wait until it is over'
 file = 'crates/batchwright/src/mysql/tx.rs'
-find = '            found = ask(tx, sql).await?;'
-replace = '            found = ask(tx, sql.replace("for update", "")).await?;'
+find = '        if found[0].rows.is_empty() {'
+replace = '        if found[0].rows.is_empty() && seq < 0 {'
 test = 'batchwright::mysql::conformance::on_mysql::r18_settle_waits_for_a_commit_under_way'
+
+[[change]]
+rule = 'R18'
+what = 'MySQL: a commit whose answer was lost counts as undone'
+file = 'crates/batchwright/src/mysql/tx.rs'
+find = 'match int(row, 1)? >= seq {'
+replace = 'match int(row, 1)? > seq {'
+test = 'batchwright::mysql::conformance::on_mysql::r18_a_commit_that_was_cut_off_is_settled'
 
 [[change]]
 rule = 'R19'
@@ -652,7 +660,7 @@ what = 'MySQL: nobody notices that the user ended the transaction'
 file = 'crates/batchwright/src/mysql/statements.rs'
 find = 'let mut message = Message::new(&["release savepoint batchwright"]);'
 replace = 'let mut message = Message::new(&["do 1"]);'
-test = 'batchwright::mysql::on_mysql::r20_whatever_ends_a_transaction_is_noticed'
+test = 'batchwright::mysql::conformance::on_mysql::r20_a_transaction_that_the_user_ended_is_noticed'
 
 [[change]]
 rule = 'R20'
@@ -685,14 +693,6 @@ file = 'crates/batchwright/src/mysql/tx.rs'
 find = 'return Ok(Some(CommitError::Ended));'
 replace = 'return Ok(Some(CommitError::NotOwner));'
 test = 'batchwright::mysql::conformance::on_mysql::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'
-
-[[change]]
-rule = 'R20'
-what = 'MySQL: nobody can look what became of a function that has locked tables'
-file = 'crates/batchwright/src/mysql/tx.rs'
-find = '"{ROLLBACK}; unlock tables; {UNDONE}; {}; {}"'
-replace = '"{ROLLBACK}; do 1; {UNDONE}; {}; {}"'
-test = 'batchwright::mysql::on_mysql::r20_whatever_ends_a_transaction_is_noticed'
 
 [[change]]
 rule = 'R20'
@@ -749,12 +749,12 @@ replace = '''session lock_wait_timeout = {lock}, @level = '{level}'"'''
 test = 'batchwright::mysql::on_mysql::r20_the_session_says_at_which_isolation_level_a_function_works'
 
 [[change]]
-rule = 'R20'
-what = 'MySQL: a function for one item that ends the transaction is an error of the item'
+rule = 'R21'
+what = 'MySQL: a wrong statement is the fault of each item'
 file = 'crates/batchwright/src/mysql/each.rs'
-find = 'its.is_some_and(errors::has_no_savepoint)'
-replace = 'its.is_some_and(errors::has_no_savepoint) && false'
-test = 'batchwright::mysql::on_mysql::r20_the_function_for_each_item_leaves_the_transaction_open'
+find = '        errors::cause(error)'
+replace = '        errors::cause(error).filter(|cause| *cause != Cause::Other)'
+test = 'batchwright::mysql::on_mysql::r21_each_ends_with_an_error_that_is_not_about_an_item'
 
 [[change]]
 rule = 'R32'
@@ -964,10 +964,10 @@ test = 'batchwright::mysql::on_mariadb::the_engine_works_whatever_the_modes_of_t
 
 [[change]]
 rule = 'R33'
-what = 'MySQL: a run is deleted while it is open'
+what = 'MySQL: what was set aside in a run stays when it is deleted'
 file = 'crates/batchwright/src/mysql/statements.rs'
-find = 'from batchwright_run r where r.ended_at < {} order by r.run limit 100",'
-replace = 'from batchwright_run r where coalesce(r.ended_at, r.created_at) < {} order by r.run limit 100",'
+find = '"start", "step", "part", "lease", "reject", "work", "mark", "run",'
+replace = '"start", "step", "part", "lease", "work", "mark", "run",'
 test = 'batchwright::mysql::conformance::on_mysql::r33_old_runs_are_deleted_and_forgotten'
 
 [[change]]
