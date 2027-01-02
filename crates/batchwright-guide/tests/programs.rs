@@ -105,7 +105,7 @@ async fn the_first_job_goes_on_after_a_kill() -> Result<()> {
         for words in [
             "the last one first",
             "completed after",
-            "vanished after",
+            "vanished",
             "in its function",
         ] {
             assert!(

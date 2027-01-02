@@ -357,7 +357,7 @@ async fn a_writer_says_of_each_item_whether_it_was_written() -> Result<()> {
 async fn the_functions_of_the_module_do_what_they_say() -> Result<()> {
     let tables = "create table orders (id bigserial primary key, at timestamptz not null, text text, day date, amount bigint);
         insert into orders (at, text, day, amount)
-        select now() - n * interval '1 day', 'order ' || n, '2026-12-27'::date - n % 2, n from generate_series(1, 730) n";
+        select now() + interval '1 hour' - n * interval '1 day', 'order ' || n, '2026-12-27'::date - n % 2, n from generate_series(1, 730) n";
     on_postgres(tables, async |shop| {
         // The example at the top deletes what is older than a year, in a run with a key of its own.
         postgres::module::start().await?;

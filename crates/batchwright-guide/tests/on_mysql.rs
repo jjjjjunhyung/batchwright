@@ -77,7 +77,7 @@ async fn the_functions_of_the_module_do_what_they_say() -> Result<()> {
     let tables = "create table orders (id bigint primary key auto_increment, at datetime not null, text text, day date, amount bigint);
         insert into orders (at, text, day, amount)
         with recursive n as (select 1 as n union all select n + 1 from n where n < 730)
-        select now() - interval n day, concat('order ', n), date('2026-12-27') - interval n % 2 day, n from n";
+        select now() + interval 1 hour - interval n day, concat('order ', n), date('2026-12-27') - interval n % 2 day, n from n";
     on_mysql(tables, async |shop| {
         mysql::module::start().await?;
         let old = "select count(*) from orders where at < now() - interval 1 year";
