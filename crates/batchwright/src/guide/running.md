@@ -358,8 +358,8 @@ Job::new("export-account", address)
 # fn main() {}
 ```
 
-`mask` does not change the error that `run` returns, and the `main` of the programs in this guide prints that error. So print only its kind
-there, with `eprintln!("{:?}", error.kind())`. The log has the text of the error as `mask` has made it.
+`mask` does not change the error that `run` returns, and the `main` of the programs in this guide prints that error with `{error:?}`. So print
+[`error.masked()`](crate::Error::masked) there. This is the text that the log and the tables have as well.
 
 # Several services with one database
 
@@ -375,7 +375,7 @@ let store = Pg::connect(address).await?.schema("billing");
 # fn main() {}
 ```
 
-In MySQL and MongoDB they can be in a database of their own. The functions of a job can still write into other databases of the same server.
+In MySQL, MariaDB and MongoDB they can be in a database of their own. The functions of a job can still write into other databases of the same server.
 
 # Changing a job while a run is open
 

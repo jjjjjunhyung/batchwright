@@ -388,7 +388,8 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// commits itself stays, whatever becomes of the step.
     ///
     /// If a statement may fail, do it in a savepoint, such as `tx.begin()` of sqlx makes. After an error PostgreSQL does
-    /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on.
+    /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on. MySQL and MariaDB
+    /// only undo this one statement, and save what the function has done before and after it.
     #[doc(alias("exactly_once", "tasklet", "transaction"))]
     pub async fn tx<T, W>(self, work: W) -> Result<T, Error>
     where

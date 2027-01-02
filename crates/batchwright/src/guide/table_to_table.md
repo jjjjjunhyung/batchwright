@@ -429,7 +429,7 @@ belongs to one connection, and after a crash it is gone. Nobody can go on in the
 pass over as many rows as it has read before. If a row has come or gone meanwhile, these are not the same rows.
 
 Most cursors also keep a transaction open for as long as the job reads. During this time PostgreSQL has to keep the old version of each row
-that somebody changes or deletes, in all tables of the database.
+that somebody changes or deletes, in all tables of the database. So do MySQL and MariaDB.
 
 A page is a short query, and begins behind the last key that was saved. So it does not matter whether the page before was read a second ago,
 or yesterday by another process.

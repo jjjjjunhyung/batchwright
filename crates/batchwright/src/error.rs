@@ -201,8 +201,7 @@ impl Error {
     /// where it was.
     pub(crate) fn of_start(mut self, text: String, steps: Vec<StepReport>) -> Self {
         (self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);
-        // Another job can have run inside of this one, and have another `mask`.
-        (self.0.masked, self.0.is_of_start) = (None, true);
+        self.0.is_of_start = true;
         self
     }
 
@@ -314,6 +313,7 @@ impl Error {
     pub(crate) fn or_at(mut self, place: impl fmt::Display) -> Self {
         if !self.0.placed {
             self.0.message = format!("{place}: {}", self.0.message);
+            // What another job made of it inside of this step is not what this one wants to show.
             (self.0.text, self.0.masked) = (None, None);
         }
         self.placed()

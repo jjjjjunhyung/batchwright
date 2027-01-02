@@ -107,3 +107,19 @@ find = '''
                 step.ending'''
 replace = '                step.ending'
 test = 'batchwright-testkit::history::r38_a_step_that_was_left_has_an_end_in_the_history'
+
+[[change]]
+rule = 'R33'
+what = 'a step on which this start has worked counts as done before'
+file = 'crates/batchwright/src/steps.rs'
+find = 'step.report.already_done = self.was_done_before() && !step.has_begun;'
+replace = 'step.report.already_done = self.was_done_before();'
+test = 'batchwright-testkit::report::r33_a_step_that_others_do_meanwhile_was_not_done_before'
+
+[[change]]
+rule = 'R33'
+what = 'nobody hears that a step was done before'
+file = 'crates/batchwright/src/steps.rs'
+find = 'step.report.already_done = self.was_done_before() && !step.has_begun;'
+replace = ''
+test = 'batchwright-testkit::report::r33_a_report_says_which_steps_were_done_before'

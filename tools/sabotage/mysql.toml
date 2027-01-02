@@ -1217,3 +1217,11 @@ file = 'crates/batchwright/src/source/sql.rs'
 find = 'until(end_of_quote(rest, syntax.in_double_quotes))'
 replace = 'until(end_of_quote(rest, false))'
 test = 'batchwright::lib::source::sql::tests::r35_a_query_for_mysql_is_read_as_mysql_does'
+
+[[change]]
+rule = 'R34'
+what = 'nobody sees the files that a step writes'
+file = 'crates/batchwright/src/mysql.rs'
+find = 'if is_true(row, 10)? {'
+replace = 'if is_true(row, 10)? && its.parts == 1 {'
+test = 'batchwright::mysql::conformance::on_mysql::r34_an_operator_sees_how_far_a_file_is'

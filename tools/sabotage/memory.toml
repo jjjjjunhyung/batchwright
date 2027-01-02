@@ -167,3 +167,11 @@ file = 'crates/batchwright/src/memory.rs'
 find = 'tx.at_the_end.truncate(savepoint);'
 replace = 'let _ = savepoint;'
 test = 'batchwright-testkit::memory::r21_a_transaction_goes_back_to_its_savepoint'
+
+[[change]]
+rule = 'R34'
+what = 'nobody sees the files that a step writes'
+file = 'crates/batchwright/src/memory.rs'
+find = 'files: step.used.union(&step.fresh).filter_map(file).collect(),'
+replace = 'files: step.used.iter().filter_map(file).collect(),'
+test = 'batchwright-testkit::memory::r34_an_operator_sees_how_far_a_file_is'

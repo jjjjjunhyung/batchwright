@@ -48,8 +48,9 @@ for `*`, because more can come. The columns that no query there uses are for the
 **What a program outside can go by:**
 
 - The kinds of errors, and what `exit_code` makes of them: 75, 78 or 1. A new kind gets one of these as well.
-- The four lines of the log that say how a start has ended, with their words, their levels and their fields, and the
-  fields `job`, `key`, `step` and `part` in all lines (R32). So an alarm can look for `the start has failed`.
+- The four lines of the log that say how a start has ended, with their words, their levels and their fields. And in all
+  lines the target `batchwright` and the fields `job`, `key`, `step` and `part` (R32). So an alarm can look for `the
+  start has failed`.
 - The commands of `operate` and of the program `batchwright`, what they end with, and the fields that they print with
   `--json` (R40).
 

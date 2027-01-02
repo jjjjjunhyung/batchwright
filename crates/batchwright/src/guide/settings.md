@@ -54,7 +54,7 @@ constant from above:
 | `working on items`, and the function waits for an answer | [`at_once(20)`](crate::Reading::at_once), or one call for the whole chunk with [`map_chunk`](crate::Reading::map_chunk) |
 | `working on items`, and the function computes | [`compute(8, ..)`](crate::Reading::compute) instead of `map`, with about as many threads as the computer has cores |
 | `saving` | Larger chunks, such as [`chunks(5000)`](crate::Reading::chunks). Each chunk costs one commit, however many rows it has |
-| `waiting` | The log says for what: for another process, or for the next try (`tries again`). That a function waits for [a connection](#how-many-connections) is only there on the level `debug` |
+| `waiting` | The log says for what: for another process, for the next try (`tries again`), or for [a connection](#how-many-connections) |
 | `in its function` | This is your function for `tx` or `run`. The engine cannot see what it does |
 | **The job stops, but should go on** | |
 | A few bad rows do not stop it | [`max_rejects(10)`](crate::Reading::max_rejects). A limit for all parts together is [`parts(..).max_rejects(100)`](crate::Parts::max_rejects) |
@@ -155,8 +155,8 @@ With `connect`, one process has up to 24 connections to PostgreSQL, MySQL or Mar
 | the engine, for its heartbeat and for saving | 4 | |
 
 It only opens the connections that it needs. Add up those of all processes, and compare the sum with what the server allows. PostgreSQL
-allows 100 in all, unless its `max_connections` says something else. This store is for a job that works on four parts at the same time. It
-has 13 connections at most:
+allows 100 in all, and MySQL and MariaDB allow 151, unless `max_connections` of the server says something else. This store is for a job that
+works on four parts at the same time. It has 13 connections at most:
 
 ```rust,no_run
 use batchwright::postgres::{Pg, pool_options};
@@ -171,7 +171,8 @@ fn connect(address: &str) -> Result<Pg, sqlx::Error> {
 ```
 
 If more functions want a transaction than there can be, they wait until one is free. They keep their parts meanwhile, although another
-process could work on them. So do not work on more parts at the same time than there can be transactions. Here this is `each(4, ..)`.
+process could work on them. So do not work on more parts at the same time than there can be transactions. Here this is `each(4, ..)`. If a
+step has waited for connections for 5 seconds in all, the log says `waits for a connection`, once for each step.
 
 The client of MongoDB has 10 connections, or as many as `maxPoolSize` in its address says. Two of them are for the engine, so eight
 functions can work in a transaction at the same time. The heartbeat has a client of its own, with up to 10 more.

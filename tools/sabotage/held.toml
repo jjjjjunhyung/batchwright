@@ -284,7 +284,7 @@ rule = 'R19'
 what = 'the wait for room counts as time in which something was tried'
 file = 'crates/batchwright/src/held.rs'
 find = '''
-        patience.leave_out(since.elapsed());
+        patience.leave_out(waited);
 '''
 replace = ''
 test = 'batchwright-testkit::parts::r19_the_wait_for_room_is_no_time_in_which_something_was_tried'
@@ -896,3 +896,35 @@ file = 'crates/batchwright/src/held.rs'
 find = 'match is_inside && !Span::current().is_none() {'
 replace = 'match is_inside {'
 test = 'batchwright-testkit::events::r32_a_part_has_one_span'
+
+[[change]]
+rule = 'R32'
+what = 'nobody hears why a step waits for connections'
+file = 'crates/batchwright/src/held.rs'
+find = '() = self.says_that_it_waits() => {}'
+replace = '() = std::future::pending::<()>() => {}'
+test = 'batchwright-testkit::events::r32_a_start_says_that_it_waits_for_a_connection'
+
+[[change]]
+rule = 'R32'
+what = 'many short waits for connections are not added up'
+file = 'crates/batchwright/src/held.rs'
+find = '*all += waited;'
+replace = 'let _ = (all, waited);'
+test = 'batchwright-testkit::events::r32_a_start_says_that_it_waits_for_a_connection'
+
+[[change]]
+rule = 'R32'
+what = 'each part says that it waits for a connection'
+file = 'crates/batchwright/src/held.rs'
+find = 'let is_first = lock(waited).insert(Arc::clone(top), None).flatten();'
+replace = 'let is_first = Some(top);'
+test = 'batchwright-testkit::events::r32_a_start_says_once_for_each_step_that_it_waits_for_a_connection'
+
+[[change]]
+rule = 'R32'
+what = 'each step inside of a part says that it waits for a connection'
+file = 'crates/batchwright/src/held.rs'
+find = 'let outermost = self.and_around().last().unwrap_or(self);'
+replace = 'let outermost = self;'
+test = 'batchwright-testkit::events::r32_a_start_says_once_for_each_step_that_it_waits_for_a_connection'

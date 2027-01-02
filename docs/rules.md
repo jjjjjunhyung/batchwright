@@ -928,8 +928,8 @@ All of this is behind the feature `testing`. A program that is built without it 
   its way, which looks like any lost one. So the chunk is written again for as long as the step says, and then the step ends with
   an error that names this as a reason. Write fewer items at once (`chunks`).
 - That the server has vanished to which a function has a connection of its own, for example one from the pool. In
-  PostgreSQL the function waits until the operating system gives up, which takes Linux a quarter of an hour. So
-  give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
+  PostgreSQL, MySQL and MariaDB the function waits until the operating system gives up, which takes Linux a quarter of an hour.
+  So give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
   `net.ipv4.tcp_retries2 = 8` Linux gives up in less than two minutes.
 - A value that changes the result but is neither among the parameters nor part of the source's own
   description, such as a changed `where` clause of a query for `pages` that does not say what it asks for (`of`, R28).
