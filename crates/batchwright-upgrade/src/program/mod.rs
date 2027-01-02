@@ -176,7 +176,7 @@ async fn looks<D: Db>(db: &D) -> Result<Option<Look>> {
     });
     let steps = steps.collect();
     let rejects = store.rejects(run.run, 0, 1000).await?.into_iter();
-    let rejects = rejects.map(|one| (one.step, one.part, one.position, one.kind));
+    let rejects = rejects.map(|one| (one.step, one.part as i64, one.position, one.kind));
     Ok(Some(Look {
         state: run.state,
         has_begun: run.last_start.is_some(),
