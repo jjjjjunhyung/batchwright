@@ -28,6 +28,11 @@ pub(crate) fn code(error: &sqlx::Error) -> Option<String> {
     error.as_database_error()?.code().map(Into::into)
 }
 
+/// Whether the server does nothing more in this transaction, because a statement has failed in it before.
+pub(crate) fn is_aborted(error: &sqlx::Error) -> bool {
+    code(error).as_deref() == Some("25P02")
+}
+
 /// Whether there is no savepoint with the name that somebody wants to go back to, or no transaction at all. A savepoint ends with its
 /// transaction.
 pub(crate) fn has_no_savepoint(error: &sqlx::Error) -> bool {
