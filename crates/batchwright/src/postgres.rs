@@ -309,10 +309,8 @@ impl PgTx {
             Ok(_) => {
                 "a transaction with this isolation level has to begin anew after an error".into()
             }
-            // The savepoint ends with its transaction. So this is another one, which the function has begun, or there is none.
-            Err(e) if matches!(code(&e).as_deref(), Some("3B001" | "25P01")) => {
-                return Err(CommitError::Ended);
-            }
+            // This is another transaction, which the function has begun, or there is none.
+            Err(e) if errors::has_no_savepoint(&e) => return Err(CommitError::Ended),
             Err(e) => BoxError::from(e),
         };
         match self.why(known, claim).await {

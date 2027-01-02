@@ -2,6 +2,7 @@
 //! share. What is different between them is in [`Savepoints`].
 
 use crate::error::{BoxError, Error, Result, Said, find_own, has};
+use crate::held::ended;
 use crate::shared::cause_of;
 use crate::store::Cause;
 use std::error::Error as StdError;
@@ -19,6 +20,8 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 pub(crate) trait Savepoints {
     /// Runs statements that have no answer.
     async fn say(&mut self, sql: String) -> Result<()>;
+    /// Whether such a statement has failed because there is no savepoint with this name. Then its transaction has ended.
+    fn has_no_savepoint(error: &BoxError) -> bool;
     /// Whose fault an error is, if it is one of this database, see [`Store::cause`](crate::store::Store::cause).
     fn cause(error: &(dyn StdError + 'static)) -> Option<Cause>;
 }
@@ -41,12 +44,11 @@ where
     let (mut group, mut again) = (GROUP, None);
     while results.len() < items.len() {
         if !fits {
-            let old = if is_set {
-                format!("release savepoint {name}; ")
-            } else {
-                String::new()
+            let set = match is_set {
+                true => format!("release savepoint {name}; savepoint {name}"),
+                false => format!("savepoint {name}"),
             };
-            tx.say(format!("{old}savepoint {name}")).await?;
+            say(tx, set).await?;
             (is_set, fits) = (true, true);
         }
         let left = &items[results.len()..];
@@ -62,7 +64,7 @@ where
         if is_about_all::<Tx>(&error) {
             return Err(error);
         }
-        tx.say(format!("rollback to savepoint {name}")).await?;
+        say(tx, format!("rollback to savepoint {name}")).await?;
         if good == 0 {
             results.push(Err(error));
             continue;
@@ -71,9 +73,18 @@ where
         (again, group) = (Some(good), good);
     }
     if is_set {
-        tx.say(format!("release savepoint {name}")).await?;
+        say(tx, format!("release savepoint {name}")).await?;
     }
     Ok(results)
+}
+
+async fn say<Tx: Savepoints>(tx: &mut Tx, sql: String) -> Result<()> {
+    tx.say(sql)
+        .await
+        .map_err(|e| match Tx::has_no_savepoint(&e) {
+            true => ended().because(e).into(),
+            false => e,
+        })
 }
 
 /// The number of the first item that cannot be written, and why.

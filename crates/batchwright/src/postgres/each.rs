@@ -1,9 +1,9 @@
 //! Writes items one by one behind savepoints, for `write_each`.
 
 use super::{PgTx, errors};
-use crate::Result;
 use crate::each::Savepoints;
 use crate::store::Cause;
+use crate::{BoxError, Result};
 use sqlx::AssertSqlSafe;
 use std::error::Error as StdError;
 
@@ -12,6 +12,11 @@ impl Savepoints for PgTx {
         let said = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut **self);
         said.await?;
         Ok(())
+    }
+
+    fn has_no_savepoint(error: &BoxError) -> bool {
+        let its = error.downcast_ref();
+        its.is_some_and(errors::has_no_savepoint)
     }
 
     fn cause(error: &(dyn StdError + 'static)) -> Option<Cause> {

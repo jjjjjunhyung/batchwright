@@ -887,7 +887,7 @@ pub(crate) fn lost() -> Error {
     Error::new(ErrorKind::Lost, what)
 }
 
-fn ended() -> Error {
+pub(crate) fn ended() -> Error {
     Error::new(
         ErrorKind::Misuse,
         "the function has ended the transaction it was given",
