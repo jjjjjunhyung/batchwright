@@ -1,19 +1,19 @@
 //! A partition of a topic as a source. The position is the offset of a message.
 //!
-//! What goes wrong if this is left out:
+//! What goes wrong in a source that was written quickly:
 //!
-//! - **An end of its own.** Others write into the topic all the time, so a step that reads to the end of the partition never ends. Each
-//!   part has the offset up to which it reads, from the moment at which the messages were given to the run.
-//! - **Offsets without a message.** The marks at the end of a transaction have one each, and what was aborted or compacted leaves gaps. If the
-//!   last offset of a part has no message, whoever waits for it waits for ever. So the client has to say that it is at the end.
-//! - **An end that comes too early.** The client says so as soon as the broker that answers has nothing more. That one can be behind the
-//!   others for a moment: a replica nearby (`client.rack`), or one that has just become the leader. Whoever takes this for the end
-//!   leaves out the last messages, and the run is completed without them. So the source looks where that end is.
-//! - **Messages that expire** before the next start. Unless the client is told otherwise it goes on with the newest one then, and nobody
-//!   hears of those in between.
-//! - **A topic that is made anew** under the same name. Its offsets begin at 0 again, so a saved one means another message. So the source
-//!   knows the topic by its id. The client does not care, and goes on with the new one. So ask once more before you save what it
-//!   has read: [`Kafka::check`].
+//! - **It never ends.** Others write into the topic all the time. So each part has the offset up to which it reads, from the moment at which
+//!   the messages were given to the run.
+//! - **It waits for a message that does not come.** The marks at the end of a transaction have an offset each, and what was aborted or
+//!   compacted leaves gaps. So the last offset of a part can have no message, and the client has to say that it is at the end.
+//! - **It ends too early.** The client says so as soon as the broker that answers has nothing more. That one can be behind the others for a
+//!   moment: a replica nearby (`client.rack`), or one that has just become the leader. The last messages would be left out, and the run
+//!   completed without them. So the source looks where that end is.
+//! - **It passes over messages that have expired** before the next start. Unless the client is told otherwise it goes on with the newest one
+//!   then, and nobody hears of those in between.
+//! - **It reads another topic** that was made anew under the same name. The offsets of that one begin at 0 again, so a saved one means another
+//!   message. So the source knows the topic by its id. The client does not care, and goes on with the new one. So ask once more before you
+//!   save what it has read: [`Kafka::check`].
 
 #[cfg(test)]
 mod tests;
