@@ -458,9 +458,9 @@ compares it with a fingerprint that was saved as well. So nobody writes into the
 does no harm when it wakes up.
 
 When everything is written, three things come one after the other: it is saved that nothing is missing, the file gets its name, and the
-part is done. Whoever comes in between does the rest. So a file can get its name twice, and each time it is the same one. A file that had the
-name before is replaced then and not before, and nobody ever sees a part of the new one there. A file is also there if the source had no
-items, with its header and its footer. The footer gets the counts of all starts.
+part is done. A wish to stop (R29) does not come in between. If the process dies there, the next owner does the rest. So a file can get its
+name twice, and each time it is the same one. A file that had the name before is replaced then and not before, and nobody ever sees a part of
+the new one there. A file is also there if the source had no items, with its header and its footer. The footer gets the counts of all starts.
 
 Before anything is saved, the disk has the bytes and the name of the file they are in, and before the part is done it has the new name. So
 all of this also holds if the power of the computer fails, as far as the disk has what it says. On Windows nobody can wait for a name.
