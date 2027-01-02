@@ -5,8 +5,8 @@
 
 #![allow(dead_code)] // Not every test file needs all of it.
 
-use batchwright::mysql::{Mysql, MysqlTx, SCHEMA};
 use batchwright::Result;
+use batchwright::mysql::{Mysql, MysqlTx, SCHEMA};
 use batchwright_testkit::conformance::{Database, Line, Remote, new_name, server};
 use serde_json::{Value, json};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow, MySqlSslMode};

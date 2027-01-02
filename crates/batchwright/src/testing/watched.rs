@@ -292,6 +292,10 @@ impl<Tx: Send + 'static> Store for Watched<Tx> {
         self.store.has_savepoints()
     }
 
+    fn begin_with_savepoint<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<Tx>> {
+        Box::pin(self.writes(claim, self.store.begin_with_savepoint(claim)))
+    }
+
     fn savepoint<'a>(&'a self, tx: &'a mut Tx) -> Fut<'a, Result<(), CommitError>> {
         Box::pin(self.process.asks(self.store.savepoint(tx)))
     }
