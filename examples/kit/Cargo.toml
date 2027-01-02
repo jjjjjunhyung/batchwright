@@ -7,6 +7,7 @@ publish.workspace = true
 description = "What the tests of the examples have in common"
 
 [dependencies]
+batchwright.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 

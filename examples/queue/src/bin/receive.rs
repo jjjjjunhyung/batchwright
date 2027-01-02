@@ -2,6 +2,7 @@
 //!
 //! ```sh
 //! docker compose up -d --wait postgres rabbitmq     # in the folder `examples`
+//! cargo run -p queue-inbox --bin send -- payments 10000
 //! cargo run -p queue-inbox --bin receive -- payments
 //! ```
 //!
@@ -43,7 +44,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let queue = std::env::args().nth(1).ok_or("usage: receive <queue>")?;
     let address = var("DATABASE_URL");
-    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/postgres".into());
+    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/queue".into());
     let pool = PgPool::connect(&address).await?;
     let broker = var("AMQP").unwrap_or("amqp://guest:guest@127.0.0.1:5672/%2f".into());
     let connection = Connection::connect(&broker, ConnectionProperties::default()).await?;

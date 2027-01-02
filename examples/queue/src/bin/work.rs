@@ -1,9 +1,10 @@
 //! Adds up the payments that `receive.rs` has put into the table `inbox`. Each of them counts once.
 //!
-//! Start it again and again, such as every five minutes with the time as its key. Each run takes the messages that no other one has:
+//! Start it again and again, such as every five minutes, and as often as you like at the same time. Each run takes the messages that no
+//! other one has:
 //!
 //! ```sh
-//! cargo run -p queue-inbox --bin work -- 2027-01-02T10:15
+//! cargo run -p queue-inbox --bin work
 //! ```
 //!
 //! # Why it does not read from the queue
@@ -11,20 +12,21 @@
 //! A step goes on behind a position, and a queue has none. A source that acknowledges what it has read loses what was not saved yet
 //! when the process dies, and the run is completed without it.
 //!
-//! A source can also wait with that: the engine calls its `Reader::saved` after each save, and there it could acknowledge. Then
+//! A source can also wait with that. The engine calls its `Reader::saved` after each save, and there it could acknowledge. Then
 //! nothing gets lost in a crash, but messages come again, so you need a table with their ids all the same. And such a step must do nothing
-//! but write. If a function of `map` fails with an error that passes, the engine asks the source for the same items once more. A queue
-//! gives others, and those that were asked for are acknowledged with them, although nobody has worked on them. With `send` it would
-//! take one message for another as well.
+//! but write. If a function of `map` fails with an error that passes, the engine asks the source for the same items once more. A queue has
+//! only others to give. They are worked on in place of those that were asked for, which are acknowledged and gone.
 //!
-//! In a table every message stays where it is. A bad one can be looked at, and the work can be split into parts.
+//! In a table every message stays where it is. A bad one can be looked at and repaired, and with `set run = null` the next run takes it
+//! again. And the work can be split into parts, for more than one process.
 
 use batchwright::postgres::{Pg, PgTx, rows};
+use batchwright::store::{RunQuery, Store};
 use batchwright::{Cx, Error, Job, Result};
 use serde::Deserialize;
 use std::env::var;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(sqlx::FromRow)]
 struct Message {
@@ -37,9 +39,11 @@ struct Payment {
     amount: i64,
 }
 
+const JOB: &str = "add-up-payments";
+
 async fn work(cx: Cx<PgTx>, store: &Pg) -> Result<()> {
     let run = cx.run();
-    // Not by its number: that is drawn before the message is committed, so one can appear behind a number that was read already.
+    // Not all up to some number: a message gets its number before it is committed, so a smaller one can come later.
     let take = cx.step("take").tx(async |tx| {
         let take = sqlx::query("update inbox set run = $1 where run is null").bind(run);
         Ok(take.execute(&mut **tx).await?.rows_affected())
@@ -79,18 +83,22 @@ async fn add_up(tx: &mut PgTx, payments: &[Payment]) -> Result<()> {
     Ok(())
 }
 
-async fn run(key: &str) -> Result<(), Error> {
+async fn run() -> Result<(), Error> {
     let address = var("DATABASE_URL");
-    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/postgres".into());
+    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/queue".into());
     let store = Pg::connect(&address).await?;
     store.prepare().await?;
-    let report = Job::new("add-up-payments", key)
-        .stop_on_signals()
-        .stop_within(Duration::from_secs(25))
-        .run(&store, async |cx| work(cx, &store).await)
-        .await?;
-    for step in report.steps {
-        println!("{step:?}");
+
+    // A run that was not completed still has its messages, and no other one takes them. So these come first, and then a new one.
+    let open = store.runs(&RunQuery::new().job(JOB).open()).await?;
+    let open = open.into_iter().rev().map(|run| run.key);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_secs().to_string();
+    for key in open.chain([now]) {
+        let job = Job::new(JOB, key).stop_on_signals();
+        let job = job.stop_within(Duration::from_secs(25));
+        let ended = job.run(&store, async |cx| work(cx, &store).await);
+        ended.await.map(drop)?;
     }
     Ok(())
 }
@@ -98,11 +106,7 @@ async fn run(key: &str) -> Result<(), Error> {
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt().init();
-    let Some(key) = std::env::args().nth(1) else {
-        eprintln!("usage: work <key of the run>");
-        return ExitCode::from(64);
-    };
-    match run(&key).await {
+    match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:?}");

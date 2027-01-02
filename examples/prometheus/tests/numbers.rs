@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
-const ALL: i64 = 100_000;
+const ALL: i64 = 400_000;
 
 /// The value of a metric. `labels` is what stands between its braces, in the order of their names.
 fn value(text: &str, name: &str, labels: &str) -> Option<f64> {
@@ -21,7 +21,7 @@ async fn the_numbers_are_there_after_the_job() {
     let db = Db::new(include_str!("../tables.sql")).await;
     let mut orders = "id,customer,amount\n".to_string();
     for id in 0..ALL {
-        let amount = if id % 20_000 == 7 { "a lot" } else { "7" };
+        let amount = if id % 80_000 == 7 { "a lot" } else { "7" };
         writeln!(orders, "{id},C{},{amount}", id % 99).unwrap();
     }
     let folder = std::env::temp_dir();
@@ -89,14 +89,11 @@ async fn the_numbers_are_there_after_the_job() {
                 );
             }
         }
-        if code == 0 {
-            // This is what the second start has done.
-            let labels = "batch=\"load-orders\",became=\"written\",step=\"load\"";
-            assert_eq!(
-                value(&in_file, "batch_items_total", labels),
-                Some((ALL - 5 - before) as f64)
-            );
-        }
+        // What this start itself has done: the second one the rest, and the one that has failed nothing.
+        let written = if code == 0 { ALL - 5 - before } else { 0 };
+        let labels = "batch=\"load-orders\",became=\"written\",step=\"load\"";
+        let items = value(&in_file, "batch_items_total", labels);
+        assert_eq!(items, Some(written as f64), "{in_file}");
     }
     std::fs::remove_file(file).unwrap();
     std::fs::remove_file(metrics).unwrap();

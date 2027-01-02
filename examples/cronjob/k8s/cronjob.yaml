@@ -1,0 +1,67 @@
+# Settles each night what is not settled yet.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: settle
+spec:
+  schedule: "10 2 * * *"
+  timeZone: Etc/UTC
+  # While one is at work no other one begins. Two would only share the work, but whoever reads the log would have to know that.
+  concurrencyPolicy: Forbid
+  # If the cluster was away at ten past two it still begins within these seconds. What is missed after that is made up for in the next night.
+  startingDeadlineSeconds: 36000
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A pod that has failed is replaced after 10 seconds, the next one after 20, then 40 and so on. Eight times are about half an hour,
+      # in which a database can come back.
+      backoffLimit: 8
+      # Ends before the next night, which could not begin otherwise.
+      activeDeadlineSeconds: 79200
+      podFailurePolicy:
+        rules:
+          # 78: the next pod would end like this as well, until somebody has looked at it. So nobody waits for eight of them.
+          - action: FailJob
+            onExitCodes: { containerName: settle, operator: In, values: [78] }
+          # The machine of the pod went away. That is none of the eight times, and the next pod goes on at once.
+          - action: Ignore
+            onPodConditions: [{ type: DisruptionTarget, status: "True" }]
+      template:
+        spec:
+          # Not `OnFailure`: the rules above only hold for pods that are not started again in their place, and the log of each try stays.
+          restartPolicy: Never
+          # Between the signal to end and the kill. `stop_within` in the program is less than this.
+          terminationGracePeriodSeconds: 30
+          # It asks nothing of Kubernetes, so it gets no key to it.
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: settle
+              image: settle:latest # the one you have pushed, with a version
+              imagePullPolicy: IfNotPresent
+              env:
+                # As the role `settle`, which has only the rights that are in tables.sql.
+                - name: DATABASE_URL
+                  valueFrom: { secretKeyRef: { name: settle, key: database-url } }
+                - { name: SERVICE, value: "http://billing/invoices" }
+                - { name: ORDERS, value: /orders }
+                # The first day that this job is there for.
+                - { name: FIRST_DAY, value: "2027-01-01" }
+                - { name: TIME_ZONE, value: UTC }
+              resources:
+                requests: { cpu: 100m, memory: 64Mi }
+                limits: { memory: 256Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts:
+                - { name: orders, mountPath: /orders, readOnly: true }
+          volumes:
+            # Whoever makes the files writes them under another name first and renames them, so that nobody reads half of one. If the job
+            # writes files itself, they belong on a volume too: what a pod writes elsewhere is gone with it, and the next one could not go on.
+            - name: orders
+              persistentVolumeClaim: { claimName: orders, readOnly: true }

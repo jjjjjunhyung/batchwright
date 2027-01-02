@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-const ALL: i64 = 100_000;
+const ALL: i64 = 400_000;
 
 /// What has arrived: the sums of the numbers by name and attributes, and the spans.
 #[derive(Default)]

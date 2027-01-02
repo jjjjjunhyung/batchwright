@@ -1,10 +1,12 @@
 //! What the tests of the examples have in common: a database for each of them, and a program that is killed in the middle.
 
+use batchwright::postgres::Pg;
+use batchwright::store::Store;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
@@ -77,6 +79,12 @@ impl Db {
         options.username(role).password(role).to_url_lossy().into()
     }
 
+    /// Gives a run up, as somebody does who has looked at it.
+    pub async fn give_up(&self, job: &str, key: &str) {
+        let store = Pg::connect(&self.url).await.unwrap();
+        store.abandon(job, key).await.unwrap();
+    }
+
     pub async fn remove(self) {
         self.pool.close().await;
         let drop = AssertSqlSafe(format!("drop database {} with (force)", self.name));
@@ -101,6 +109,9 @@ impl Ended {
     }
 }
 
+/// Longer than any of it takes, also after a kill, when the next start waits for half a minute.
+const LIMIT: Duration = Duration::from_secs(120);
+
 fn start(program: &mut Command) -> Child {
     let program = program
         .stdout(Stdio::piped())
@@ -110,7 +121,7 @@ fn start(program: &mut Command) -> Child {
 }
 
 async fn end(program: Child) -> Ended {
-    let ended = timeout(Duration::from_secs(120), program.wait_with_output()).await;
+    let ended = timeout(LIMIT, program.wait_with_output()).await;
     let Output {
         status,
         stdout,
@@ -134,19 +145,23 @@ pub async fn signal(
     program: &mut Command,
     is_so_far: impl AsyncFn() -> bool,
 ) -> Ended {
-    let mut program = start(program);
+    let (mut program, since) = (start(program), Instant::now());
     while !is_so_far().await {
+        assert!(since.elapsed() < LIMIT, "it does not come so far");
         if let Some(status) = program.try_wait().unwrap() {
             let text = end(program).await.text;
             panic!("it has ended before that, with {status}: {text}");
         }
         sleep(Duration::from_millis(2)).await;
     }
-    let pid = program.id().expect("it has ended before that").to_string();
-    let sent = Command::new("kill")
-        .args(["-s", signal, &pid])
-        .status()
-        .await;
-    assert!(sent.unwrap().success());
+    match signal {
+        "KILL" => program.start_kill().unwrap(),
+        _ => {
+            let pid = program.id().expect("it has ended before that").to_string();
+            let mut kill = Command::new("kill");
+            let sent = kill.args(["-s", signal, &pid]).status().await;
+            assert!(sent.unwrap().success());
+        }
+    }
     end(program).await
 }

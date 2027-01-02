@@ -1,0 +1,32 @@
+# Makes the tables, or adds what a new version needs. Let your deployment run it before it changes the CronJob, such as with the hook
+# `pre-install,pre-upgrade` of Helm. Jobs that are at work go on meanwhile.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: settle-prepare
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: prepare
+          image: settle:latest
+          imagePullPolicy: IfNotPresent
+          args: [prepare]
+          env:
+            # As the owner of the tables. The role `settle` has to be there already: create role settle login password '..'
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: settle-owner, key: database-url } }
+          resources:
+            requests: { cpu: 100m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

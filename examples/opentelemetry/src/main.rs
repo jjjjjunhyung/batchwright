@@ -47,7 +47,7 @@ async fn save(tx: &mut PgTx, orders: &[Order]) -> Result<()> {
 
 async fn run(file: &str, key: &str, numbers: Numbers) -> Result<(), Error> {
     let address = var("DATABASE_URL");
-    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/postgres".into());
+    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/opentelemetry".into());
     let store = Pg::connect(&address).await?;
     store.prepare().await?;
     let job = Job::new("load-orders", key)

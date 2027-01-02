@@ -1,22 +1,24 @@
 //! Loads the messages of a Kafka topic into PostgreSQL, each of them once.
 //!
 //! Every run takes what has come since the last one, up to the end of this moment, and reads each partition as a part of its own. Kill
-//! it at any moment and start it again with the same key. The tables are in `tables.sql`.
+//! it at any moment, and start it again:
 //!
 //! ```sh
 //! docker compose up -d --wait postgres kafka     # in the folder `examples`
+//! cargo run -p kafka-partitions --bin fill -- orders 1000000
 //! cargo run -p kafka-partitions -- orders 2027-01-02
 //! ```
 //!
-//! It does not use the offsets that a consumer group commits to Kafka. After a crash these say more or less than what is in the
-//! database. Here each chunk saves the offset of its last message together with the messages, and a table says which messages were given
-//! to a run. What else goes wrong in a source that is written quickly stands in `partition.rs`.
+//! It does not use the offsets that a consumer group commits to Kafka. After a crash these say more than what is in the database, or less.
+//! Here each chunk saves the offset of its last message in the transaction that saves the messages, and the table `handed_out` says which
+//! messages belong to a run. What else goes wrong in a source that was written quickly stands in `partition.rs`.
 
 mod partition;
 mod topic_id;
 
 use batchwright::postgres::{Pg, PgTx};
-use batchwright::{Cx, Error, Job, Result};
+use batchwright::store::{RunQuery, Store};
+use batchwright::{Cx, Error, ErrorKind, Job, Result};
 use partition::{Kafka, Range};
 use rdkafka::ClientConfig;
 use rdkafka::message::{Message, OwnedMessage};
@@ -40,8 +42,8 @@ async fn load(cx: Cx<PgTx>, kafka: &Kafka, topic: &str) -> Result<()> {
     Ok(())
 }
 
-/// Gives this run the messages that no other one has. From then on they are its own, also if it fails and the next run comes first. If
-/// somebody gives it up, nobody reads the rest of them, unless `handed_out` is set back.
+/// Gives this run the messages that no other one has. From then on they are its own, whatever becomes of it. If somebody gives it up, nobody
+/// reads the rest of them, unless `handed_out` is set back.
 async fn take(tx: &mut PgTx, kafka: &Kafka, topic: &str) -> Result<Vec<Range>> {
     // If two runs begin at the same moment, the second one waits here, and gets what the first one leaves.
     let lock = sqlx::query("lock table handed_out in exclusive mode");
@@ -95,24 +97,26 @@ async fn save(tx: &mut PgTx, topic_id: &str, messages: &[OwnedMessage]) -> Resul
 
 async fn run(topic: &str, key: &str) -> Result<(), Error> {
     let address = var("DATABASE_URL");
-    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/postgres".into());
+    let address = address.unwrap_or("postgres://postgres:batch@127.0.0.1/kafka".into());
     let store = Pg::connect(&address).await?;
     store.prepare().await?;
 
-    // Whatever else the client needs to get in, such as `security.protocol`, belongs here as well.
+    // What else the client needs to get in, such as `security.protocol`, belongs here as well.
     let mut config = ClientConfig::new();
     let brokers = var("KAFKA").unwrap_or("127.0.0.1:9092".into());
     config.set("bootstrap.servers", brokers);
-    let kafka = Kafka::new(config);
+    let wrong = |e| Error::new(ErrorKind::Misuse, "the settings for Kafka are wrong").because(e);
+    let kafka = Kafka::new(config).map_err(wrong)?;
 
-    let report = Job::new("load-messages", key)
-        .params(&topic)
-        .stop_on_signals()
-        .stop_within(Duration::from_secs(25))
-        .run(&store, async |cx| load(cx, &kafka?, topic).await)
-        .await?;
-    for step in report.steps {
-        println!("{step:?}");
+    // A run that was not completed still has its messages, and no other one takes them. So these come first.
+    let name = format!("load {topic}");
+    let open = store.runs(&RunQuery::new().job(&name).open()).await?;
+    let open = open.into_iter().rev().map(|run| run.key);
+    for key in open.chain([key.to_string()]) {
+        let job = Job::new(&name, key).stop_on_signals();
+        let job = job.stop_within(Duration::from_secs(25));
+        let ended = job.run(&store, async |cx| load(cx, &kafka, topic).await);
+        ended.await.map(drop)?;
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 const SCHEMA: &str = include_str!("../orders.avsc");
-const ALL: i64 = 100_000;
+const ALL: i64 = 400_000;
 
 #[derive(serde::Serialize)]
 struct Order {
