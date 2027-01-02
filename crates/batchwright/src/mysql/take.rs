@@ -103,11 +103,6 @@ impl Mysql {
             owner,
         ));
         let fresh = message.add(statements::fresh(run, step, except));
-        let others = message.add(statements::has_fresh(run, step));
-        let this = message.add(format!(
-            "select parts from batchwright_step where run = {run} and step = {}",
-            text(step)
-        ));
         let before = (!seen.is_empty()).then(|| message.add(statements::steps_of(run, seen)));
         let (mut tx, answers) = self.connections.lend(&known.sql(&message.text())).await?;
         let looked = async {
@@ -133,8 +128,15 @@ impl Mysql {
                     });
                 }
             }
-            let has_fresh = is_true(&answers[others].rows[0], 0)?;
-            let is_there = !answers[this].rows.is_empty();
+            // Most calls find a part, and do not have to ask for this.
+            let sql = format!(
+                "{}; select parts from batchwright_step where run = {run} and step = {}",
+                statements::has_fresh(run, step),
+                text(step)
+            );
+            let answers = ask(&mut tx, known.sql(&sql)).await?;
+            let has_fresh = is_true(&answers[0].rows[0], 0)?;
+            let is_there = !answers[1].rows.is_empty();
             Ok(Err(if is_there && used.is_empty() && !has_fresh {
                 let done = Self::done_on(known, &mut tx, at).await?;
                 let done = done.map(Take::Done);
