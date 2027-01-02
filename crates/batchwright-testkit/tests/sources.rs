@@ -1479,10 +1479,8 @@ async fn r27_a_key_that_comes_twice_ends_the_step() {
         let error = end.await.error();
         let text = format!("{error:?}");
         assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
-        assert!(
-            text.contains(&format!("`id` {twice} came after 4")),
-            "{text}"
-        );
+        let what = format!("`id` {twice} came once more after it was saved");
+        assert!(text.contains(&what), "{text}");
         assert_eq!(sim.keys("rows"), [1, 2, 3, 4]);
         assert!(sim.rejects().is_empty());
     }
@@ -1522,12 +1520,13 @@ async fn r27_a_text_that_comes_twice_is_found_before_it_is_used() {
             let error = end.await.error();
             let text = format!("{error:?}");
             assert_eq!(error.kind(), ErrorKind::Misuse, "{text}");
-            assert!(text.contains("came after"), "{text}");
-            let (used, read) = match (of, size) {
-                (0, _) | (_, 1) => ((1..=size as i64).collect(), 3),
-                // The third one shows that the query looks at the key.
-                _ => (vec![], 3),
+            let (used, what) = match (of, size) {
+                (0, _) | (_, 1) => (1..=size as i64, "came once more after it was saved"),
+                // The third query shows that it looks at the key.
+                _ => (1..=0, "came after"),
             };
+            assert!(text.contains(what), "{text}");
+            let (used, read) = (Vec::from_iter(used), 3);
             assert_eq!(sim.keys("rows"), used, "{of}, {size}");
             assert_eq!(pages_read.into_inner(), read, "{of}, {size}");
         }
