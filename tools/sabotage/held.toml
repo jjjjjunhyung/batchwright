@@ -535,9 +535,46 @@ test = 'batchwright-testkit::functions::r15_the_last_error_that_passes_is_the_ca
 rule = 'R20'
 what = 'a question about a transaction is cut off because the part is lost'
 file = 'crates/batchwright/src/held.rs'
-find = 'let _asking = self.saving();'
-replace = ''
+find = '''
+        let _asking = self.saving();
+        let _saves = self.tally.measure(Phase::Save);'''
+replace = '        let _saves = self.tally.measure(Phase::Save);'
 test = 'batchwright-testkit::chunks::r20_nor_is_it_if_the_part_gets_lost_while_the_engine_asks'
+
+[[change]]
+rule = 'R20'
+what = 'the way back to a savepoint is cut off because the part is lost'
+file = 'crates/batchwright/src/held.rs'
+find = '''
+        let _asking = self.saving();
+        let saves = self.tally.measure(Phase::Save);'''
+replace = '''
+        let saves = self.tally.measure(Phase::Save);'''
+test = 'batchwright-testkit::chunks::r20_nor_is_it_if_the_part_gets_lost_while_the_engine_goes_back'
+
+[[change]]
+rule = 'R12'
+what = 'the function is called again behind a savepoint although the part is lost'
+file = 'crates/batchwright/src/held.rs'
+find = 'let tried = self.unless_lost(self.failed(error, back));'
+replace = 'let tried = self.failed(error, back);'
+test = 'batchwright-testkit::chunks::r12_the_search_ends_if_the_part_gets_lost'
+
+[[change]]
+rule = 'R21'
+what = 'a call finds in its transaction what an earlier one has done'
+file = 'crates/batchwright/src/held.rs'
+find = 'let back = self.shared.store.back_to_savepoint(&mut tx, &self.claim);'
+replace = 'let back = self.shared.store.check(&mut tx, &self.claim);'
+test = 'batchwright-testkit::chunks::r21_each_call_finds_its_transaction_as_new'
+
+[[change]]
+rule = 'R21'
+what = 'an item is blamed although nobody knows what has become of the transaction behind the savepoint'
+file = 'crates/batchwright/src/held.rs'
+find = 'let tried = self.unless_lost(self.failed(error, back));'
+replace = 'let tried = self.unless_lost(self.judge(error));'
+test = 'batchwright-testkit::chunks::r21_without_an_answer_from_the_savepoint_no_item_is_to_blame'
 
 [[change]]
 rule = 'R20'

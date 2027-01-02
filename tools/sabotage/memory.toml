@@ -127,3 +127,11 @@ file = 'crates/batchwright/src/memory.rs'
 find = 'claim.settings.clone_from(&row.settings);'
 replace = 'claim.settings = None;'
 test = 'batchwright-testkit::memory::r16_every_field_of_a_save_comes_back'
+
+[[change]]
+rule = 'R21'
+what = 'Memory: what a refused call has left for the commit happens all the same'
+file = 'crates/batchwright/src/memory.rs'
+find = 'tx.at_the_end.truncate(savepoint);'
+replace = 'let _ = savepoint;'
+test = 'batchwright-testkit::memory::r21_a_transaction_goes_back_to_its_savepoint'

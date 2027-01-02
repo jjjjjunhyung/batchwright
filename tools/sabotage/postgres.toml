@@ -852,8 +852,12 @@ test = 'batchwright::postgres::r21_check_notices_that_the_part_has_another_owner
 rule = 'R21'
 what = 'PostgreSQL: nobody hears that the part has another owner if no statement has failed'
 file = 'crates/batchwright/src/postgres.rs'
-find = 'Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),'
-replace = 'Ok(asked) if !asked.is_owned => return Ok(()),'
+find = '''
+                Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
+                Ok(asked) if asked.is_now => return Ok(()),'''
+replace = '''
+                Ok(asked) if !asked.is_owned => return Ok(()),
+                Ok(asked) if asked.is_now => return Ok(()),'''
 test = 'batchwright::postgres::r21_check_notices_that_the_part_has_another_owner'
 
 [[change]]
@@ -871,6 +875,56 @@ file = 'crates/batchwright/src/postgres.rs'
 find = 'Ok(asked) if asked.is_now => return Ok(()),'
 replace = 'Ok(asked) if asked.is_now || asked.is_owned => return Ok(()),'
 test = 'batchwright::postgres::r21_check_notices_another_owner_whatever_the_isolation_level'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: each refused chunk costs a transaction'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+    fn has_savepoints(&self) -> bool {
+        true'''
+replace = '''
+    fn has_savepoints(&self) -> bool {
+        false'''
+test = 'batchwright::postgres::r21_what_is_refused_costs_no_transaction'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: who goes back to a savepoint does not hear that the part has another owner'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+            Ok(asked) if asked.is_owned => return Ok(()),'''
+replace = '''
+            Ok(asked) if asked.is_owned || asked.is_now => return Ok(()),'''
+test = 'batchwright::postgres::r21_going_back_notices_that_the_part_has_another_owner'
+
+[[change]]
+rule = 'R21'
+what = 'PostgreSQL: the savepoint has the name of one of sqlx'
+file = 'crates/batchwright/src/postgres.rs'
+find = '''
+const SAVEPOINT: &str = "savepoint batchwright";
+const BACK: &str = "rollback to savepoint batchwright";'''
+replace = '''
+const SAVEPOINT: &str = "savepoint _sqlx_savepoint_1";
+const BACK: &str = "rollback to savepoint _sqlx_savepoint_1";'''
+test = 'batchwright::postgres::r21_the_savepoints_of_a_writer_are_its_own'
+
+[[change]]
+rule = 'R20'
+what = 'PostgreSQL: a function that goes on in another transaction is called again behind a savepoint'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'Err(e) if errors::has_no_savepoint(&e) => return Err(CommitError::Ended),'
+replace = 'Err(e) if false && errors::has_no_savepoint(&e) => return Err(CommitError::Ended),'
+test = 'batchwright::postgres::r20_a_writer_that_goes_on_in_another_transaction_is_not_called_again'
+
+[[change]]
+rule = 'R15'
+what = 'PostgreSQL: a connection comes back with a transaction that nobody has undone'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'match tx.is_over {'
+replace = 'match true {'
+test = 'batchwright::postgres::r20_check_notices_a_transaction_that_the_function_has_begun_itself'
 
 [[change]]
 rule = 'R21'
@@ -982,8 +1036,12 @@ test = 'batchwright::postgres::r9_a_function_can_take_long_whatever_its_isolatio
 rule = 'R20'
 what = 'PostgreSQL: a function that has committed is forgotten if its part has another owner'
 file = 'crates/batchwright/src/postgres.rs'
-find = 'Ok(asked) if !asked.is_open => return Err(CommitError::Ended),'
-replace = 'Ok(asked) if !asked.is_open && asked.is_owned => return Err(CommitError::Ended),'
+find = '''
+            let checked = match tx.ask(known, all, claim).await {
+                Ok(asked) if !asked.is_open => return Err(CommitError::Ended),'''
+replace = '''
+            let checked = match tx.ask(known, all, claim).await {
+                Ok(asked) if !asked.is_open && asked.is_owned => return Err(CommitError::Ended),'''
 test = 'batchwright::postgres::r20_such_a_transaction_is_noticed_even_if_the_part_has_another_owner'
 
 [[change]]

@@ -12,8 +12,8 @@ test = 'batchwright-testkit::runs::r2_a_start_carries_the_run_on'
 rule = 'R15'
 what = 'the function of a `.write` goes on although its transaction is gone'
 file = 'crates/batchwright/src/chunk/write.rs'
-find = 'let worked = match held.work_in(&mut tx, write).await {'
-replace = 'let worked = match write(&mut tx).await {'
+find = 'let worked = match held.work_in(&mut now.tx, write).await {'
+replace = 'let worked = match write(&mut now.tx).await {'
 test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
 
 [[change]]
@@ -28,8 +28,18 @@ test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_
 rule = 'R15'
 what = 'a `.write` begins although there is no room for it'
 file = 'crates/batchwright/src/chunk/write.rs'
-find = 'let _room = held.room(false, &mut patience).await?;'
-replace = 'let _room = ();'
+find = '''
+        let room = self.held.room(false, patience).await?;
+        let begun = match wants_savepoint {
+            true => self.held.begin_with_savepoint().await,
+            false => self.held.begin().await,
+        };'''
+replace = '''
+        let begun = match wants_savepoint {
+            true => self.held.begin_with_savepoint().await,
+            false => self.held.begin().await,
+        };
+        let room = self.held.room(false, patience).await?;'''
 test = 'batchwright-testkit::parts::r15_a_part_that_waits_for_room_does_not_fail'
 
 [[change]]
@@ -447,9 +457,57 @@ what = 'an item is blamed although something else came between the two times it 
 file = 'crates/batchwright/src/chunk/write.rs'
 find = '''
                     refused = false;
-                    let pause'''
-replace = '                    let pause'
+                    is_plain = true;'''
+replace = '                    is_plain = true;'
 test = 'batchwright-testkit::chunks::r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed'
+
+[[change]]
+rule = 'R21'
+what = 'an item is blamed for what the database only says behind a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = '(refused, is_plain) = (true, true);'
+replace = '(refused, is_plain) = (true, false);'
+test = 'batchwright-testkit::chunks::r21_an_item_that_is_only_refused_behind_a_savepoint_is_written'
+
+[[change]]
+rule = 'R21'
+what = 'what the database only says behind a savepoint ends the step'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if has_savepoint && held.shared.is_broken(&e) && !has::<Error>(&*e) =>'
+replace = 'if false && !has::<Error>(&*e) =>'
+test = 'batchwright-testkit::chunks::r21_what_a_writer_says_only_behind_a_savepoint_does_not_count'
+
+[[change]]
+rule = 'R21'
+what = 'a function that says itself that it cannot go on is called again behind a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if has_savepoint && held.shared.is_broken(&e) && !has::<Error>(&*e) =>'
+replace = 'if has_savepoint && !has::<Error>(&*e) =>'
+test = 'batchwright-testkit::chunks::r21_what_a_writer_says_itself_ends_the_search_at_once'
+
+[[change]]
+rule = 'R21'
+what = 'every chunk has a savepoint'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let wants_savepoint = search.is_on && self.has_savepoints && !is_plain;'
+replace = 'let wants_savepoint = self.has_savepoints && !is_plain;'
+test = 'batchwright-testkit::chunks::r21_a_chunk_without_bad_items_has_no_savepoint'
+
+[[change]]
+rule = 'R21'
+what = 'a piece that is refused costs a transaction in a database with savepoints'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'Err(e) if has_savepoint && held.shared.cause(&e) == Cause::Data => {'
+replace = 'Err(e) if false && held.shared.cause(&e) == Cause::Data => {'
+test = 'batchwright-testkit::chunks::r21_what_is_refused_costs_no_transaction_with_savepoints'
+
+[[change]]
+rule = 'R21'
+what = 'the pieces behind a bad item stay as small as they are'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'let far = std::mem::take(&mut search.written).max(1);'
+replace = 'let far = std::mem::take(&mut search.written).min(1);'
+test = 'batchwright-testkit::chunks::r21_pieces_go_together_again_behind_a_bad_item'
 
 [[change]]
 rule = 'R21'

@@ -1,0 +1,51 @@
+# Changes to each.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R21'
+what = 'each item has a savepoint of its own'
+file = 'crates/batchwright/src/each.rs'
+find = 'const GROUP: usize = 100;'
+replace = 'const GROUP: usize = 1;'
+test = 'batchwright::postgres::r21_each_item_is_written_or_undone_by_itself'
+
+[[change]]
+rule = 'R21'
+what = 'what is in front of a bad item goes away with it'
+file = 'crates/batchwright/src/each.rs'
+find = '(again, group) = (Some(good), good);'
+replace = '''
+results.extend(iter::repeat_with(|| Ok(())).take(good));
+        group = good;'''
+test = 'batchwright::postgres::r21_each_item_is_written_or_undone_by_itself'
+
+[[change]]
+rule = 'R21'
+what = 'the first item behind a savepoint is blamed for a later one'
+file = 'crates/batchwright/src/each.rs'
+find = 'if good == 0 {'
+replace = 'if good < GROUP {'
+test = 'batchwright::postgres::r21_each_blames_the_right_one_of_two_items'
+
+[[change]]
+rule = 'R21'
+what = 'an error that says nothing about an item is blamed on it'
+file = 'crates/batchwright/src/each.rs'
+find = 'if is_about_all::<Tx>(&error) {'
+replace = 'if false && is_about_all::<Tx>(&error) {'
+test = 'batchwright::postgres::r21_each_ends_with_an_error_that_is_not_about_an_item'
+
+[[change]]
+rule = 'R21'
+what = 'two calls inside of each other have savepoints with the same name'
+file = 'crates/batchwright/src/each.rs'
+find = 'format!("batchwright_each_{}", NUMBER.fetch_add(1, Relaxed))'
+replace = 'format!("batchwright_each_{}", 0 * NUMBER.fetch_add(1, Relaxed))'
+test = 'batchwright::postgres::r21_each_can_be_inside_of_another_one'
+
+[[change]]
+rule = 'R20'
+what = 'nobody notices that the function for an item has ended the transaction'
+file = 'crates/batchwright/src/each.rs'
+find = 'true => ended().because(e).into(),'
+replace = 'true => e,'
+test = 'batchwright::postgres::r20_the_function_for_each_item_leaves_the_transaction_open'
