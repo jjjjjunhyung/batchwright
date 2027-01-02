@@ -475,9 +475,9 @@ fn fails(failed: Failed, what: &str) -> ! {
 /// # async fn main() -> Result<()> { what_is_no_number_is_set_aside().await }
 /// ```
 ///
-/// Returns the run as it is then. If the work was done before, it is completed, and otherwise it stays open and nobody goes on with it. A chunk
-/// is one that is written or sent, in any of the steps and parts. A `run` and a `tx` are no chunks. To test a whole step start it as
-/// a job of its own, with a [`Memory`](crate::memory::Memory) or with the database.
+/// Returns the run as it is then. If the work was done before, it is completed, and otherwise it is given up, because nobody goes on with it. A
+/// chunk is one that is written or sent, in any of the steps and parts. A `run` and a `tx` are no chunks. To test a whole step start it
+/// as a job of its own, with a [`Memory`](crate::memory::Memory) or with the database.
 ///
 /// After the last chunk the process dies, as it does in [`at_every_crash`], so nothing else of the work is saved. An error of the work comes back,
 /// and so does one of the kind `Misuse` for 0 chunks.
@@ -493,9 +493,12 @@ where
     }
     let (job, key) = ("batchwright::testing::chunks", random().to_string());
     let process = Process::new(Arc::new(Case::new(Plan::Chunks(chunks))));
-    let run = Job::new(job, &key).run(store, work);
-    if let Some(ended) = process.live(run).await {
-        let _report = ended?;
+    let ended = process.live(Job::new(job, &key).run(store, work)).await;
+    if !matches!(ended, Some(Ok(_))) {
+        // Nobody else would end what the other parts have begun. MongoDB keeps their locks for a minute.
+        let given_up = store.abandon(job, &key).await;
+        ended.transpose()?;
+        given_up?;
     }
     let run = store.find(job, &key).await?;
     run.ok_or_else(|| Error::new(ErrorKind::Database, "the run is not there any more"))

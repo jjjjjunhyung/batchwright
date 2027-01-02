@@ -16,6 +16,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
+use tokio::sync::Barrier;
 
 /// Runs a test in a database of its own, which goes away after that. Without a server it is skipped.
 async fn on_postgres(test: impl AsyncFnOnce(Pg) -> Result<()>) -> Result<()> {
@@ -260,6 +261,40 @@ async fn r39_finds_documents_without_the_session() -> Result<()> {
         .await;
         let when = "the process died right before the 1st chunk of `load` was saved.";
         assert!(text.contains(when) && text.contains("left: 5"), "{text}");
+        Ok(())
+    })
+    .await
+}
+
+/// One part is saved, and the other one has written its row by then. That row is free again at once.
+#[tokio::test]
+async fn r39_chunks_leaves_no_lock_in_mongodb() -> Result<()> {
+    on_mongodb(async |store, database| {
+        let rows = database.collection::<Document>("rows");
+        let both = Barrier::new(2);
+        let work = async |cx: Cx<MongoTx>| {
+            let parts = cx.step("files").parts(async || Ok(vec![1, 2]));
+            let each = async |part: Part<MongoTx>, id: i64| {
+                let write = async |tx: &mut MongoTx, new: &[i64]| {
+                    let row = doc! { "_id": new[0] };
+                    rows.insert_one(row).session(&mut **tx).await?;
+                    both.wait().await;
+                    Ok(())
+                };
+                part.read(list("rows", vec![id])).write(write).await?;
+                Ok(())
+            };
+            parts.each(2, each).await?;
+            Ok(())
+        };
+        let run = chunks(&store, 1, work).await?;
+        assert_eq!((run.counts.written, run.state.as_str()), (1, "abandoned"));
+        let saved = rows.find_one(doc! {}).await?.ok_or("no row")?;
+        let other = 3 - saved.get_i64("_id")?;
+        let insert =
+            doc! { "insert": "rows", "documents": [{ "_id": other }], "maxTimeMS": 30_000 };
+        let inserted = database.run_command(insert).await?;
+        assert_eq!(inserted.get_i32("n"), Ok(1), "{inserted}");
         Ok(())
     })
     .await

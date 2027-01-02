@@ -428,3 +428,15 @@ replace = '''
         Box::pin(ready(Room::default()))
 '''
 test = 'batchwright::testing::r39_every_call_reaches_the_store_of_the_job'
+
+[[change]]
+rule = 'R39'
+what = 'the run of chunks stays open, and with it what its parts have begun'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+        let given_up = store.abandon(job, &key).await;
+'''
+replace = '''
+        let given_up: Result<(), Error> = Ok(());
+'''
+test = 'batchwright::testing::r39_ends_after_so_many_chunks'

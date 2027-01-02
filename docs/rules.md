@@ -766,7 +766,7 @@ The program is tested as it is, with any store. Every job belongs to the process
 `Job::spawn`. Of moments that only differ in the number of a chunk or a part ten are tried, with the first one and the last.
 
 `testing::chunks` runs steps in a run of their own, and there the process dies after so many chunks were saved. No other chunk is saved after that,
-also if several parts are worked on at the same time.
+also if several parts are worked on at the same time. Then the run is given up, unless it was completed before (R5).
 
 All of this is behind the feature `testing`. A program that is built without it has nothing of it.
 

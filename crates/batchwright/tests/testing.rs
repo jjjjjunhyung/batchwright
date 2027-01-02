@@ -1641,7 +1641,8 @@ async fn r39_ends_after_so_many_chunks() -> Result<()> {
             (run.counts.read, run.counts.written),
             (rows as u64, rows as u64)
         );
-        assert_eq!((run.state == "completed", done.get()), (is_whole, is_whole));
+        let state = if is_whole { "completed" } else { "abandoned" };
+        assert_eq!((run.state.as_str(), done.get()), (state, is_whole));
         // Nobody works on it any more, and what is left can be looked at.
         assert_eq!((run.at_work, run.starts), (0, 1));
         let steps = store.steps(run.run).await?;
@@ -1725,6 +1726,9 @@ async fn r39_chunks_says_what_goes_wrong() {
     };
     let error = chunks(&store, 1, fails).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Function);
+    // Nobody finds an open run there with which nobody goes on.
+    let open = store.runs(&RunQuery::new().open()).await.unwrap();
+    assert!(open.is_empty(), "{open:?}");
     assert!(
         format!("{error:?}").contains("there is no such table"),
         "{error:?}"
