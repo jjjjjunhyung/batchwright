@@ -937,17 +937,19 @@ impl Mongo {
         let (parts, rejects) = (self.of("part"), self.of("reject"));
         let mut noted = undone.clone();
         noted.insert("sending", doc! { "$type": "string" });
-        let noted = parts
-            .find(noted)
-            .sort(doc! { "step": 1, "part": 1 })
-            .projection(doc! { "step": 1, "part": 1, "sending": 1 })
-            .read_concern(ReadConcern::local());
+        let noted = [
+            doc! { "$match": noted },
+            doc! { "$sort": { "step": 1, "part": 1 } },
+            doc! { "$project": { "step": 1, "part": 1, "sending": 1, "now": "$$NOW" } },
+        ];
+        let noted = parts.aggregate(noted).read_concern(ReadConcern::local());
         let noted: Vec<_> = noted.await?.try_collect().await?;
         for part in noted {
             let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
             let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
             let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
-            let rows = reject_rows(run, step, number, &in_doubt).enumerate();
+            let now = *part.get_datetime("now")?;
+            let rows = reject_rows(run, step, number, now, &in_doubt).enumerate();
             let rows = rows.map(|(place, mut row)| {
                 row.insert("_id", format!("{id}/{place:06}"));
                 row
@@ -1290,10 +1292,13 @@ impl Mongo {
                 }
             }
         }
-        let ready = doc! { "$set": { "ready": true }, "$unset": { "inputs": "" } };
+        // The split can be too large for the server to put its time into it, and comes with that of this process. So it gets that now.
+        let ready = doc! {
+            "$set": { "ready": true }, "$unset": { "inputs": "" }, "$currentDate": { "created_at": true },
+        };
         let steps = self.of("step");
-        let made = steps.update_one(doc! { "_id": id }, ready).await?;
-        if made.modified_count == 0 {
+        let made = steps.update_one(doc! { "_id": id, "ready": false }, ready);
+        if made.await?.matched_count == 0 {
             let parts = self.of("part");
             // Somebody has ended the step meanwhile. Nobody works on what was made after that.
             let failed = doc! { "_id": id, "failure": { "$exists": true } };
@@ -2056,16 +2061,22 @@ impl Mongo {
         let (parts, rejects) = (self.of("part"), self.of("reject"));
         let mine =
             doc! { "_id": id(&claim.at, claim.part), "owner": claim.owner, "seq": save.seq - 1 };
+        // It says when that was, for the items that are set aside.
         let saved = parts
-            .update_one(mine, changes(save).map_err(CommitError::Refused)?)
+            .find_one_and_update(mine, changes(save).map_err(CommitError::Refused)?)
+            .projection(doc! { "_id": 0, "saved_at": 1 })
+            .return_document(ReturnDocument::After)
             .session(&mut **tx);
         // If somebody has taken the part since the transaction began, this is a conflict. If it was
         // before that, nothing matches.
-        if saved.await.map_err(refused)?.matched_count == 0 {
+        let Some(saved) = saved.await.map_err(refused)? else {
             return Err(CommitError::NotOwner);
-        }
+        };
         if !save.rejects.is_empty() {
-            let rows = reject_rows(claim.at.run, &claim.at.step, claim.part, &save.rejects);
+            let now = saved.get_datetime("saved_at");
+            let now = *now.map_err(|e| CommitError::Refused(e.into()))?;
+            let (run, step) = (claim.at.run, &claim.at.step);
+            let rows = reject_rows(run, step, claim.part, now, &save.rejects);
             let rejects = rejects.insert_many(rows).session(&mut **tx);
             rejects.await.map_err(refused)?;
         }
@@ -2089,14 +2100,29 @@ impl Mongo {
     }
 }
 
-/// The rows for items of a part that were set aside.
+/// A round of a run that nobody has started yet. The server says when that is, see [`unless_there`].
+fn new_run(number: i64, job: &str, key: &str, round: i32) -> Document {
+    doc! {
+        "_id": number, "job": job, "key": key, "round": round, "state": "open", "params": null, "steps": 0_i64,
+    }
+}
+
+/// What an upsert does to have this row there. It gets the time of the server as `created_at`, because only that clock counts (R33), and a row
+/// that is there already stays as it is. The server works on all of the row for this, so it is not for a large one.
+fn unless_there(row: Document) -> Vec<Document> {
+    let is_new = doc! { "$eq": [{ "$type": "$created_at" }, "missing"] };
+    let row = doc! { "$mergeObjects": [{ "$literal": row }, { "created_at": "$$NOW" }] };
+    vec![doc! { "$replaceWith": { "$cond": [is_new, row, "$$ROOT"] } }]
+}
+
+/// The rows for items of a part that were set aside. `now` is the time of the server.
 fn reject_rows<'a>(
     run: i64,
     step: &'a str,
     part: i32,
+    now: DateTime,
     rejects: &'a [Reject],
 ) -> impl Iterator<Item = Document> + 'a {
-    let now = DateTime::now();
     rejects.iter().map(move |reject| {
         let mut row = doc! {
             "run": run, "step": step, "part": part, "position": reject.position.to_string(), "kind": reject.kind,
@@ -2354,11 +2380,9 @@ impl Store for Mongo {
                     let these = doc! { "job": job, "key": key };
                     // Not the number of the start, which can ask again after the run was deleted. Whatever is still on its way to that one
                     // must not reach the next one.
-                    let new = doc! { "$setOnInsert": {
-                        "_id": random(), "round": 1, "state": "open", "params": params.to_string(), "steps": 0_i64,
-                        "created_at": DateTime::now(),
-                    } };
-                    match runs.update_one(these, new).upsert(true).await {
+                    let mut new = new_run(random(), job, key, 1);
+                    new.insert("params", params.to_string());
+                    match runs.update_one(these, unless_there(new)).upsert(true).await {
                         Err(e) if !there_already(&e) => return Err(e.into()),
                         _ => continue,
                     }
@@ -2641,15 +2665,18 @@ impl Store for Mongo {
                 let Some(step) = self.newest("step", this.clone()).await? else {
                     let mut step = doc! {
                         "_id": step_id(at), "run": at.run, "step": &*at.step, "parts": 0, "start": start,
-                        "created_at": DateTime::now(),
                     };
                     // With older names it is like one whose split was cut off, and that somebody is about to end.
                     step.extend(match formerly.is_empty() {
                         true => doc! { "ready": true, "failure": failure },
                         false => doc! { "ready": false, "formerly": formerly, "closing": failure },
                     });
-                    match steps.insert_one(&step).await {
+                    let made = steps
+                        .update_one(this, unless_there(step.clone()))
+                        .upsert(true);
+                    match made.await {
                         Err(e) if there_already(&e) => continue,
+                        Ok(made) if made.upserted_id.is_none() => continue,
                         made => made?,
                     };
                     if !formerly.is_empty() {
@@ -2988,13 +3015,11 @@ impl Store for Mongo {
                     return Err(is_open(job, key));
                 }
                 let (next, round) = (random(), old.get_i32("round")? + 1);
-                let new = doc! {
-                    "_id": next, "job": job, "key": key, "round": round, "state": "open", "params": null, "steps": 0_i64,
-                    "created_at": DateTime::now(),
-                };
+                let new = new_run(next, job, key, round);
                 // If the old one was deleted since we looked, this is as if that had come after it.
-                let made = self.of("run").insert_one(&new).await;
-                let (is_new, open) = match made {
+                let runs = self.of("run");
+                let made = runs.update_one(doc! { "_id": next }, unless_there(new.clone()));
+                let (is_new, open) = match made.upsert(true).await {
                     Ok(_) => (true, Some(new)),
                     Err(e) if there_already(&e) => {
                         let open = doc! { "job": job, "key": key, "state": "open" };

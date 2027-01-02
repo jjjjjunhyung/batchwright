@@ -832,7 +832,8 @@ run have read and written, what was set aside or is in doubt, and how many steps
 somebody asks. A run that is completed has these numbers from the moment of its end, so nobody has to add them up any more.
 
 Nobody has worked on a run because a start of it was refused (R5). So it counts as idle (`idle`) also if a scheduler tries it every minute.
-Whatever depends on the time, such as how long ago something was, goes by the clock of the database.
+Whatever depends on the time, such as how long ago something was, goes by the clock of the database. So do all times that are stored, because
+the clock of a program can be wrong by hours.
 
 `delete` only takes runs that have ended, with everything about them. A start with the same key does its work again after
 that, in a run with another number.
