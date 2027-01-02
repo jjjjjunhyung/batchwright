@@ -35,10 +35,13 @@ use tracing::warn;
 /// After that the server ends it, so that a process that was frozen holds nobody up. A function that
 /// needs more time in between can say so first: `set session wait_timeout = 600`.
 ///
-/// The session is in strict mode: a value that does not fit is an error, and is not cut off. The isolation level is the one that the
-/// session had from the beginning, which is `repeatable read` unless the server says something else. It cannot be changed in the
-/// function, because the transaction has begun by then. If several parts write to the same tables, `read committed` has fewer
-/// deadlocks. They pass, so the engine writes the chunk again, but it takes time. Say it for all connections:
+/// The session is in strict mode: a value that does not fit is an error, and is not cut off. Only `insert ignore` and `update ignore` go
+/// around that. They store another value, such as 127 for 1000 or an empty text for none, and nobody hears of it. To pass over the rows that
+/// are there already, write `insert into orders values (..) on duplicate key update id = id`.
+///
+/// The isolation level is the one that the session had from the beginning, which is `repeatable read` unless the server says something else.
+/// It cannot be changed in the function, because the transaction has begun by then. If several parts write to the same tables, `read
+/// committed` has fewer deadlocks. They pass, so the engine writes the chunk again, but it takes time. Say it for all connections:
 ///
 /// ```no_run
 /// # use batchwright::{Result, mysql::{Mysql, pool_options}};

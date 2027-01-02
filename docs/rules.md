@@ -429,7 +429,8 @@ refuses to write a document with such a number, this counts as an error of the d
 MySQL and MariaDB undo only the statement that has failed, and the transaction goes on. So the function for `write_each` needs no
 more than a list of results there, if each item is one statement. For items with several of them `mysql::each` undoes what the first
 ones have written. In the transactions of functions these servers are in strict mode, whatever they or the pool are set to: a value
-that does not fit is an error of the data, and is never cut off.
+that does not fit is an error of the data, and is not cut off. Only a statement with `ignore`, such as `insert ignore`, stores another
+value without a word. Use `on duplicate key update id = id` instead to pass over the rows that are there already.
 
 An error that says nothing about the data is never blamed on an item, and neither is one of the engine: if a
 step inside of the function of an item fails or does not begin any more, this ends the step around it. So does a panic in any

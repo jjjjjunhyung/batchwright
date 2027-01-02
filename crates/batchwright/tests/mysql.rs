@@ -1819,31 +1819,38 @@ async fn r19_a_statement_that_is_too_large_says_so_in_the_end(db: &My) {
     assert_eq!(db.ask("select count(*) from large").await, 10);
 }
 
-/// A server or a pool without the strict mode stores another value than the one it was given, without a word. In a job it is an error.
+/// A server or a pool without the strict mode stores another value than the one it was given, without a word. In a job it is an error, also for
+/// a statement that passes over the rows that are there already. Only one with `ignore` goes around it, as the documentation says.
 async fn r21_a_value_that_does_not_fit_is_never_cut_off(db: &My) {
     db.run("create table name (id bigint primary key, name varchar(3) not null) engine = innodb")
         .await;
     let store = db.store(sessions("set session sql_mode = ''"));
-    let work = async |cx: Cx<MysqlTx>| {
-        let load = cx.step("load").read(records(1..=6)).max_rejects(1);
-        let load = load.write(async |tx: &mut MysqlTx, rows: &[i64]| {
-            for id in rows {
-                let name = if *id == 4 { "abcdef" } else { "abc" };
-                let insert = sqlx::query("insert into name values (?, ?)")
-                    .bind(id)
-                    .bind(name);
-                insert.execute(&mut **tx).await?;
-            }
-            Ok(())
-        });
-        Ok(load.await?.written)
-    };
-    let done = Job::new("job", 1).run(&store, work).await;
-    assert_eq!(done.expect("the others fit").value, 5);
-    assert_eq!(
-        db.ask("select count(*) from name where name = 'abc'").await,
-        5
-    );
+    let statements = [
+        ("insert into name values (?, ?)", 5),
+        (
+            "insert into name values (?, ?) on duplicate key update id = id",
+            5,
+        ),
+        ("insert ignore into name values (?, ?)", 6),
+    ];
+    for (key, (insert, written)) in statements.into_iter().enumerate() {
+        let work = async |cx: Cx<MysqlTx>| {
+            let load = cx.step("load").read(records(1..=6)).max_rejects(1);
+            let load = load.write(async |tx: &mut MysqlTx, rows: &[i64]| {
+                for id in rows {
+                    let name = if *id == 4 { "abcdef" } else { "abc" };
+                    let insert = sqlx::query(insert).bind(id).bind(name);
+                    insert.execute(&mut **tx).await?;
+                }
+                Ok(())
+            });
+            Ok(load.await?.written)
+        };
+        let done = Job::new("job", key).run(&store, work).await;
+        assert_eq!(done.expect("the others fit").value, written, "{insert}");
+        let there = "select count(*) from name where name = 'abc'";
+        assert_eq!(db.ask(there).await, written as i64, "{insert}");
+    }
 }
 
 /// Processes that start for the first time can all make the tables, and later ones leave them.
