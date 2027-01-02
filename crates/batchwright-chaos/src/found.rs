@@ -461,7 +461,16 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
     let place = Place::<Mongodb>::new("BATCHWRIGHT_MONGODB", "begun").await?;
     let db = Mongodb::connect(&place.url, &format!("{}-0", place.case.name)).await?;
     let table = place.case.table("out");
-    let open = async || -> Result<usize> { Ok(place.db.left_open(&place.case).await?.len()) };
+    let open = async || -> Result<Vec<bool>> {
+        let left = place.db.left_open(&place.case).await?;
+        Ok(left.values().map(|left| left.may_have_only_begun).collect())
+    };
+    // From 7.0 on the server does not say what was done in a transaction. So these can all have only begun, and the log of the process says
+    // whether it was like that.
+    let (begun, more) = match place.db.version().await? {
+        ..=6 => (vec![], vec![false]),
+        _ => (vec![true], vec![true]),
+    };
     let ended = place.job().run(db.store(), async |cx| {
         let step = cx.step("one").tx(async |tx| {
             let begun = open().await?;
@@ -470,7 +479,7 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
         });
         Ok(step.await?)
     });
-    assert_eq!(ended.await?.value, (0, 1));
+    assert_eq!(ended.await?.value, (begun.clone(), more.clone()));
 
     // With a client of its own the session is new, so the server does not know it before the first one of these.
     let address = format!("{}&appName={}-1", place.url, place.case.name);
@@ -489,7 +498,9 @@ async fn a_transaction_is_not_left_open_if_it_has_only_begun() -> Result<()> {
         seen.push(open().await?);
         session.abort_transaction().await?;
         seen.push(open().await?);
-        assert_eq!(seen, [0, 0, 1, 1, 0], "{id}");
+        let none = || vec![];
+        let expected = [none(), begun.clone(), more.clone(), more.clone(), none()];
+        assert_eq!(seen, expected, "{id}");
     }
     place.end().await
 }

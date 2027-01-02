@@ -283,12 +283,7 @@ fn starts(findings: &mut Findings, plan: &Plan, story: &Story) {
         }
     });
     for Failed { who, error, .. } in &story.failed {
-        // The error names each part that failed, like this: "step `parts`, part 2: nothing was saved".
-        let names = error
-            .split("part ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once(':'));
-        let mut parts: Vec<_> = names.map(|(part, _)| part).collect();
+        let mut parts = parts_that_failed(error);
         let all = parts.len();
         parts.sort_unstable();
         parts.dedup();
@@ -314,6 +309,17 @@ fn starts(findings: &mut Findings, plan: &Plan, story: &Story) {
             format!("a start failed, and the database was there all the time: {kind} {error}")
         });
     }
+}
+
+/// The part that each error of a start is about. Those of several parts come one after the other, like this:
+/// "step `parts` failed: step `parts`, part 2: nothing was saved; step `parts`, part 5: nothing was saved". The reason of one can name
+/// its part once more, and that says nothing.
+fn parts_that_failed(error: &str) -> Vec<&str> {
+    let parts = error.split("; step `").filter_map(|one| {
+        let (_, rest) = one.split_once("`, part ")?;
+        rest.split(|c: char| !c.is_ascii_digit()).next()
+    });
+    parts.collect()
 }
 
 /// `.run` steps are done at least once, and only the first time is not called `again` (R9).
@@ -499,5 +505,24 @@ fn reports(findings: &mut Findings, want: &Want, completed: &[Told], kept: &Kept
                 format!("a start says {said:?} for `{step}`, and the tables {all:?}")
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part that took too long has the reason for that behind it, which names the part as well.
+    #[test]
+    fn a_part_counts_once_however_often_its_error_names_it() {
+        let stalled = "step `send`, part 2: nothing was saved for 8s, which is the `stall_limit`: step `send`, part 2: the chunk from 333 to \
+                       352 was sent, but this cannot be saved: unexpected end of file";
+        assert_eq!(parts_that_failed(stalled), ["2"]);
+        let both =
+            format!("step `send` failed: {stalled}; step `send`, part 14: row 5 is a bad one");
+        assert_eq!(parts_that_failed(&both), ["2", "14"]);
+        let twice = format!("step `send` failed: {stalled}; {stalled}");
+        assert_eq!(parts_that_failed(&twice), ["2", "2"]);
+        assert_eq!(parts_that_failed("step `load` failed: no answer"), [""; 0]);
     }
 }

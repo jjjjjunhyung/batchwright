@@ -1,11 +1,13 @@
 //! The jobs and the checks in MongoDB.
 
-use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
+use crate::db::{Db, Kept, Left, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
 use batchwright::mongodb::{Mongo, MongoTx};
 use futures_util::TryStreamExt;
+#[cfg(test)]
+use mongodb::bson::Bson;
 use mongodb::bson::{Document, doc};
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Collection, Database, IndexModel};
@@ -36,6 +38,16 @@ impl Mongodb {
         Ok(admin.aggregate([all, ours]).await?.try_collect().await?)
     }
 
+    /// The first number of the version of the server.
+    #[cfg(test)]
+    pub async fn version(&self) -> Result<i32> {
+        let about = self.admin(doc! { "buildInfo": 1 }).await?;
+        let first = about.get_array("versionArray")?.first();
+        Ok(first
+            .and_then(Bson::as_i32)
+            .ok_or("the server has no version")?)
+    }
+
     async fn find(&self, table: &str, filter: Document) -> Result<Vec<Document>> {
         Ok(self.of(table).find(filter).await?.try_collect().await?)
     }
@@ -53,14 +65,14 @@ fn row(document: &Document) -> Result<Row> {
 
 /// Whether there was only one statement in a transaction so far. As the server counts it, each of them takes one more
 /// `Mutex`, but only the first one also the lock for all databases. In a session that is new to the server it takes more of
-/// them, but as many of both.
-fn has_only_begun(operation: &Document) -> bool {
+/// them, but as many of both. From 7.0 on the server does not count a `Mutex`, and it says nothing else about that.
+fn has_only_begun(operation: &Document) -> Option<bool> {
     let taken = |what, mode| {
         let locks = operation.get_document("lockStats").ok()?;
         let count = locks.get_document(what).ok()?.get_document("acquireCount");
         count.ok()?.get_i64(mode).ok()
     };
-    taken("Mutex", "r").is_some_and(|n| taken("Global", "w") == Some(n))
+    taken("Mutex", "r").map(|n| taken("Global", "w") == Some(n))
 }
 
 fn text(document: &Document, name: &str) -> Option<String> {
@@ -214,19 +226,20 @@ impl Db for Mongodb {
         })
     }
 
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>> {
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>> {
         let mut all = self.operations(&format!("^{}-", case.name)).await?;
         // The first statement is one of the engine and locks nothing. It can arrive when its process is gone and the part has
         // a new owner. Nobody but the server ends that transaction then, but it is in nobody's way.
-        all.retain(|op| op.contains_key("transaction") && !has_only_begun(op));
+        all.retain(|op| op.contains_key("transaction") && has_only_begun(op) != Some(true));
         let named = all.iter().map(|op| {
-            let (name, session) = (op.get_str("appName"), op.get_document("lsid"));
-            let open = op.get_document("transaction");
+            let (open, session) = (op.get_document("transaction"), op.get_document("lsid"));
             let which = open.as_ref().map(|open| open.get_document("parameters"));
-            (
-                format!("{session:?} {which:?}"),
-                format!("{name:?}: {open:?}"),
-            )
+            let left = Left {
+                by: text(op, "appName").unwrap_or_default(),
+                about: format!("{open:?}"),
+                may_have_only_begun: has_only_begun(op).is_none(),
+            };
+            (format!("{session:?} {which:?}"), left)
         });
         Ok(named.collect())
     }

@@ -1,11 +1,12 @@
 //! One case: starts processes, hurts them, and starts others until the run is completed.
 
 use crate::check::{check, files};
-use crate::db::{Db, insist};
+use crate::db::{Db, Left, insist};
 use crate::jobs::{Told, Work, text_of};
 use crate::plan::{Case, Cut, Kind, Life, Plan, What, When, number};
 use crate::receiver::Receiver;
 use crate::relay::{Protocol, Relay};
+use crate::trace::begun_without_an_answer;
 use batchwright::Result;
 use batchwright::store::Store;
 use futures_util::future::join_all;
@@ -196,8 +197,8 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
                 left.retain(|name, _| now.contains_key(name));
             }
         }
-        let left = left.values().map(|left| format!("left open: {left}"));
-        story.wrong.extend(left);
+        let logs = |by: &str| fs::read_to_string(tools.folder.join(format!("{by}.log")));
+        story.wrong.extend(in_the_way(left.into_values(), logs));
     }
 
     if tools.keep || !story.wrong.is_empty() {
@@ -520,9 +521,73 @@ impl<D: Db> Scene<'_, D> {
     }
 }
 
+/// The transactions that were left open and can hold up others. If the database does not say whether one has only begun, its process has to
+/// have asked for that without an answer that it worked.
+fn in_the_way(
+    left: impl Iterator<Item = Left>,
+    log_of: impl Fn(&str) -> io::Result<String>,
+) -> Vec<String> {
+    let mut only_begun = HashMap::<String, usize>::new();
+    let is_in_the_way = |left: &Left| {
+        if !left.may_have_only_begun {
+            return true;
+        }
+        let log = || log_of(&left.by).unwrap_or_default();
+        let count = only_begun.entry(left.by.clone());
+        let count = count.or_insert_with(|| begun_without_an_answer(&log()));
+        let has_more = *count == 0;
+        *count = count.saturating_sub(1);
+        has_more
+    };
+    left.filter(is_in_the_way)
+        .map(|left| format!("left open: {}: {}", left.by, left.about))
+        .collect()
+}
+
 /// The part of an address that names the server and its port.
 pub fn server(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.split_once('@').map_or(rest, |(_, rest)| rest);
     rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was asked for last got no answer that it worked. So one transaction of this process can have only begun, and any other one has
+    /// more in it.
+    #[test]
+    fn a_transaction_that_only_its_process_knows_is_looked_up_in_its_log() {
+        let log = "71234.000100 17 > begin load[0] as 42\n71234.000200 17 < Ok(())\n71234.000300 18 > commit load[0] as 42\n\
+                   71234.000400 19 > begin load[1] as 43\n71234.000500 20 > begin_with_savepoint load[2] as 44\n\
+                   71234.000600 20 < Err(Error { kind: Io })\n71234.000700 21 > begin load[3] as 45\n71234.000800 21 < Ok(())\n";
+        assert_eq!(begun_without_an_answer(log), 2);
+        let left = |by: &str, may_have_only_begun| Left {
+            by: by.into(),
+            about: "open".into(),
+            may_have_only_begun,
+        };
+        let log_of = |by: &str| match by {
+            "c1-0" => Ok(log.to_owned()),
+            "c1-1" => Ok(String::new()),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        };
+        let all = [
+            left("c1-0", true),
+            left("c1-0", false),
+            left("c1-0", true),
+            left("c1-0", true),
+            left("c1-1", true),
+        ];
+        let found = in_the_way(all.into_iter(), log_of);
+        assert_eq!(
+            found,
+            [
+                "left open: c1-0: open",
+                "left open: c1-0: open",
+                "left open: c1-1: open"
+            ]
+        );
+    }
 }

@@ -7,7 +7,7 @@ use batchwright::store::{
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::{Debug, Display};
 use std::sync::Mutex;
@@ -74,6 +74,21 @@ impl Drop for Going {
 
 fn line(text: impl Display) {
     eprintln!("{} {text}", now());
+}
+
+/// How many transactions a process has asked for without hearing that they are there, by its log. It can have died before the answer.
+pub fn begun_without_an_answer(log: &str) -> usize {
+    let mut asked = HashSet::new();
+    for line in log.lines() {
+        // Such as "71234.000123 17 > begin load[0] as 42" and "71234.000456 17 < Ok(())".
+        let mut words = line.splitn(5, ' ').skip(1);
+        match [(); 4].map(|()| words.next().unwrap_or_default()) {
+            [number, ">", "begin" | "begin_with_savepoint", _] => asked.insert(number),
+            [number, "<", "Ok(())", _] => asked.remove(number),
+            _ => false,
+        };
+    }
+    asked.len()
 }
 
 /// The time in seconds, without the first digits. It is the same in every process.

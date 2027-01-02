@@ -1,6 +1,6 @@
 //! The jobs and the checks in MySQL and MariaDB.
 
-use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
+use crate::db::{Db, Kept, Left, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
@@ -218,16 +218,16 @@ impl Db for MySql {
         })
     }
 
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>> {
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>> {
         let open = format!(
-            "select concat(s.id, ' ', t.trx_started), concat(s.name, ': open since ', t.trx_started, ', ', coalesce(t.trx_query, ''))
+            "select concat(s.id, ' ', t.trx_started), s.name, concat('open since ', t.trx_started, ', ', coalesce(t.trx_query, ''))
              from information_schema.innodb_trx t join {SESSIONS} s on s.id = t.trx_mysql_thread_id where s.name like ?"
         );
-        let open: Vec<(String, String)> = sqlx::query_as(Sql(open))
+        let open: Vec<(String, String, String)> = sqlx::query_as(Sql(open))
             .bind(format!("{}-%", case.name))
             .fetch_all(&self.pool)
             .await?;
-        Ok(open.into_iter().collect())
+        Ok(open.into_iter().map(Left::of).collect())
     }
 
     async fn end_connections(&self, name: Option<&str>) -> Result<()> {

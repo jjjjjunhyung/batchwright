@@ -41,7 +41,7 @@ pub trait Db: Clone + Send + Sync + 'static {
 
     /// The transactions that the processes of a case have left open, each by a name of its own. They
     /// can hold up others until the server ends them.
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>>;
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>>;
 
     /// Ends the connections of this name, or those of all processes.
     async fn end_connections(&self, name: Option<&str>) -> Result<()>;
@@ -52,6 +52,29 @@ pub trait Db: Clone + Send + Sync + 'static {
     #[cfg(test)]
     async fn for_tests(server: &str) -> Result<String> {
         Ok(server.to_owned())
+    }
+}
+
+/// A transaction that a process has left open.
+#[derive(Debug)]
+pub struct Left {
+    /// The name of the process, as its connections have it.
+    pub by: String,
+    /// What the database says about it.
+    pub about: String,
+    /// Whether it can have only begun, which is in nobody's way. Then the database does not say more, and the log of the process has to.
+    pub may_have_only_begun: bool,
+}
+
+impl Left {
+    /// From a name for it, that of the process and what the database says, if that only shows transactions in which something was done.
+    pub fn of((name, by, about): (String, String, String)) -> (String, Self) {
+        let left = Left {
+            by,
+            about,
+            may_have_only_begun: false,
+        };
+        (name, left)
     }
 }
 

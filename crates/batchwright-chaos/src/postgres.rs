@@ -1,6 +1,6 @@
 //! The jobs and the checks in PostgreSQL.
 
-use crate::db::{Db, Kept, PartKept, RejectKept, SOURCE, TABLES, counts};
+use crate::db::{Db, Kept, Left, PartKept, RejectKept, SOURCE, TABLES, counts};
 use crate::plan::{Case, REFUSED, Row, SOURCE_ROWS, number};
 use crate::trace::Traced;
 use batchwright::Result;
@@ -189,15 +189,15 @@ impl Db for Postgres {
         })
     }
 
-    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, String>> {
-        let open = "select format('%s %s', pid, xact_start),
-                 format('%s: open for %s, %s', application_name, clock_timestamp() - xact_start, query)
+    async fn left_open(&self, case: &Case) -> Result<BTreeMap<String, Left>> {
+        let open = "select format('%s %s', pid, xact_start), application_name,
+                 format('open for %s, %s', clock_timestamp() - xact_start, query)
              from pg_stat_activity where application_name like $1 and xact_start is not null";
-        let open: Vec<(String, String)> = sqlx::query_as(open)
+        let open: Vec<(String, String, String)> = sqlx::query_as(open)
             .bind(format!("{}-%", case.name))
             .fetch_all(&self.pool)
             .await?;
-        Ok(open.into_iter().collect())
+        Ok(open.into_iter().map(Left::of).collect())
     }
 
     async fn end_connections(&self, name: Option<&str>) -> Result<()> {
