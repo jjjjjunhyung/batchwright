@@ -134,7 +134,8 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
     match scheme {
         Some("postgres" | "postgresql") => {
             let options = read(address, address.parse::<PgConnectOptions>())?;
-            if !is_on_this_computer(address, &options) && !says_whether_tls(address) {
+            let says = says_whether_tls(address) || std::env::var_os("PGSSLMODE").is_some();
+            if !says && !is_on_this_computer(address, &options) {
                 return Err(wants_tls("sslmode", ["verify-full", "require", "disable"]));
             }
             let store = Pg::connect(address).await.map_err(failed)?;
@@ -155,7 +156,7 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
         Some("mysql" | "mariadb") => {
             let options = read(address, address.parse::<MySqlConnectOptions>())?;
             let is_here = options.get_socket().is_some() || is_this_computer(options.get_host());
-            if !is_here && !has_setting(address, &["sslmode", "ssl-mode"]) {
+            if !says_whether_tls(address) && !is_here {
                 let ways = ["VERIFY_IDENTITY", "REQUIRED", "DISABLED"];
                 return Err(wants_tls("ssl-mode", ways));
             }
@@ -193,7 +194,7 @@ fn settings(address: &str) -> impl Iterator<Item = (&str, &str)> {
     settings.map(|setting| setting.split_once('=').unwrap_or((setting, "")))
 }
 
-/// Whether nobody can listen on the way to the server.
+/// Whether nobody can listen on the way to this server of PostgreSQL.
 fn is_on_this_computer(address: &str, options: &PgConnectOptions) -> bool {
     // This goes before the name of the host.
     if settings(address).any(|(name, _)| name == "hostaddr")
@@ -210,12 +211,8 @@ fn is_this_computer(host: &str) -> bool {
     host == "localhost" || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
 }
 
-fn has_setting(address: &str, names: &[&str]) -> bool {
-    settings(address).any(|(name, _)| names.contains(&name))
-}
-
 fn says_whether_tls(address: &str) -> bool {
-    has_setting(address, &["sslmode", "ssl-mode"]) || std::env::var_os("PGSSLMODE").is_some()
+    settings(address).any(|(name, _)| ["sslmode", "ssl-mode"].contains(&name))
 }
 
 /// What the driver has made of the address. If it cannot read it, its error can have a piece of the password in it, because that has a
@@ -322,9 +319,8 @@ mod tests {
         ] {
             assert_eq!(is_this_computer(host), is_here, "{host}");
         }
-        let has = |address| has_setting(address, &["sslmode", "ssl-mode"]);
-        assert!(has("mysql://db.example.org/shop?ssl-mode=REQUIRED"));
-        assert!(!has("mysql://db.example.org/shop?ssl-ca=ssl-mode"));
+        assert!(says_whether_tls("mysql://db.example.org/shop?ssl-mode=REQUIRED"));
+        assert!(!says_whether_tls("mysql://db.example.org/shop?ssl-ca=ssl-mode"));
     }
 
     #[test]
