@@ -760,6 +760,9 @@ ended is not written about any more, however late a call arrives.
   and in a packed file it is noticed.
 - Rows that appear behind the position while the job runs, such as an id that was drawn early and
   committed late. Give the query an upper limit below which nothing can appear any more.
+- That a source gives other items behind the same position, such as one that reads from a queue. When items are read once more
+  after a passing error (R19), these others are worked on in their place, and the first ones are lost if the source has
+  acknowledged them (`saved`, R26).
 - That a query for pages has no `order by`, as long as the rows still seem to come in order. PostgreSQL gives a row behind all
   others once it was updated. If the key is further than this row by then, the row is not in the answer, and the run is
   completed without it. No test shows that, because nothing was updated there. The same goes for texts that are out of order
