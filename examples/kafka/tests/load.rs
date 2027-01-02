@@ -3,6 +3,7 @@
 use kit::{Db, new_name, run, server, signal};
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -45,6 +46,21 @@ impl Topic {
             .await
             .unwrap();
         made[0].as_ref().unwrap();
+        for partition in 0..partitions {
+            self.ends_at(partition, 0).await;
+        }
+    }
+
+    /// Waits until the partition ends there for somebody who only reads what is committed. The brokers say that a topic is made, or that a
+    /// transaction is over, a moment before that.
+    async fn ends_at(&self, partition: i32, offset: i64) {
+        let mut kafka = self.kafka.clone();
+        kafka.set("isolation.level", "read_committed");
+        let reader: BaseConsumer = kafka.create().unwrap();
+        let end = || reader.fetch_watermarks(&self.name, partition, TEN);
+        while end().ok().map(|(_, end)| end) != Some(offset) {
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn delete(&self) {
@@ -169,6 +185,7 @@ async fn transactions_leave_gaps() {
     transactions.begin_transaction().unwrap();
     topic.fill(&transactions, 10..20, 1).await;
     wait(|it| it.abort_transaction(TEN)).await;
+    topic.ends_at(0, 22).await;
 
     // The last offsets have no message that anybody could wait for.
     run(&mut load(&db, &topic, "1")).await.with(0);
@@ -181,6 +198,7 @@ async fn transactions_leave_gaps() {
     run(&mut load(&db, &topic, "2")).await.with(0);
     assert_eq!(db.number(ALL).await, 10);
     wait(|it| it.commit_transaction(TEN)).await;
+    topic.ends_at(0, 43).await;
 
     // The run has its messages, and cannot save them. What comes meanwhile belongs to the next one.
     db.run("alter table message rename to away").await;
