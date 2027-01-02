@@ -7,14 +7,16 @@
 //! batchwright-nightly delete <address> <days since the end of a run>
 //! ```
 //!
-//! The address names a database that is only for this, such as `postgres://postgres:secret@127.0.0.1:5432/nightly` or
-//! `mongodb://127.0.0.1:27017/nightly?directConnection=true&replicaSet=rs`.
+//! The address names a database that is only for this, such as `postgres://postgres:secret@127.0.0.1:5432/nightly`,
+//! `mysql://root@127.0.0.1:3306/nightly` (or `mariadb://`) or `mongodb://127.0.0.1:27017/nightly?directConnection=true&replicaSet=rs`.
 //!
 //! `load` says with a line what it does, `load 500` for 500 rows that it has written, and how it has ended, as JSON.
 
 mod db;
 mod job;
 mod mongo;
+#[cfg(feature = "mysql")]
+mod mysql;
 mod postgres;
 
 use batchwright::store::Store;
@@ -42,6 +44,10 @@ async fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let done = match args.get(1) {
         Some(address) if address.starts_with("mongodb") => start::<mongo::Mongodb>(&args).await,
+        #[cfg(feature = "mysql")]
+        Some(address) if address.starts_with("mysql") || address.starts_with("mariadb") => {
+            start::<mysql::MySql>(&args).await
+        }
         _ => start::<postgres::Postgres>(&args).await,
     };
     let (how, code) = match done {

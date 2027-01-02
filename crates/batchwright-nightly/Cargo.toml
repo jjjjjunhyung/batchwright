@@ -7,8 +7,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-# The folder `last` builds the same program with the version that is published. So nothing can be used here that only one of the two
-# has.
+[features]
+default = ["mysql"]
+# The folder `last` builds the same program with the version that is published, which has this from 1.0.0 on. Apart from it nothing can be
+# used here that only one of the two has.
+mysql = ["batchwright/mysql", "sqlx/mysql"]
+
 [dependencies]
 batchwright = { workspace = true, features = ["mongodb", "postgres"] }
 futures-util.workspace = true

@@ -2,11 +2,14 @@
 
 import pathlib
 import socket
+import struct
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
-from nightly import Data, Night, Relay, Wrong
+import nightly
+from nightly import Data, MariaDB, MongoDB, MySQL, Night, PostgreSQL, Relay, Wrong
 
 FILES = {
     "2026-10-01": [(7, 10), (3, 20), (9, 1)],
@@ -108,6 +111,26 @@ class Comparing(unittest.TestCase):
                 self.assertIn(words, str(noticed.exception))
 
 
+class Published(unittest.TestCase):
+    """The program with the published version has the databases that this one has."""
+
+    def features(self, version, database):
+        """What is turned on for it, or nothing if it is not built."""
+        with tempfile.TemporaryDirectory() as folder:
+            lock = f'[[package]]\nname = "batchwright"\nversion = "{version}"\n'
+            pathlib.Path(folder, "Cargo.lock").write_text(lock, encoding="utf-8")
+            with unittest.mock.patch.object(nightly, "build", lambda folder, name, *features: features):
+                return nightly.build_published(pathlib.Path(folder), database)
+
+    def test_mysql_is_there_from_1_0_0_on(self):
+        for version in ["0.1.0", "0.10.2", "1.0.0", "1.10.0", "2.0.0"]:
+            for database in [PostgreSQL, MongoDB]:
+                self.assertEqual(self.features(version, database), (), version)
+            for database in [MySQL, MariaDB]:
+                there = None if version.startswith("0.") else ("mysql", "batchwright/mysql")
+                self.assertEqual(self.features(version, database), there, version)
+
+
 class Relaying(unittest.TestCase):
     def setUp(self):
         self.listener = socket.create_server(("127.0.0.1", 0))
@@ -147,6 +170,17 @@ class Relaying(unittest.TestCase):
         other = self.connect()
         other.sendall(b"two")
         self.assertEqual(other.recv(100), b"two")
+
+    def test_a_process_that_is_killed_while_it_connects_does_not_end_the_relay(self):
+        at_once = struct.pack("ii", 1, 0)
+        for _ in range(300):
+            client = socket.create_connection(("127.0.0.1", self.relay.port))
+            # So the other side hears of it at once, as when a process is killed with something left to read.
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, at_once)
+            client.close()
+        other = self.connect()
+        other.sendall(b"three")
+        self.assertEqual(other.recv(100), b"three")
 
     def test_nothing_gets_through_for_a_while(self):
         client = self.connect()

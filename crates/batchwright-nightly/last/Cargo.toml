@@ -14,6 +14,11 @@ publish = false
 name = "batchwright-nightly-last"
 path = "../src/main.rs"
 
+[features]
+# That of the crate has to be turned on with it, and it has one from 1.0.0 on. tools/nightly.py does so if the version in the lock file is
+# new enough.
+mysql = ["sqlx/mysql"]
+
 [dependencies]
 # The last one that is no candidate. `cargo update batchwright` brings it in when there is a newer one, as nightly.yml does.
 batchwright = { version = "*", features = ["mongodb", "postgres"] }
