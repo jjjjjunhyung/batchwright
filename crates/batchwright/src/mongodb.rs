@@ -116,6 +116,7 @@ const LARGEST: usize = (16 << 20) - 100_000;
 /// something else by then, so `Mongo` keeps it, which takes about a kilobyte for each such part. So have one `Mongo`
 /// for as long as the program uses its client. Once the last clone is dropped, such a call can end whatever else the
 /// program does. [`Client::shutdown`] waits for all sessions, so drop the `Mongo` and its clones before you call it.
+#[doc(alias = "MongoDB")]
 #[derive(Debug, Clone)]
 pub struct Mongo {
     client: Client,
@@ -496,6 +497,7 @@ impl Mongo {
     /// store.prepare().await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("create_collections", "migrate"))]
     pub async fn prepare(&self) -> Result<(), Error> {
         limited(self.prepare_all())
             .await

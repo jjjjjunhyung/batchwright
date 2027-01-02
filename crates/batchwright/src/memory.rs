@@ -53,6 +53,7 @@ use tokio::task::yield_now;
 use tokio::time::Instant;
 
 /// Keeps the runs until it and its clones are dropped.
+#[doc(alias("ResourcelessJobRepository", "in_memory", "mock"))]
 #[derive(Clone, Default)]
 pub struct Memory(Arc<Mutex<Tables>>);
 

@@ -44,6 +44,7 @@ use tracing::info;
 ///
 /// A start reads all of the file once before the first line, to know its content, unless it goes [`by_time`](FixedWidth::by_time).
 /// The path does not matter, a copy is the same file.
+#[doc(alias("FixedLengthTokenizer", "fixed_length"))]
 pub fn fixed_width<T>(
     path: impl AsRef<Path>,
     columns: impl IntoIterator<Item = impl Into<Column>>,

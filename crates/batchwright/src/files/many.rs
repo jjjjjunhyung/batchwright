@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 ///   do not matter, a copy is the same file.
 /// - Without any path there is nothing to read, and the step is done. If that is a mistake, look at the list before.
 /// - Each of them can also be any other [`Source`](crate::Source) that is made of a path.
+#[doc(alias("MultiResourceItemReader", "directory", "glob"))]
 pub fn files<S, P>(paths: impl IntoIterator<Item = P>, open: impl Fn(&Path) -> S) -> Files<S>
 where
     S: Source,

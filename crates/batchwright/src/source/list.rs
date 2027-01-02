@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 ///
 /// The position of an item is its number, from 0 on. Every item is copied when its turn comes, and the fingerprint is made of the JSON of
 /// all of them.
+#[doc(alias("ListItemReader", "iter", "vec"))]
 pub fn list<T>(name: impl Into<String>, items: Vec<T>) -> List<T>
 where
     T: Clone + Serialize + Send + Sync,

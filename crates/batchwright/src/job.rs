@@ -32,6 +32,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Instrument, error_span, info};
 
 /// A job and the key of the run, with everything that can be set for a start.
+#[doc(alias("JobBuilder", "JobInstance", "JobLauncher"))]
 #[must_use = "a job does nothing until `run` is called and awaited"]
 pub struct Job {
     name: String,
@@ -106,6 +107,7 @@ impl Job {
     ///
     /// It counts for this start only. One that is started later without this joins it. A process that stood still for longer than
     /// its lease counts as dead, and when it goes on it works beside this one.
+    #[doc(alias("exclusive", "singleton"))]
     pub fn alone(mut self) -> Self {
         self.alone = true;
         self
@@ -120,6 +122,7 @@ impl Job {
     /// # use batchwright::Job;
     /// let job = Job::new("import", "2026-12-27").mask(|_| "see the log of the service".into());
     /// ```
+    #[doc(alias = "redact")]
     pub fn mask(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.mask = Some(Arc::new(mask));
         self
@@ -143,6 +146,7 @@ impl Job {
     /// The engine needs the key and the positions to go on, so `batchwright_run` and `batchwright_part` have them as they are.
     /// [`watch`](Self::watch) is a function of the program, and gets everything as it is, too. What the error of a function or of the
     /// database says is not changed by this. For that there is [`mask`](Self::mask).
+    #[doc(alias("personal_data", "pii", "redact"))]
     pub fn mask_data(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.mask_data = Some(Arc::new(mask));
         self
@@ -171,6 +175,7 @@ impl Job {
     /// It is called on the thread of the job, which does nothing else meanwhile, so it must be quick. If steps run in tasks of their own it
     /// can be called several times at once. It gets everything as it is, also the key. If it panics there is a warning, and it is
     /// not called any more. A start that finds the run completed does not call it.
+    #[doc(alias("listener", "metrics", "on_progress"))]
     pub fn watch(mut self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
         self.watch = Some(Arc::new(watch));
         self
@@ -183,6 +188,7 @@ impl Job {
     /// A field that is new in the program also makes them others. For the runs that are open at
     /// that moment, leave it out as long as it has its default
     /// (`#[serde(skip_serializing_if = "..")]`).
+    #[doc(alias("JobParameters", "parameters"))]
     pub fn params(mut self, params: &impl Serialize) -> Self {
         self.params = checked(params);
         self
@@ -200,6 +206,7 @@ impl Job {
     ///
     /// The process has to come to renewing its leases. If a function computes for longer than
     /// this without waiting for anything, the program needs a runtime with more than one thread.
+    #[doc(alias("heartbeat", "lock_timeout"))]
     pub fn lease(mut self, lease: Duration) -> Self {
         self.settings.lease = lease;
         self
@@ -210,6 +217,7 @@ impl Job {
     /// start whose database stays away for longer ends with an error of the kind [`Unavailable`](ErrorKind::Unavailable).
     ///
     /// How long the [`pauses`](Self::pauses) between two tries are is another setting.
+    #[doc(alias("max_elapsed_time", "retry_timeout"))]
     pub fn patience(mut self, patience: Duration) -> Self {
         self.settings.patience = patience;
         self
@@ -232,6 +240,7 @@ impl Job {
     ///
     /// The first one is not zero, and the longest one is an hour at most. What the database says passes, such as a deadlock, is not
     /// about this: that is tried again after 10 milliseconds, and after 5 seconds at most.
+    #[doc(alias("backoff", "exponential_backoff", "retry_delay"))]
     pub fn pauses(mut self, pauses: RangeInclusive<Duration>) -> Self {
         self.settings.pauses = Pauses::new(pauses);
         self
@@ -247,10 +256,20 @@ impl Job {
     /// How long a part may go on without saving anything before its step fails. An hour
     /// unless set.
     ///
+    /// This is no limit for how long the job takes in all, because one that gets on is left alone. To end that after some time, stop it:
+    ///
+    /// ```no_run
+    /// # use batchwright::Job;
+    /// # use std::time::Duration;
+    /// let four_hours = Duration::from_secs(4 * 60 * 60);
+    /// let job = Job::new("import", "2026-12-27").stop_on(tokio::time::sleep(four_hours));
+    /// ```
+    ///
     /// Without a limit, a call that never returns would keep the job from ending for ever. If the server of the
     /// database vanishes, a function that works in a transaction is cut off much sooner, and called again: as soon as
     /// a server answers that does not have this transaction. One that has a connection of its own can wait for many
     /// minutes, unless it gives its queries a time limit.
+    #[doc(alias("time_limit", "timeout"))]
     pub fn stall_limit(mut self, limit: Duration) -> Self {
         self.settings.stall_limit = limit;
         self
@@ -282,6 +301,7 @@ impl Job {
     /// });
     /// # Ok(job) }
     /// ```
+    #[doc(alias("cancel", "graceful_shutdown"))]
     pub fn stop_on(mut self, signal: impl Future<Output = ()> + Send + 'static) -> Self {
         self.stop = Some(Box::pin(signal));
         self
@@ -309,6 +329,7 @@ impl Job {
     /// So a server, which has other things to do when it is asked to end, uses `stop_on` or [`Spawned::stop`].
     ///
     /// Windows only has Ctrl-C. Needs the feature `signal`, which is on by default.
+    #[doc(alias("ctrl_c", "graceful_shutdown", "shutdown_hook", "sigterm"))]
     #[cfg(feature = "signal")]
     pub fn stop_on_signals(mut self) -> Self {
         self.signals = Some(Signals::listen());
@@ -336,6 +357,7 @@ impl Job {
     ///
     /// The time begins when this process hears of the wish. Only a function that computes without letting go of its thread can make it
     /// longer.
+    #[doc(alias("grace_period", "shutdown_timeout"))]
     pub fn stop_within(mut self, time: Duration) -> Self {
         self.within = Some(time.min(HUNDRED_YEARS));
         self
@@ -374,12 +396,14 @@ impl Job {
     /// [`lease`](Self::lease) is over, and until then others can begin.
     ///
     /// Only a start with this setting looks at it. An `unblock` by version 0.1.0 does not count.
+    #[doc(alias("backoff_limit", "start_limit"))]
     pub fn max_starts(mut self, starts: u32) -> Self {
         self.max_starts = Some(starts);
         self
     }
 
-    /// Begins the run, carries it on, or joins the processes that work on it.
+    /// Begins the run, carries it on, or joins the processes that work on it. So there is no other call for a restart: this one with the
+    /// same name and the same key goes on after what was saved.
     ///
     /// The job function is called in every start that finds the run not completed. Code in
     /// it that is outside of steps runs every time, also in a process that joins while another one works. So it must
@@ -397,6 +421,7 @@ impl Job {
     /// does not if the job has got over it, because it has come to the step once more, or [goes on](crate::Cx::go_on_without) without it.
     ///
     /// With `panic = "abort"` in its profile the program ends at the panic, as if it had been killed.
+    #[doc(alias("execute", "launch", "restart", "resume"))]
     pub async fn run<S, T, W>(self, store: &S, work: W) -> Result<Report<T>, Error>
     where
         S: Store + Clone,
@@ -441,6 +466,7 @@ impl Job {
     ///
     /// Outside of a tokio runtime, and if the system has no thread left. If [`run`](Self::run) would panic, because a function of the job
     /// has, waiting for the job does.
+    #[doc(alias("background", "launch"))]
     pub fn spawn<S, T, W>(self, store: &S, work: W) -> Spawned<T>
     where
         S: Store + Clone,

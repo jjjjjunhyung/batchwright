@@ -63,6 +63,7 @@ use std::marker::PhantomData;
 /// # cx.step("copy").read(orders).write(async |tx, orders| Ok(())).await?;
 /// # Ok(()) }
 /// ```
+#[doc(alias("MongoPagingItemReader", "find", "keyset"))]
 pub fn documents<T: Send + Sync>(collection: Collection<T>, filter: Document) -> Documents<T> {
     Documents {
         collection: collection.clone_with_type(),

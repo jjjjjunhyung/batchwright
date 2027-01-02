@@ -79,6 +79,7 @@ const NEEDED: i64 = 1 + ADDITIONS.len() as i64;
 /// std::fs::write(std::env::temp_dir().join("V1__batchwright.sql"), SCHEMA)?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[doc(alias("ddl", "migration"))]
 pub const SCHEMA: &str = include_str!("mysql/schema.sql");
 
 /// The statements that add to the tables what has come after this version of the crate, one text for each. There is nothing yet, because the
@@ -138,6 +139,7 @@ async fn answers(connection: &mut MySqlConnection) -> Result<bool, sqlx::Error> 
 }
 
 /// Runs in MySQL or MariaDB, in the database that the connections have chosen.
+#[doc(alias = "MariaDB")]
 #[derive(Debug, Clone)]
 pub struct Mysql {
     connections: Arc<Connections>,
@@ -266,6 +268,7 @@ impl Mysql {
     /// store.prepare().await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("create_tables", "migrate"))]
     pub async fn prepare(&self) -> Result<(), Error> {
         // Why it did not work the last time.
         let mut reason = None;

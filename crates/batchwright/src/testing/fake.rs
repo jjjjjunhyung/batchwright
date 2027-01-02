@@ -30,6 +30,7 @@ use tokio::task::yield_now;
 /// ```
 ///
 /// Clones of it are the same list.
+#[doc(alias("mock", "stub"))]
 pub struct Fake<T>(Arc<Mutex<Vec<T>>>);
 
 impl<T> Clone for Fake<T> {

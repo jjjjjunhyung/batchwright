@@ -47,6 +47,7 @@ pub type Record<T, P> = (Result<T>, P);
     note = "`list(name, items)` reads a list that the program has already, `pages(..)` anything with a unique key, and `csv(path)` a file",
     note = "for everything else write a type that is a `Source`"
 )]
+#[doc(alias("ItemReader", "ItemStream", "input", "reader"))]
 pub trait Source: Send + Sync {
     /// What it gives.
     type Item: Send;
@@ -97,6 +98,7 @@ pub trait Source: Send + Sync {
 }
 
 /// Reads the items of a [`Source`] one after another.
+#[doc(alias("ItemReader", "cursor", "iterator"))]
 pub trait Reader: Send {
     /// What it gives.
     type Item;
@@ -122,6 +124,7 @@ pub trait Reader: Send {
     /// source is opened once more behind an item that is not saved yet, and has to give the same items again (R19). A queue has only others
     /// to give. They are worked on in place of the first ones, and those are confirmed and gone. So put the messages into a table first, as
     /// the example [`queue`](https://github.com/jjjjjunhyung/batchwright/tree/main/examples/queue) does.
+    #[doc(alias("acknowledge", "commit_offset"))]
     fn saved(&mut self, position: &Self::Position) -> impl Future<Output = Result<()>> + Send {
         let _ = position;
         std::future::ready(Ok(()))
@@ -203,6 +206,7 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 /// not saved comes again with it, so a chunk ends with each page. An item that is done by then must not come once more, also one that
 /// was set aside, or the step ends. So mark it as done in the same transaction. Rows that come late are read as well, whatever their
 /// key is. Such a query does not go together with [`ahead`](crate::Reading::ahead).
+#[doc(alias("JdbcPagingItemReader", "cursor", "keyset", "pagination"))]
 pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,

@@ -83,6 +83,7 @@ use tracing::debug;
 ///   takes the place of the link.
 /// - Windows does not replace a file that another program has open, unless that one allows it. Then the step ends with an error, and the next
 ///   start only has to give the file its name.
+#[doc(alias("FlatFileItemWriter", "JsonFileItemWriter", "export"))]
 #[derive(Clone)]
 pub struct OutFile {
     path: PathBuf,
@@ -157,6 +158,7 @@ impl OutFile {
     /// orders.map(async |order| csv_line(&order)).write_to(file).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias = "trailer")]
     pub fn footer<B: Into<Vec<u8>>>(
         mut self,
         text: impl Fn(Counts) -> B + Send + Sync + 'static,
@@ -192,6 +194,7 @@ impl OutFile {
     ///
     /// The function works on a thread of its own, and the parts of a step pack at the same time. A run that has begun to write a file without
     /// it does not go on with it, or the other way round, because nobody could read a file that is only packed in one half.
+    #[doc(alias("compress", "gzip", "zstd"))]
     pub fn pack(mut self, pack: impl Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync + 'static) -> Self {
         self.pack = Some(Arc::new(pack));
         self

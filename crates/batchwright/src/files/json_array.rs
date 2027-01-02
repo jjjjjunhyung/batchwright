@@ -44,6 +44,7 @@ use std::path::Path;
 ///
 /// A start reads all of the file once before the first element, to know its content, unless it goes
 /// [`by_time`](JsonArray::by_time). The path does not matter, a copy is the same file.
+#[doc(alias = "JsonItemReader")]
 pub fn json_array<T>(path: impl AsRef<Path>) -> JsonArray<T> {
     let file = SourceFile::new(path.as_ref(), "file");
     JsonArray {

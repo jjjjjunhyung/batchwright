@@ -60,6 +60,7 @@ impl Savepoints for MysqlTx {
 /// An error that says nothing about its item ends the call, and is the error of all of them: a lost connection, a deadlock, a statement
 /// that is wrong, or one that is marked as [`passing`](crate::passing) or [`fatal`](crate::fatal). Return it, as here. What was written
 /// until then is unknown, and the engine undoes all of it.
+#[doc(alias = "savepoint")]
 pub async fn each<T, W>(tx: &mut MysqlTx, items: &[T], write: W) -> Result<Vec<Result<()>>>
 where
     W: AsyncFn(&mut MysqlTx, &T) -> Result<()>,

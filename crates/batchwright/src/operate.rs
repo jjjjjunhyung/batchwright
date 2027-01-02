@@ -149,6 +149,7 @@ use text::Teller;
 ///
 /// It writes to the standard output, and errors to the standard error. If nobody reads the output any more, as with `| head`, it ends, and
 /// that is no error.
+#[doc(alias("CommandLineJobOperator", "cli", "command_line", "job_operator"))]
 pub async fn operate<S: Store>(
     store: &S,
     args: impl IntoIterator<Item = impl Into<String>>,
