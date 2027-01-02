@@ -817,6 +817,51 @@ async fn r12_an_owner_that_nobody_replaced_goes_on_after_its_lease() {
     assert!(sim.elapsed() < Duration::from_secs(50) + AT_ONCE);
 }
 
+/// `a` wakes up when `b` has the part, and its function fails. Of all its questions whether the part is still its own only one gets an answer: one
+/// of the heartbeat, or one of the step that wants to know whether this is why the function has failed. Either is enough.
+#[tokio::test(start_paused = true)]
+async fn r12_it_does_not_matter_who_hears_that_a_part_is_lost() {
+    let work = async |p: &Process, cx: &Cx<SimTx>| {
+        let number = cx.step("number").run(async |_| {
+            p.point("in it").await?;
+            p.point("broken").await?;
+            sleep(Duration::from_secs(100)).await;
+            Ok(7)
+        });
+        Ok(number.await?)
+    };
+    // The beats with these numbers fail.
+    let run = async |failing: &[usize]| {
+        let sim = Sim::new(1);
+        let a = sim.process("a").on("in it", 1, Fault::FreezeBefore(40));
+        let a = a.on("broken", 1, Fault::FailBefore(Cause::Other));
+        let fail = |a: Process, nth: &usize| a.on("beat", *nth, Fault::FailBefore(Cause::Passing));
+        let a = failing.iter().fold(a, fail);
+        let job = Job::new("job", "1").patience(Duration::from_secs(20));
+        let b = sim.process("b");
+        let later = async {
+            sleep(Duration::from_secs(1)).await;
+            start(&b, work).await.completed();
+        };
+        let (end, ()) = tokio::join!(a.live(a.job(job, async |cx| work(&a, &cx).await)), later);
+        let points = a.points().into_iter();
+        let beats = points.filter(|point| point.name == "beat").count();
+        (end.expect("nothing kills it"), beats, sim.log())
+    };
+    let (end, beats, _) = run(&Vec::from_iter(2..100)).await;
+    let error = end.expect_err("nobody can know");
+    assert!(error.to_string().contains("number"), "{error}");
+    assert!(beats > 10, "{beats}");
+    for answered in 2..=beats {
+        let failing = (2..=beats).filter(|nth| *nth != answered);
+        let (end, _, log) = run(&Vec::from_iter(failing)).await;
+        match end {
+            Ok(report) => assert_eq!(report.value, 7),
+            Err(error) => panic!("beat {answered} of {beats}: {error}\n{log}"),
+        }
+    }
+}
+
 /// Two processes, and everything that makes one of them lose its part or its last chunks.
 #[test]
 fn r12_every_chunk_is_saved_once_whatever_happens_to_its_owner() {

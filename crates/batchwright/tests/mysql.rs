@@ -3641,7 +3641,7 @@ async fn r33_a_time_is_the_same_in_every_time_zone(db: &My) {
 
 /// MariaDB writes a table of its own to the disk if it has to put long texts aside for a question. That takes ten times as long, and MariaDB
 /// 11.8 ends if the file of such a table is gone, which a second server with the same folder for temporary files does to it. A job needs none,
-/// and neither does whoever looks at it. The store uses the same session for everything here.
+/// and neither does whoever looks at it. The store uses the same session for nearly everything here.
 async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
     let store = db.store(one_connection());
     let on_disk = async || {
@@ -3649,6 +3649,12 @@ async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
         let status = "show session status like 'Created_tmp_disk_tables'";
         let row = sqlx::raw_sql(status).fetch_one(&mut *tx).await;
         store.rollback(tx).await;
+        sqlx::Row::get::<String, _>(&row.expect("no answer"), 1)
+    };
+    // The heartbeat has a session of its own, and only the whole server counts for that.
+    let on_disk_of_all = async || {
+        let status = "show global status like 'Created_tmp_disk_tables'";
+        let row = sqlx::raw_sql(status).fetch_one(&db.pool).await;
         sqlx::Row::get::<String, _>(&row.expect("no answer"), 1)
     };
     let job = async |fails: bool| {
@@ -3683,6 +3689,7 @@ async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
         }
         let before = on_disk().await;
         if call == "a start" {
+            whole_start(&store, "all calls").await.expect("a start");
             job(true).await.expect_err("it is broken");
             for _ in 1..=2 {
                 let _ = job(false).await.expect("nothing is broken");
@@ -3694,6 +3701,32 @@ async fn r33_no_question_makes_a_table_on_the_disk_of_the_server(db: &My) {
         if after != before {
             wrong.push(format!("{call}: {before} before, {after} after"));
         }
+    }
+    let (at, start) = start_with(&store, "beat", "step", 3).await;
+    let mut leases = vec![];
+    for _ in 0..3 {
+        let owner = NUMBERS.fetch_add(1, Relaxed);
+        let taken = store.take(&at, start, owner, MINUTE, &[], &[]).await;
+        assert!(matches!(taken, Ok(Take::Part(_))), "{taken:?}");
+        leases.push((owner, MINUTE));
+    }
+    // Others make such tables meanwhile, but not each time.
+    let mut needs_none = false;
+    for _ in 0..200 {
+        let before = on_disk_of_all().await;
+        let beat = store.beat(start, MINUTE, &leases).await;
+        assert!(beat.expect("no beat").lost.is_empty());
+        store
+            .note(at.run, start, &[work("step")])
+            .await
+            .expect("no note");
+        needs_none = on_disk_of_all().await == before;
+        if needs_none {
+            break;
+        }
+    }
+    if !needs_none {
+        wrong.push("a heartbeat".into());
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

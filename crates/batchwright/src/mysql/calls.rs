@@ -3,7 +3,7 @@
 use super::answers::{count, counts, int, is_true, json, small, words, words_if_any};
 use super::connections::{COMMIT, ask};
 use super::errors::{TWICE, number};
-use super::statements::{self, Message, from_now, its, micros, text};
+use super::statements::{self, Message, RENEWED_AT_ONCE, from_now, its, micros, text};
 use super::{ALONE, Known, Mysql, TOGETHER, is_at_work, is_not_open, misuse, state_of};
 use crate::store::{
     Beat, Claim, Done, Ending, Finished, Opened, Other, Reject, RunState, StepId, TAKEN_OUT,
@@ -729,19 +729,21 @@ impl Mysql {
                 break;
             }
             sleep(Duration::from_millis(wait)).await;
-            let sql = format!(
-                "{}; {}",
-                statements::renew(&left),
-                statements::owners(&left)
-            );
-            let answers = ask(connection, known.sql(&sql)).await?;
-            let there = answers[1].rows.iter().map(|row| int(row, 0));
-            let there = there.collect::<Result<HashSet<_>>>()?;
+            let (mut there, mut renewed) = (HashSet::new(), 0);
+            for some in left.chunks(RENEWED_AT_ONCE) {
+                let mut message = statements::renew(some);
+                let who = message.add(statements::owners(some));
+                let answers = ask(connection, known.sql(&message.text())).await?;
+                renewed += answers[..who].iter().map(|one| one.changed).sum::<u64>();
+                for row in &answers[who].rows {
+                    there.insert(int(row, 0)?);
+                }
+            }
             let is_lost = |(owner, _): &&(i64, Duration)| !there.contains(owner);
             beat.lost
                 .extend(left.iter().filter(is_lost).map(|(owner, _)| *owner));
             left.retain(|(owner, _)| there.contains(owner));
-            if answers[0].changed >= left.len() as u64 {
+            if renewed >= left.len() as u64 {
                 break;
             }
         }

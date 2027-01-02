@@ -706,7 +706,7 @@ impl Store for Mysql {
 
     fn release(&self, owner: i64) -> Fut<'_, Result<()>> {
         Box::pin(self.on(async move |known, connection| {
-            ask(connection, known.sql(&statements::release(owner))).await?;
+            ask(connection, known.sql(&statements::release(owner).text())).await?;
             Ok(())
         }))
     }

@@ -347,21 +347,44 @@ pub(crate) fn taken(run: i64, step: &str) -> String {
     )
 }
 
+/// Keeps the key of the lease that this owner has, for the statement after it. Nothing if he has none, or if `lock` passes over it.
+///
+/// One statement for both would be shorter. But a server puts the keys aside for an update of a table that it has found by another one, and
+/// MariaDB has to do that on its disk, because a step can have a long name.
+fn find_lease(owner: i64, lock: &str) -> String {
+    let its = ["run", "step", "part"].map(|column| {
+        format!(
+            "@batchwright.{column} = (select {column} from batchwright_lease force index (held) where holder = {owner} {lock})"
+        )
+    });
+    format!("set {}", its.join(", "))
+}
+
+/// Changes the lease that was found, if this owner still has it. Goes to the row by its key, as everybody else does, so that two of them do
+/// not wait for each other.
+fn change_lease(owner: i64, set: &str) -> String {
+    format!(
+        "update batchwright_lease force index (primary) set {set}
+        where run = @batchwright.run and step = @batchwright.step and part = @batchwright.part and owner = {owner}"
+    )
+}
+
+/// How many leases are renewed in one transaction. Others have to wait for all of them until it has ended.
+pub(crate) const RENEWED_AT_ONCE: usize = 100;
+
 /// Renews the leases of these owners, each for its own time. Passes over those that somebody has locked, because the heartbeat must not wait:
 /// it looks for them first, and has the locks of all it changes by then. One message, so that a process that is frozen keeps nothing locked.
-pub(crate) fn renew(owners: &[(i64, Duration)]) -> String {
-    let all = list(owners.iter().map(|(owner, _)| owner), "null");
-    let times = owners
-        .iter()
-        .map(|(owner, lease)| format!("when {owner} then {}", micros(*lease)));
-    let times = times.collect::<Vec<_>>().join(" ");
-    format!(
-        "update (
-            select run, step, part, owner from batchwright_lease force index (held) where holder in ({all}) limit {} for update skip locked
-        ) mine straight_join batchwright_lease l on l.run = mine.run and l.step = mine.step and l.part = mine.part
-        set l.until = utc_timestamp(6) + interval (case mine.owner {times} end) microsecond where l.owner = mine.owner",
-        owners.len()
-    )
+pub(crate) fn renew(owners: &[(i64, Duration)]) -> Message {
+    let mut message = Message::new(&["start transaction"]);
+    for (owner, lease) in owners {
+        message.add(find_lease(*owner, "for update skip locked"));
+        message.add(change_lease(
+            *owner,
+            &format!("until = {}", from_now(*lease)),
+        ));
+    }
+    message.add(COMMIT);
+    message
 }
 
 /// The owners of these that still have a part, and whether their lease was not renewed since the last answer.
@@ -370,13 +393,9 @@ pub(crate) fn owners(owners: &[(i64, Duration)]) -> String {
     format!("select owner from batchwright_lease force index (held) where holder in ({all})")
 }
 
-/// Gives a part back. Goes to the row by its key, as everybody else does, so that two of them do not wait for each other.
-pub(crate) fn release(owner: i64) -> String {
-    format!(
-        "update (select run, step, part from batchwright_lease force index (held) where holder = {owner} limit 1) mine
-        straight_join batchwright_lease l on l.run = mine.run and l.step = mine.step and l.part = mine.part
-        set l.owner = 0 where l.owner = {owner}"
-    )
+/// Gives a part back.
+pub(crate) fn release(owner: i64) -> Message {
+    Message::new(&[&find_lease(owner, ""), &change_lease(owner, "owner = 0")])
 }
 
 /// The first things in the transaction of a function: a savepoint that is gone if the transaction has ended, and a row that is there after
