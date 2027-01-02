@@ -370,16 +370,19 @@ impl Folder {
         work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
         let path = self.path.join(name);
-        if let Some(ask) = &self.ask {
-            ask(what, &path).await?;
-        }
-        let (shown, turn) = (path.display().to_string(), Arc::clone(&self.turn));
-        let turn = turn.lock_owned().await;
-        let done = aside(move || {
-            let _turn = turn;
-            work(&path)
-        });
-        let done = done.await;
+        let shown = path.display().to_string();
+        let done = async {
+            if let Some(ask) = &self.ask {
+                ask(what, &path).await?;
+            }
+            let turn = Arc::clone(&self.turn).lock_owned().await;
+            let done = aside(move || {
+                let _turn = turn;
+                work(&path)
+            });
+            Ok(done.await?)
+        };
+        let done: Result<T> = done.await;
         done.map_err(|e| {
             let error = Error::new(ErrorKind::Function, format!("cannot {what} {shown}"));
             error.because(e).into()
@@ -417,12 +420,12 @@ impl Folder {
         self.act("make", name, look).await
     }
 
-    /// The files of the owners that a part had before this one. Nothing if nobody may see what is in the folder.
+    /// The files of the owners that a part had before this one. Nothing if nobody may see what is in the folder, or if that is gone.
     pub async fn files_of(&self, names: &Names) -> Result<Vec<String>> {
         let prefix = names.prefix.clone();
         let list = move |path: &Path| {
             let files = match fs::read_dir(path) {
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(vec![]),
+                Err(e) if CLOSED.contains(&e.kind()) => return Ok(vec![]),
                 files => files?,
             };
             let mut all = vec![];
@@ -579,6 +582,7 @@ impl Folder {
     }
 }
 
+const CLOSED: [io::ErrorKind; 2] = [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied];
 const CANNOT: [io::ErrorKind; 3] = [
     io::ErrorKind::InvalidInput,
     io::ErrorKind::PermissionDenied,
