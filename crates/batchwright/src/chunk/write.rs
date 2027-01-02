@@ -188,10 +188,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                         match worked {
                             Err(e) if has_savepoint && held.shared.cause(&e) == Cause::Data => {
                                 let (tried, tx) = held.take_back(now.tx, e).await;
-                                if tx.is_none() && matches!(tried, Tried::Data(_)) {
-                                    // The next one could not go back either.
-                                    self.has_savepoints = false;
-                                }
                                 *open = tx.map(|tx| Open { tx, ..now });
                                 tried
                             }
@@ -254,18 +250,16 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             search.is_on = true;
             if chunk.items.len() > 1 {
                 later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
-                patience.reset();
+            } else if !refused {
+                // Other processes write as well, and what was in the way can be gone in a moment. And it may be the savepoint that is in
+                // the way, so the next call is without one.
+                (refused, is_plain) = (true, true);
                 continue;
+            } else {
+                self.set_only_item_aside(&mut chunk, later, search, error)
+                    .await?;
+                refused = false;
             }
-            if !std::mem::replace(&mut refused, true) {
-                // Other processes write as well, and what was in the way can be gone in a moment. Nor is the savepoint to blame for what
-                // is refused without one.
-                is_plain = true;
-                continue;
-            }
-            self.set_only_item_aside(&mut chunk, later, search, error)
-                .await?;
-            refused = false;
             patience.reset();
         }
     }
