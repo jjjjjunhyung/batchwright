@@ -29,14 +29,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Not in each copy of the repository. Without these two nothing else is done either.
   ci:
     name: CI
+    if: github.repository == 'jjjjjunhyung/batchwright'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   package:
     name: package
+    if: github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
