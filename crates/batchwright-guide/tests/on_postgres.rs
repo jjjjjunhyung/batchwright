@@ -230,7 +230,11 @@ async fn most_connections(shop: &Shop<Pg>, store: &Pg, at_once: usize) -> Result
         Ok(())
     };
     let job = Job::new("example", at_once);
-    let working = async { Ok(job.run(store, work).await?.value) };
+    let working = async {
+        let report = job.run(store, work).await?;
+        assert!(report.is_clean());
+        Ok(())
+    };
     let mut most = 0;
     let looking = async {
         while shop.one::<i64>("select count(*) from rows").await? < 60 {
@@ -297,7 +301,7 @@ async fn a_service_has_a_schema_of_its_own() -> Result<()> {
         store.prepare().await?;
         let nightly = Job::new("nightly", "1").run(&store, async |_| Ok(()));
         assert!(nightly.await?.is_clean());
-        assert_eq!(shop.store.find("nightly", "1").await?.is_none(), true);
+        assert!(shop.store.find("nightly", "1").await?.is_none());
         assert_eq!(
             shop.one::<i64>("select count(*) from billing.batchwright_run")
                 .await?,

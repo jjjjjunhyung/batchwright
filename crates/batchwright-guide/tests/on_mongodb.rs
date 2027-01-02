@@ -189,7 +189,11 @@ async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
             parts.each(20, each).await?;
             Ok(())
         };
-        let working = async { Ok(Job::new("example", "1").run(&store, work).await?.value) };
+        let working = async {
+            let report = Job::new("example", "1").run(&store, work).await?;
+            assert!(report.is_clean());
+            Ok(())
+        };
         let (admin, mut most) = (shop.store.client().database("admin"), 0);
         let looking = async {
             while rows.count_documents(doc! {}).await? < 60 {

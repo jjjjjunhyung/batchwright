@@ -166,7 +166,11 @@ async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
             parts.each(20, each).await?;
             Ok(())
         };
-        let working = async { Ok(Job::new("example", "1").run(&store, work).await?.value) };
+        let working = async {
+            let report = Job::new("example", "1").run(&store, work).await?;
+            assert!(report.is_clean());
+            Ok(())
+        };
         // Those of this test itself were there before, and no other one comes.
         let mut looks = MySqlConnection::connect(&shop.address).await?;
         let count = "select count(*) from information_schema.processlist where db = database()";

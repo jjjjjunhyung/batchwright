@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 thread_local! {
     /// The address and the name of the database for the examples that this thread calls.
@@ -45,5 +46,8 @@ pub fn name() -> String {
 fn variable(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} does not say where the database is"))
 }
+
+/// The name of a whole program, such as `first_job::the_program`, and its function `main`.
+pub type Program = (&'static str, fn() -> ExitCode);
 
 include!(concat!(env!("OUT_DIR"), "/examples.rs"));

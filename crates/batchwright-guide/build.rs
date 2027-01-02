@@ -3,7 +3,6 @@
 //! An example stays as it is printed, with two exceptions: everything in it is `pub`, and its database and its file are those of the
 //! test. So whoever breaks an example hears of it here.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::{env, fs};
 
@@ -105,10 +104,10 @@ fn main() {
         add(name, vec![Example { about, code }]);
     }
 
-    let mut all = modules;
-    all += "/// The whole programs, and where they stand.\n";
-    all += "pub const PROGRAMS: &[(&str, fn() -> std::process::ExitCode)] = &[\n";
-    write!(all, "{programs}];\n").expect("it is a text");
+    let all = format!(
+        "{modules}\n/// The whole programs, and where they stand.\n\
+         pub const PROGRAMS: &[Program] = &[\n{programs}];\n"
+    );
     let out = env::var("OUT_DIR").expect("cargo says where");
     fs::write(PathBuf::from(out).join("examples.rs"), all).expect("it cannot be written");
 }
