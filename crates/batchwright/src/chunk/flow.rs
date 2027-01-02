@@ -30,8 +30,18 @@ pub(super) struct Flow<'a, Tx: Send + 'static> {
     pub(super) settled: BTreeMap<String, Value>,
     /// Whether a function of the job writes something about the items that were sent.
     pub(super) writes_too: bool,
-    /// Whether what a function has done in a transaction can be taken back without the end of it, as far as this is known (R21).
-    pub(super) goes_back: bool,
+    pub(super) savepoints: Savepoints,
+}
+
+/// Whether the writer is called behind a savepoint while the engine looks for a bad item (R21).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Savepoints {
+    /// The database has none, or the function says something else behind one.
+    No,
+    /// Nobody knows yet whether it does.
+    Untried,
+    /// It has said the same about an item with one and without.
+    Yes,
 }
 
 impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
@@ -48,7 +58,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             maybe: BTreeMap::new(),
             settled: BTreeMap::new(),
             writes_too: false,
-            goes_back: held.shared.store.has_savepoints(),
+            savepoints: match held.shared.store.has_savepoints() {
+                true => Savepoints::Untried,
+                false => Savepoints::No,
+            },
         }
     }
 

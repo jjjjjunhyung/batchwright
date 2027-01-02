@@ -1,7 +1,7 @@
 //! Writes the items of a chunk in one transaction, and looks for those that the database refuses (R16, R21).
 
 use super::fill::Intake;
-use super::flow::{Flow, is_bad, is_fatal};
+use super::flow::{Flow, Savepoints, is_bad, is_fatal};
 use super::piece::{Chunk, Cut};
 use super::{Doubt, Process, Reading, Uses};
 use crate::error::{BoxError, Error, ErrorKind, Panicked, Result, has};
@@ -123,9 +123,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
     /// this was the end.
     ///
     /// If the database refuses the data, this writes the first half of them, and the others go to `later`. So whatever
-    /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21). What was refused is
-    /// taken back with a savepoint, if the database has any, so the next call finds the transaction as new and nobody has to begin
-    /// another one. It is `open` then.
+    /// can be written is saved on the way, and in the end a bad item is alone, after everything before it (R21). With a savepoint the
+    /// refused ones are taken back. Then the transaction is as new, and `open` for the next call.
     async fn write_chunk<O, K: Serialize + DeserializeOwned>(
         &mut self,
         mut chunk: Chunk<O, K>,
@@ -139,8 +138,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
         let held = self.held;
         let mut patience = held.patience();
-        // Whether the database has refused the only item before.
-        let mut refused = false;
+        // Whether the database has refused the only item before, and whether that was behind a savepoint.
+        let mut refused = None;
+        // Whether the next call has to be without one.
+        let mut is_plain = false;
         loop {
             // Since these were set aside, others before them were as well.
             let bad = chunk.bad();
@@ -156,7 +157,9 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             }
             let mut save = self.next(self.save(&chunk)?);
             save.counts.written = chunk.items.len() as u64;
+            let wants_savepoint = search.is_on && self.savepoints != Savepoints::No && !is_plain;
             let mut has_savepoint = false;
+            is_plain = false;
             let tried = if chunk.items.is_empty() {
                 let begun = match open.take() {
                     Some(open) => Ok(open.tx),
@@ -167,11 +170,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     Ok(tx) => held.conclude(tx, Ok(None), &save).await,
                 }
             } else {
-                let begun = match open.take() {
-                    Some(open) => Ok(open),
-                    None => self.begin(search, &mut patience).await?,
-                };
-                match begun {
+                match self.begin(open, wants_savepoint, &mut patience).await? {
                     Err(tried) => tried,
                     Ok(mut now) => {
                         let write = async |tx: &mut Tx| {
@@ -189,8 +188,10 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                         match worked {
                             Err(e) if has_savepoint && held.shared.cause(&e) == Cause::Data => {
                                 let (tried, tx) = held.take_back(now.tx, e).await;
-                                // The transaction could not go back, and the next one will not do so either.
-                                self.goes_back &= tx.is_some() || !matches!(tried, Tried::Data(_));
+                                if tx.is_none() && matches!(tried, Tried::Data(_)) {
+                                    // The next one could not go back either.
+                                    self.savepoints = Savepoints::No;
+                                }
                                 *open = tx.map(|tx| Open { tx, ..now });
                                 tried
                             }
@@ -202,6 +203,9 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             let what = || format!("cannot write the chunk {}", self.name(&chunk));
             let error = match tried {
                 Tried::Saved => {
+                    if refused == Some(true) && !has_savepoint {
+                        self.savepoints = Savepoints::No;
+                    }
                     self.after(&save);
                     search.written += chunk.items.len();
                     return Ok((chunk.places.pop(), save.done));
@@ -209,7 +213,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 Tried::Lost => return Err(lost()),
                 Tried::Again(e) => {
                     // Something else came between the two, so nobody knows what the database would have said to the item.
-                    refused = false;
+                    refused = None;
+                    is_plain = true;
                     let pause = patience.next(self.stayed(what(), e))?;
                     held.rest(pause).await?;
                     self.tried_again(1);
@@ -220,10 +225,11 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     return Err(stopped().because(self.failed(what(), e)));
                 }
                 Tried::Data(e) if !chunk.items.is_empty() => e,
-                // The savepoint can be the reason, such as for a function that chooses the isolation level. So only what it says without
-                // one counts.
+                // The savepoint can be the reason, such as for a function that chooses the isolation level of its transaction. So this only
+                // counts if the function says it without one as well.
                 Tried::Failed(e) if has_savepoint && !is_certain(&e) => {
-                    self.goes_back = false;
+                    self.savepoints = Savepoints::No;
+                    refused = None;
                     continue;
                 }
                 Tried::Data(e) | Tried::Failed(e) => {
@@ -247,34 +253,44 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             search.is_on = true;
             if chunk.items.len() > 1 {
                 later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
-            } else if !refused {
-                // Other processes write as well, and what was in the way can be gone in a moment.
-                refused = true;
+                patience.reset();
                 continue;
-            } else {
-                self.set_only_item_aside(&mut chunk, later, search, error)
-                    .await?;
-                refused = false;
             }
+            let Some(before) = refused.replace(has_savepoint) else {
+                // Other processes write as well, and what was in the way can be gone in a moment.
+                is_plain = has_savepoint && self.savepoints == Savepoints::Untried;
+                continue;
+            };
+            if before != has_savepoint && self.savepoints == Savepoints::Untried {
+                self.savepoints = Savepoints::Yes;
+            }
+            self.set_only_item_aside(&mut chunk, later, search, error)
+                .await?;
+            refused = None;
             patience.reset();
         }
     }
 
-    /// Begins a transaction for the function. While there is something to look for, it can go back to its beginning.
+    /// The transaction for the next call of the function.
     async fn begin(
         &self,
-        search: &Search,
+        open: &mut Option<Open<'a, Tx>>,
+        wants_savepoint: bool,
         patience: &mut Patience<'_>,
     ) -> Result<Result<Open<'a, Tx>, Tried>, Error> {
-        let has_savepoint = search.is_on && self.goes_back;
+        match open.take() {
+            Some(open) if wants_savepoint => return Ok(Ok(open)),
+            Some(open) => self.held.undo(open.tx).await,
+            None => {}
+        }
         let room = self.held.room(false, patience).await?;
-        let begun = match has_savepoint {
+        let begun = match wants_savepoint {
             true => self.held.begin_with_savepoint().await,
             false => self.held.begin().await,
         };
         Ok(begun.map(|tx| Open {
             tx,
-            has_savepoint,
+            has_savepoint: wants_savepoint,
             _room: room,
         }))
     }

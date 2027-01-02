@@ -1794,7 +1794,8 @@ impl Committing {
             };
             let points = p.points();
             let mut later = points[before..].iter();
-            let question = later.find(|point| ["check", "commit"].contains(&point.name));
+            let asks = ["check", "commit", "back_to_savepoint"];
+            let question = later.find(|point| asks.contains(&point.name));
             if question.is_some_and(|question| is_answered(question) || is_on_its_way(question)) {
                 let what = format!("it is called again after {question:?}");
                 self.wrong.set(Some(what));
