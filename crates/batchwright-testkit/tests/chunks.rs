@@ -2874,6 +2874,53 @@ async fn r21_pieces_go_together_again_behind_a_bad_item() {
     assert!(points(&a, "commit") < 50, "{} saves", points(&a, "commit"));
 }
 
+/// If the first half of what was refused is written, one of the others has to be bad. So they are not tried as a whole, once there was a bad
+/// one in the chunk. Before that two items may only not go together, and then the rest is written with one call.
+#[tokio::test(start_paused = true)]
+async fn r21_what_has_to_be_refused_is_not_tried() {
+    let refused = |from, to| ((from..=to).collect::<Vec<i64>>(), false);
+    let written = |from, to| ((from..=to).collect::<Vec<i64>>(), true);
+    let calls = calls_of(Sim::new(1).process("a"), 16, &[2, 14]).await;
+    let expected = [
+        refused(1, 16),
+        refused(1, 8),
+        refused(1, 4),
+        refused(1, 2),
+        written(1, 1),
+        refused(2, 2),
+        refused(2, 2),
+        written(3, 4),
+        written(5, 8),
+        refused(9, 16),
+        written(9, 12),
+        // Not all four of 13 to 16.
+        refused(13, 14),
+        written(13, 13),
+        refused(14, 14),
+        refused(14, 14),
+        written(15, 16),
+    ];
+    assert_eq!(calls, expected);
+
+    let sim = Sim::new(1);
+    let calls = RefCell::new(vec![]);
+    let end = start(sim.process("a"), async |step| {
+        let items = step.read(records(1..=16)).max_rejects(1);
+        let write = async |tx: &mut SimTx, items: &[i64]| {
+            let is_written = !(items.contains(&3) && items.contains(&12));
+            calls.borrow_mut().push((items.to_vec(), is_written));
+            if !is_written {
+                tx.fail(Cause::Data).await?;
+            }
+            insert(tx, items).await
+        };
+        items.write(write).await
+    });
+    end.await.completed();
+    let expected = [refused(1, 16), written(1, 8), written(9, 16)];
+    assert_eq!(calls.into_inner(), expected);
+}
+
 /// This writer has to come first in its transaction, and that fails behind a savepoint. Whatever it makes of the error, it finds its bad
 /// items as it does without savepoints.
 #[tokio::test(start_paused = true)]
@@ -4081,6 +4128,7 @@ mod without_savepoints {
         r21_exactly_the_bad_items_are_set_aside_whatever_happens
         r21_an_item_is_tried_as_often_as_the_job_says
         r21_a_function_can_say_which_items_were_not_written
+        r21_what_has_to_be_refused_is_not_tried
         r21_what_is_before_the_item_that_ends_the_step_is_saved
         r21_the_first_one_too_many_counts_whoever_says_so
         r21_an_error_of_the_function_itself_is_about_all_items

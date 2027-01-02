@@ -526,6 +526,22 @@ test = 'batchwright-testkit::chunks::r21_pieces_go_together_again_behind_a_bad_i
 
 [[change]]
 rule = 'R21'
+what = 'a rest that has to be refused is tried all the same'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if search.has_found && len > 1 && len == search.suspects {'
+replace = 'if false {'
+test = 'batchwright-testkit::chunks::r21_what_has_to_be_refused_is_not_tried'
+
+[[change]]
+rule = 'R21'
+what = 'the rest is cut in pieces although two items only do not go together'
+file = 'crates/batchwright/src/chunk/write.rs'
+find = 'if search.has_found && len > 1 && len == search.suspects {'
+replace = 'if len > 1 && len == search.suspects {'
+test = 'batchwright-testkit::chunks::r21_what_has_to_be_refused_is_not_tried'
+
+[[change]]
+rule = 'R21'
 what = 'an item is tried for as long as the step, whatever is set'
 file = 'crates/batchwright/src/chunk/tries.rs'
 find = 'Some(tries) if *times < tries =>'
