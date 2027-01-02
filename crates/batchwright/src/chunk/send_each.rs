@@ -1,7 +1,9 @@
 //! Sends the items of a chunk, and hears of each what became of it (R22 to R24).
 
 use super::fill::Intake;
-use super::flow::{Flow, Foreseen, ends_the_step, in_doubt, is_back, is_fatal, note};
+use super::flow::{
+    Flow, Foreseen, ends_the_step, in_doubt, is_back, is_fatal, may_have_arrived, note,
+};
 use super::piece::{Bad, Chunk};
 use super::tries::{Failed, Failures, Place, Waiting, tried};
 use super::{Doubt, Process, Reading, Uses};
@@ -332,11 +334,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             Err(error) => {
                 let (first, last) = (&places[0], &places[places.len() - 1]);
                 let shown = |place| self.held.shared.shown(place);
-                let what = format!(
-                    "cannot send the items from {} to {}",
-                    shown(first),
-                    shown(last)
-                );
+                let which = format!("from {} to {}", shown(first), shown(last));
+                let what = match is_back(&error) {
+                    true => format!("cannot send the items {which}"),
+                    false => may_have_arrived(&format!("the chunk {which}"), doubt),
+                };
                 self.none_accepted(
                     what,
                     error,
@@ -417,8 +419,12 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
     ) {
         let shared = &self.held.shared;
         let place = &posting.places[at];
-        let what = format!("the item at {} cannot be sent", shared.shown(place));
+        let which = format!("the item at {}", shared.shown(place));
         let (is_back, is_over) = (is_back(&error), shared.may_be_stopping());
+        let what = match is_back {
+            true => format!("{which} cannot be sent"),
+            false => may_have_arrived(&which, doubt),
+        };
         let passes = shared.cause(&error) == Cause::Passing;
         let ends = ends_the_step(&error) && !passes || is_over;
         // It may have arrived, unless the function says something else. An error that does not pass is an answer, if it is

@@ -1,7 +1,7 @@
 //! How far the items of a part have come, and what is saved about them.
 
 use super::piece::{Bad, Chunk};
-use super::{Share, Sizes};
+use super::{Doubt, Share, Sizes};
 use crate::error::{BoxError, Error, ErrorKind, NotSent, Panicked, Result, Said, find_own, has};
 use crate::held::Held;
 use crate::json;
@@ -601,6 +601,15 @@ pub(super) fn is_bad(error: &BoxError) -> bool {
 /// Whether the function says that nothing went out.
 pub(super) fn is_back(error: &BoxError) -> bool {
     find_own::<NotSent>(&**error).is_some()
+}
+
+/// What is said about something that went out and has got no answer, and what becomes of it (R23). `which` is a single item or a chunk.
+pub(super) fn may_have_arrived(which: &str, doubt: Doubt) -> String {
+    let next = match doubt {
+        Doubt::Resend => ", and goes out again",
+        Doubt::Record => ". It is recorded as in doubt, and the next start goes on behind it",
+    };
+    format!("{which} may have been sent{next}. The function has failed")
 }
 
 /// The kind of an item that may have been sent.

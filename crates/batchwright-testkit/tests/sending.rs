@@ -1475,17 +1475,13 @@ impl Post {
                 let mut calls = calls.borrow_mut();
                 let call = *calls.entry(*n).and_modify(|n| *n += 1).or_insert(1);
                 let says = self.says.iter().find(|(m, _)| m == n);
-                let result: Result<String> = match says.map_or(Says::Yes, |(_, says)| *says) {
-                    Says::No => Err(not_sent("no such address")),
-                    Says::Busy(times) if call <= times => Err(passing(not_sent("busy"))),
-                    Says::Nothing(times) if call <= times => Err(passing("no answer")),
-                    Says::Closed => Err(fatal(not_sent("the password is wrong"))),
-                    _ => Ok(format!("number {n}")),
-                };
-                let text = result
-                    .as_ref()
-                    .map_or_else(|e| e.to_string(), String::clone);
-                (result, !text.contains("nothing was sent"))
+                match says.map_or(Says::Yes, |(_, says)| *says) {
+                    Says::No => (Err(not_sent("no such address")), false),
+                    Says::Busy(times) if call <= times => (Err(passing(not_sent("busy"))), false),
+                    Says::Nothing(times) if call <= times => (Err(passing("no answer")), true),
+                    Says::Closed => (Err(fatal(not_sent("the password is wrong"))), false),
+                    _ => (Ok(format!("number {n}")), true),
+                }
             };
             let send = async |items: &[i64], again: bool| {
                 assert!(!items.is_empty());
@@ -1562,7 +1558,7 @@ async fn r21_an_item_that_cannot_be_sent_is_set_aside_and_the_others_are_sent() 
         assert_eq!(arrived_from(&sim, "a"), [1, 3, 4, 5, 6].map(|n| (n, false)));
         assert_eq!(noted(&sim), numbers([1, 3, 4, 5, 6]));
         assert_eq!(rejects(&sim), [(2, "send"), (7, "send")]);
-        assert_eq!(sim.rejects()[0].reason, "nothing was sent: no such address");
+        assert_eq!(sim.rejects()[0].reason, "no such address");
         assert_eq!(counts(&sim), [7, 5, 2, 0]);
     }
 }
@@ -1640,10 +1636,8 @@ async fn r23_only_the_item_without_an_answer_is_in_doubt() {
 async fn only_3_is_recorded(post: Post) {
     let sim = Sim::new(1);
     let error = post.start(sim.process("a")).await.error();
-    assert!(
-        format!("{error:?}").contains("the item at 3 cannot be sent: no answer"),
-        "{error:?}"
-    );
+    let text = "the item at 3 may have been sent. It is recorded as in doubt";
+    assert!(format!("{error:?}").contains(text), "{error:?}");
     let mut expected = numbers(1..=7);
     expected[2].1 = "in doubt".into();
     assert_eq!(noted(&sim), expected[..4]);
@@ -1702,7 +1696,7 @@ async fn often_enough(mut post: Post) {
         .into_iter()
         .map(|r| (r.kind, r.reason))
         .collect();
-    let busy = "it was tried 3 times: nothing was sent: busy";
+    let busy = "it was tried 3 times: busy";
     let lost = "it may have been sent, and fails now: it was tried 3 times: no answer";
     assert_eq!(reasons, [("send", busy.into()), ("send", lost.into())]);
     let again = sent_by(&sim, "a").into_iter().filter(|(n, _)| *n == 6);
@@ -1710,6 +1704,84 @@ async fn often_enough(mut post: Post) {
         again.collect::<Vec<_>>(),
         [(6, false), (6, true), (6, true)]
     );
+}
+
+/// Whoever reads the error of a start wants to know whether something may have arrived, and what becomes of it. That is another sentence than
+/// for what has not gone out.
+#[tokio::test(start_paused = true)]
+async fn r23_an_error_says_whether_something_may_have_arrived() {
+    /// What goes out, and whether each item has a result of its own.
+    #[derive(Debug, Clone, Copy)]
+    enum Goes {
+        Together,
+        TogetherForEach,
+        InAList,
+        Alone,
+    }
+    use Goes::*;
+    let all = [
+        (
+            Together,
+            "the chunk from 1 to 3",
+            "cannot send the chunk from 1 to 3",
+        ),
+        (
+            TogetherForEach,
+            "the chunk from 1 to 3",
+            "cannot send the items from 1 to 3",
+        ),
+        (InAList, "the item at 2", "the item at 2 cannot be sent"),
+        (Alone, "the item at 2", "the item at 2 cannot be sent"),
+    ];
+    for (goes, which, not_gone) in all {
+        for (doubt, next) in [
+            (Doubt::Resend, ", and goes out again."),
+            (
+                Doubt::Record,
+                ". It is recorded as in doubt, and the next start goes on behind it.",
+            ),
+        ] {
+            for went_out in [false, true] {
+                let silent = |n: &i64| match (n, went_out) {
+                    (2, true) => Err(passing("no answer")),
+                    (2, false) => Err(passing(not_sent("no answer"))),
+                    _ => Ok(()),
+                };
+                let mail = async |step: Step<SimTx>| {
+                    let items = step.read(records(1..=3)).chunks(3);
+                    match goes {
+                        Together => items.send(doubt, async |_, _| silent(&2)).await,
+                        TogetherForEach => {
+                            let none =
+                                async |_: &[i64], _| silent(&2).map(|()| Vec::<Result<()>>::new());
+                            items.send_each(doubt, none).await
+                        }
+                        InAList => {
+                            let each =
+                                async |items: &[i64], _| Ok(items.iter().map(silent).collect());
+                            items.send_each(doubt, each).await
+                        }
+                        Alone => items.send_one(doubt, async |n: &i64, _| silent(n)).await,
+                    }
+                };
+                let sim = Sim::new(1);
+                let error = start(sim.process("a"), mail).await.error();
+                let text = match went_out {
+                    true => format!(
+                        "step `send`: {which} may have been sent{next} The function has failed: no answer"
+                    ),
+                    false => format!("step `send`: {not_gone}: no answer"),
+                };
+                assert_eq!(format!("{error:?}"), text, "{goes:?}");
+                // What was said about the next start is so.
+                let next = start(sim.process("b"), mail).await;
+                match went_out && doubt == Doubt::Record {
+                    true => next.completed(),
+                    false => drop(next.error()),
+                }
+            }
+        }
+    }
 }
 
 /// The function returns too few results. Nobody knows what they are about, so all items are in doubt, and recorded at once.

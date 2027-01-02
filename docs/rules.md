@@ -473,6 +473,9 @@ stay without an answer. All that were recorded as in doubt count, over all start
 is missing: what a crash has left in doubt never ends a step. An error that is `fatal` always does, however many items may
 be in doubt.
 
+The error of a step says of what it has sent whether that may have arrived, and what becomes of it: it goes out again, or it is recorded and
+the next start goes on behind it. Only of something that has not gone out it says that this cannot be sent.
+
 If only one item of a chunk goes out, `bad(error)` says that this one is to blame, and it is set aside (R21).
 
 A function that has a result for each item (`send_each`), or gets one at a time (`send_one`), says of each what became of

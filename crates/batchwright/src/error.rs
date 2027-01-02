@@ -586,7 +586,7 @@ pub(crate) struct NotSent(BoxError);
 
 impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "nothing was sent: {}", self.0)
+        self.0.fmt(f)
     }
 }
 
@@ -644,6 +644,7 @@ mod tests {
     }
 
     #[test]
+/// It has no words of its own: whoever shows it says already that something cannot be sent.
     fn debug_shows_the_causes_once() {
         let inner = Error::new(ErrorKind::Database, "duplicate key");
         let middle = Error::new(ErrorKind::Database, "cannot write: duplicate key").because(inner);
@@ -658,7 +659,7 @@ mod tests {
     fn marks_are_found_in_both_orders_and_not_seen() {
         for error in [passing(not_sent("busy")), not_sent(passing("busy"))] {
             assert!(has::<Said>(&*error) && has::<NotSent>(&*error));
-            assert_eq!(chain(&*error, |_| None), "nothing was sent: busy");
+            assert_eq!(chain(&*error, |_| None), "busy");
         }
         let inside = Error::new(ErrorKind::Function, "no answer").because(passing("busy"));
         assert!(has::<Said>(&inside) && !has::<NotSent>(&inside));
