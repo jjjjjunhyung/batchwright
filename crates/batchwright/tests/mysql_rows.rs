@@ -157,11 +157,12 @@ fn many(db: &My) -> String {
             concat(if(id % 2, 'word ', 'Word '), char(96 + id % 26), id),
             concat(if(id % 2, 'word', 'Word'), id % 3), concat(if(id % 2, 'word', 'Word'), id),
             concat(char(192 + id % 30 using latin1), id), concat('\u{e9}', id), concat('\u{1f600}', id),
-            lpad(id, 4, ' '), concat('x', char(7 + id), '\\\\''\"', id), concat('long ', id), unhex(md5(id)), unhex(hex(id * 97)), unhex(md5(id + 1)),
+            lpad(id, 4, ' '), concat('x', char(7 + id), '\\\\''\"', id), concat('long ', id), unhex(left(sha2(id, 256), 32)), unhex(hex(id * 97)),
+            unhex(left(sha2(id + 1, 256), 32)),
             timestamp('2026-02-03 04:05:06.789012') + interval id * 961 hour, timestamp('1926-02-03 04:05:06') + interval id * 961 hour,
             timestamp('2026-02-03 04:05:06.789012') + interval id * 961 hour, date('2026-02-03') + interval id * 3 day,
             sec_to_time((id - 30) * 25200.123), 1970 + id, (id - 30) / 7, id * 1000000000000000000000, (id - 30) / 7e0, id * 17, id, 60 - id {values}
-        from {} order by md5(concat(id, 'x'))",
+        from {} order by sha2(concat(id, 'x'), 256)",
         numbers(60)
     )
 }
@@ -924,7 +925,8 @@ async fn r35_every_page_begins_with_a_look_into_the_index(db: &My) {
             unique key (big), unique key (day, id), unique key (word), unique key (bin), unique key (old), unique key (uid), unique key (at),
             unique key (moment), unique key (date, price), unique key (price), unique key (part)
         ) engine = innodb;
-        insert into large select id, id, id % 50, concat('w', id), concat('w', id), concat('w', id), unhex(md5(id)),
+        insert into large select id, id, id % 50, concat('w', id), concat('w', id), concat('w', id),
+            unhex(left(sha2(id, 256), 32)),
             timestamp('2020-01-01') + interval id minute, timestamp('2020-01-01') + interval id minute, date('2020-01-01') + interval id % 40 day, id / 8,
             id / 8e0, repeat('x', 50) from {}",
         numbers(30_000)

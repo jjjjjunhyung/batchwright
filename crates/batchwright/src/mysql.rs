@@ -302,8 +302,8 @@ impl Mysql {
         // Not given back, because it has other limits after this.
         let (mut connection, _) = self.connections.lend("").await?;
         // Others may be doing the same right now. They would not disturb each other, but the server can end one of two that meet. So it
-        // does not matter whether there is such a lock.
-        let lock = "concat('batchwright.prepare.', left(sha1(database()), 20))";
+        // does not matter whether there is such a lock. MySQL 9.7 has no `md5` and `sha1` any more.
+        let lock = "concat('batchwright.prepare.', left(sha2(database(), 256), 20))";
         let sql = format!("set session lock_wait_timeout = 10; select get_lock({lock}, 60)");
         let _ = ask(&mut connection, sql).await;
         if Found::on(&mut connection).await?.is_none() {

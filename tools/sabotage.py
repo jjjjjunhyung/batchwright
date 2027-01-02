@@ -32,31 +32,36 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-# The databases by the tests that need them.
+# The variable with the address of each database, and the feature for it.
+DATABASES = {
+    "postgres": ("BATCHWRIGHT_PG", "postgres"),
+    "mysql": ("BATCHWRIGHT_MYSQL", "mysql"),
+    "mariadb": ("BATCHWRIGHT_MARIADB", "mysql"),
+    "mongodb": ("BATCHWRIGHT_MONGODB", "mongodb"),
+}
+# The files with tests that need a database, by their crates. It is this one, unless the name of a test has another one in it, as in
+# `on_mariadb::r16_..`.
 NEEDS = {
-    "batchwright::postgres": "BATCHWRIGHT_PG",
-    "batchwright::spawn": "BATCHWRIGHT_PG",
-    "batchwright::ends": "BATCHWRIGHT_PG",
-    "batchwright::rows": "BATCHWRIGHT_PG",
-    "batchwright::mysql": "BATCHWRIGHT_MYSQL",
-    "batchwright::mysql_rows": "BATCHWRIGHT_MYSQL",
-    "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
-    "batchwright::documents": "BATCHWRIGHT_MONGODB",
-    "batchwright::cli": "BATCHWRIGHT_PG",
+    "batchwright": {
+        "postgres": "postgres",
+        "rows": "postgres",
+        "cli": "postgres",
+        "crashes": "postgres",
+        "ends": "postgres",
+        "mysql": "mysql",
+        "mysql_rows": "mysql",
+        "mongodb": "mongodb",
+        "documents": "mongodb",
+    },
+    "batchwright-guide": {
+        "programs": "postgres",
+        "on_postgres": "postgres",
+        "on_mysql": "mysql",
+        "on_mongodb": "mongodb",
+    },
 }
 # The tests that are beside the code, and not in a file of their own.
 BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
-# The features these tests need. The other databases are left out, because everything is built again for each change.
-FEATURES = {
-    "postgres": "postgres",
-    "spawn": "postgres",
-    "rows": "postgres",
-    "mysql": "mysql",
-    "mysql_rows": "mysql",
-    "mongodb": "mongodb",
-    "documents": "mongodb",
-    "testing": "testing",
-}
 # Longer than any test takes. A change that makes one hang is noticed, too.
 LIMIT = 180
 
@@ -76,10 +81,21 @@ def run(command, place):
                 os.killpg(child.pid, signal.SIGKILL)
 
 
+def features(place, crate, target, names):
+    """Only what these tests need, if the crate says that of their file. Everything is built again for each change, and then
+    the other databases are left out."""
+    manifest = tomllib.loads((place / "crates" / crate / "Cargo.toml").read_text())
+    needed = [file["required-features"] for file in manifest.get("test", []) if file["name"] == target]
+    if not needed:
+        return ["--all-features"]
+    databases = filter(None, [database(f"{crate}::{target}::{name}") for name in names])
+    return ["--features", ",".join(dict.fromkeys(needed[0] + [DATABASES[one][1] for one in databases]))]
+
+
 def test(place, crate, target, names):
     """Runs these tests in a copy. Returns whether they passed, or `None` if they cannot be run, and the output."""
-    features = ["--features", FEATURES[target]] if target in FEATURES else ["--all-features"]
-    command = ["cargo", "test", "--quiet", "-p", crate, *features, *BESIDE.get(target, ["--test", target])]
+    which = BESIDE.get(target, ["--test", target])
+    command = ["cargo", "test", "--quiet", "-p", crate, *features(place, crate, target, names), *which]
     # The build has no time limit.
     build = subprocess.run([*command, "--no-run"], cwd=place, capture_output=True, text=True)
     if build.returncode:
@@ -92,11 +108,18 @@ def test(place, crate, target, names):
     return code == 0, output
 
 
+def database(test):
+    """The database that a test needs, if it needs one."""
+    crate, target, name = test.split("::", 2)
+    usual = NEEDS.get(crate, {}).get(target)
+    named = usual and re.search("|".join(DATABASES), name)
+    return named[0] if named else usual
+
+
 def need(change):
     """The variable with the address of the database that the test needs, if it needs one."""
-    if "::on_mariadb::" in change["test"]:
-        return "BATCHWRIGHT_MARIADB"
-    return NEEDS.get("::".join(change["test"].split("::")[:2]))
+    needed = database(change["test"])
+    return needed and DATABASES[needed][0]
 
 
 def read_changes():

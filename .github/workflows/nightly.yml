@@ -34,9 +34,20 @@ jobs:
       matrix:
         include:
           - name: postgresql
+            start: postgres
             container: batchwright-test-pg
             address: postgres://postgres:batch@127.0.0.1:5432/postgres
+          - name: mysql
+            start: mysql
+            container: batchwright-test-mysql
+            address: mysql://root@127.0.0.1:3306/mysql
+          # Its client programs have other names than those of MySQL, and tools/nightly.py goes by the address.
+          - name: mariadb
+            start: mysql
+            container: batchwright-test-mariadb
+            address: mariadb://root@127.0.0.1:3307/mysql
           - name: mongodb
+            start: mongodb
             container: batchwright-test-mongodb
             address: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
     runs-on: ubuntu-latest
@@ -52,18 +63,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: tools/databases.sh
-      # Anybody can have an artifact with this name in a pull request, so it has to come from main of this repository.
+      - run: tools/databases.sh ${{ matrix.start }}
       - name: Which night was the last one
         id: last
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: nightly-${{ matrix.name }}
         run: |
-          run="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$NAME" -F per_page=100 --jq '
-            .artifacts | map(select((.expired | not) and .workflow_run.head_branch == "main"
-              and .workflow_run.head_repository_id == .workflow_run.repository_id))
-            | sort_by(.created_at) | last | .workflow_run.id // ""')"
+          run="$(tools/last_artifact.sh "$NAME")"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "The last night: ${run:-none, so this is the first one}"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

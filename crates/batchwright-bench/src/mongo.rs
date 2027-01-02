@@ -55,10 +55,15 @@ impl Db for Mongodb {
 
     const SCHEME: &str = "mongodb";
 
-    async fn connect(address: &str) -> Result<Self> {
-        let store = Mongo::connect(address, "batchwright_bench").await?;
-        let database = store.client().database("batchwright_bench");
+    async fn connect(address: &str, name: &str) -> Result<Self> {
+        let store = Mongo::connect(address, name).await?;
+        let database = store.client().database(name);
         Ok(Mongodb { store, database })
+    }
+
+    #[cfg(test)]
+    async fn remove(self) -> Result<()> {
+        Ok(self.database.drop().await?)
     }
 
     fn store(&self) -> &Mongo {

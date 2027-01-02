@@ -8,9 +8,9 @@ Usage:
     python3 tools/release_notes.py [tag]
 
 It fails if the changelog has no dated section for the version, if the README does not show the version as the
-dependency, and if changes/ has something that tools/changelog.py cannot make a part of the next section. Given the tag
-of a release, it also fails if that is not the tag of the version, and if there are changes that this section does not
-have, in the changelog or in changes/.
+dependency, if a lock file still has another version, and if changes/ has something that tools/changelog.py cannot make a
+part of the next section. Given the tag of a release, it also fails if that is not the tag of the version, and if there
+are changes that this section does not have, in the changelog or in changes/.
 
 A version with a hyphen, such as 1.1.0-rc.1, is a candidate for those who want to try it. It has no section: the files in
 changes/ are for 1.1.0, and its notes are all that they say. And the README goes on showing the version that everybody
@@ -45,6 +45,15 @@ def shown_in(readme):
     return versions
 
 
+def locked(root):
+    """The version of the crate in the lock file of each workspace. cargo only looks at the one of the workspace it works in."""
+    for path in [*root.glob("Cargo.lock"), *root.glob("*/Cargo.lock"), *root.glob("crates/*/Cargo.lock")]:
+        for package in tomllib.loads(path.read_text(encoding="utf-8"))["package"]:
+            # One with a source is published, and crates/batchwright-upgrade has both.
+            if package["name"] == "batchwright" and "source" not in package:
+                yield path.relative_to(root), package["version"]
+
+
 def main(argv, root=ROOT):
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     version = manifest["workspace"]["package"]["version"]
@@ -57,6 +66,10 @@ def main(argv, root=ROOT):
         shown = " and ".join(sorted(shown)) or "nothing"
         why = "the newest version in CHANGELOG.md" if is_candidate else "the version in Cargo.toml"
         raise SystemExit(f"README.md shows {shown} as the dependency, and {why} is {wanted}")
+    for path, other in locked(root):
+        if other != version:
+            why = f"{path} has {other}, and Cargo.toml {version}"
+            raise SystemExit(f"{why}. `cargo update --workspace` in the folder of that file repairs it")
     text = changelog.on_one_line(changes, "changes/") if is_candidate else texts.get(version, "")
     # Headings alone say nothing.
     if not re.search(r"^\s*[^#\s]", text, re.MULTILINE):
@@ -67,7 +80,8 @@ def main(argv, root=ROOT):
         if texts.get("Unreleased"):
             raise SystemExit("CHANGELOG.md still lists unreleased changes")
         if changes and not is_candidate:
-            raise SystemExit("CHANGELOG.md does not have what changes/ says. tools/changelog.py makes a section of it")
+            how = "tools/changelog.py makes a section of it. If there is one already, write it in there and remove the file"
+            raise SystemExit(f"CHANGELOG.md does not have what changes/ says. {how}")
     print(with_targets(text, links))
 
 

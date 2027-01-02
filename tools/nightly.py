@@ -7,13 +7,16 @@ it loads a day, adds its rows to the sums over some days, and takes the oldest d
 
 Usage:
     python3 tools/nightly.py postgres://postgres:secret@127.0.0.1:5432/postgres [--container NAME] [..]
+    python3 tools/nightly.py mysql://root@127.0.0.1:3306/mysql [--container NAME] [..]
+    python3 tools/nightly.py mariadb://root@127.0.0.1:3307/mysql [--container NAME] [..]
     python3 tools/nightly.py 'mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs' [--container NAME] [..]
 
 The address is that of a server on which this can make the database `nightly`. This is what happens in a night:
 
 1. The run that the last night has left in the middle goes on, with the program of today.
 2. The last version of the crate that is published begins with another day. Its processes are killed in the middle, and the
-   program of today goes on with the run.
+   program of today goes on with the run. MySQL and MariaDB came with 1.0.0. So there the program of today does all of
+   it until that one is published.
 3. The program of today begins with one more day, and is killed in the middle. This one is for the next night.
 
 Until a run is completed its processes are killed, stand still, are told to stop, lose their connections, or hear nothing
@@ -30,6 +33,7 @@ If anything is not as it should be, this ends with 1, and the logs of all proces
 import argparse
 import csv
 import json
+import os
 import pathlib
 import random
 import re
@@ -40,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.parse
 import urllib.request
 
@@ -81,10 +86,17 @@ class Relay:
             except OSError:
                 client.close()
                 continue
-            for one, other in [(client, server), (server, client)]:
-                one.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                threading.Thread(target=self.carry, args=(one, other), daemon=True).start()
+            try:
+                for one in [client, server]:
+                    one.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                # The process was killed before this has looked at its connection.
+                self.end(client, server)
+                continue
             self.open.append((client, server))
+            # Each of these closes both of them at its end, so nothing else can be done with them from here on.
+            for one, other in [(client, server), (server, client)]:
+                threading.Thread(target=self.carry, args=(one, other), daemon=True).start()
 
     def carry(self, one, other):
         try:
@@ -171,6 +183,9 @@ class Process:
 class PostgreSQL:
     scheme = "postgres"
     port = 5432
+    # The first published version that has it, and what has to be turned on in there.
+    since = (0, 0, 1)
+    features = ()
 
     def __init__(self, address, container):
         self.parts = urllib.parse.urlsplit(address)
@@ -223,9 +238,73 @@ class PostgreSQL:
         self.call("pg_restore", "--exit-on-error", "--single-transaction", stdin=file)
 
 
+class MySQL:
+    scheme = "mysql"
+    port = 3306
+    since = (1, 0, 0)
+    features = ("mysql", "batchwright/mysql")
+    # How its client programs are called, and what each of them is told.
+    client, dump, options = "mysql", "mysqldump", ()
+
+    def __init__(self, address, container):
+        self.parts = urllib.parse.urlsplit(address)
+        self.server = (self.parts.hostname, self.parts.port or self.port)
+        self.container = container
+
+    address = PostgreSQL.address
+
+    def call(self, program, *args, **how):
+        args = [f"--user={self.parts.username or 'root'}", *self.options, *args]
+        # The client programs look for the password there.
+        env = {**os.environ, "MYSQL_PWD": urllib.parse.unquote(self.parts.password or "")}
+        if self.container:
+            # Inside it the server has its usual port.
+            command = ["docker", "exec", "-i", "-e", "MYSQL_PWD", self.container, program, *args]
+        else:
+            command = [program, f"--host={self.server[0]}", f"--port={self.server[1]}", "--protocol=tcp", *args]
+        return subprocess.run(command, check=True, env=env, **how)
+
+    def ask(self, sql, database=DATABASE):
+        """The rows of an answer. None of these texts has a tab or the end of a line in it."""
+        args = ["--batch", "--skip-column-names", "-e", sql, database]
+        answer = self.call(self.client, *args, stdout=subprocess.PIPE, text=True).stdout
+        return [["" if value == "NULL" else value for value in row.split("\t")] for row in answer.splitlines()]
+
+    def table(self, name, *columns):
+        columns = ["run" if column == "_id" else column for column in columns]
+        return self.ask(f"select {', '.join(f'`{column}`' for column in columns)} from {name}")
+
+    downloads, sums = PostgreSQL.downloads, PostgreSQL.sums
+
+    def days(self):
+        return self.ask("select day, versions, downloads, if(is_gone, 't', 'f') from days order by at")
+
+    def make(self):
+        """Makes the database, if it is not there. Returns whether it was."""
+        there = self.ask(f"select 1 from information_schema.schemata where schema_name = '{DATABASE}'", "information_schema")
+        if not there:
+            self.call(self.client, "-e", f"create database {DATABASE}")
+        return bool(there)
+
+    def save(self, file):
+        self.call(self.dump, "--single-transaction", "--no-tablespaces", DATABASE, stdout=file)
+
+    def restore(self, file):
+        self.call(self.client, DATABASE, stdin=file)
+
+
+class MariaDB(MySQL):
+    scheme = "mariadb"
+    client, dump = "mariadb", "mariadb-dump"
+    # Without a password each call would say that it does not look at the certificate.
+    options = ("--skip-ssl-verify-server-cert",)
+
+
 class MongoDB:
     scheme = "mongodb"
     port = 27017
+    since = (0, 0, 1)
+    features = ()
 
     def __init__(self, address, container):
         self.parts = urllib.parse.urlsplit(address)
@@ -390,7 +469,10 @@ class Night:
                     how = random.choices(list(HARMS), HARMS.values())[0]
                     self.harms[how] += 1
                     random.choice(alive).hurt(how)
-                    next_harm = time.monotonic() + random.uniform(0.05, 1.5)
+                    # On a slow computer a process can need longer than this to begin. So the pauses get longer with every
+                    # minute, and a run comes to its end everywhere.
+                    minutes = (time.monotonic() - began) / 60
+                    next_harm = time.monotonic() + random.uniform(0.05, 1.5) * (1 + minutes)
                 time.sleep(0.02)
             # The others find out that it is done.
             for process in alive:
@@ -440,7 +522,7 @@ class Night:
 
     def start_again(self, day, completed):
         """A start of a run that is completed does nothing, whichever version it has, and returns the same."""
-        for program in [self.program, self.published]:
+        for program in filter(None, [self.program, self.published]):
             said = self.say("load", day, self.data.path(day), "1000", str(KEEP), program=program)
             if said != {**completed, "already": True}:
                 raise Wrong(f"one more start of {day} says {said}, and it was {completed}")
@@ -508,12 +590,22 @@ class Night:
                 raise Wrong(f"the run of {day} is {state} with {numbers}, and {wanted} rows were to be read")
 
 
-def build(folder, name):
+def build(folder, name, *features):
     """Builds a program, and returns where it is."""
     command = ["cargo", "build", "--package", name, "--message-format=json-render-diagnostics"]
+    command += [f"--features={','.join(features)}"] if features else []
     built = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE, text=True, check=True).stdout
     messages = map(json.loads, built.splitlines())
     return next(message["executable"] for message in messages if message.get("executable"))
+
+
+def build_published(folder, database):
+    """The program with the last version of the crate that is published, or nothing if that does not have the database yet."""
+    lock = tomllib.loads((folder / "Cargo.lock").read_text(encoding="utf-8"))
+    version = next(package["version"] for package in lock["package"] if package["name"] == "batchwright")
+    if tuple(map(int, version.split("."))) < database.since:
+        return None
+    return build(folder, "batchwright-nightly-last", *database.features)
 
 
 def play(night):
@@ -523,7 +615,8 @@ def play(night):
     for day in still_open:
         night.complete(day, "left by the last night")
     done, _ = night.last_days()
-    night.complete(night.data.newest_without(done), "begun by the published version", begins=night.published)
+    who = "the published version" if night.published else "this version"
+    night.complete(night.data.newest_without(done), f"begun by {who}", begins=night.published)
 
     done, _ = night.last_days()
     for day, (_, _, is_gone) in done.items():
@@ -544,9 +637,9 @@ def main():
     parser.add_argument("--seed", type=int, default=time.time_ns() % 1_000_000, help="for what happens to whom")
     options = parser.parse_args()
 
-    kinds = [kind for kind in [PostgreSQL, MongoDB] if options.address.startswith(kind.scheme)]
+    kinds = [kind for kind in [PostgreSQL, MySQL, MariaDB, MongoDB] if options.address.startswith(kind.scheme)]
     if not kinds:
-        sys.exit("the address has to begin with postgres:// or mongodb://")
+        sys.exit("the address has to begin with postgres://, mysql://, mariadb:// or mongodb://")
     database = kinds[0](options.address, options.container)
     folder = ROOT / "target" / "nightly" / database.scheme
     state = options.state or folder / "state"
@@ -557,7 +650,7 @@ def main():
     print(f"seed {options.seed}", flush=True)
 
     here = ROOT / "crates" / "batchwright-nightly"
-    programs = build(here, "batchwright-nightly"), build(here / "last", "batchwright-nightly-last")
+    programs = build(here, "batchwright-nightly"), build_published(here / "last", database)
     dump = state / "database"
     was_there = database.make()
     if options.state and dump.exists():
@@ -567,14 +660,17 @@ def main():
             database.restore(file)
 
     night = Night(database, Data(state, options.rows), folder / "logs", *programs)
+    if not night.published:
+        print("the published version does not have this database yet, so this one does all of it", flush=True)
     try:
         for _ in range(options.nights):
             days = play(night)
     except Wrong as wrong:
+        print(f"WRONG: {wrong}", flush=True)
         # Somebody has to look at it, perhaps on another computer.
         with open(folder / "logs" / "database", "wb") as file:
             database.save(file)
-        sys.exit(f"WRONG: {wrong}")
+        sys.exit(1)
     finally:
         print(f"\n| {' | '.join(['Run', 'Day', 'Rows', 'Processes', 'Harms', 'Time'])} |\n|{'---|' * 6}")
         for row in night.table:
