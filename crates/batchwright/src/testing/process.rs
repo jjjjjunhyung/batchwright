@@ -70,8 +70,8 @@ impl Process {
             for job in jobs {
                 job.store.run_out().await;
             }
-            // No database has a clock that is less exact than this.
-            sleep(Duration::from_millis(2)).await;
+            // By then that time is over, also by a clock that only counts milliseconds.
+            sleep(Duration::from_millis(3)).await;
         }
         ended
     }

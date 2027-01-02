@@ -739,6 +739,36 @@ after a crash they are behind by a third of a lease, and never in the transactio
 of its own, which holds up neither the heartbeat nor the job, and if it fails, one warning says so and the job goes on. A start that has
 ended is not written about any more, however late a call arrives.
 
+## Testing a job
+
+**R39. A test can let the process of a job die at every moment.** `testing::at_every_crash` runs a test once without a crash, and notes each
+call with which the job changes something in its store. Then it runs the test once more for each of them, and every time one thing
+goes wrong:
+- The process dies right before the call, or right after it, when the call has worked and nobody has heard the answer. It also dies while a
+  function works that is told whether its work may have been done before, which are those of `.run` and the ones that send: each
+  time that this function waits for something.
+- The database undoes a transaction at its end, and the same process does it once more (R19).
+- The start is asked to stop (R29): once it has a part, and in front of each save.
+
+After that the program is started again until it returns without an error, and then the test looks at what is there. A program that is not
+done after ten starts fails the test. So does a start that takes longer than a minute and twenty times as long as the one without a crash, or
+longer than ten seconds if the clock of the test is paused. And so does a test in which no job has done anything, because that says nothing.
+
+What dies does not clean up. Its functions are dropped where they are. Its transactions go away with them and not with a call, so the
+database undoes them. Its parts are not given back, and its start has no end. But nobody waits for a lease: those of the dead process are made so
+short that they are over at once. So the next start finds all of it as it would be some time later (R11, R13).
+
+A test that fails says which crash it was, in words such as `the process died right after the 3rd chunk of `load` was saved`, what the job has done in
+each start, and the number with which `at_crash` runs this one alone. The same job has the same numbers each time.
+
+The program is tested as it is, with any store. Every job belongs to the process that the program starts in its own task, or with
+`Job::spawn`. Of moments that only differ in the number of a chunk or a part ten are tried, with the first one and the last.
+
+`testing::chunks` runs steps in a run of their own, and there the process dies after so many chunks were saved. No other chunk is saved after that, also
+if several parts are worked on at the same time.
+
+All of this is behind the feature `testing`. A program that is built without it has nothing of it.
+
 ## What the engine cannot see
 
 - A writer that uses another connection than the transaction it was given. Its rows are not protected.

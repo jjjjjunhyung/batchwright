@@ -27,7 +27,7 @@ postgres = ["dep:sqlx"]
 # Keeps the runs in MongoDB. If the program turns on `openssl-tls` of the driver, that is used instead of rustls. A key that is a
 # document is another one if its fields lose their order (R35).
 mongodb = ["dep:mongodb", "serde_json/preserve_order"]
-# Tests whether a job goes on after a crash at any moment. For the tests of a program only.
+# Lets the process of a job die at every moment of a test. For the `dev-dependencies` of a program.
 testing = []
 
 [dependencies]
@@ -75,6 +75,14 @@ required-features = ["postgres", "mongodb"]
 [[test]]
 name = "documents"
 required-features = ["mongodb"]
+
+[[test]]
+name = "testing"
+required-features = ["testing"]
+
+[[test]]
+name = "crashes"
+required-features = ["postgres", "mongodb", "testing"]
 
 [[example]]
 name = "import_postgres"

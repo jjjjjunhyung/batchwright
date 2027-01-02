@@ -4,7 +4,9 @@ use batchwright::Doubt::{Record, Resend};
 use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{RunQuery, Store};
 use batchwright::testing::{Crash, Fake, at_crash, at_every_crash, chunks};
-use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, list};
+use batchwright::{
+    Counts, Cx, Error, ErrorKind, Job, Part, Report, Result, list, not_sent, passing,
+};
 use batchwright_testkit::around::{Around, Hook};
 use futures_util::FutureExt;
 use serde_json::json;
@@ -681,6 +683,139 @@ async fn r39_a_process_beside_the_one_that_dies_goes_on() {
     .await;
 }
 
+/// What a step of a random job does with its numbers.
+#[derive(Debug, Clone, Copy)]
+enum Does {
+    Write,
+    Tx,
+    Run,
+    SendAgain,
+    SendOneAgain,
+    SendOrRecord,
+    /// The numbers of each part are written by a step inside of it.
+    Parts,
+}
+
+/// Random jobs with one to three steps, each with its own numbers, where each function fails now and then.
+#[tokio::test(start_paused = true)]
+async fn r39_random_careful_jobs_pass() {
+    for seed in batchwright_testkit::random::seeds(30) {
+        let random = Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let pick = |end: u64| {
+            let next = random
+                .get()
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(1);
+            random.set(next);
+            (next >> 33) % end
+        };
+        let kinds = [
+            Does::Write,
+            Does::Tx,
+            Does::Run,
+            Does::SendAgain,
+            Does::SendOneAgain,
+            Does::SendOrRecord,
+            Does::Parts,
+        ];
+        let steps: Vec<_> = (0..1 + pick(3))
+            .map(|_| {
+                let does = kinds[pick(7) as usize];
+                (does, pick(6) as i64, 1 + pick(3) as usize, pick(3))
+            })
+            .collect();
+        at_every_crash(async |crash| {
+            let store = Memory::new();
+            let done: Vec<_> = steps.iter().map(|_| (Fake::new(), Cell::new(0))).collect();
+            let job = async |cx: In| {
+                for ((name, step), (rows, calls)) in steps.iter().enumerate().zip(&done) {
+                    let (does, numbers, size, fails) = *step;
+                    // Once in so many calls, if at all.
+                    let fails = || {
+                        calls.set(calls.get() + 1);
+                        match fails > 0 && calls.get() % (fails + 2) == 0 {
+                            true => Err(passing(not_sent("it is busy"))),
+                            false => Ok(()),
+                        }
+                    };
+                    let all = || (1..=numbers).collect::<Vec<i64>>();
+                    let write = async |tx: &mut MemoryTx, new: &[i64]| {
+                        fails()?;
+                        rows.write(tx, new).await
+                    };
+                    let send = async |new: &[i64], _| {
+                        fails()?;
+                        rows.send(new).await
+                    };
+                    let done = |_: Counts| ();
+                    let step = cx.step(name.to_string());
+                    let read =
+                        |step: batchwright::Step<MemoryTx>| step.read(list("numbers", all()));
+                    match does {
+                        Does::Write => done(read(step).chunks(size).write(write).await?),
+                        Does::Tx => step.tx(async |tx| write(tx, &all()).await).await?,
+                        Does::Run => {
+                            let run = async |again: bool| {
+                                for number in all() {
+                                    if !again || !rows.all().contains(&number) {
+                                        send(&[number], again).await?;
+                                    }
+                                }
+                                Ok(())
+                            };
+                            step.run(run).await?;
+                        }
+                        Does::SendAgain => done(read(step).chunks(size).send(Resend, send).await?),
+                        Does::SendOneAgain => {
+                            let one = async |new: &i64, again| send(&[*new], again).await;
+                            done(read(step).at_once(size).send_one(Resend, one).await?)
+                        }
+                        Does::SendOrRecord => {
+                            done(read(step).chunks(size).send(Record, send).await?)
+                        }
+                        Does::Parts => {
+                            let parts = async || {
+                                fails()?;
+                                Ok(all())
+                            };
+                            let each = async |part: Part<MemoryTx>, number: i64| {
+                                let new = part.step("load").read(list("numbers", vec![number]));
+                                new.write(write).await?;
+                                Ok(())
+                            };
+                            done(step.parts(parts).each(size, each).await?)
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let report = crash.run(async || start(&store, job).await).await?;
+            for ((name, step), (rows, _)) in steps.iter().enumerate().zip(&done) {
+                let (does, numbers, ..) = *step;
+                let (mut rows, expected) = (sorted(rows), (1..=numbers).collect::<Vec<i64>>());
+                match does {
+                    Does::SendAgain | Does::SendOneAgain => rows.dedup(),
+                    Does::SendOrRecord => {
+                        let rejects = store.rejects(report.run, 0, 100).await?.into_iter();
+                        let its = rejects.filter(|reject| reject.step == name.to_string());
+                        let its = its.filter_map(|reject| reject.position.as_i64());
+                        rows.extend(
+                            its.map(|index| index + 1)
+                                .filter(|n| !rows.contains(n))
+                                .collect::<Vec<_>>(),
+                        );
+                        rows.sort_unstable();
+                    }
+                    _ => {}
+                }
+                assert_eq!(rows, expected, "step {name} of seed {seed}: {steps:?}");
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
 // What such a test does.
 
 /// Everything that goes wrong in a small job, in the order in which it is tried. Nobody has to remember the words, but a moment that
@@ -1048,6 +1183,46 @@ async fn r39_a_crash_can_be_run_alone() {
         let what = format!("there are 13 crashes in this test, and none has the number {number}");
         assert_eq!(text, what);
     }
+}
+
+/// The job in the documentation, with the mistake that is shown there.
+#[tokio::test(start_paused = true)]
+async fn r39_the_documentation_shows_a_real_text() {
+    const PAGE: &str = include_str!("../src/testing.rs");
+    let test = async |crash: Crash, is_careful: bool| {
+        let (store, orders, mails) = (Memory::new(), Fake::new(), Fake::new());
+        let job = async |cx: In| {
+            load(&cx, &orders).await?;
+            let mail = async |again| match is_careful && again && !mails.all().is_empty() {
+                true => Ok(()),
+                false => mails.send(&["there are new orders"]).await,
+            };
+            cx.step("mail").run(mail).await?;
+            Ok(())
+        };
+        let _ = crash.run(async || start(&store, job).await).await?;
+        assert_eq!(mails.all().len(), 1);
+        Ok(())
+    };
+    let careful = at_every_crash(async |crash| test(crash, true).await).await;
+    assert!(
+        PAGE.contains(&format!("//! That are {careful} crashes, ")),
+        "{careful}"
+    );
+
+    let text = found(async |crash| test(crash, false).await).await;
+    let shown = PAGE
+        .split("```")
+        .find_map(|block| block.strip_prefix("text\n//! "));
+    let shown = shown.expect("there is no text").trim_end_matches("//! ");
+    let shown = shown.replace("\n//! ", "\n").replace("\n//!", "\n");
+    for (real, line) in text.lines().zip(shown.lines()) {
+        // The first start has done so much that the page leaves it out.
+        if line != "  1st start: .." {
+            assert_eq!(real, line, "{text}");
+        }
+    }
+    assert_eq!(text.lines().count(), shown.trim_end().lines().count());
 }
 
 /// Of a start that has done much only the beginning and the end are shown, and starts that are like each other only once.

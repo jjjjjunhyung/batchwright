@@ -78,13 +78,12 @@ impl<Tx: Send + 'static> Watched<Tx> {
 impl<Tx: Send + 'static> Leases for Watched<Tx> {
     fn run_out(&self) -> Fut<'_, ()> {
         Box::pin(async {
-            let owners = lock(&self.owners)
-                .keys()
-                .map(|owner| (*owner, Duration::ZERO))
-                .collect::<Vec<_>>();
-            // A save that was cut off can still lock a lease, and then the heartbeat passes over it. That is over in a moment.
+            // A last heartbeat, with the shortest time that every store can count.
+            let soon = Duration::from_millis(1);
+            let owners: Vec<_> = lock(&self.owners).keys().map(|its| (*its, soon)).collect();
+            // Twice, because it passes over a lease that is locked. A save that was cut off can do that for another moment.
             for _ in 0..2 {
-                let beat = self.store.beat(self.start, Duration::ZERO, &owners);
+                let beat = self.store.beat(self.start, soon, &owners);
                 let _ = timeout(Duration::from_secs(10), beat).await;
             }
         })

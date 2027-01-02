@@ -59,6 +59,8 @@
 //! - `csv`, on by default: reads files with delimiters, and those whose columns have a fixed width. The other formats need no
 //!   feature.
 //! - `signal`, on by default: [`Job::stop_on_signals`].
+//! - `testing`: the module of this name, which lets the process of a job die at every moment of a test. It is for the tests of a program,
+//!   so it belongs to the `dev-dependencies`.
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
 //! repository, each with a number.
