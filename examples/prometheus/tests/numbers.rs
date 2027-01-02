@@ -58,20 +58,28 @@ async fn the_numbers_are_there_after_the_job() {
     // What is in both places after a start.
     let told = async || {
         let pushed = reqwest::get(format!("{gateway}/metrics")).await.unwrap();
-        let pushed = pushed.text().await.unwrap();
-        [std::fs::read_to_string(&metrics).unwrap(), pushed]
+        let both = [
+            std::fs::read_to_string(&metrics).unwrap(),
+            pushed.text().await.unwrap(),
+        ];
+        // The key of a run is no label, or each night would make new time series.
+        assert!(both.iter().all(|text| !text.contains("night")), "{both:?}");
+        both
     };
     // Without a completed run there is no time of one, and the alarm asks for that as well.
-    run(&mut load(&late, "1")).await.with(1);
+    run(&mut load(&late, "night 1")).await.with(1);
     for text in told().await {
         assert!(!text.contains("batch_last_completed"), "{text}");
     }
 
     let there = async || db.number("select count(*) from orders").await;
-    signal("KILL", &mut load(&orders, "2"), async || there().await > 0).await;
+    signal("KILL", &mut load(&orders, "night 2"), async || {
+        there().await > 0
+    })
+    .await;
     let before = there().await;
     assert!(before < ALL - 5, "that was too late");
-    run(&mut load(&orders, "2")).await.with(0);
+    run(&mut load(&orders, "night 2")).await.with(0);
     assert_eq!(there().await, ALL - 5);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     for text in told().await {
@@ -83,7 +91,7 @@ async fn the_numbers_are_there_after_the_job() {
     }
 
     // One that fails still has to say when the last good one was.
-    run(&mut load("no such file", "3")).await.with(1);
+    run(&mut load("no such file", "night 3")).await.with(1);
     for text in told().await {
         assert_eq!(completed(&text), [ALL, ALL - 5, 5, 0]);
         assert_eq!(written(&text), 0);
@@ -91,7 +99,7 @@ async fn the_numbers_are_there_after_the_job() {
 
     // The first run has begun before the others, and is completed after them.
     std::fs::write(&late, "id,customer,amount\n-1,Kim,7\n").unwrap();
-    run(&mut load(&late, "1")).await.with(0);
+    run(&mut load(&late, "night 1")).await.with(0);
     for text in told().await {
         assert_eq!(completed(&text), [1, 1, 0, 0]);
     }
