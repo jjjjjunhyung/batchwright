@@ -84,7 +84,8 @@ reason, and does not begin it anew. A step that is done stays as it is, and so d
 
 **R5. A start ends as completed, stopped, failed or refused, or it vanished.** A run is open until it is
 completed or abandoned. A failed or stopped run is carried on by the next start. A start is refused if the run was begun with other
-parameters (R3) or was given up. It has done nothing then, so whoever looks for work that went wrong does not find it.
+parameters (R3) or was given up, or if the starts before it came to nothing (R37). It has done nothing then, so whoever looks for work
+that went wrong does not find it.
 - *Abandon* gives an open run up. Its owners cannot save anything from then on, and every later start is
   refused. If one of them is just saving, abandon waits for that, at most for as long as its lease (R15). If the
   call itself fails half way, it can be made again. No start works in a later round before all of it is done.
@@ -98,6 +99,17 @@ as failed, with the text of the panic. Once that is noted the first panic goes o
 come to the step once more, and now that is done, or the job goes on without the step. Then a warning says that there was one. Nor
 does it go on after the wish to stop (R29), because the error of the start says what went wrong. In a program that is built with
 `panic = "abort"` the process vanishes at the panic.
+
+**R37. A run whose starts come to nothing is given up, if the job wants that.** `Job::max_starts(n)` is a limit for starts that have
+failed or vanished one after the other, while nothing was saved for any part since the first of them began. Once there are so many, a
+start with this setting is refused (R5) before it calls a function of the job, with an error of the kind `GivenUp` that says why the last
+one has failed. The same happens to every later one, until somebody calls `unblock`. From then on the count begins anew.
+
+The last start is looked at first. Those that were stopped or refused say nothing about the job, so they are passed over. So are those
+that still count as alive: one that died a moment ago counts once its lease is over, and until then others can begin. Each process is a
+start, and one that joins others is asked like any other. Those others go on if it is refused. Whatever is saved counts, by any start and
+also inside of a part, and only that: what a start has written into the history (R38) is no save. A run that is completed is not asked, and
+a new round has no starts yet. Version 0.1.0 does not note when it has unblocked a run, so this does not count.
 
 **R6. The tables carry a version.** Older tables are brought up to date by `prepare`, never by a start.
 A start refuses tables that are missing, older or newer than it knows.
@@ -622,7 +634,7 @@ Another one within a second counts as the same, because some programs send each 
 ## No silent settings
 
 **R30. A setting is followed or refused.** The same goes for what somebody asks for who looks at the runs: all of it holds for each
-run in the answer. Refused are `chunks(0)`, `at_once(0)`, `tries(0)`, `or_after(0)` and `stop_within(0)`, `at_once`
+run in the answer. Refused are `max_starts(0)`, `chunks(0)`, `at_once(0)`, `tries(0)`, `or_after(0)` and `stop_within(0)`, `at_once`
 where no function gets a single item, as those of `map`, `filter_map` and `send_one` do, `tries` where no function has a
 result for each item, `tries` that with all pauses between them do not fit into the `stall_limit`, `max_in_doubt` with
 `Doubt::Resend` or where nothing is sent, a `max_reject_share` that is not between 0 and 1, `keep_rejected` in front of
@@ -647,9 +659,10 @@ before `.write` and before `.send`. To read nothing ahead (`ahead(0)`) and to co
 **R31. An error names its step and says who failed.** Its kind is `Function` if a function of the job returned it, and
 `Database` if the database refused a call of the engine or has lost something. It is `Unavailable` if the database could
 not be reached, did not answer in time, or said all the time that the same can work later (R19), no matter whether the
-engine has asked it or a function of the job. A part is named with its step, and if a step runs another job, both steps
-are named. The whole chain of reasons is kept, down to the words of the database. The error of the start has all of it,
-and the row of the start its first 4,000 characters.
+engine has asked it or a function of the job. An address of a database that cannot be read is a mistake of the program
+(`Misuse`). A part is named with its step, and if a step runs another job, both steps are named. The whole chain of
+reasons is kept, down to the words of the database. The error of the start has all of it, and the row of the start its
+first 4,000 characters.
 
 Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
 text before it is stored or logged. The error that the start returns stays as it is. `Job::mask_data` changes the data itself before
@@ -708,7 +721,10 @@ A start asks the database for a sign of life every few seconds. So the first of 
 it has gone away, also if only a function of the job works, which the engine cannot look into. A function that keeps the thread for itself
 is not taken for a database that does not answer.
 
-The report of a start has the counts of each step, how long this start was in it, and where the time went (R38).
+The report of a start has the counts of each step, how long this start was in it, and where the time went (R38). It also has the numbers
+of the whole run, over all its starts and processes: what was read and written, what was set aside or is in doubt, and how many steps have
+no result. `is_clean` says that nothing of the last three was left. They are those that the run has from the moment of its end (R33), so
+no other question is asked for them, and a start that finds the run completed reports the same.
 
 **R33. Whoever looks at a run changes nothing.** `find`, `runs`, `starts`, `steps` and `rejects` read what is saved, and hold
 nobody up. Whether a process is alive is judged by its last heartbeat and its lease.
@@ -717,6 +733,9 @@ A run that somebody works on says so, whatever became of the start that began la
 of these it shows the one that was heard of last. Only if there is none it shows the one that began last. What the starts of a
 run have read and written, what was set aside or is in doubt, and how many steps have no result (R4) is added up when
 somebody asks. A run that is completed has these numbers from the moment of its end, so nobody has to add them up any more.
+
+Nobody has worked on a run because a start of it was refused (R5). So it counts as idle (`idle`) also if a scheduler tries it every minute.
+Whatever depends on the time, such as how long ago something was, goes by the clock of the database.
 
 `delete` only takes runs that have ended, with everything about them. A start with the same key does its work again after
 that, in a run with another number.
@@ -738,6 +757,28 @@ before the start came to it has no row. The rows are written with the heartbeat,
 after a crash they are behind by a third of a lease, and never in the transaction of a chunk. Nothing depends on them: this is a call
 of its own, which holds up neither the heartbeat nor the job, and if it fails, one warning says so and the job goes on. A start that has
 ended is not written about any more, however late a call arrives.
+
+**R40. What an operator asks and does is a command.** `operate::operate` gives a program the same commands for every store, and the program
+`batchwright` has them for everybody else. `runs`, `show`, `rejects` and `check` only look (R33). `show` alone has the answer to what has
+happened in the night: how the run stands and why, which steps have failed and why, what was set aside, what each start has done, where
+its time went, and what somebody can do now.
+
+`check` is for an alarm. It ends with 0 if all is well, and with 2 if something is not. Then it names each run with what is wrong with it: a
+job of which no run was completed in time (`--late`), also if it was never started, a run that nobody goes on with (`--idle`), and one that
+was completed although something was left out (`--unclean`). Every command ends with 1 if the database does not answer or refuses it, and
+with 64 if the arguments are wrong. A `check` that is not told what to look for is wrong as well, or an alarm would be silent for ever.
+
+`abandon`, `again`, `drop-step` and `delete` cannot be undone. Without `--yes` they say what they would do, do nothing and end with 64.
+
+With `--json` the output is one object in each line. In all versions 1.x its fields keep their names and what they mean, and only new ones
+come. The words without it can change.
+
+Keys, errors and positions can come from outside. No character of them reaches a terminal that would obey it. If nobody reads the output to
+its end, as with `| head`, the command ends and nothing is wrong.
+
+The program `batchwright` shows the password of an address nowhere, also not in the error about an address that it cannot read. It refuses an
+address of PostgreSQL on another computer that does not say whether to use TLS (`sslmode`), because the driver would go on without it and
+not say so.
 
 ## What the engine cannot see
 

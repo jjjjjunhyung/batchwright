@@ -39,7 +39,10 @@ NEEDS = {
     "batchwright::rows": "BATCHWRIGHT_PG",
     "batchwright::mongodb": "BATCHWRIGHT_MONGODB",
     "batchwright::documents": "BATCHWRIGHT_MONGODB",
+    "batchwright::cli": "BATCHWRIGHT_PG",
 }
+# The tests that are beside the code, and not in a file of their own.
+BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
 # The features these tests need. The other database is left out, because everything is built again for each change.
 FEATURES = {"postgres": "postgres", "spawn": "postgres", "rows": "postgres", "mongodb": "mongodb", "documents": "mongodb"}
 # Longer than any test takes. A change that makes one hang is noticed, too.
@@ -64,7 +67,7 @@ def run(command, place):
 def test(place, crate, target, names):
     """Runs these tests in a copy. Returns whether they passed, or `None` if they cannot be run, and the output."""
     features = ["--features", FEATURES[target]] if target in FEATURES else ["--all-features"]
-    command = ["cargo", "test", "--quiet", "-p", crate, *features, *(["--lib"] if target == "lib" else ["--test", target])]
+    command = ["cargo", "test", "--quiet", "-p", crate, *features, *BESIDE.get(target, ["--test", target])]
     # The build has no time limit.
     build = subprocess.run([*command, "--no-run"], cwd=place, capture_output=True, text=True)
     if build.returncode:

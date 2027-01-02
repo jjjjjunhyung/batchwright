@@ -32,7 +32,7 @@ test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
 rule = 'R30'
 what = 'Memory: a run without the result of a step counts as clean'
 file = 'crates/batchwright/src/memory.rs'
-find = 'self.rejects.is_empty() && self.left_out() == 0;'
+find = '(self.rejects.is_empty() && self.left_out() == 0);'
 replace = 'self.rejects.is_empty();'
 test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'
 
@@ -127,3 +127,35 @@ file = 'crates/batchwright/src/memory.rs'
 find = 'claim.settings.clone_from(&row.settings);'
 replace = 'claim.settings = None;'
 test = 'batchwright-testkit::memory::r16_every_field_of_a_save_comes_back'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: the end of a run does not say what was done in it'
+file = 'crates/batchwright/src/memory.rs'
+find = 'Ending::Completed(_) => Finished::Completed(run.totals()),'
+replace = 'Ending::Completed(_) => Finished::Completed(Totals::default()),'
+test = 'batchwright-testkit::memory::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: whoever opens a run that is completed does not hear what was done in it'
+file = 'crates/batchwright/src/memory.rs'
+find = 'State::Completed(_) => found.totals(),'
+replace = 'State::Completed(_) => Totals::default(),'
+test = 'batchwright-testkit::memory::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'Memory: a start that was refused has worked'
+file = 'crates/batchwright/src/memory.rs'
+find = '.filter(|s| s.ending != Some("refused"))'
+replace = '.filter(|s| s.ending != Some(""))'
+test = 'batchwright-testkit::memory::r33_a_start_that_was_refused_is_no_work_on_a_run'
+
+[[change]]
+rule = 'R30'
+what = 'Memory: a run that was completed long ago is among the last ones'
+file = 'crates/batchwright/src/memory.rs'
+find = 'ended.at.elapsed() <= time'
+replace = 'ended.at.elapsed() <= time.max(Duration::from_secs(900))'
+test = 'batchwright-testkit::memory::r30_what_an_operator_asks_for_is_followed'

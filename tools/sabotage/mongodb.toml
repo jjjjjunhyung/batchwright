@@ -801,11 +801,11 @@ what = 'MongoDB: the end of a start removes the number of a transaction that is 
 file = 'crates/batchwright/src/mongodb.rs'
 find = '''
 self.of("lease").update_many(mine, nobody()).await?;
-            Ok(vec![])
+            Ok(finished)
 '''
 replace = '''
 self.of("lease").update_many(mine, doc! { "$set": { "owner": 0_i64 }, "$unset": { "session": "" } }).await?;
-            Ok(vec![])
+            Ok(finished)
 '''
 test = 'batchwright::mongodb::r15_a_transaction_that_was_left_open_is_in_nobodys_way'
 
@@ -927,8 +927,8 @@ test = 'batchwright::mongodb::r15_a_part_waits_for_its_turn_if_all_connections_a
 rule = 'R15'
 what = 'MongoDB: the leases of a run stay if it was completed by somebody who died after that'
 file = 'crates/batchwright/src/mongodb.rs'
-find = 'Ok("completed") => break,'
-replace = 'Ok("completed") => return Ok(vec![]),'
+find = 'Ok("completed") => break self.totals_of(session, &found).await?,'
+replace = 'Ok("completed") => return Ok(Finished::Completed(self.totals_of(session, &found).await?)),'
 test = 'batchwright::mongodb::r7_no_lease_is_left_of_a_completed_run'
 
 [[change]]
@@ -1707,3 +1707,69 @@ file = 'crates/batchwright/src/mongodb.rs'
 find = '            let at_work = self.with(&self.own, "start").find_one(at_work).await?;'
 replace = '            let at_work = self.of("start").find_one(at_work).await?;'
 test = 'batchwright::mongodb::r38_a_note_needs_no_connection_of_the_job'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: the end of a run does not say what was done in it'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'Ok(Finished::Completed(totals))'
+replace = 'Ok(Finished::Completed(Totals { left_out: totals.left_out, ..Totals::default() }))'
+test = 'batchwright::mongodb::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: whoever opens a run that is completed does not hear what was done in it'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'totals = self.totals_of(&mut session, &run).await?;'
+replace = 'totals.left_out = self.totals_of(&mut session, &run).await?.left_out;'
+test = 'batchwright::mongodb::r33_the_end_of_a_run_says_what_was_done_in_it'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: a start that was refused has worked'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"ending": { "$ne": "refused" }, '
+replace = ''
+test = 'batchwright::mongodb::r33_a_start_that_was_refused_is_no_work_on_a_run'
+
+[[change]]
+rule = 'R33'
+what = 'MongoDB: it is an hour later than the database says'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'time(&hello.selection_criteria(primary()).await?, "localTime")'
+replace = 'time(&hello.selection_criteria(primary()).await?, "localTime").map(|now| now + Duration::from_secs(3600))'
+test = 'batchwright::mongodb::r33_the_database_says_what_time_it_is'
+
+[[change]]
+rule = 'R30'
+what = 'MongoDB: a run that was completed long ago is among the last ones'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'doc! { "$gte": ["$ended_at", ago(time)?] }'
+replace = 'doc! { "$gte": ["$ended_at", ago(time + Duration::from_secs(30_000))?] }'
+test = 'batchwright::mongodb::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R30'
+what = 'MongoDB: a run that 0.1.0 has completed is clean'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+                is_unclean.push(doc! { "rejected": null });
+'''
+replace = ''
+test = 'batchwright::mongodb::r30_what_an_operator_asks_for_is_followed'
+
+[[change]]
+rule = 'R13'
+what = 'MongoDB: nobody can see when a run was unblocked'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'unblocked_at: time(run, "unblocked_at").ok(),'
+replace = 'unblocked_at: None,'
+test = 'batchwright::mongodb::r13_whoever_looks_at_a_run_sees_when_it_was_unblocked'
+
+[[change]]
+rule = 'R31'
+what = 'MongoDB: an address that is none looks like an error of the database'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'ErrorKindOf::InvalidArgument { .. } => unreadable(e),'
+replace = 'ErrorKindOf::InvalidArgument { .. } => e.into(),'
+test = 'batchwright::mongodb::r31_an_address_that_is_none_is_refused'

@@ -20,8 +20,8 @@ test = 'batchwright-testkit::runs::r1_another_key_or_another_name_is_another_run
 rule = 'R2'
 what = 'a start does not say that the run was completed before'
 file = 'crates/batchwright/src/job.rs'
-find = 'already_completed: true'
-replace = 'already_completed: false'
+find = 'report.already_completed = true;'
+replace = 'report.already_completed = false;'
 test = 'batchwright-testkit::runs::r2_a_start_of_a_completed_run_does_nothing_and_returns_its_value'
 
 [[change]]
@@ -102,8 +102,8 @@ test = 'batchwright-testkit::runs::r3_parameters_that_cannot_be_kept_are_refused
 rule = 'R4'
 what = 'nobody looks at the steps that are not done'
 file = 'crates/batchwright/src/job.rs'
-find = 'Ok(undone) if undone.is_empty() => {}'
-replace = 'Ok(undone) if undone.len() < 100 => {}'
+find = 'Ok(Finished::Ended) => {}'
+replace = 'Ok(Finished::Ended | Finished::Undone(_)) => {}'
 test = 'batchwright-testkit::runs::r4_a_run_is_not_completed_when_the_job_swallows_the_error_of_a_step'
 
 [[change]]
@@ -437,3 +437,103 @@ file = 'crates/batchwright/src/job.rs'
 find = '("key", &key, &shown_key)'
 replace = '("key", &key, &key)'
 test = 'batchwright-testkit::starts::r31_a_key_that_is_refused_is_not_shown'
+
+[[change]]
+rule = 'R37'
+what = 'a run is started for ever'
+file = 'crates/batchwright/src/job.rs'
+find = 'if last.len() < enough {'
+replace = 'if !last.is_empty() {'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'a start is refused although each one gets further'
+file = 'crates/batchwright/src/job.rs'
+find = 'in_vain(&starts, saved.chain(unblocked).max())'
+replace = 'in_vain(&starts, saved.take(0).chain(unblocked).max())'
+test = 'batchwright-testkit::max_starts::r37_whatever_is_saved_begins_the_count_anew'
+
+[[change]]
+rule = 'R37'
+what = 'nobody can have a run that was given up started again'
+file = 'crates/batchwright/src/job.rs'
+find = 'in_vain(&starts, saved.chain(unblocked).max())'
+replace = 'in_vain(&starts, saved.chain(unblocked.filter(|_| false)).max())'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were refused hide those that came to nothing'
+file = 'crates/batchwright/src/job.rs'
+find = 'some = some.saturating_mul(10);'
+replace = 'return Ok(None);'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'a start that was frozen counts itself'
+file = 'crates/batchwright/src/job.rs'
+find = 'starts.retain(|start| start.start != self.start);'
+replace = 'starts.retain(|_| true);'
+test = 'batchwright-testkit::max_starts::r37_a_start_does_not_count_itself'
+
+[[change]]
+rule = 'R37'
+what = 'a job with a thread of its own has no limit'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+                within,
+                max_starts,
+                seed,
+            };'''
+replace = '''
+                within,
+                max_starts: max_starts.filter(|_| false),
+                seed,
+            };'''
+test = 'batchwright-testkit::max_starts::r37_a_job_beside_other_work_is_refused_as_well'
+
+[[change]]
+rule = 'R37'
+what = 'the error does not say why the last start has failed'
+file = 'crates/batchwright/src/job.rs'
+find = 'Error::new(ErrorKind::GivenUp, what).because(why)'
+replace = 'Error::new(ErrorKind::GivenUp, what + &why[..0])'
+test = 'batchwright-testkit::max_starts::r37_a_start_is_refused_after_so_many_that_came_to_nothing'
+
+[[change]]
+rule = 'R37'
+what = 'the error shows the key as it is'
+file = 'crates/batchwright/src/job.rs'
+find = '''
+shown(&self.mask_data, &self.key),
+            self.job'''
+replace = '''
+self.key,
+            self.job'''
+test = 'batchwright-testkit::max_starts::r37_the_error_shows_what_the_job_allows'
+
+[[change]]
+rule = 'R30'
+what = 'a job that never begins is taken'
+file = 'crates/batchwright/src/job.rs'
+find = 'if max_starts == Some(0) {'
+replace = 'if max_starts == Some(u32::MAX) {'
+test = 'batchwright-testkit::max_starts::r30_a_limit_of_no_starts_is_refused'
+
+[[change]]
+rule = 'R33'
+what = 'the report of the start that completes a run has no numbers'
+file = 'crates/batchwright/src/job.rs'
+find = 'Ok(Finished::Completed(all)) => totals = all,'
+replace = 'Ok(Finished::Completed(_)) => {}'
+test = 'batchwright-testkit::report::r33_the_report_has_what_was_done_in_the_whole_run'
+
+[[change]]
+rule = 'R33'
+what = 'the report of a start that finds the run completed has no numbers'
+file = 'crates/batchwright/src/job.rs'
+find = 'Report::new(shared.run, value, steps, opened.totals)'
+replace = 'Report::new(shared.run, value, steps, Totals::default())'
+test = 'batchwright-testkit::report::r33_the_report_has_what_was_done_in_the_whole_run'

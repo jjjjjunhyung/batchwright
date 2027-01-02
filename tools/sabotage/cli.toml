@@ -1,0 +1,65 @@
+# Changes to bin/batchwright.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R40'
+what = 'the password of an address is shown'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'text.replace(&password, "***")'
+replace = 'text.replace(&password, &password)'
+test = 'batchwright::bins::tests::r40_nobody_sees_the_password'
+
+[[change]]
+rule = 'R40'
+what = 'a password that is written with a `%` is shown as it is meant'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = '.flat_map(|password| [password.to_owned(), decoded(password)])'
+replace = '.map(str::to_owned)'
+test = 'batchwright::bins::tests::r40_nobody_sees_the_password'
+
+[[change]]
+rule = 'R40'
+what = 'the error about an address that cannot be read has a piece of its password'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'Err(e) if !has_password => Err'
+replace = 'Err(e) if !has_password || true => Err'
+test = 'batchwright::bins::tests::r40_nobody_sees_the_password'
+
+[[change]]
+rule = 'R40'
+what = 'a piece of the password is taken for the name of the database'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'Ok(parsed) if !is_odd => Ok(parsed),'
+replace = 'Ok(parsed) if !is_odd || true => Ok(parsed),'
+test = 'batchwright::bins::tests::r40_nobody_sees_the_password'
+
+[[change]]
+rule = 'R40'
+what = 'nobody hears that the way to another computer is open to everybody'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'if !is_on_this_computer(address, &options) && !says_whether_tls(address) {'
+replace = 'if address.is_empty() && !is_on_this_computer(address, &options) && !says_whether_tls(address) {'
+test = 'batchwright::cli::r40_wrong_arguments_need_no_database'
+
+[[change]]
+rule = 'R40'
+what = 'an address of another computer looks like one of this computer'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'name == "hostaddr"'
+replace = 'name == "host_addr"'
+test = 'batchwright::bins::tests::r40_an_address_of_another_computer_says_whether_it_wants_tls'
+
+[[change]]
+rule = 'R40'
+what = 'wrong arguments look like an error of the database'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'Err(Trouble::Wrong(what)) => (what, 64),'
+replace = 'Err(Trouble::Wrong(what)) => (what, 1),'
+test = 'batchwright::cli::r40_wrong_arguments_need_no_database'
+
+[[change]]
+rule = 'R40'
+what = 'the program looks into the wrong schema'
+file = 'crates/batchwright/src/bin/batchwright.rs'
+find = 'Some(schema) => store.schema(schema),'
+replace = 'Some(_) => store,'
+test = 'batchwright::cli::r40_the_program_shows_runs_in_postgresql'

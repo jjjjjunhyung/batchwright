@@ -59,3 +59,27 @@ file = 'crates/batchwright/src/chunk/flow.rs'
 find = 'check_note(note).map_err(|e| self.error(e.kind(), e.to_string()))?;'
 replace = 'let _ = check_note(note);'
 test = 'batchwright-testkit::forms::r6_a_note_of_a_newer_version_is_left_alone'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were refused count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some("refused" | "stopped")'
+replace = 'Some("stopped")'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'starts that were stopped count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = 'Some("refused" | "stopped")'
+replace = 'Some("refused")'
+test = 'batchwright-testkit::max_starts::r37_starts_that_were_stopped_or_refused_do_not_count'
+
+[[change]]
+rule = 'R37'
+what = 'starts that are still at work count as some that came to nothing'
+file = 'crates/batchwright/src/store.rs'
+find = '!start.is_alive && !matches!(start.ending'
+replace = '!matches!(start.ending'
+test = 'batchwright-testkit::max_starts::r37_starts_that_vanish_count_once_their_lease_is_over'
