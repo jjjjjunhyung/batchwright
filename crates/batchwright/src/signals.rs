@@ -5,13 +5,13 @@ pub(crate) use own::Signals;
 #[cfg(feature = "signal")]
 mod own {
     use crate::error::{Error, ErrorKind};
+    use crate::log::warn;
     use crate::shared::lock;
     use std::io;
     use std::sync::{LazyLock, Mutex, OnceLock, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
     use tokio::sync::watch;
-    use tracing::warn;
 
     /// What the signals of this program have asked for.
     #[derive(Default)]

@@ -6,6 +6,7 @@ use super::{
     Gap, LONGEST, MARK, OpenFile, Opened, Placed, SourceFile, can_hide_rows, every_format,
 };
 use crate::error::{BoxError, Error, ErrorKind, Result};
+use crate::log::{info, warn};
 use crate::shared::names;
 use crate::source::{Reader, Record, Source};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
@@ -16,7 +17,6 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::path::Path;
-use tracing::{info, warn};
 
 /// Reads the rows of a delimited file with a header.
 ///

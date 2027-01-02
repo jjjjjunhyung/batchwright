@@ -5,6 +5,7 @@ use crate::error::{
     BoxError, Error, ErrorKind, Panicked, Result, Said, causes, chain, find, find_own, has,
     or_why_not,
 };
+use crate::log::{Instrument, debug, info, warn};
 use crate::progress::{Phase, Tally, Watch};
 use crate::steps::Steps;
 use crate::store::{Cause, Claim, Fut, Room, StepId, StepInfo, Store, Take};
@@ -27,7 +28,6 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
-use tracing::{Instrument, debug, info, warn};
 
 /// A part, by the name of its step and its number.
 pub(crate) type Which = (Arc<str>, i32);
@@ -94,6 +94,9 @@ pub(crate) struct Shared<Tx: Send + 'static> {
     /// The first thing the program asked for that cannot be done.
     misused: Mutex<Option<String>>,
     pub steps: Arc<Steps>,
+    /// How long the parts of each step at the top have waited for connections, all together, and nothing any more once somebody was told of
+    /// it (R32).
+    pub waited: Mutex<HashMap<Arc<str>, Option<Duration>>>,
     /// The parts this start owns, by owner number.
     pub owned: Mutex<HashMap<i64, Arc<Ownership>>>,
     /// The files that this start writes, and which step or part writes each (R34).
@@ -519,6 +522,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             silent: Mutex::default(),
             misused: Mutex::default(),
             steps: Arc::default(),
+            waited: Mutex::default(),
             owned: Mutex::default(),
             files: Mutex::default(),
             over: Flag::default(),
@@ -1193,6 +1197,8 @@ const NO_ANSWER: [&str; 2] = [
 
 /// After this time somebody who watches the job hears that a call has no answer yet.
 const LONG_FOR_A_CALL: Duration = Duration::from_secs(5);
+/// The same if functions have waited so long for a connection, all of one step together.
+pub(crate) const LONG_FOR_A_CONNECTION: Duration = Duration::from_secs(5);
 /// A start asks for a sign of life so long after the last one. Together with the time above this is less than 10 seconds.
 const ASKS_AFTER: Duration = Duration::from_secs(4);
 

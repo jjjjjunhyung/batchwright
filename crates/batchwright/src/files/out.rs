@@ -6,6 +6,7 @@
 
 use super::PIECE;
 use crate::error::{Error, ErrorKind, Result};
+use crate::log::debug;
 use crate::shared::random;
 use crate::source::Fingerprint;
 use crate::store::{Claim, Counts, Fut};
@@ -22,7 +23,6 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
-use tracing::debug;
 
 /// A file that a step writes, for [`Reading::write_to`](crate::Reading::write_to).
 ///

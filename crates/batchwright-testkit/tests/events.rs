@@ -2,7 +2,7 @@
 
 use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{Cause, Fut, Store};
-use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, list, passing};
+use batchwright::{Cx, Error, ErrorKind, Job, Part, Report, Result, csv, list, passing};
 use batchwright_testkit::around::{Around, Hook, Silence};
 use batchwright_testkit::events::Events;
 use batchwright_testkit::process::{Fault, Process};
@@ -11,6 +11,7 @@ use batchwright_testkit::sim::{Sim, SimTx};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -118,30 +119,87 @@ async fn r32_a_start_says_why_it_waits() {
     );
 }
 
-/// The first part has the only connection.
+/// There is one connection, and several parts work at the same time. That each of them waits for a moment is said on the lowest level only.
+/// Once the parts of a step have waited for 5 seconds in all, somebody hears why it takes so long, and what to do about it.
 #[tokio::test(start_paused = true)]
 async fn r32_a_start_says_that_it_waits_for_a_connection() {
-    let events = Events::new();
-    let sim = Sim::new(1);
-    sim.set_rooms(1);
-    let work = async |cx: Cx<SimTx>| {
-        let parts = cx.step("load").parts(async || Ok(vec![1, 2]));
-        let each = async |part: Part<SimTx>, n: i64| {
-            let work = async |tx: &mut SimTx| {
-                sleep(Duration::from_secs(5)).await;
-                tx.insert("rows", n, "").await
+    // How long the function works with each chunk of a part, how many chunks the two parts have, and when somebody hears of it.
+    for (seconds, chunks, heard_after) in [(1, 2, None), (1, 20, Some(4..9)), (60, 2, Some(5..6))] {
+        let (events, sim) = (Events::new(), Sim::new(1));
+        sim.set_rooms(1);
+        let job = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let parts = cx.step("load").parts(async || Ok(vec![0, 1]));
+                let each = async |part: Part<SimTx>, _: i64| {
+                    let numbers = part.read(p.numbers(1..=chunks)).chunks(1);
+                    let write = async |_: &mut SimTx, _: &[i64]| {
+                        sleep(Duration::from_secs(seconds)).await;
+                        Ok(())
+                    };
+                    numbers.write(write).await?;
+                    Ok(())
+                };
+                parts.each(2, each).await?;
+                Ok(())
             };
-            Ok(part.tx(work).await?)
+            // So that no function is cut off because its transaction is silent.
+            let job = Job::new("job", "1").lease(Duration::from_secs(600));
+            p.job(job, work).await
         };
-        Ok(parts.each(2, each).await?)
+        sim.process("a").start(job).await.completed();
+        let waits = events.with("DEBUG waits for a connection, because other functions");
+        assert!(waits[0].ends_with("step=load part=1"), "{waits:?}");
+        let waits = "INFO waits for a connection, because other functions work with all of them. `max_transactions` of the store lets \
+                     more of them do that, in MongoDB `maxPoolSize` in the address step=load part=";
+        let when = events.when(waits);
+        let Some(heard_after) = heard_after else {
+            assert!(when.is_empty(), "{when:?}");
+            continue;
+        };
+        assert!(
+            when.len() == 1 && heard_after.contains(&(when[0] / 1000)),
+            "{when:?}"
+        );
+    }
+}
+
+/// There can be thousands of parts with steps of their own, and it is the same reason for all of them. Another step at the top says it again.
+#[tokio::test(start_paused = true)]
+async fn r32_a_start_says_once_for_each_step_that_it_waits_for_a_connection() {
+    let (events, sim) = (Events::new(), Sim::new(1));
+    sim.set_rooms(1);
+    let job = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let slow = async |_: &mut SimTx| {
+                sleep(Duration::from_secs(20)).await;
+                Ok(())
+            };
+            let parts = cx.step("files").parts(async || Ok(vec![0, 1, 2]));
+            let each = async |part: Part<SimTx>, _: i64| {
+                part.step("load").tx(slow).await?;
+                part.step("sum").tx(slow).await?;
+                Ok(())
+            };
+            parts.each(3, each).await?;
+            let parts = cx.step("mails").parts(async || Ok(vec![0, 1, 2]));
+            parts
+                .each(3, async |part: Part<SimTx>, _: i64| {
+                    Ok(part.tx(slow).await?)
+                })
+                .await?;
+            // The only one, so it does not wait.
+            cx.step("last").tx(slow).await?;
+            Ok(())
+        };
+        p.job(Job::new("job", "1"), work).await
     };
-    let a = sim.process("a");
-    let job = async |p: Process| p.job(Job::new("job", "1"), work).await;
-    a.start(job).await.completed();
-    let waits = events.with("waits for a connection");
-    assert_eq!(waits.len(), 1, "{waits:?}");
-    assert!(waits[0].starts_with("DEBUG"), "{waits:?}");
-    assert!(waits[0].contains("step=load part=1"), "{waits:?}");
+    sim.process("a").start(job).await.completed();
+    let waits = events.with("INFO waits for a connection");
+    let [files, mails] = &waits[..] else {
+        panic!("{waits:?}");
+    };
+    assert!(files.contains("step=files["), "{files}");
+    assert!(mails.contains("step=mails part="), "{mails}");
 }
 
 /// Two processes have died before they saved anything, so it may be the part that kills them.
@@ -463,6 +521,79 @@ impl Subscriber for Spans {
     fn record(&self, _: &Id, _: &Record<'_>) {}
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, _: &Event<'_>) {}
+}
+
+/// Hears everything, and notes which module it comes from and with which target.
+#[derive(Default, Clone)]
+struct Targets(Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>);
+
+impl Subscriber for Targets {
+    fn enabled(&self, about: &Metadata<'_>) -> bool {
+        let module = about.module_path().unwrap_or_default().to_owned();
+        let mut all = self.0.lock().unwrap();
+        all.entry(module).or_default().insert(about.target().into());
+        true
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, _: &Event<'_>) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+/// A filter goes by the target. So it is the same one for everything, wherever that comes from: a step, the source, or one of the tasks beside
+/// the start. The test in `log.rs` looks at what no job meets here.
+#[tokio::test(start_paused = true)]
+async fn r32_every_event_and_every_span_has_the_same_target() {
+    #[derive(serde::Deserialize)]
+    struct Order {
+        id: i64,
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("events-targets.csv");
+    // One column too many, and a bad row.
+    std::fs::write(&path, "id,color\n1,red\nx,blue\n3,red\n").unwrap();
+    let heard = Targets::default();
+    let _guard = tracing::subscriber::set_default(heard.clone());
+    let sim = Sim::new(1);
+    let a = sim
+        .process("a")
+        .on("beat", 3, Fault::FailBefore(Cause::Passing));
+    let job = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let orders = cx.step("load").read(csv::<Order>(&path)).max_rejects(1);
+            let orders = orders.map(async |order| {
+                sleep(Duration::from_secs(20)).await;
+                Ok(order.id)
+            });
+            orders.write(async |_, _| Ok(())).await?;
+            Ok(())
+        };
+        p.job(Job::new("import", "1"), work).await
+    };
+    a.start(job).await.completed();
+    let heard = heard.0.lock().unwrap();
+    let ours = heard
+        .iter()
+        .filter(|(module, _)| *module == "batchwright" || module.starts_with("batchwright::"));
+    let ours = Vec::from_iter(ours);
+    for module in [
+        "chunk::flow",
+        "files::csv",
+        "held",
+        "job",
+        "progress",
+        "shared",
+        "step",
+    ] {
+        let module = format!("batchwright::{module}");
+        assert!(ours.iter().any(|(its, _)| **its == module), "{ours:?}");
+    }
+    for (module, targets) in &ours {
+        assert!(targets.iter().eq(["batchwright"]), "{module}: {targets:?}");
+    }
 }
 
 /// A program that sends its spans away when they are closed can end right after the job.

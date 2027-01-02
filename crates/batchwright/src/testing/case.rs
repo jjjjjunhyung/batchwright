@@ -1,6 +1,7 @@
 //! One time that a test is run: what goes wrong in it, and what the job has done.
 
 use super::act::{Act, What, ordinal};
+use crate::log::info;
 use crate::shared::{Which, lock};
 use crate::store::{Claim, Save};
 use std::collections::HashMap;
@@ -8,7 +9,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::MutexGuard;
-use tracing::info;
 
 /// Of what only differs in the number of a chunk or a part so many are tried.
 const ALIKE: usize = 10;

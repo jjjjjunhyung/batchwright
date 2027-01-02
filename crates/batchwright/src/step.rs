@@ -4,6 +4,7 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
+use crate::log::{debug, display, info, warn};
 use crate::progress::{Phase, Tally, ending_of};
 use crate::shared::{
     Clock, GO_ON, Pauses, Settings, Shared, list, lock, millis, names, pause, stopped,
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
-use tracing::{debug, info, warn};
 
 /// Between the name of a part and that of a step inside of it: `files[3] > load`.
 pub(crate) const INSIDE: &str = " > ";
@@ -684,7 +684,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
         let (step, part) = (&*self.at.step, claim.part);
         let position = claim.position.as_ref();
         let position = position.map(|position| self.shared.shown(position));
-        let position = position.as_ref().map(tracing::field::display);
+        let position = position.as_ref().map(display);
         if claim.lease > self.shared.settings.lease {
             let lease_ms = millis(claim.lease);
             warn!(

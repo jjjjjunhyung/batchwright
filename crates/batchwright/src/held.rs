@@ -1,10 +1,11 @@
 //! A part that belongs to this start.
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
+use crate::log::{Instrument, Level, Span, debug, display, enabled, error_span, info, warn};
 use crate::progress::{EVERY, Numbers, Phase, QUIET, Tally};
 use crate::shared::{
-    Active, Activity, Counted, Gone, NoAnswer, Ownership, Patience, Pause, SETTLE, Settings,
-    Shared, Which, lock, names, refused, stopped, unavailable,
+    Active, Activity, Counted, Gone, LONG_FOR_A_CONNECTION, NoAnswer, Ownership, Patience, Pause,
+    SETTLE, Settings, Shared, Which, lock, names, refused, stopped, unavailable,
 };
 use crate::step::INSIDE;
 use crate::store::{Cause, Claim, CommitError, Fut, Save, Settled};
@@ -13,10 +14,10 @@ use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop::unconstrained;
-use tokio::time::{Instant, timeout};
-use tracing::{Instrument, Level, Span, debug, enabled, error_span, warn};
+use tokio::time::{Instant, sleep, timeout};
 
 /// What [`Store::check`](crate::store::Store::check) is for, in an error.
 const CHECK: &str = "check a transaction";
@@ -448,10 +449,10 @@ impl<Tx: Send + 'static> Held<Tx> {
         if let Some(room) = store.room(is_urgent).now_or_never() {
             return own.has_room(room).then_some(InRoom(own)).ok_or_else(lost);
         }
+        let (step, part) = (&*self.claim.at.step, self.claim.part);
         debug!(
-            step = &*self.claim.at.step,
-            part = self.claim.part,
-            "waits for a connection, because other functions work with all of them"
+            step,
+            part, "waits for a connection, because other functions work with all of them"
         );
         let _waits = self.tally.measure(Phase::Wait);
         let since = Instant::now();
@@ -463,9 +464,44 @@ impl<Tx: Send + 'static> Held<Tx> {
             () = there.notified() => {}
             // Nothing is lost if the function does not begin any more.
             () = self.shared.stop.wait(), if !is_urgent => return Err(stopped()),
+            () = self.says_that_it_waits() => {}
         }
-        patience.leave_out(since.elapsed());
+        let waited = since.elapsed();
+        if let Some(Some(all)) = lock(&self.shared.waited).get_mut(self.at_the_top()) {
+            *all += waited;
+        }
+        patience.leave_out(waited);
         Ok(in_room)
+    }
+
+    /// The name of the step at the top that this part is in.
+    fn at_the_top(&self) -> &Arc<str> {
+        let outermost = self.and_around().last().unwrap_or(self);
+        &outermost.claim.at.step
+    }
+
+    /// Tells whoever watches the job why it takes long, for each step at the top once: as soon as its parts have waited for some seconds, all of
+    /// them together (R32). Before that each of them waits for a moment whenever more of them work at the same time than there are
+    /// connections. Never comes back.
+    async fn says_that_it_waits(&self) {
+        let (waited, top) = (&self.shared.waited, self.at_the_top());
+        let before = *lock(waited)
+            .entry(Arc::clone(top))
+            .or_insert(Some(Duration::ZERO));
+        if let Some(before) = before {
+            sleep(LONG_FOR_A_CONNECTION.saturating_sub(before)).await;
+            // Another part can have said it meanwhile.
+            let is_first = lock(waited).insert(Arc::clone(top), None).flatten();
+            if is_first.is_some() {
+                info!(
+                    step = &*self.claim.at.step,
+                    part = self.claim.part,
+                    "waits for a connection, because other functions work with all of them. `max_transactions` of the store lets more of them \
+                     do that, in MongoDB `maxPoolSize` in the address"
+                );
+            }
+        }
+        std::future::pending().await
     }
 
     pub async fn begin(&self) -> Result<Tx, Tried> {
@@ -780,10 +816,11 @@ impl<Tx: Send + 'static> Held<Tx> {
         if enabled!(Level::DEBUG) {
             let position = save.position.as_ref();
             let position = position.map(|position| self.shared.shown(position));
+            let position = position.as_ref().map(display);
             debug!(
                 read = counts.read,
                 written = counts.written,
-                position = position.map(tracing::field::display),
+                position,
                 done = save.done,
                 "saved"
             );

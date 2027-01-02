@@ -1,6 +1,7 @@
 //! How far a start has come, and where its time goes.
 
 use crate::error::{Error, ErrorKind, Panicked};
+use crate::log::{info, warn};
 use crate::shared::{NoAnswer, Shared, lock, millis};
 use crate::steps::{AtWork, Ended};
 use crate::store::{Cause, Counts};
@@ -12,7 +13,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::{info, warn};
 
 /// Where the time of some work went, and how often something was done for it.
 ///

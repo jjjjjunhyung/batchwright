@@ -2,6 +2,7 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
+use crate::log::{Instrument, Span, error_span, info};
 use crate::progress::{Progress, Watch, ending_of, tells};
 use crate::report::Report;
 use crate::shared::{
@@ -29,7 +30,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::{Instrument, error_span, info};
 
 /// A job and the key of the run, with everything that can be set for a start.
 ///
@@ -510,7 +510,7 @@ impl Job {
             }
         };
         let store = store.clone();
-        let (runtime, span) = (tokio::runtime::Handle::current(), tracing::Span::current());
+        let (runtime, span) = (tokio::runtime::Handle::current(), Span::current());
         #[cfg(feature = "testing")]
         let process = crate::testing::Process::here();
         let (send, running) = oneshot::channel();

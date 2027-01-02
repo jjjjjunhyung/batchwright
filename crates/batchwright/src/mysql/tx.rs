@@ -6,6 +6,7 @@ use super::connections::{Answer, Answers, Asked, Lent, ROLLBACK, ask, ask_all, e
 use super::errors::{has_met_another, has_no_savepoint, is_end, of_the_engine};
 use super::statements::{self, BEGUN, COMMITTED, SAVE, SAVEPOINT, UNDONE, lock_of, text};
 use super::{Known, Mysql};
+use crate::log::warn;
 use crate::shared::{lock, random};
 use crate::store::{Claim, CommitError, Save, Settled};
 use crate::{BoxError, Result};
@@ -16,7 +17,6 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
-use tracing::warn;
 
 /// A transaction of MySQL or MariaDB. `&mut **tx` is the connection that sqlx wants.
 ///

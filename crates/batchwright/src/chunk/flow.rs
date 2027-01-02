@@ -5,13 +5,13 @@ use super::{Share, Sizes};
 use crate::error::{BoxError, Error, ErrorKind, NotSent, Panicked, Result, Said, find_own, has};
 use crate::held::Held;
 use crate::json;
+use crate::log::warn;
 use crate::shared::{Patience, stopped};
 use crate::store::{Cause, Counts, Done, Reject, Save, check_note};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
-use tracing::warn;
 
 /// How far the items of a part have come.
 pub(super) struct Flow<'a, Tx: Send + 'static> {

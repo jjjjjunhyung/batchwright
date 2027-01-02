@@ -14,6 +14,7 @@ use super::{Doubt, Process, Sizes};
 use crate::error::{BoxError, Error, ErrorKind, OfWork, Raw, Result, find, has};
 use crate::held::Held;
 use crate::json;
+use crate::log::warn;
 use crate::progress::{Numbers, Phase, Tally};
 use crate::shared::{Patience, Pause, short, stopped};
 use crate::source::{Reader, Record, SaveFirst, Source};
@@ -28,7 +29,6 @@ use std::mem;
 use std::pin::pin;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::warn;
 
 /// Where the items of a part come from, and what was read of it and has not gone out yet.
 pub(super) struct Intake<'a, S: Source, P: Process<S::Item>> {
