@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! docker compose up -d --wait postgres kafka     # in the folder `examples`
-//! cargo run -p kafka-partitions --bin fill -- orders 1000000
+//! cargo run -p kafka-partitions --bin fill -- orders 3000000
 //! cargo run -p kafka-partitions -- orders 2027-01-02
 //! ```
 //!

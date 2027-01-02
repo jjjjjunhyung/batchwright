@@ -22,7 +22,7 @@ The servers come with [compose.yml](compose.yml), and each example says which of
 ```sh
 cd examples
 docker compose up -d --wait postgres kafka
-cargo run -p kafka-partitions --bin fill -- orders 1000000
+cargo run -p kafka-partitions --bin fill -- orders 3000000
 cargo run -p kafka-partitions -- orders 2027-01-02
 ```
 

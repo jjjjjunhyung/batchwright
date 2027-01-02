@@ -1,7 +1,7 @@
 //! Writes some messages into a topic, and makes it with 3 partitions if it is not there:
 //!
 //! ```sh
-//! cargo run -p kafka-partitions --bin fill -- orders 100000
+//! cargo run -p kafka-partitions --bin fill -- orders 3000000
 //! ```
 
 use futures_util::{StreamExt, stream};
