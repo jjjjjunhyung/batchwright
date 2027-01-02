@@ -30,10 +30,14 @@ defaults:
 jobs:
   test:
     name: test
+    # Not every week in each copy of the repository.
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
@@ -54,17 +58,33 @@ jobs:
 
   alarms:
     name: alarms of Prometheus
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: docker compose run --rm --no-deps -v ./prometheus:/p -w /p --entrypoint promtool prometheus test rules alerts.test.yml
 
   cluster:
     name: CronJob in Kubernetes
+    if: github.event_name != 'schedule' || github.repository == 'jjjjjunhyung/batchwright'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # It builds the image, and runs it in a cluster whose machine goes away in the middle.
       - run: cronjob/k8s/try.sh
+
+  tell:
+    needs: [test, alarms, cluster]
+    # A pull request shows it itself.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/tell.yml
+    with:
+      title: The weekly run of the examples has failed
