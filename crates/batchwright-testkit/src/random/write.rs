@@ -1,12 +1,16 @@
 //! Random steps that write. Every item has the one end that it should have: a row, a record of why it was set aside, or none if
 //! its function leaves it out.
+//!
+//! Items can be in the way of each other: two want the same value for themselves, or one needs the row of another one. So what an item
+//! should come to can depend on what has become of those in front of it.
 
 use super::{
-    Common, Ended, Model, Plan, Random, Script, Seen, Setting, TAKEN, What, Wrong, run_all,
+    By, Common, Ended, Model, Plan, Random, Script, Seen, Setting, TAKEN, What, Wrong, run_all,
 };
-use crate::conformance::{Database, Tx};
+use crate::conformance::{Database, Tx, one_by_one};
 use batchwright::{Counts, ErrorKind, Keep, Process, Reading, Result, Source, bad, passing};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Runs these cases with a single process.
 pub async fn write<D: Database>(
@@ -17,17 +21,58 @@ pub async fn write<D: Database>(
     run_all::<Writes, D>("write", seeds, setting, database).await;
 }
 
+/// What the function that writes is like.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    /// It writes all of its items, or fails.
+    Chunk,
+    /// It says of each item whether it was written.
+    Each,
+    /// The same, with the function that the database has for that.
+    OneByOne,
+}
+
 /// A step that writes its items.
 #[derive(Debug)]
 pub(crate) struct Writes {
     case: Common,
-    /// Whether the function says of each item whether it was written.
-    each: bool,
-    /// Whether the database refuses the bad items, and not the function.
-    refuses: bool,
+    way: Way,
+    /// Whether the function chooses the isolation level of its transaction.
+    isolates: bool,
+    /// Whether the database can refuse a row because another one is missing. It says so when it is asked to write the first of these.
+    can_miss: AtomicBool,
 }
 
 impl Writes {
+    /// Writes an item. If the database refuses something of it, that is the first thing.
+    async fn put<D: Database>(
+        &self,
+        database: &D,
+        tx: &mut Tx<D>,
+        (part, item): (usize, i64),
+    ) -> Result<()> {
+        let its = self.case.parts[part].of(item);
+        let row = self.case.row(part, item, false);
+        if its.what == What::BadEnd {
+            match its.refused_by {
+                By::Writer => return Err(bad(format!("the writer does not want {item}"))),
+                By::Commit if database.put_late(tx).await? => {}
+                _ => return database.put(tx, TAKEN).await,
+            }
+        }
+        if let Some(value) = its.value {
+            database.put(tx, self.case.row(part, value, true)).await?;
+        }
+        if let Some(other) = its.needs {
+            let other = self.case.row(part, other, false);
+            if database.put_behind(tx, row, other).await? {
+                return Ok(());
+            }
+            self.can_miss.store(false, Relaxed);
+        }
+        database.put(tx, row).await
+    }
+
     async fn write<D, S, P>(
         &self,
         database: &D,
@@ -40,35 +85,35 @@ impl Writes {
         P: Process<i64, Out = i64>,
     {
         let script: &Script = &self.case.parts[part];
-        let put = async |tx: &mut Tx<D>, item: i64| match script.of(item).what {
-            What::BadEnd if self.refuses => database.put(tx, TAKEN).await,
-            What::BadEnd => Err(bad(format!("the writer does not want {item}"))),
-            _ => database.put(tx, self.case.row(part, item, false)).await,
+        let begin = async |tx: &mut Tx<D>| {
+            script.moment().await;
+            self.case.called(plan);
+            match self.isolates {
+                true => database.isolate(tx).await,
+                false => Ok(()),
+            }
         };
-        if self.each {
+        if self.way != Way::Chunk {
+            let one = async |tx: &mut Tx<D>, item: &i64| match script.of(*item).end.take() {
+                true => Err(passing(format!("the writer is busy at {item}"))),
+                false => self.put(database, tx, (part, *item)).await,
+            };
             let write = async |tx: &mut Tx<D>, items: &[i64]| {
-                script.moment().await;
-                self.case.called(plan);
-                let mut results = vec![];
-                for item in items {
-                    let its = script.of(*item);
-                    results.push(match its.end.take() {
-                        true => Err(passing(format!("the writer is busy at {item}"))),
-                        false => put(tx, *item).await,
-                    });
+                begin(tx).await?;
+                match self.way {
+                    Way::OneByOne => database.each(tx, items, one).await,
+                    _ => one_by_one(tx, items, one).await,
                 }
-                Ok(results)
             };
             return Ok(items.write_each(write).await?);
         }
         let write = async |tx: &mut Tx<D>, items: &[i64]| {
-            script.moment().await;
-            self.case.called(plan);
+            begin(tx).await?;
             if let Some(item) = items.iter().find(|item| script.of(**item).end.take()) {
                 return Err(passing(format!("the writer is busy at {item}")));
             }
             for item in items {
-                put(tx, *item).await?;
+                self.put(database, tx, (part, *item)).await?;
                 let other = script
                     .of(*item)
                     .not_with
@@ -83,27 +128,64 @@ impl Writes {
         Ok(items.write(write).await?)
     }
 
-    /// Whether the item has the end that it has.
+    /// What is the matter with an item, once everything in front of it has its end. Of two that want the same value, the first one that
+    /// is written gets it.
+    fn what(&self, seen: &Seen, part: usize, item: i64) -> What {
+        let script = &self.case.parts[part];
+        let is_there = |other: i64| seen.rows.contains(&self.case.row(part, other, false));
+        let its = script.of(item);
+        let is_taken = its.value.is_some()
+            && (0..item).any(|other| script.of(other).value == its.value && is_there(other));
+        let misses = its.needs.is_some_and(|other| !is_there(other));
+        match its.what {
+            What::BadPrice if self.case.has_prices => What::BadPrice,
+            What::Fine | What::BadPrice if is_taken => What::BadEnd,
+            What::Fine | What::BadPrice if misses && self.can_miss.load(Relaxed) => What::BadEnd,
+            what => what,
+        }
+    }
+
+    /// Whether the item has an end. Not every one is right for each item.
     fn look_at_item(&self, seen: &Seen, part: usize, item: i64) -> Result<bool, Wrong> {
         let row = self.case.row(part, item, false);
         let rows = seen.rows.iter().filter(|other| **other == row).count();
-        let (its, kind) = (self.case.parts[part].of(item), seen.kind(part, item));
+        let (what, kind) = (self.what(seen, part, item), seen.kind(part, item));
         let is_right = match (rows, kind) {
             (0, None) => return Ok(false),
             (1, None) => {
-                ![What::BadRead, What::LeftOut, What::BadWork, What::BadEnd].contains(&its.what)
+                ![What::BadRead, What::LeftOut, What::BadWork, What::BadEnd].contains(&what)
             }
-            (0, Some("read" | "work" | "write")) => true,
+            (0, Some("read" | "work")) => true,
+            (0, Some("write")) => what == What::BadEnd,
             _ => false,
         };
-        let has_no_price = self.case.has_prices && its.what == What::BadPrice && rows > 0;
+        let has_no_price = self.case.has_prices && what == What::BadPrice && rows > 0;
         match is_right && !has_no_price {
             true => Ok(true),
             false => Err(format!(
-                "({part}, {item}) is {:?} and has {rows} rows and the kind {kind:?}",
-                its.what
+                "({part}, {item}) is {what:?} and has {rows} rows and the kind {kind:?}"
             )),
         }
+    }
+
+    /// Whether each value is taken if an item with it was written, and not if all that was done for them was undone.
+    fn look_at_values(&self, seen: &Seen) -> Result<(), Wrong> {
+        for (part, script) in self.case.parts.iter().enumerate() {
+            for value in script.items.iter().filter_map(|item| item.value) {
+                let is_taken = seen.rows.contains(&self.case.row(part, value, true));
+                let has_it = |item: &i64| {
+                    let row = self.case.row(part, *item, false);
+                    script.of(*item).value == Some(value) && seen.rows.contains(&row)
+                };
+                let owner = (0..script.items.len() as i64).find(has_it);
+                if is_taken != owner.is_some() {
+                    return Err(format!(
+                        "the value {value} of part {part} is taken: {is_taken}, and the item {owner:?} has it"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -111,13 +193,18 @@ impl Model for Writes {
     fn new(random: &mut Random, seed: u64, setting: &Setting, fatal: bool) -> Self {
         Writes {
             case: Common::new(random, seed, setting, fatal),
-            each: random.one_in(2),
-            refuses: random.one_in(2),
+            way: random.pick(&[Way::Chunk, Way::Chunk, Way::Each, Way::OneByOne]),
+            isolates: random.one_in(6),
+            can_miss: AtomicBool::new(true),
         }
     }
 
     fn common(&self) -> &Common {
         &self.case
+    }
+
+    fn tell(&self) -> String {
+        format!("{:?}, isolates {}", self.way, self.isolates)
     }
 
     async fn part<D: Database, S: Source<Item = i64>>(
@@ -146,7 +233,9 @@ impl Model for Writes {
         now: &Seen,
         ended: &Ended,
     ) -> Result<(), Wrong> {
-        self.case.look_at_rejects(plan, before, now)?;
+        let what = |part: usize, item: i64| self.what(now, part, item);
+        self.case.look_at_rejects(plan, before, now, what)?;
+        self.look_at_values(now)?;
         for (part, script) in self.case.parts.iter().enumerate() {
             let count = script.items.len();
             let reached = |seen: &Seen| -> Result<usize, Wrong> {
@@ -204,7 +293,10 @@ impl Model for Writes {
                 }
             }
         }
-        let (written, rejected) = (seen.rows.len() as u64, seen.gone.len() as u64);
+        self.look_at_values(seen)?;
+        // Those of the values have odd numbers.
+        let written = seen.rows.iter().filter(|row| *row % 2 == 0).count() as u64;
+        let rejected = seen.gone.len() as u64;
         let expected = super::counts(read, written, rejected, 0);
         match (counts, seen.counts, &*seen.state) == (expected, expected, "completed") {
             true => Ok(()),
@@ -231,11 +323,11 @@ impl Writes {
         }
         for at in reached..count {
             let is_last = at + 1 == count;
-            let its = &script.items[at];
             let kinds = ["read", "work", "write"];
+            let what = self.what(now, 0, at as i64);
             let can_be_bad = kinds
                 .iter()
-                .any(|kind| plan.allows(kind, its, busy[at], self.case.has_prices));
+                .any(|kind| plan.allows(kind, what, busy[at], self.case.has_prices));
             if can_be_bad && plan.is_too_many(at, aside + 1, true, is_last)
                 || plan.is_too_many(at, aside, false, is_last)
             {

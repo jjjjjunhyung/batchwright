@@ -63,7 +63,8 @@ impl Postgres {
         prepared.expect("the tables cannot be made");
         self.run(
             "create table rows (id bigint primary key);
-             create table late (id bigint unique deferrable initially deferred)",
+             create table late (id bigint unique deferrable initially deferred);
+             create table links (id bigint references rows)",
         )
         .await;
     }
@@ -178,6 +179,28 @@ impl Database for Postgres {
         let twice = "insert into late values (1), (1)";
         sqlx::query(twice).execute(&mut **tx).await?;
         Ok(true)
+    }
+
+    async fn put_behind(&self, tx: &mut PgTx, row: i64, other: i64) -> Result<bool> {
+        let link = sqlx::query("insert into links values ($1)").bind(other);
+        link.execute(&mut **tx).await?;
+        self.put(tx, row).await?;
+        Ok(true)
+    }
+
+    async fn isolate(&self, tx: &mut PgTx) -> Result<()> {
+        let level = "set transaction isolation level repeatable read";
+        sqlx::query(level).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    async fn each<T>(
+        &self,
+        tx: &mut PgTx,
+        items: &[T],
+        write: impl AsyncFn(&mut PgTx, &T) -> Result<()>,
+    ) -> Result<Vec<Result<()>>> {
+        postgres::each(tx, items, write).await
     }
 
     async fn end(&self, tx: &mut PgTx, commit: bool) {
@@ -2354,7 +2377,8 @@ fn r21_one_statement_says_which_rows_were_written() {
 /// What becomes of the rows from 1 on if the function has two statements for each, and the second one is refused for some. So there is
 /// something to undo of each bad row. Returns how often the function was called.
 async fn write_with_each(db: &Postgres, last: i64, chunks: usize, bad: &[i64]) -> i64 {
-    db.run("truncate rows; insert into rows values (-1)").await;
+    db.run("delete from rows; insert into rows values (-1)")
+        .await;
     let store = db.store(PgPoolOptions::new());
     let calls = AtomicI64::new(0);
     let work = async |cx: Cx<PgTx>| {

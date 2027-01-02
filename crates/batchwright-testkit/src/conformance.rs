@@ -57,6 +57,33 @@ pub trait Database: Sized {
     /// database has none.
     fn put_late(&self, tx: &mut Tx<Self>) -> impl Future<Output = Result<bool>>;
 
+    /// Writes a row that the database does not take if another one is not there, as with a foreign key. False, and nothing is written, if
+    /// the database has no such thing.
+    fn put_behind(
+        &self,
+        _tx: &mut Tx<Self>,
+        _row: i64,
+        _other: i64,
+    ) -> impl Future<Output = Result<bool>> {
+        async { Ok(false) }
+    }
+
+    /// Chooses another isolation level for the transaction, which has to come before anything else in it. Does nothing if the database
+    /// does not ask for that.
+    fn isolate(&self, _tx: &mut Tx<Self>) -> impl Future<Output = Result<()>> {
+        async { Ok(()) }
+    }
+
+    /// Writes items one by one for [`write_each`](batchwright::Reading::write_each), with the function that the database has for that.
+    fn each<T>(
+        &self,
+        tx: &mut Tx<Self>,
+        items: &[T],
+        write: impl AsyncFn(&mut Tx<Self>, &T) -> Result<()>,
+    ) -> impl Future<Output = Result<Vec<Result<()>>>> {
+        one_by_one(tx, items, write)
+    }
+
     /// Ends the transaction behind the back of the engine.
     fn end(&self, tx: &mut Tx<Self>, commit: bool) -> impl Future<Output = ()>;
 
@@ -123,6 +150,19 @@ pub trait Remote: Database {
 
 /// The transaction of a database.
 pub type Tx<D> = <<D as Database>::Store as Store>::Tx;
+
+/// Writes one item after the other, whatever becomes of those before it.
+pub(crate) async fn one_by_one<Tx, T>(
+    tx: &mut Tx,
+    items: &[T],
+    write: impl AsyncFn(&mut Tx, &T) -> Result<()>,
+) -> Result<Vec<Result<()>>> {
+    let mut results = vec![];
+    for item in items {
+        results.push(write(tx, item).await);
+    }
+    Ok(results)
+}
 
 /// Makes a test of every check. `$database` is an async function that makes a new [`Database`],
 /// or returns `None` if there is no server to make it on. A database that is not [`Remote`] leaves
