@@ -218,7 +218,8 @@ jobs:
         shell: bash
         env:
           ADDRESS: ${{ matrix.address }}
-        run: target/release/batchwright-bench "$ADDRESS" --check --json bench.json | tee -a "$GITHUB_STEP_SUMMARY"
+        # So many that what else the computer does is no reason to fail, see `limits.rs`.
+        run: target/release/batchwright-bench "$ADDRESS" --times 15 --check --json bench.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
