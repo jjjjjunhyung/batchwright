@@ -74,7 +74,7 @@ const PASSING_LABELS: [&str; 4] = [
 /// An error of a call that is not made by the engine.
 pub(crate) fn error(what: &str, error: BoxError) -> Error {
     let cause = cause(&*error);
-    failed_call(what, error, cause)
+    failed_call(what, error, cause).in_words(words)
 }
 
 /// Whether nothing went wrong but that some rows were there.

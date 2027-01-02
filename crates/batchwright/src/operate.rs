@@ -176,7 +176,7 @@ pub async fn operate_into<S: Store>(
             write!(errors, "{}\n\n{}", plain(what), usage_of(command))
         }
         Err(Trouble::NotSure(how)) => writeln!(errors, "Nothing was done. This does it: {how}"),
-        Err(Trouble::Error(error)) => writeln!(errors, "{}", in_words(error)),
+        Err(Trouble::Error(error)) => writeln!(errors, "{}", in_words(store, error)),
         Err(Trouble::Output(error)) => writeln!(errors, "the output cannot be written: {error}"),
         Err(Trouble::NobodyReads) | Ok(_) => Ok(()),
     };
@@ -245,8 +245,9 @@ fn refused(what: String) -> Trouble {
     Error::new(ErrorKind::Misuse, what).into()
 }
 
-fn in_words(error: &Error) -> String {
-    let text = plain(&chain(error, |_| None));
+/// The error with everything that caused it, in the words of the store where it has better ones.
+fn in_words(store: &impl Store, error: &Error) -> String {
+    let text = plain(&chain(error, |error| store.words(error)));
     match error.kind() {
         ErrorKind::Tables if text.contains("prepare`") => {
             format!("{text}. Here this is the command `prepare`")

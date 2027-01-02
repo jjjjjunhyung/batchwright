@@ -328,7 +328,10 @@ impl Pg {
     /// Fails at once if the server refuses the connection.
     pub async fn connect(address: &str) -> Result<Self, Error> {
         let connected = async {
-            let options: PgConnectOptions = address.parse()?;
+            let options = address.parse::<PgConnectOptions>().map_err(|e| {
+                let what = "the address of the database cannot be read";
+                Error::new(ErrorKind::Misuse, what).because(e)
+            })?;
             // A pool would try again for half a minute, and not say what is wrong after that.
             let connection = timeout(CONNECT, PgConnection::connect_with(&options)).await;
             let connection = connection.map_err(|_| NoAnswer(CONNECT))??;

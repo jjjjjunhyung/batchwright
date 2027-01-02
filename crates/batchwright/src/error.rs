@@ -141,6 +141,15 @@ impl Error {
         self
     }
 
+    /// The same error, which shows itself and its causes in the words of a store.
+    pub(crate) fn in_words(
+        mut self,
+        words: impl Fn(&(dyn StdError + 'static)) -> Option<String>,
+    ) -> Self {
+        self.0.text = Some(chain(&self, words));
+        self
+    }
+
     /// Whether a run was refused because another process works on it.
     pub(crate) fn is_running(other: &str) -> Self {
         let what = format!(

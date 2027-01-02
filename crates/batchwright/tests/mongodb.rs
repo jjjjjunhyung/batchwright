@@ -4209,8 +4209,13 @@ async fn r30_an_address_with_a_load_balancer_is_refused() {
 async fn r31_an_address_that_is_none_is_refused() {
     let refused = Mongo::connect("localhost/shop", "shop").await;
     let refused = refused.expect_err("nobody said a word");
-    assert_eq!(refused.to_string(), "cannot connect to the database");
-    assert_ne!(refused.kind(), ErrorKind::Unavailable);
+    assert_eq!(
+        (refused.kind(), &*refused.to_string()),
+        (
+            ErrorKind::Misuse,
+            "the address of the database cannot be read"
+        )
+    );
     assert!(
         format!("{refused:?}").contains("connection string"),
         "{refused:?}"

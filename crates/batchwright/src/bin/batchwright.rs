@@ -136,10 +136,11 @@ async fn at(address: &str, schema: Option<&str>, args: Vec<String>) -> Result<Ex
                             to a server with the right certificate, `?sslmode=require` for TLS to any server, or `?sslmode=disable`";
                 return Err(Trouble::Wrong(what.into()));
             }
-            let mut store = Pg::connect(address).await.map_err(failed)?;
-            if let Some(schema) = schema {
-                store = store.schema(schema);
-            }
+            let store = Pg::connect(address).await.map_err(failed)?;
+            let store = match schema {
+                Some(schema) => store.schema(schema),
+                None => store,
+            };
             Ok(operates(&store, args, address).await)
         }
         Some("mongodb" | "mongodb+srv") => {

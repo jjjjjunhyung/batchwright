@@ -5,6 +5,7 @@
 #[path = "run-0.1.0/mod.rs"]
 mod half;
 
+use batchwright::operate::operate_into;
 use batchwright::postgres::{Pg, PgTx, pool_options};
 use batchwright::store::{
     Cause, Claim, CommitError, Counts, Ending, Fut, Reject, RunQuery, RunState, Save, StepId,
@@ -697,6 +698,26 @@ fn r15_a_transaction_is_gone_when_its_function_waits_too_long() {
     });
 }
 
+/// No server is needed to see that, and nobody gets further by starting again later. If nobody is there, that can help.
+#[tokio::test]
+async fn r31_an_address_that_is_none_is_refused() {
+    for address in ["localhost/shop", "postgres://localhost/shop?sslmode=no"] {
+        let refused = Pg::connect(address).await;
+        let refused = refused.expect_err("nobody said a word");
+        assert_eq!(
+            (refused.kind(), &*refused.to_string()),
+            (
+                ErrorKind::Misuse,
+                "the address of the database cannot be read"
+            )
+        );
+        assert!(format!("{refused:?}").contains(": error with configuration: "));
+    }
+    let nobody = Pg::connect("postgres://127.0.0.1:1/shop").await;
+    let nobody = nobody.expect_err("nobody is there");
+    assert_eq!(nobody.kind(), ErrorKind::Unavailable, "{nobody:?}");
+}
+
 /// The page that says what rights a role needs.
 const TABLES: &str = include_str!("../../../docs/tables.md");
 
@@ -965,6 +986,59 @@ fn the_role_in_the_documentation_has_enough_rights() {
         let run = run.expect("no run");
         assert_eq!((run.state.as_str(), run.left_out), ("completed", 1));
         assert_eq!((run.counts.rejected, run.counts.in_doubt), (2, 2));
+    });
+}
+
+/// An alarm has a role that can read the tables and nothing else. It sees everything, and can change nothing.
+#[test]
+fn r40_a_role_that_may_only_read_sees_everything() {
+    run(database(), async |db: &Postgres| {
+        let (_, rights) = TABLES
+            .split_once("create role shop_watch login;")
+            .expect("no role");
+        let (rights, _) = rights.split_once("```").expect("no end");
+        let role = db.role(&rights.replace("shop_watch", "{role}")).await;
+        let owner = db.process().await;
+        run_for_calls(&owner, "left").await.expect("no run");
+        whole_start(&owner, "done").await.expect("no run");
+        let store = Pg::new(pool_options().connect_lazy_with(role));
+        let does = async |args: &str| {
+            let args = args.split(' ').map(Into::into).collect();
+            let (mut out, mut errors) = (vec![], vec![]);
+            let code = operate_into(&store, args, &mut out, &mut errors).await;
+            let text = [out, errors].map(|text| String::from_utf8(text).expect("no text"));
+            (code, text)
+        };
+        for (args, ends, says) in [
+            ("runs", 0, "job  left  at work for "),
+            ("runs --json", 0, "\"key\":\"left\""),
+            ("show job left", 0, "left  at work"),
+            ("show job --json", 0, "\"history\":"),
+            ("rejects job done", 0, "it is broken"),
+            ("check --late job=1h", 0, "all is well"),
+            (
+                "check --idle 0s --unclean --late other=1h",
+                2,
+                "unclean: job done",
+            ),
+            ("prepare", 0, "the tables have all"),
+        ] {
+            let (code, [out, errors]) = does(args).await;
+            assert_eq!((code, &*errors), (ends, ""), "{args}");
+            assert!(out.contains(says), "{args}: {out}");
+        }
+        for args in [
+            "stop job left",
+            "unblock job left",
+            "abandon job left --yes",
+            "again job done --yes",
+            "drop-step job left left --yes",
+            "delete 0s --yes",
+        ] {
+            let (code, [out, errors]) = does(args).await;
+            assert_eq!((code, &*out), (1, ""), "{args}");
+            assert!(errors.contains("permission denied"), "{args}: {errors}");
+        }
     });
 }
 

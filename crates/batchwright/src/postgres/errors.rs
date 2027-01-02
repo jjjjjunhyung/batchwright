@@ -10,7 +10,7 @@ use std::error::Error as StdError;
 /// An error of a call that is not made by the engine.
 pub(crate) fn error(what: &str, error: BoxError) -> Error {
     let cause = cause(&*error);
-    failed_call(what, error, cause)
+    failed_call(what, error, cause).in_words(words)
 }
 
 /// An error of a statement of the engine. The role can have a time limit for each statement, and one that waits for somebody

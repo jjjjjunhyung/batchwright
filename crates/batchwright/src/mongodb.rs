@@ -75,7 +75,7 @@ use errors::{error, there_already};
 use futures_util::TryStreamExt;
 use futures_util::future::{join, join3};
 use mongodb::bson::{Bson, DateTime, Document, doc};
-use mongodb::error::TRANSIENT_TRANSACTION_ERROR;
+use mongodb::error::{ErrorKind as ErrorKindOf, TRANSIENT_TRANSACTION_ERROR};
 use mongodb::options::{
     ClientOptions, CollectionOptions, IndexOptions, ReadConcern, ReadPreference, ReturnDocument,
     SelectionCriteria, TransactionOptions, WriteConcern,
@@ -416,7 +416,12 @@ impl Mongo {
     }
 
     async fn connect_to(uri: &str, database: &str) -> Result<Self> {
-        let mut options = ClientOptions::parse(uri).await?;
+        let options = ClientOptions::parse(uri).await;
+        let mut options = options.map_err(|e| match *e.kind {
+            // It does not get better by itself.
+            ErrorKindOf::InvalidArgument { .. } => unreadable(e),
+            _ => e.into(),
+        })?;
         if options.load_balanced == Some(true) {
             let what = "`loadBalanced=true` does not work, because the driver mixes up answers after a time limit";
             return Err(misuse(what.into()));
@@ -1787,6 +1792,7 @@ impl Mongo {
                     .await?
             }
         };
+        let (sums, last) = (by_number(sums, "_id")?, by_number(last, "run")?);
         let infos = runs.iter().map(|run| {
             let mut info = run_info(run)?;
             let Totals { counts, left_out } = match totals.remove(&info.run) {
@@ -1794,13 +1800,11 @@ impl Mongo {
                 None => own_totals(run)?.unwrap_or_default(),
             };
             (info.counts, info.left_out) = (counts, left_out);
-            let is_its = |row: &&Document, name| row.get_i64(name).is_ok_and(|run| run == info.run);
-            if let Some(sums) = sums.iter().find(|sums| is_its(sums, "_id")) {
+            if let Some(sums) = sums.get(&info.run) {
                 info.starts = sums.get_i64("starts")?.try_into()?;
                 info.at_work = sums.get_i64("at_work")?.try_into()?;
             }
-            let last = last.iter().find(|start| is_its(start, "run"));
-            info.last_start = last.map(start_info).transpose()?;
+            info.last_start = last.get(&info.run).map(start_info).transpose()?;
             Ok(info)
         });
         infos.collect()
@@ -2241,6 +2245,12 @@ fn counts(row: &Document) -> Result<Counts> {
     })
 }
 
+/// The rows by the number that they have under this name. There can be a hundred thousand of them.
+fn by_number(rows: Vec<Document>, name: &str) -> Result<HashMap<i64, Document>> {
+    let rows = rows.into_iter();
+    rows.map(|row| Ok((row.get_i64(name)?, row))).collect()
+}
+
 /// What was done in a run, if that is in its own row: once it is completed, unless an older version has done that.
 fn own_totals(run: &Document) -> Result<Option<Totals>> {
     if !run.contains_key("rejected") {
@@ -2260,6 +2270,12 @@ fn millis(time: Duration) -> Result<i64> {
 /// A time that has to be there.
 fn time(row: &Document, name: &str) -> Result<SystemTime> {
     Ok(row.get_datetime(name)?.to_system_time())
+}
+
+/// For an address of which the driver can make nothing.
+fn unreadable(error: mongodb::error::Error) -> BoxError {
+    let what = "the address of the database cannot be read";
+    Error::new(ErrorKind::Misuse, what).because(error).into()
 }
 
 fn misuse(what: String) -> BoxError {
@@ -3110,7 +3126,12 @@ impl Store for Mongo {
                 these.push(doc! { "state": "open" });
             }
             if query.is_unclean() {
-                these.push(doc! { "state": "completed" });
+                // Most of them say themselves that they are clean. Nobody has to look at the items and the steps of those.
+                let mut is_unclean = ["rejected", "in_doubt", "left_out"]
+                    .map(|name| doc! { name: { "$gt": 0_i64 } })
+                    .to_vec();
+                is_unclean.push(doc! { "rejected": null });
+                these.push(doc! { "state": "completed", "$or": is_unclean });
             }
             if let Some(time) = query.completed_for() {
                 let after = doc! { "$gte": ["$ended_at", ago(time)?] };
