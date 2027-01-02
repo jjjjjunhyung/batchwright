@@ -189,6 +189,8 @@ where
 
 /// What to do with items that may have been sent or not, because the process that sent them
 /// died before it could note the outcome.
+///
+/// [The guide](crate::guide::sending) says when to take which of the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Doubt {
@@ -202,6 +204,8 @@ pub enum Doubt {
 
 /// Items on their way. Made by [`Step::read`](crate::Step::read) and
 /// [`Part::read`](crate::Part::read).
+///
+/// [The guide](crate::guide::settings) goes from what you see or want to the setting.
 #[must_use = "nothing is read until `write` or `send` is called and awaited"]
 pub struct Reading<Tx: Send + 'static, S: Source, P> {
     target: Target<Tx>,
@@ -732,6 +736,9 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// key refers to. A chunk can end between the two, and then the item is a bad one.
     ///
     /// Returns the counts of all starts and processes that worked on the step.
+    ///
+    /// One statement for all items is many times faster than one for each of them.
+    /// [The guide](crate::guide::table_to_table#writing-with-one-statement) shows it for each database.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv};

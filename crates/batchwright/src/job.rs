@@ -32,6 +32,8 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Instrument, error_span, info};
 
 /// A job and the key of the run, with everything that can be set for a start.
+///
+/// [The guide](crate::guide::settings) goes from what you see or want to the setting.
 #[must_use = "a job does nothing until `run` is called and awaited"]
 pub struct Job {
     name: String,
@@ -73,6 +75,8 @@ impl Job {
     /// The key says what the run is for: a date, a file, a number. Starting the same job with
     /// the same key again carries the run on, or does nothing if it is completed. Another key
     /// is another run.
+    ///
+    /// [The guide](crate::guide::first_job#run-key-and-start) says how to choose a key.
     pub fn new(name: impl Into<String>, key: impl fmt::Display) -> Self {
         let settings = Settings {
             lease: Duration::from_secs(30),

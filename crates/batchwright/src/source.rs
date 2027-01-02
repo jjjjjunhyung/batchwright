@@ -203,6 +203,8 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 /// not saved comes again with it, so a chunk ends with each page. An item that is done by then must not come once more, also one that
 /// was set aside, or the step ends. So mark it as done in the same transaction. Rows that come late are read as well, whatever their
 /// key is. Such a query does not go together with [`ahead`](crate::Reading::ahead).
+///
+/// [The guide](crate::guide::table_to_table#reading-rows) says when to take which of these functions.
 pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,

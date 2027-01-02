@@ -56,6 +56,8 @@ futures-util.workspace = true
 rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "test-util", "time"] }
+# The programs of the guide show their log with it.
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
 
 [[bin]]
 name = "batchwright"

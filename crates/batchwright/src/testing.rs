@@ -64,6 +64,8 @@
 //! `at_crash(18, ..)` in place of `at_every_crash(..)` runs this one alone.
 //! ```
 //!
+//! [The guide](crate::guide::first_job#a-test-that-kills-it) has such a test for a program with a database.
+//!
 //! [paused clock]: https://docs.rs/tokio/latest/tokio/time/fn.pause.html
 //!
 //! # What goes wrong
