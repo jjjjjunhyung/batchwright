@@ -527,3 +527,11 @@ fn a_job_beside_other_work_leaves_the_blocking_threads_alone() {
     let ended = receive.recv_timeout(Duration::from_secs(30));
     assert_eq!(ended, Ok(Some(7)), "what the job has returned");
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        items_that_are_set_aside
+        items_that_are_set_aside_by_two_processes
+    }
+}

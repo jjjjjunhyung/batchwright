@@ -4,7 +4,7 @@ use super::fill::Intake;
 use super::flow::{Flow, Savepoints, is_bad, is_fatal};
 use super::piece::{Chunk, Cut};
 use super::{Doubt, Process, Reading, Uses};
-use crate::error::{BoxError, Error, ErrorKind, Panicked, Result, has};
+use crate::error::{BoxError, Error, ErrorKind, Result, has};
 use crate::held::{InRoom, Tried, lost};
 use crate::progress::Phase;
 use crate::shared::{Patience, stopped};
@@ -225,9 +225,11 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     return Err(stopped().because(self.failed(what(), e)));
                 }
                 Tried::Data(e) if !chunk.items.is_empty() => e,
-                // The savepoint can be the reason, such as for a function that chooses the isolation level of its transaction. So this only
-                // counts if the function says it without one as well.
-                Tried::Failed(e) if has_savepoint && !is_certain(&e) => {
+                // The savepoint can be the reason, such as for a function that chooses the isolation level of its transaction. So what the
+                // database says only counts if it says so without one as well.
+                Tried::Failed(e)
+                    if has_savepoint && held.shared.is_broken(&e) && !has::<Error>(&*e) =>
+                {
                     self.savepoints = Savepoints::No;
                     refused = None;
                     continue;
@@ -438,9 +440,4 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
         Ok(())
     }
-}
-
-/// Whether the same comes out without a savepoint: it is an error of the engine, or the function has panicked and nobody calls it again.
-fn is_certain(error: &BoxError) -> bool {
-    error.is::<Cut>() || has::<Error>(&**error) || has::<Panicked>(&**error)
 }

@@ -262,3 +262,11 @@ async fn r8_a_step_that_another_process_has_done_is_not_new() {
     assert!(b.died());
     a.completed();
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "found.rs":
+        r21_no_item_is_to_blame_when_the_part_was_lost
+        r21_no_item_is_to_blame_for_a_row_that_a_failover_takes_back
+    }
+}

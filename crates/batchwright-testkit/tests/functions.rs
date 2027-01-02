@@ -785,3 +785,11 @@ async fn r26_the_reader_that_goes_on_hears_what_is_saved() {
     // The first one was at the end of the source when 8 was busy, so the last one has taken its place.
     assert_eq!(saved, [(0, -4), (2, -8)]);
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "functions.rs":
+        r21_no_item_is_to_blame_for_a_panic
+        r26_a_reader_hears_what_is_saved
+    }
+}

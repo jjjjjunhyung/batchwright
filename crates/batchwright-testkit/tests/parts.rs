@@ -3632,3 +3632,10 @@ async fn r29_a_part_that_waits_for_room_ends_at_once_after_the_wish_to_stop() {
         assert_eq!(sim.keys("rows"), [1]);
     }
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        r15_a_function_whose_transaction_is_gone_is_called_again
+    }
+}

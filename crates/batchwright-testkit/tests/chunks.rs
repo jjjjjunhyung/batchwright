@@ -3564,3 +3564,63 @@ async fn r21_an_error_of_another_job_is_not_blamed_on_an_item() {
         end.error();
     }
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! { "chunks.rs":
+        r16_data_position_counts_and_rejects_are_saved_in_one_transaction
+        r16_what_was_read_before_a_failure_is_saved_first
+        r16_every_item_has_its_effect_once_whatever_happens
+        r16_the_items_of_parts_have_their_effect_once_whatever_happens
+        r16_the_items_of_steps_in_parts_have_their_effect_once_whatever_happens
+        r17_the_writer_is_never_called_without_items
+        r19_the_two_minutes_begin_anew_while_a_bad_item_is_looked_for
+        r20_a_function_that_ends_its_transaction_and_fails_is_not_called_again
+        r20_nor_does_the_job_get_it_called_again
+        r20_no_fault_gets_it_called_again_after_an_answer
+        r20_a_writer_that_ends_its_transaction_and_fails_is_not_tried_again
+        r20_such_a_writer_is_refused_also_when_an_item_is_bad
+        r20_a_chunk_does_not_count_as_written_after_a_swallowed_error
+        r21_without_a_limit_the_first_bad_item_ends_the_step_and_is_named
+        r21_each_item_set_aside_is_recorded_with_its_position_the_kind_and_the_reason
+        r21_the_limit_counts_over_all_starts
+        r21_the_limit_counts_within_a_chunk
+        r21_the_limit_counts_what_was_found_later_but_read_before
+        r21_the_order_of_reading_counts_for_every_mix_of_bad_items
+        r21_many_bad_items_in_a_chunk_do_not_take_forever
+        r21_the_limit_is_not_passed_whatever_happens
+        r21_the_limit_counts_for_each_part
+        r21_the_limit_is_counted_in_the_order_of_reading
+        r21_exactly_the_items_to_blame_are_set_aside
+        r21_items_that_only_do_not_go_together_are_all_written
+        r21_the_last_change_counts_if_a_row_comes_twice_in_a_chunk
+        r21_an_item_that_needs_one_that_was_set_aside_is_set_aside_as_well
+        r21_an_item_that_is_only_refused_at_the_end_is_found
+        r21_an_item_whose_rival_goes_away_in_time_is_written
+        r21_an_item_is_refused_twice_on_its_own_before_it_is_blamed
+        r21_an_item_is_refused_twice_in_a_row_before_it_is_blamed
+        r21_no_item_is_to_blame_if_its_transaction_does_not_begin
+        r21_the_wrong_item_is_not_blamed_when_others_write_meanwhile
+        r21_a_long_row_of_bad_items_is_saved_on_the_way
+        r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_an_item
+        r21_an_error_of_a_step_is_not_blamed_on_an_item
+        r21_a_refused_row_is_found_inside_of_an_error_of_the_job
+        r21_a_reason_has_at_most_4000_characters
+        r21_an_item_that_was_tried_often_enough_is_to_blame
+        r21_the_job_can_say_who_is_to_blame
+        r21_a_writer_can_say_that_an_item_is_bad
+        r21_all_parts_of_a_step_can_share_a_limit
+        r21_a_step_with_parts_ends_at_once_when_it_is_no_use_to_go_on
+        r21_the_limit_of_all_parts_is_passed_by_one_chunk_for_each_part_at_most
+        r31_the_error_of_an_item_that_was_set_aside_before_stays_as_it_is
+        r21_an_item_is_tried_as_often_as_the_job_says
+        r21_a_function_can_say_which_items_were_not_written
+        r21_what_is_before_the_item_that_ends_the_step_is_saved
+        r21_the_first_one_too_many_counts_whoever_says_so
+        r21_an_error_of_the_function_itself_is_about_all_items
+        r21_the_job_can_blame_an_item_for_any_error_of_the_database
+        r21_an_error_that_says_nothing_about_the_data_is_not_blamed_on_items_with_single_results
+        r21_no_use_to_go_on_counts_more_than_an_item_that_is_busy
+        r21_an_error_of_another_job_is_not_blamed_on_an_item
+    }
+}

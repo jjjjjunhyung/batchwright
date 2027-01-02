@@ -408,6 +408,51 @@ pub fn without_savepoints(test: fn()) {
     test();
 }
 
+/// Panics if the text of a file has a test of R21 that is not among these.
+pub fn has_every_test_of_r21(file: &str, tests: &[&str]) {
+    let names = file.split("fn ").skip(1).filter_map(|rest| {
+        let (name, _) = rest.split_once('(')?;
+        name.starts_with("r21_").then_some(name)
+    });
+    let missing: Vec<_> = names.filter(|name| !tests.contains(name)).collect();
+    assert!(missing.is_empty(), "only run with savepoints: {missing:?}");
+}
+
+/// Makes a test of each of these tests in the module around, with databases that have no savepoints. They are called
+/// `without_savepoints::r21_..` in a module of that name. With the name of the file, every test of R21 in there has to be among them.
+///
+/// ```
+/// # mod tests {
+/// #[test]
+/// fn r21_a_bad_item_is_set_aside() {}
+///
+/// mod without_savepoints {
+///     batchwright_testkit::without_savepoints! {
+///         r21_a_bad_item_is_set_aside
+///     }
+/// }
+/// # }
+/// ```
+#[macro_export]
+macro_rules! without_savepoints {
+    ($file:literal: $($test:ident)*) => {
+        $crate::without_savepoints! { $($test)* }
+
+        #[test]
+        fn every_test_of_r21_is_here_as_well() {
+            $crate::sim::has_every_test_of_r21(include_str!($file), &[$(stringify!($test)),*]);
+        }
+    };
+    ($($test:ident)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $crate::sim::without_savepoints(super::$test);
+            }
+        )*
+    };
+}
+
 impl Sim {
     /// An empty database with the tables of the engine. The seed decides how long the calls take.
     pub fn new(seed: u64) -> Self {

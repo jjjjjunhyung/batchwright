@@ -3409,3 +3409,11 @@ async fn r12_a_run_that_was_completed_by_another_start_is_not_completed_again_wi
     let _ = c.start(program).await;
     assert_eq!(sim.keys("rows"), [1], "completed: {}", sim.completed());
 }
+
+/// The same with a database that has no savepoints, such as MongoDB.
+mod without_savepoints {
+    batchwright_testkit::without_savepoints! {
+        r29_no_item_is_to_blame_after_the_writer_was_told_to_stop
+        r29_no_item_is_to_blame_if_the_stop_comes_while_the_bad_one_is_looked_for
+    }
+}
