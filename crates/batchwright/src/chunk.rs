@@ -2,6 +2,7 @@
 
 mod fill;
 mod flow;
+mod out;
 mod piece;
 mod send;
 mod send_each;
@@ -11,6 +12,7 @@ mod tries;
 mod write;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::files::out::OutFile;
 use crate::shared::Settings;
 use crate::source::{Ahead, Compute, Source, WithPosition};
 use crate::step::{Target, Work};
@@ -836,6 +838,78 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
             Ok(failed.collect())
         };
         self.write_with(each).await
+    }
+
+    /// Writes the items into a file, chunk by chunk, and goes on with that after a crash. **Every item is in there once**, and
+    /// nobody sees the file under its name before it is whole.
+    ///
+    /// The items are bytes, such as a `String` or a `Vec<u8>`, and are written as they are. So [`map`](Self::map) makes the bytes of a
+    /// record, with [`csv_line`](crate::csv_line), [`json_line`](crate::json_line) or `format!`:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, OutFile, Result, csv, csv_line};
+    /// # #[derive(serde::Serialize, serde::Deserialize)] struct Order { id: i64, amount: i64 }
+    /// # async fn job(cx: Cx<()>, day: &str) -> Result<()> {
+    /// // `day` is the key of the run, so each run has a file of its own.
+    /// let file = OutFile::new(format!("out/orders-{day}.csv")).header("id,amount\n");
+    /// let orders = cx.step("export").read(csv::<Order>("orders.csv")).chunks(10_000);
+    /// orders.map(async |order| csv_line(&order)).write_to(file).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A record for which there are no such bytes is a bad one like any other, see [`max_rejects`](Self::max_rejects). A footer, a JSON array
+    /// and packed files are settings of [`OutFile`](crate::OutFile), and there is also what you have to know about the disk: in a
+    /// container it needs a volume.
+    ///
+    /// Each save waits until the disk has the bytes, which takes some milliseconds. So let more items go into a chunk than for a database.
+    /// Two million rows took 11 seconds on a laptop with 1000 in a chunk, and 2.4 with 10,000.
+    ///
+    /// To write several files at the same time, split the step into parts. The next step can put them together:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, OutFile, Result, csv, csv_line};
+    /// # #[derive(serde::Serialize, serde::Deserialize)] struct Order { id: i64, amount: i64 }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// use std::{fs::{self, File}, io::{self, Write}};
+    ///
+    /// let shops = ["seoul", "busan", "jeju"];
+    /// let parts = cx.step("export").parts(async || Ok(shops.map(String::from).to_vec()));
+    /// parts.each(3, async |part, shop| {
+    ///     let orders = part.read(csv::<Order>(format!("in/{shop}.csv"))).chunks(10_000);
+    ///     let file = OutFile::new(format!("out/orders-{shop}.csv"));
+    ///     orders.map(async |order| csv_line(&order)).write_to(file).await?;
+    ///     Ok(())
+    /// }).await?;
+    /// cx.step("put together").run(async |_again| {
+    ///     let mut all = File::create("out/orders.csv.new")?;
+    ///     all.write_all(b"id,amount\n")?;
+    ///     for shop in shops {
+    ///         io::copy(&mut File::open(format!("out/orders-{shop}.csv"))?, &mut all)?;
+    ///     }
+    ///     all.sync_all()?;
+    ///     // The process can die in the middle of this as well, so the file gets its name at the end.
+    ///     Ok(fs::rename("out/orders.csv.new", "out/orders.csv")?)
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Whoever needs the file finds it once this step is done. So send it away in a step of its own behind it, and do not take it away before:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Result, passing};
+    /// # async fn upload(path: &str) -> Result<()> { Ok(()) }
+    /// # async fn job(cx: Cx<()>) -> Result<()> {
+    /// cx.step("upload").run(async |_again| upload("out/orders.csv").await.map_err(passing)).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The settings of the step are those of [`write`](Self::write). No function gets the transaction here. So if something in the database
+    /// has to change for each item as well, that is a step of its own.
+    pub async fn write_to(self, file: OutFile) -> Result<Counts, Error>
+    where
+        P: Process<S::Item, Out: AsRef<[u8]>>,
+    {
+        self.write_out(file).await
     }
 
     /// Sends the items somewhere else, chunk by chunk: mails, messages, calls.

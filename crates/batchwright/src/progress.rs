@@ -25,8 +25,8 @@ pub struct Times {
     /// In the functions that work on items, such as the one of [`map`](crate::Reading::map), and in the one that finds out what the
     /// [`parts`](crate::Step::parts) of a step are.
     pub work: Duration,
-    /// In the functions that write or send items, and in those of [`tx`](crate::Step::tx), [`run`](crate::Step::run) and
-    /// [`each_start`](crate::Cx::each_start).
+    /// In the functions that write or send items, in the file of [`write_to`](crate::Reading::write_to), and in the functions of
+    /// [`tx`](crate::Step::tx), [`run`](crate::Step::run) and [`each_start`](crate::Cx::each_start).
     pub write: Duration,
     /// In the calls with which the engine saves how far the work has come.
     pub save: Duration,

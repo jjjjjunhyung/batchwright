@@ -2,16 +2,20 @@
 
 use crate::db::Db;
 use crate::mongo::Mongodb;
-use crate::plan::{Case, Fate, Kind, Manner, REFUSED, Row, Trouble, Way};
+use crate::plan::{Case, Fate, Into, Kind, Manner, REFUSED, Row, Trouble, Way};
 use crate::postgres::Postgres;
 use crate::receiver;
 use crate::trace::{LOG, chain};
 use batchwright::{
-    Counts, Cx, Doubt, Error, Job, Keep, Part, Reading, Result, Source, csv, not_sent, pages,
-    passing,
+    Counts, Cx, Doubt, Error, Job, Keep, OutFile, Part, Reading, Result, Source, csv, csv_line,
+    not_sent, pages, passing,
 };
+use flate2::Compression;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
@@ -164,8 +168,8 @@ pub const OF_PART: i64 = 100;
 async fn load<D: Db>(cx: Cx<D::Tx>, my: &Hand<D>, file: bool) -> Result<i64> {
     let step = cx.step("load");
     match file {
-        true => my.write(step.read(csv::<Row>(&my.file))).await?,
-        false => my.write(step.read(my.rows(0, my.case.rows))).await?,
+        true => my.write(step.read(csv::<Row>(&my.file)), 0).await?,
+        false => my.write(step.read(my.rows(0, my.case.rows)), 0).await?,
     };
     my.total(cx).await
 }
@@ -174,14 +178,18 @@ async fn parts<D: Db>(cx: Cx<D::Tx>, my: &Hand<D>) -> Result<i64> {
     let work = async |part: Part<D::Tx>, (after, to): (i64, i64)| {
         let number = part.number() as i64;
         match my.case.way(number) {
-            Way::Chunks => my.write(part.read(my.rows(after, to))).await.map(drop),
+            Way::Chunks => my
+                .write(part.read(my.rows(after, to)), number)
+                .await
+                .map(drop),
             Way::Steps => {
                 let to = part.step("end").run(async |again| {
                     my.outside(OF_PART + number, again).await?;
                     Ok(to)
                 });
                 let to = to.await?;
-                let written = my.write(part.step("load").read(my.rows(after, to))).await?;
+                let rows = part.step("load").read(my.rows(after, to));
+                let written = my.write(rows, number).await?;
                 let sum = async |tx: &mut D::Tx| {
                     my.once(tx, OF_PART + number, written.written as i64).await
                 };
@@ -238,6 +246,29 @@ async fn send<D: Db>(cx: Cx<D::Tx>, my: &Hand<D>, resend: bool, then: bool) -> R
         Ok(sent)
     });
     Ok(total.await?)
+}
+
+pub const HEADER: &str = "id,n\n";
+
+/// The last line of a file.
+pub fn footer(counts: Counts) -> String {
+    format!("total,{} of {}\n", counts.written, counts.read)
+}
+
+fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut packed = GzEncoder::new(vec![], Compression::fast());
+    packed.write_all(bytes)?;
+    Ok(packed.finish()?)
+}
+
+/// What is in a file that the job has written.
+pub fn text_of(case: &Case, path: &Path) -> Result<String> {
+    let (bytes, mut text) = (std::fs::read(path)?, String::new());
+    match case.into {
+        Into::Packed => MultiGzDecoder::new(&bytes[..]).read_to_string(&mut text)?,
+        _ => (&bytes[..]).read_to_string(&mut text)?,
+    };
+    Ok(text)
 }
 
 /// What a step makes of the value of the one before.
@@ -325,17 +356,18 @@ impl<D: Db> Hand<D> {
         }
     }
 
-    async fn write<S>(&self, rows: Reading<D::Tx, S, Keep>) -> Result<Counts>
+    /// `part` says which file the rows go into, if they go into one.
+    async fn write<S>(&self, rows: Reading<D::Tx, S, Keep>, part: i64) -> Result<Counts>
     where
         S: Source<Item = Row, Position: Clone + 'static, Reader: 'static>,
     {
         match self.manner.ahead {
-            0 => self.write_all(rows).await,
-            n => self.write_all(rows.ahead(n).compute(2, Ok)).await,
+            0 => self.write_all(rows, part).await,
+            n => self.write_all(rows.ahead(n).compute(2, Ok), part).await,
         }
     }
 
-    async fn write_all<S>(&self, rows: Reading<D::Tx, S, Keep>) -> Result<Counts>
+    async fn write_all<S>(&self, rows: Reading<D::Tx, S, Keep>, part: i64) -> Result<Counts>
     where
         S: Source<Item = Row>,
     {
@@ -344,6 +376,10 @@ impl<D: Db> Hand<D> {
             .at_once(self.manner.at_once)
             .max_rejects(self.case.rows as u64)
             .filter_map(async |row| self.turn(row).await);
+        if self.case.into != Into::Table {
+            let lines = rows.map(async |row| csv_line(&row));
+            return Ok(lines.write_to(self.out(part)).await?);
+        }
         if self.case.each {
             let write = async |tx: &mut D::Tx, rows: &[Row]| {
                 let is_good = |row: &Row| row.1 != REFUSED;
@@ -363,6 +399,24 @@ impl<D: Db> Hand<D> {
         Ok(rows.write(write).await?)
     }
 
+    fn out(&self, part: i64) -> OutFile {
+        let path = self.file.with_file_name(self.case.file_of(part));
+        let (pause, is_packed) = (self.manner.pause, self.case.into == Into::Packed);
+        let file = OutFile::new(path).header(HEADER).footer(footer);
+        // The bytes of each save pass here, also if nothing is packed. So something can happen right before they are written.
+        file.pack(move |bytes| {
+            let going = LOG.begin("write", format_args!("{} bytes", bytes.len()));
+            std::thread::sleep(Duration::from_millis(pause));
+            let packed = if is_packed {
+                gzip(bytes)
+            } else {
+                Ok(bytes.to_vec())
+            };
+            going.end(packed.as_ref().map(Vec::len));
+            packed
+        })
+    }
+
     async fn insert(&self, tx: &mut D::Tx, rows: &[Row]) -> Result<()> {
         let (first, last) = (rows.first(), rows.last());
         let going = LOG.begin("write", format_args!("{first:?} to {last:?}"));
@@ -374,11 +428,33 @@ impl<D: Db> Hand<D> {
 
     async fn total(&self, cx: Cx<D::Tx>) -> Result<i64> {
         let total = cx.step("total").tx(async |tx| {
-            let sum = self.db.sum(tx, &self.case.table("out")).await?;
+            let in_files = self.sum_of_files()?;
+            let sum = self.db.sum(tx, &self.case.table("out")).await? + in_files;
             self.once(tx, TOTAL, sum).await?;
             Ok(sum)
         });
         Ok(total.await?)
+    }
+
+    /// The sum of what this job has written into files. Each of them is there, because the steps before are done.
+    fn sum_of_files(&self) -> Result<i64> {
+        let parts = match self.case.into {
+            Into::Table => 0,
+            _ => self.case.parts,
+        };
+        let mut sum = 0;
+        for part in (0..parts).filter(|part| self.case.has_file(*part)) {
+            let text = text_of(
+                &self.case,
+                &self.file.with_file_name(self.case.file_of(part)),
+            )?;
+            let rows = text.lines().skip(1).filter_map(|line| line.split_once(','));
+            for (id, n) in rows {
+                // The last line has no row.
+                sum += id.parse::<i64>().map_or(Ok(0), |_| n.parse())?;
+            }
+        }
+        Ok(sum)
     }
 
     /// Writes down that something was done that has to be done once.

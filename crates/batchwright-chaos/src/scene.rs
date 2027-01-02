@@ -1,8 +1,8 @@
 //! One case: starts processes, hurts them, and starts others until the run is completed.
 
-use crate::check::check;
+use crate::check::{check, files};
 use crate::db::{Db, insist};
-use crate::jobs::{Told, Work};
+use crate::jobs::{Told, Work, text_of};
 use crate::plan::{Case, Cut, Kind, Life, Plan, What, When, number};
 use crate::receiver::Receiver;
 use crate::relay::Relay;
@@ -10,9 +10,11 @@ use batchwright::Result;
 use batchwright::store::Store;
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write as _};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -166,6 +168,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
     let ended = tokio::select! {
         () = all => true,
         () = scene.watch() => false,
+        never = scene.look_at_files() => match never {},
     };
     let mut story = scene.story.into_inner().unwrap();
     story.ended_all = tools.ended_all.load(Relaxed) > ended_all;
@@ -183,7 +186,7 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
     story.lines.push(cuts);
     if ended {
         let calls = scene.receiver.calls();
-        let wrong = insist(async || check(db, plan, &story, &calls).await).await?;
+        let wrong = insist(async || check(db, plan, &story, &calls, &tools.folder).await).await?;
         story.wrong.extend(wrong);
         // All processes are gone. A connection that was lost a moment ago can still be open there.
         for _ in 0..8 {
@@ -207,6 +210,9 @@ pub async fn play<D: Db>(tools: &Tools, db: &D, url: &str, plan: &Plan) -> Resul
         let _ = fs::remove_file(tools.folder.join(format!("{}-{who}.log", case.name)));
     }
     let _ = fs::remove_file(&scene.file);
+    for name in files(case).keys() {
+        let _ = fs::remove_file(tools.folder.join(name));
+    }
     Ok(story)
 }
 
@@ -285,6 +291,27 @@ impl<D: Db> Scene<'_, D> {
         self.wrong(format!(
             "nothing has changed {LAST_LIMIT:?} after the last harm"
         ));
+    }
+
+    /// Looks at the files all the time. Whatever is there under its name has to be whole.
+    async fn look_at_files(&self) -> Infallible {
+        let (files, mut seen) = (files(self.case()), BTreeMap::new());
+        loop {
+            for (name, text) in &files {
+                let path = self.tools.folder.join(name);
+                let Ok(about) = fs::metadata(&path) else {
+                    continue;
+                };
+                // It is another file whenever one gets the name.
+                if seen.insert(name, about.ino()) != Some(about.ino()) {
+                    let found = text_of(self.case(), &path);
+                    if found.ok().as_ref() != Some(text) {
+                        self.wrong(format!("{name} was there before it was whole"));
+                    }
+                }
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn unblock(&self) {

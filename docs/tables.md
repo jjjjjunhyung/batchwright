@@ -86,7 +86,7 @@ know. That was so for 0.0.1, whose tables have version 1.
 | seq | bigint | number of times something was saved. A save has to be the next one (R12) |
 | source | json, empty | what the part reads from (R28) |
 | position | json, empty | where reading goes on (R16) |
-| sending | json, empty | items on their way out: `{"maybe": [positions]}`. If each item has a result of its own, `settled` has those behind the position with which everything was done (R22). If the step ends without a result, each position in `maybe` becomes a row in `batchwright_reject`, and the note goes away |
+| sending | json, empty | items on their way out: `{"maybe": [positions]}`. If each item has a result of its own, `settled` has those behind the position with which everything was done (R22). If the step ends without a result, each position in `maybe` becomes a row in `batchwright_reject`, and the note goes away. For a part that writes a file: `{"file": {"name", "bytes", "fingerprint"}}`, which is the file that has what was written so far, and how much of it counts. `packed` is there if it is, `whole` once only its name is missing, and `same_as` if somebody else writes the same file (R34) |
 | read, written, rejected, in_doubt | bigint | counts over all starts. A record counts as read once something has become of it. An item in doubt that was sent again counts as written |
 | output | json, empty | result of a step that is not split (R7) |
 | done | bool | |

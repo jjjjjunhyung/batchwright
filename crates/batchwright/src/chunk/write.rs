@@ -47,7 +47,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
                 if held.claim.sending.is_some() {
                     let what = "an earlier start sent its items, and now they are written. Some may have been sent \
                                 without a note about it";
-                    return Err(flow.error(ErrorKind::Changed, what));
+                    return Err(flow.error(ErrorKind::Changed, flow.wrote_a_file().unwrap_or(what)));
                 }
                 let intake = Intake::new(&flow, &source, &process, keep);
                 flow.write(intake, &write).await?;

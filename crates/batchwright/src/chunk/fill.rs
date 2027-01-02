@@ -102,8 +102,10 @@ impl<'a, S: Source, P: Process<S::Item>> Intake<'a, S, P> {
         process: &'a P,
         keep: Keeps<S>,
     ) -> Self {
-        // Once something was saved, the part is bound to what it has read, and nobody asks again how much there is.
-        let is_new = flow.held.claim.seq == 0;
+        // Once something was saved, the part is bound to what it has read, and nobody asks again how much there is. A part that was refused
+        // because of its file (R34) has a save as well, but has read nothing.
+        let claim = &flow.held.claim;
+        let is_new = claim.source.is_none() && claim.position.is_none();
         let least = if is_new { flow.sizes.at_least } else { 0 };
         Intake {
             source,

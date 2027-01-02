@@ -140,6 +140,7 @@ name = "batchwright-chaos"
 version = "0.1.0"
 dependencies = [
  "batchwright",
+ "flate2",
  "futures-util",
  "mongodb",
  "serde",

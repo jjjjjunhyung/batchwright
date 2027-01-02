@@ -9,7 +9,7 @@ Every rule has a number that stays. A test names the rule it checks (`r12_...`),
 ## The two promises
 
 1. **Kill it at any moment, start it again, and it carries on by itself.** For work that writes to the
-   database that also keeps the history (`.write`, `.tx`), every item takes effect exactly once. For
+   database that also keeps the history (`.write`, `.tx`), or a file (`.write_to`), every item takes effect exactly once. For
    work that goes elsewhere (`.send`), each crash leaves at most one chunk per part in doubt. The job says
    beforehand whether such a chunk is sent again or left out and recorded.
 2. **A job is about as long as the loop you would have written by hand.** A job is an ordinary
@@ -126,7 +126,7 @@ again, and not the job that is at work.
 
 What is stored keeps its form. So a run that an older version has begun, from 0.1.0 on, goes on with every later one, and
 processes with both can work on it at the same time. Whoever finds something that only a newer version can have written
-leaves it alone, with an error of the kind `Tables`: a state of a run, or a note about items on their way out (R22).
+leaves it alone, with an error of the kind `Tables`: a state of a run, or a note about items on their way out (R22) or about a file (R34).
 
 ## Steps
 
@@ -223,9 +223,10 @@ since the last save, the last error of that is its cause. The hour
 begins when the engine asks for the save, also if the process stands still after that. A function that does not let go
 of its thread cannot be cut off, but its lease is not renewed any more, so that another process can have the part.
 What is saved for a step inside of the part counts for the part, and such a step has the hour of the step around it,
-unless it sets a shorter one. The function that splits a step has the same hour. A part that is taken from this start
-five times in a row, without anybody saving anything, ends the step with an error. What a dead process has left open
-holds nobody up for longer than its lease. MongoDB only lets the same user end it, so all processes need the same one
+unless it sets a shorter one. Each piece of a half written file that the next owner copies or compares counts as well
+(R34), because all of a large one can take longer than that. The function that splits a step has the same hour. A part
+that is taken from this start five times in a row, without anybody saving anything, ends the step with an error. What a
+dead process has left open holds nobody up for longer than its lease. MongoDB only lets the same user end it, so all processes need the same one
 there, and a client that is not bound to the stable API (`strict`). Otherwise, and in rare cases on a sharded cluster,
 it holds others up for a minute, which is MongoDB's own limit. A request that ends a transaction there can also come
 late, and end the next one for the same part. That one is done again, as after any passing error (R19).
@@ -476,6 +477,47 @@ were set aside.
 **R25. The source may change between two starts.** An item in doubt that the source no longer has is
 recorded at the end of the part, and it changes nothing for the other items.
 
+## Files that a step writes
+
+**R34. A file that a step writes has every item once, and gets its name when it is whole.** `write_to` writes the items of a part into
+a file, chunk by chunk, in the order in which they were read. First the disk has the bytes of a chunk. Then the position, the counts and the
+items that were set aside are saved (R16), together with the length of the file. What is behind this length does not count, because the
+process can have died in between.
+
+Every owner of the part writes into a file of its own, in the folder of the one that the job wants. Its name begins with a dot and the name of
+that one, and has the number of the run, the part and the owner number in it. The next owner copies what was saved into its own file, and
+compares it with a fingerprint that was saved as well. So nobody writes into the file of somebody else, and a process that was only frozen
+does no harm when it wakes up.
+
+When everything is written, three things come one after the other: it is saved that nothing is missing, the file gets its name, and the
+part is done. A wish to stop (R29) does not come in between. If the process dies there, the next owner does the rest. So a file can get its
+name twice, and each time it is the same one. A file that had the name before is replaced then and not before, and nobody ever sees a part of
+the new one there. A file is also there if the source had no items, with its header and its footer. The footer gets the counts of all starts.
+
+Before anything is saved, the disk has the bytes and the name of the file they are in, and before the part is done it has the new name. So
+all of this also holds if the power of the computer fails, as far as the disk has what it says. On Windows nobody can wait for a name.
+
+If the half written file is gone, or has other bytes than those that were saved, the step ends with an error of the kind `Changed`, and so
+does every later start. The position is saved, and nobody else has the items before it. What is missing is noticed before a function is
+called for an item. So the file belongs on a disk that stays, and that all processes share. If the file is there again, the run goes on. If
+the database has lost its last commits, what was saved then can be in the file of a later owner or in the finished one, and is taken from
+there.
+
+What the disk refuses is an error of the step (R31), such as a folder that is not there or a disk without room, and the next start goes on
+from what was saved. Whatever can be known before is said before anything is read, such as a name that no file can have. After each
+write the engine looks whether the file is as long as it should be.
+
+Each part has a file of its own. If another part or step of the start writes the same one, this part is refused, because the last one of
+them would replace the others. So it is in every later start, until the program gives it another name. A part that has begun a file goes on
+with that one: if it is called otherwise now, the step ends with an error of the kind `Changed`.
+
+What nobody needs any more is deleted: the files of earlier owners once a later one has saved something, and that of an owner who has not.
+Nothing else in the folder is touched. So what a run has left that was given up stays there (R5), as does a file whose step was left out
+(R4). One can also be left if a process dies at the wrong moment or the database has forgotten who has written it.
+
+With `pack` each save is a packed file, and all of them one behind the other have to be one as well, as with gzip and zstd. A part that has
+begun to write without it does not go on with it, or the other way round (R28).
+
 ## Sources
 
 **R26. A reader gives every record with the position after it**, also a record it cannot read. An error without a
@@ -593,7 +635,8 @@ whoever goes on has to read once more from the middle. If a file ends somewhere 
 description, the row at that end is not read, and the step fails.
 
 A step also fails if it does something else now, and so does a part. One that has written or sent items
-cannot become a `.tx` or `.run`. One that has items on their way out cannot write them. And one that has begun
+cannot become a `.tx` or `.run`. One that has items on their way out cannot write them. One that writes a file cannot do anything else with
+its items, and one that has done something else cannot write a file. And one that has begun
 with steps inside of it cannot do the work itself: what those have done would be done once more, and nobody
 would do the rest.
 
@@ -662,7 +705,8 @@ than an hour, a lease of less than a second or more than a hundred years, and a 
 inside of a part cannot have a longer one than the step around it, which would end first, and no limit or share for bad
 items if that one has a limit for all its parts, which would not know of them. Of a file are refused
 `pieces(0)`, `pieces` together with `unpack` or of a piece, `exact_columns` if the type does not name its fields or the file not its
-columns, a byte of `csv` that would mean two things, and `fixed_width` without columns or with one that is 0 bytes wide. In MongoDB an address with
+columns, a byte of `csv` that would mean two things, and `fixed_width` without columns or with one that is 0 bytes wide. Of a file that is
+written are refused a path without a name at its end, and one that another part or step of the start has (R34). In MongoDB an address with
 `loadBalanced=true` is refused as well: once a call was cut off there, the driver mixes up the answers to all later
 ones. And `prepare` refuses a server of MongoDB that is neither in a replica set nor a router, because it has no
 transactions.
@@ -765,9 +809,9 @@ went. So whoever adds all of it up, also that of several processes, has all that
 It gets everything as it is, also the key. If it panics, a warning says so, it is not called any more, and nothing ends because of it. A
 start that is refused or finds the run completed does not call it, and nobody is told of a step that was done before.
 
-The time goes to reading, to the functions that work on items, to those that write or send, to the calls with which the engine saves
-something, and to waiting: for another process, for a connection and for the next try. That of several parts at the same time is added
-up, so it can be longer than the step.
+The time goes to reading, to the functions that work on items, to those that write or send, which is also what a file takes that the step
+writes, to the calls with which the engine saves something, and to waiting: for another process, for a connection and for the next try. That
+of several parts at the same time is added up, so it can be longer than the step.
 
 The history has a row for each start and each step at the top to which it has come, with what is inside of the step, and for each thing
 that each start does. The row says how many parts the start took, what it has saved, where the time went, and how it ended: as
@@ -836,6 +880,12 @@ not say so.
   work is done again.
 - That a process was frozen in the middle of sending, or just before the function of a `.run`. When it
   wakes up, it goes on, although others may have done the same meanwhile.
+- The same just before a file gets its name. This only does harm if the run was given up since then, and the next round has written the file
+  anew: the old one takes its place. Otherwise nothing is left that could get the name.
+- Two parts that write the same file, if no start has worked on both of them (R34). The last one replaces what the other has written. So
+  put the number of the part into the name. The same goes for two runs.
+- That somebody has taken the finished file away before the part was done. If the process dies at that moment, the next start finds neither
+  this file nor the one that it was made of, and ends like one whose disk is gone (R34). So do that in a step of its own.
 - What the database has lost in a failover. The note about a chunk that went out can be among it, and then
   the chunk goes out again as if for the first time. A result that a process has seen can be another one
   afterwards.

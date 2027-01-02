@@ -1158,6 +1158,13 @@ impl<Tx: Send + 'static> Work<Tx> {
         around.is_some_and(|around| around.and_around().any(|held| held.most_rejects.is_some()))
     }
 
+    pub fn shared(&self) -> &Shared<Tx> {
+        match self {
+            Work::Part(held) => &held.shared,
+            Work::Step(begun) => &begun.shared,
+        }
+    }
+
     /// The times that are set for it.
     pub fn settings(&self) -> Settings {
         match self {

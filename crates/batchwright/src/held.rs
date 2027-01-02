@@ -156,6 +156,15 @@ impl<Tx: Send + 'static> Held<Tx> {
         std::iter::successors(Some(self), |held| held.around.as_deref())
     }
 
+    /// Something got further that is no save: a piece of a large file is copied (R34). It counts like one, or every start would be cut off
+    /// in the middle of that (R15).
+    pub fn got_further(&self) {
+        for held in self.and_around() {
+            let clock = &held.ownership.still;
+            clock.reset(clock.now());
+        }
+    }
+
     pub fn is_done(&self) -> bool {
         self.done.load(Relaxed)
     }
