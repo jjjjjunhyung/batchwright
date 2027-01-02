@@ -3,6 +3,7 @@
 pub mod around;
 pub mod budget;
 pub mod conformance;
+pub mod disk;
 pub mod events;
 pub mod explore;
 pub mod process;
