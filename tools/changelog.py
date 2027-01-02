@@ -8,6 +8,9 @@ same lines. A file has a list below one or more of these headings, and nothing e
     ### Changed
     ### Fixed
 
+Only `beginning.md` is no list. What it says stands in front of all of them, for a release with more in it than anybody reads: what
+is new in a few lines, and what to do about it.
+
 Usage:
     python3 tools/changelog.py                 prints all of it, as it will be in the changelog
     python3 tools/changelog.py 1.1.0 [date]    makes it the section of this version, and removes the files
@@ -39,6 +42,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 KINDS = ["Added", "Changed", "Fixed"]
+BEGINNING = "beginning.md"
 SECTION = re.compile(r"## \[(?:(Unreleased)\]|(\d[^\]\s]*)\] - (\d{4}-\d\d-\d\d))")
 LINK = re.compile(r"\[([^\]\s]+)\]: https://\S+")
 # How text begins that is nothing else to Markdown: not with "1. ", "```" or "|".
@@ -132,10 +136,24 @@ def lists_in(path):
     return lists
 
 
+def beginning(path):
+    """The text that comes before the lists. It can have headings of its own, but not those of the lists."""
+    name = f"changes/{path.name}"
+    text = path.read_text(encoding="utf-8").strip("\n")
+    if not text.strip():
+        raise SystemExit(f"{name} is empty")
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.startswith("#") and line.strip("# ") in KINDS:
+            raise SystemExit(f"{name}:{number}: a list below {line} belongs into a file of its own")
+    return text
+
+
 def together(root=ROOT):
-    """All the texts below their headings, and nothing if nothing has changed."""
-    all_lists = [lists_in(path) for path in files(root)]
-    parts = []
+    """The beginning, and all the texts below their headings. Nothing if nothing has changed."""
+    paths = {path.name: path for path in files(root)}
+    first = paths.pop(BEGINNING, None)
+    all_lists = [lists_in(path) for path in paths.values()]
+    parts = [beginning(first)] if first else []
     for kind in KINDS:
         if texts := [lists[kind] for lists in all_lists if kind in lists]:
             parts += [f"### {kind}", "\n".join(texts)]
