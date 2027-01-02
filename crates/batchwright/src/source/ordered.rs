@@ -2,7 +2,7 @@
 
 use super::Record;
 use crate::error::{Error, ErrorKind, Result};
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use serde::{Deserialize, Serialize};
 
 /// A row as the database gives it.
@@ -122,11 +122,11 @@ pub(crate) fn no_page() -> Error {
 }
 
 /// Where reading goes on after a row of `rows`: the values of its keys, as the database writes them. So no digit of a number gets lost.
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RowKey(pub(crate) Vec<String>);
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 impl RowKey {
     /// The value of each key, in the order in which they were named.
     pub fn values(&self) -> &[String] {

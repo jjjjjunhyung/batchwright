@@ -6,10 +6,15 @@ use crate::error::{Error, ErrorKind};
 pub(crate) struct Syntax {
     /// Whether `\'` does not end any string. Otherwise this is so only in those that begin with an `E`.
     pub backslashes: bool,
+    /// The same for `\"` between double quotes.
+    pub in_double_quotes: bool,
     /// Whether a text can be between `$tag$` and `$tag$`.
     pub dollars: bool,
     /// Whether a comment can be inside of another one.
     pub nested_comments: bool,
+    /// Whether a comment can begin with `#`, and with `--` only if there is a space behind it. And whether the server reads what is in
+    /// `/*! .. */`, `/*M! .. */` and `/*+ .. */`.
+    pub as_in_mysql: bool,
 }
 
 /// A query that somebody has written.
@@ -77,11 +82,18 @@ fn piece(sql: &str, at: usize, syntax: &Syntax) -> (Piece, usize) {
             until(rest.find(|c: char| !c.is_whitespace())),
         );
     }
-    if rest.starts_with("--") {
+    if is_line_comment(rest, syntax) {
         return (Piece::Nothing, until(rest.find(['\n', '\r'])));
     }
     if rest.starts_with("/*") {
-        return (Piece::Nothing, until(end_of_comment(rest, syntax)));
+        let is_read = ["/*!", "/*M!", "/*+"]
+            .iter()
+            .any(|begin| rest.starts_with(begin));
+        let piece = match syntax.as_in_mysql && is_read {
+            true => Piece::Words,
+            false => Piece::Nothing,
+        };
+        return (piece, until(end_of_comment(rest, syntax)));
     }
     let length = match first {
         ';' => return (Piece::Semicolon, 1),
@@ -89,11 +101,24 @@ fn piece(sql: &str, at: usize, syntax: &Syntax) -> (Piece, usize) {
             let backslashes = syntax.backslashes || is_word(before, &["e", "E"]);
             until(end_of_quote(rest, backslashes))
         }
-        '"' | '`' => until(end_of_quote(rest, false)),
+        '"' => until(end_of_quote(rest, syntax.in_double_quotes)),
+        '`' => until(end_of_quote(rest, false)),
         '$' if syntax.dollars && !before.ends_with(is_of_a_name) => end_of_dollars(rest),
         other => other.len_utf8(),
     };
     (Piece::Words, length)
+}
+
+/// Whether the rest of the line is a comment.
+fn is_line_comment(rest: &str, syntax: &Syntax) -> bool {
+    match rest.strip_prefix("--") {
+        // `1--1` is 2 there.
+        Some(behind) if syntax.as_in_mysql => {
+            behind.is_empty() || behind.starts_with(|c: char| c.is_whitespace() || c.is_control())
+        }
+        Some(_) => true,
+        None => syntax.as_in_mysql && rest.starts_with('#'),
+    }
 }
 
 fn is_of_a_name(c: char) -> bool {
@@ -156,8 +181,19 @@ mod tests {
 
     const ALL: Syntax = Syntax {
         backslashes: false,
+        in_double_quotes: false,
         dollars: true,
         nested_comments: true,
+        as_in_mysql: false,
+    };
+
+    /// As MySQL reads it, unless a session wants something else.
+    const MYSQL: Syntax = Syntax {
+        backslashes: true,
+        in_double_quotes: true,
+        dollars: false,
+        nested_comments: false,
+        as_in_mysql: true,
     };
 
     /// Each with what is the same in all ways to write it.
@@ -205,6 +241,53 @@ mod tests {
         }
     }
 
+    /// What is a comment there, and what ends a string.
+    #[test]
+    fn r35_a_query_for_mysql_is_read_as_mysql_does() {
+        for (sql, words) in [
+            ("select 1 # all; of them\n + 1;", "select 1 + 1"),
+            ("select 1 -- all; of them", "select 1"),
+            ("select 1 --", "select 1"),
+            ("select 1--1", "select 1--1"),
+            ("select 1 --\t; all\n", "select 1"),
+            ("select /* /* all; */ 1 ;", "select 1"),
+            ("select /*!80000 1,  */ 2;", "select /*!80000 1,  */ 2"),
+            ("select /*M! 1 */ 2", "select /*M! 1 */ 2"),
+            (
+                "select /*+ no_index(t) */  1",
+                "select /*+ no_index(t) */ 1",
+            ),
+            (r"select '\'  ;  #' ;", r"select '\'  ;  #'"),
+            (r#"select "\"  ;  #" ;"#, r#"select "\"  ;  #""#),
+            (r"select '\\' ;", r"select '\\'"),
+            ("select 'it''s;  ' ;", "select 'it''s;  '"),
+            (r"select `a\`  , 1;", r"select `a\` , 1"),
+            ("select `a``;  b` ;", "select `a``;  b`"),
+            ("select a$1  $b$ ;", "select a$1 $b$"),
+        ] {
+            let text = Text::new(sql, &MYSQL).unwrap();
+            assert_eq!(text.words, words, "{sql}");
+            assert_eq!(text.inside.len(), sql.len(), "{sql}");
+            let again = Text::new(&text.inside, &MYSQL).unwrap();
+            assert_eq!(again.words, words, "{sql}");
+        }
+        // With other modes a backslash is a character like any other, in some quotes or in all.
+        for (sql, in_single, in_double) in [
+            (r"select '\' ; '", true, true),
+            (r#"select "\" ; ""#, true, false),
+            (r#"select '\' ; '"#, false, false),
+        ] {
+            let other = Syntax {
+                backslashes: in_single,
+                in_double_quotes: in_double,
+                ..MYSQL
+            };
+            assert!(Text::new(sql, &MYSQL).is_ok(), "{sql}");
+            let is_one = in_single && in_double;
+            assert_eq!(Text::new(sql, &other).is_ok(), is_one, "{sql}");
+        }
+    }
+
     #[test]
     fn r35_several_statements_are_no_query() {
         for sql in ["select 1; select 2", "select 1;;'a'", "; select 1"] {
@@ -216,6 +299,7 @@ mod tests {
             backslashes: true,
             dollars: false,
             nested_comments: false,
+            ..ALL
         };
         for sql in [
             r"select '\' ; '",

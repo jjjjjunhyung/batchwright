@@ -3,9 +3,9 @@
 mod ahead;
 mod compute;
 mod list;
-#[cfg(any(feature = "postgres", feature = "mongodb"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) mod ordered;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 pub(crate) mod sql;
 
 use crate::error::{BoxError, Error, ErrorKind, Result};
@@ -180,7 +180,7 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 /// of a small table come in their order until one of them is updated. Then rows are passed over. The engine looks at each page before
 /// it uses an item of it, and if the keys are not sorted, or if two are the same, every start ends with an error. But a row that comes
 /// too late, when the key is further already, is not in the answer of the query, and nobody can see that it is missing.
-/// In PostgreSQL and MongoDB the functions `postgres::rows` and `mongodb::documents` write the order themselves.
+/// The functions `postgres::rows`, `mysql::rows` and `mongodb::documents` write the order themselves.
 ///
 /// Three more things pass over rows, and nobody notices:
 /// - a first key that is not the smallest one, such as 0 if there are negative ones,
