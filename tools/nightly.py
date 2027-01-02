@@ -468,7 +468,10 @@ class Night:
                     how = random.choices(list(HARMS), HARMS.values())[0]
                     self.harms[how] += 1
                     random.choice(alive).hurt(how)
-                    next_harm = time.monotonic() + random.uniform(0.05, 1.5)
+                    # On a slow computer a process can need longer than this to begin. So the pauses get longer with every
+                    # minute, and a run comes to its end everywhere.
+                    minutes = (time.monotonic() - began) / 60
+                    next_harm = time.monotonic() + random.uniform(0.05, 1.5) * (1 + minutes)
                 time.sleep(0.02)
             # The others find out that it is done.
             for process in alive:

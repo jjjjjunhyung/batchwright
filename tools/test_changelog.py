@@ -68,13 +68,19 @@ class Changelog(unittest.TestCase):
 
     def write(self, name, text):
         path = self.root / name
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
     def version(self, ours, shown):
         """Puts a version into Cargo.toml, and one into the README."""
         self.write("Cargo.toml", f'[workspace.package]\nversion = "{ours}"\n')
         self.write("README.md", f'Use it:\n\n```toml\n[dependencies]\nbatchwright = "{shown}"\n```\n')
+
+    def lock(self, name, ours):
+        """A lock file as that of crates/batchwright-upgrade, which also has a version that is published."""
+        ours = f'[[package]]\nname = "batchwright"\nversion = "{ours}"\n'
+        source = 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+        self.write(name, f'{ours}\n[[package]]\nname = "batchwright"\nversion = "0.1.0"\n{source}\n')
 
     def says(self, tool, *args):
         out = io.StringIO()
@@ -226,6 +232,19 @@ Much is new.
         self.refuses("README.md shows 0.1.0 as the dependency, and the version in Cargo.toml is 1.0.0", release_notes)
         self.version("1.0.1", "1.0.1")
         self.refuses("CHANGELOG.md says nothing about 1.0.1", release_notes)
+
+
+    def test_every_lock_file_has_the_version(self):
+        names = ["Cargo.lock", "examples/Cargo.lock", "crates/batchwright-upgrade/Cargo.lock"]
+        for name in names:
+            self.lock(name, "1.0.0")
+        self.says(release_notes, "v1.0.0")
+        for name in names:
+            with self.subTest(name):
+                self.lock(name, "0.9.0")
+                # Also in a pull request, because that is where the version changes.
+                self.refuses(f"{name} has 0.9.0, and Cargo.toml 1.0.0. `cargo update --workspace`", release_notes)
+                self.lock(name, "1.0.0")
 
 
 if __name__ == "__main__":
