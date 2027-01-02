@@ -120,12 +120,30 @@ impl Job {
     /// Changes every text about an error before it is stored in the tables or logged. The text can have data of an item in it, such
     /// as the value that a database refuses.
     ///
-    /// The error that [`run`](Self::run) returns stays as it is.
-    ///
     /// ```no_run
     /// # use batchwright::Job;
     /// let job = Job::new("import", "2026-12-27").mask(|_| "see the log of the service".into());
     /// ```
+    ///
+    /// **The error that [`run`](Self::run) returns stays as it is**, so that the program can look at all of it. So `{error:?}` still prints
+    /// the data, and so does a `main` that returns the error. Print [`Error::masked`] instead:
+    ///
+    /// ```no_run
+    /// # use batchwright::{Cx, Job, Result, store::Store};
+    /// # use std::process::ExitCode;
+    /// # async fn import<Tx: Send>(cx: Cx<Tx>) -> Result<()> { Ok(()) }
+    /// # async fn end<S: Store + Clone>(job: Job, store: S) -> ExitCode {
+    /// match job.run(&store, import).await {
+    ///     Ok(_) => ExitCode::SUCCESS,
+    ///     Err(error) => {
+    ///         eprintln!("{}", error.masked());
+    ///         error.exit_code().into()
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Nor does this change what Rust itself prints when a function panics.
     #[doc(alias = "redact")]
     pub fn mask(mut self, mask: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.mask = Some(Arc::new(mask));
@@ -432,13 +450,17 @@ impl Job {
         T: Serialize + DeserializeOwned,
         W: AsyncFnOnce(Cx<S::Tx>) -> Result<T>,
     {
+        let mask = self.mask.clone();
         // On this level, because a program that only logs warnings has to hear which job they are about.
         let key = shown(&self.mask_data, &self.key);
         let span = error_span!("job", job = self.name, key);
         let beside = Beside::default();
         let ended = self.run_here(store, work, &beside).instrument(span).await;
         beside.end().await;
-        ended
+        ended.map_err(|error| match mask {
+            Some(mask) => error.masked_by(|text| mask(text)),
+            None => error,
+        })
     }
 
     /// The same beside other things, such as the work of a server. The job gets a thread of its own, and works in the runtime

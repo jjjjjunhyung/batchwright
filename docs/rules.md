@@ -755,11 +755,12 @@ engine has asked it or a function of the job. An address of a database that cann
 reasons is kept, down to the words of the database. The error of the start has all of it, and the row of the start its
 first 4,000 characters.
 
-Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
-text before it is stored or logged. The error that the start returns stays as it is. `Job::mask_data` changes the data itself before
-somebody sees it: the key of the run and the position of an item, in the log, in the table of the items that were set aside and in every
-error of the engine, also in the one that the start returns. What it makes of a position is kept as JSON if it is JSON, and otherwise as a
-text. What the next start needs stays as it is, which is the key in `batchwright_run` and the positions in `batchwright_part`.
+Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every text before it is
+stored or logged. The error that the start returns stays as it is, and has the changed text beside it (`Error::masked`) for a program that
+prints it. `Job::mask_data` changes the data itself before somebody sees it: the key of the run and the position of an item, in the log, in
+the table of the items that were set aside and in every error of the engine, also in the one that the start returns. What it makes of a
+position is kept as JSON if it is JSON, and otherwise as a text. What the next start needs stays as it is, which is the key in
+`batchwright_run` and the positions in `batchwright_part`.
 
 If one of these two functions panics, or the code that puts an error of the job into words, the text is `it cannot be shown, because the
 function for it has panicked`. Nothing else ends because of it.

@@ -17,7 +17,8 @@ pub type Result<T, E = BoxError> = std::result::Result<T, E>;
 /// Why a step, or a whole start, did not get to its end.
 ///
 /// It is an ordinary error, so `?` turns it into whatever the job itself returns. `{error}` is
-/// only what went wrong, and `{error:?}` also says why, down to the words of the database.
+/// only what went wrong, and `{error:?}` also says why, down to the words of the database. Both can have data of an item in them, whatever
+/// the [`mask`](crate::Job::mask) of the job is. For a place where nobody may see that there is [`masked`](Self::masked).
 pub struct Error(Box<Inner>);
 
 struct Inner {
@@ -27,6 +28,8 @@ struct Inner {
     steps: Vec<StepReport>,
     /// The message and its causes in the words of the store, if it has better ones.
     text: Option<String>,
+    /// What the job makes of this, if a start has ended with it and the job changes such texts.
+    masked: Option<String>,
     /// Whether the message says which step it is about.
     placed: bool,
     /// Whether what it is about counts as done all the same, so that no later start will see it.
@@ -88,6 +91,28 @@ pub enum ErrorKind {
     Misuse,
 }
 
+/// In a few words, for a program that shows or counts errors without what they say about the data. `{kind:?}` is the name. The words can get
+/// better with every version, so compare the kinds and not these.
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ErrorKind::Function => "a function of the job has failed",
+            ErrorKind::Database => "the database has refused something, or has lost it",
+            ErrorKind::Unavailable => "the database is away",
+            ErrorKind::Changed => "the run was begun with something else",
+            ErrorKind::Unfinished => "something that was begun is not done",
+            ErrorKind::GivenUp => "it was given up after it has failed too often",
+            ErrorKind::Abandoned => "somebody has given the run up",
+            ErrorKind::Running => "another process works on the run",
+            ErrorKind::Stalled => "nothing was saved for too long",
+            ErrorKind::Tables => "the tables do not fit this version",
+            ErrorKind::Stopped => "the start was asked to stop",
+            ErrorKind::Lost => "another process works on the part now",
+            ErrorKind::Misuse => "the program uses the engine in a way that cannot work",
+        })
+    }
+}
+
 impl Error {
     /// What went wrong.
     pub fn kind(&self) -> ErrorKind {
@@ -136,11 +161,48 @@ impl Error {
         }
     }
 
+    /// All that `{error:?}` shows, after [`Job::mask`](crate::Job::mask) has changed it. This is what the log and the tables have as well, for
+    /// a program whose output is seen by others:
+    ///
+    /// ```
+    /// # use batchwright::{Cx, Job, Result, memory::{Memory, MemoryTx}};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// # let store = Memory::new();
+    /// # let import = async |_: Cx<MemoryTx>| Err::<(), _>("kim@example.org is not valid".into());
+    /// let hide = |text: &str| text.replace("kim@example.org", "***");
+    /// let job = Job::new("import", "2026-12-27").mask(hide);
+    /// if let Err(error) = job.run(&store, import).await {
+    ///     eprintln!("{}", error.masked()); // `import` failed: *** is not valid
+    /// #   assert_eq!(error.masked(), "`import` failed: *** is not valid");
+    /// #   assert_eq!(format!("{error:?}"), "`import` failed: kim@example.org is not valid");
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Without a `mask` it is the same as `{error:?}`. So is that of an error that does not come from a start, such as one of
+    /// [`Store::runs`](crate::store::Store::runs), because no job has anything to do with it.
+    #[doc(alias = "redact")]
+    pub fn masked(&self) -> String {
+        match &self.0.masked {
+            Some(masked) => masked.clone(),
+            None => format!("{self:?}"),
+        }
+    }
+
+    /// What [`masked`](Self::masked) says from now on.
+    pub(crate) fn masked_by(mut self, mask: impl FnOnce(&str) -> String) -> Self {
+        let text = format!("{self:?}");
+        self.0.masked = Some(or_why_not(|| mask(&text)));
+        self
+    }
+
     /// How a start ended. If a step of another job has made this start, that one still has to say
     /// where it was.
     pub(crate) fn of_start(mut self, text: String, steps: Vec<StepReport>) -> Self {
         (self.0.text, self.0.steps, self.0.placed) = (Some(text), steps, false);
-        self.0.is_of_start = true;
+        // Another job can have run inside of this one, and have another `mask`.
+        (self.0.masked, self.0.is_of_start) = (None, true);
         self
     }
 
@@ -171,6 +233,7 @@ impl Error {
             source: None,
             steps: vec![],
             text: None,
+            masked: None,
             placed: false,
             late: false,
             step: None,
@@ -251,7 +314,7 @@ impl Error {
     pub(crate) fn or_at(mut self, place: impl fmt::Display) -> Self {
         if !self.0.placed {
             self.0.message = format!("{place}: {}", self.0.message);
-            self.0.text = None;
+            (self.0.text, self.0.masked) = (None, None);
         }
         self.placed()
     }
@@ -581,6 +644,7 @@ pub fn not_sent(error: impl Into<BoxError>) -> BoxError {
     Box::new(NotSent(error.into()))
 }
 
+/// It has no words of its own: whoever shows it says already that something cannot be sent.
 #[derive(Debug)]
 pub(crate) struct NotSent(BoxError);
 
@@ -599,6 +663,7 @@ impl StdError for NotSent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn any_error_becomes_one_of_the_job() {
@@ -643,8 +708,31 @@ mod tests {
         }
     }
 
+    /// A program can show the kind alone, where nobody may see the data in an error.
     #[test]
-/// It has no words of its own: whoever shows it says already that something cannot be sent.
+    fn r31_each_kind_has_words_of_its_own() {
+        use ErrorKind::*;
+        let all = [
+            Function,
+            Database,
+            Unavailable,
+            Changed,
+            Unfinished,
+            GivenUp,
+            Abandoned,
+            Running,
+            Stalled,
+            Tables,
+            Stopped,
+            Lost,
+            Misuse,
+        ];
+        let words: BTreeSet<_> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(words.len(), all.len());
+        assert!(words.iter().all(|words| words.contains(' ')), "{words:?}");
+    }
+
+    #[test]
     fn debug_shows_the_causes_once() {
         let inner = Error::new(ErrorKind::Database, "duplicate key");
         let middle = Error::new(ErrorKind::Database, "cannot write: duplicate key").because(inner);
