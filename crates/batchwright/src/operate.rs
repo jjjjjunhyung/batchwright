@@ -66,6 +66,8 @@
 //! What cannot be undone (`abandon`, `again`, `drop-step`, `delete`) only says what it would do, unless there is a `--yes`. There is no command
 //! that starts a job, because only your program knows how.
 //!
+//! [The guide](crate::guide::running#the-morning-after) says what to do for each state of a run.
+//!
 //! A time that is shown in full is in UTC, and says so. How long ago something was goes by the clock of the database. Keys and errors can come
 //! from outside, so a character that a terminal would obey is shown as a number, such as `\u{1b}`.
 //!

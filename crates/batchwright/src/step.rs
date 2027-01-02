@@ -309,6 +309,8 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// In any other run the step has its new name. If a process with the earlier version is still at work there, or comes later,
     /// it cannot begin the step under the old one: it gets an error of the kind [`Changed`](ErrorKind::Changed). So the work of the
     /// step is not done twice while one version takes the place of the other.
+    ///
+    /// [The guide](crate::guide::running#changing-a-job-while-a-run-is-open) has everything else that can change.
     pub fn formerly(mut self, name: &str) -> Self {
         self.formerly.push(format!("{}{name}", self.within));
         self
@@ -395,6 +397,8 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// step for the first time, and again after a [`passing`](crate::passing) error. Later starts
     /// use the split that was stored then. If two processes come to a new step at the same moment,
     /// both can call it, so it must not change anything.
+    ///
+    /// [The guide](crate::guide::table_to_table#parts) splits a table by ranges of its key.
     pub fn parts<I, F>(self, split: F) -> Parts<Tx, I, F>
     where
         F: AsyncFn() -> Result<Vec<I>>,

@@ -108,6 +108,8 @@ impl Error {
     /// | 78 | look at it first, because it would end like this again | `Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse` |
     /// | 1 | nobody can tell | `Function` and all others |
     ///
+    /// [The guide](crate::guide::running#a-cronjob) has a CronJob that goes by them.
+    ///
     /// ```no_run
     /// # use batchwright::{Cx, Job, Result, store::Store};
     /// use std::process::ExitCode;
