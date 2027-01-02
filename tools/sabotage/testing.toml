@@ -1,0 +1,442 @@
+# Changes to testing.rs and testing/, for tools/sabotage.py.
+
+[[change]]
+rule = 'R39'
+what = 'a process only dies before a call, and never after it'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+                (When::Before | When::After, _) => &[Fault::Dies],
+'''
+replace = '''
+                (When::Before, _) => &[Fault::Dies],
+                (When::After, _) => &[],
+'''
+test = 'batchwright::testing::r39_something_goes_wrong_at_every_moment'
+
+[[change]]
+rule = 'R39'
+what = 'a process never dies between writing and saving'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+                    &[Fault::Dies, Fault::Undoes, Fault::Stops]
+'''
+replace = '''
+                    &[Fault::Undoes, Fault::Stops]
+'''
+test = 'batchwright::testing::r39_finds_what_is_sent_inside_of_a_transaction'
+
+[[change]]
+rule = 'R39'
+what = 'a process never dies in the middle of a function that is told `again`'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+                    Some(What::Sent | What::Done) => &[Fault::Dies],
+'''
+replace = '''
+                    Some(What::Sent | What::Done) => &[],
+'''
+test = 'batchwright::testing::r39_finds_a_run_that_takes_the_half_for_all'
+
+[[change]]
+rule = 'R39'
+what = 'no transaction is undone while the process lives'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+                    &[Fault::Dies, Fault::Undoes, Fault::Stops]
+'''
+replace = '''
+                    &[Fault::Dies, Fault::Stops]
+'''
+test = 'batchwright::testing::r39_finds_a_writer_that_uses_up_what_it_writes'
+
+[[change]]
+rule = 'R39'
+what = 'nobody is asked to stop'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        let mut some = some_of_each(all);
+'''
+replace = '''
+        all.retain(|trouble| trouble.fault != Fault::Stops);
+        let mut some = some_of_each(all);
+'''
+test = 'batchwright::testing::r39_finds_an_error_that_is_swallowed'
+
+[[change]]
+rule = 'R39'
+what = 'the wish to stop does not reach the job'
+file = 'crates/batchwright/src/testing/process.rs'
+find = '''
+            Goes::Stops => lock(&self.jobs).iter().for_each(|job| job.stop.set()),
+            Goes::On | Goes::Undoes => {}
+'''
+replace = '''
+            Goes::Stops | Goes::On | Goes::Undoes => {}
+'''
+test = 'batchwright::testing::r39_a_process_that_lives_on_sees_what_goes_wrong'
+
+[[change]]
+rule = 'R39'
+what = 'a dead process gives its parts back'
+file = 'crates/batchwright/src/testing/watched.rs'
+find = '''
+        if self.process.has_died() {
+            return Box::pin(ready(Ok(())));
+        }
+        let release = self.store.release(owner);
+'''
+replace = '''
+        let release = self.store.release(owner);
+        if self.process.has_died() {
+            return release;
+        }
+'''
+test = 'batchwright::testing::r39_what_dies_does_not_clean_up'
+
+[[change]]
+rule = 'R39'
+what = 'the next start waits for the lease of the dead one'
+file = 'crates/batchwright/src/testing/watched.rs'
+find = '''
+            if self.has_ended.load(Relaxed) {
+                return false;
+            }
+'''
+replace = '''
+            if self.has_ended.load(Relaxed) || self.start != 0 {
+                return false;
+            }
+'''
+test = 'batchwright::testing::r39_what_dies_does_not_clean_up'
+
+[[change]]
+rule = 'R39'
+what = 'the job hears the answer to the last call of a dead process'
+file = 'crates/batchwright/src/testing/process.rs'
+find = '''
+        if self.has_died() {
+            pending::<()>().await;
+        }
+        goes
+'''
+replace = '''
+        goes
+'''
+test = 'batchwright::testing::r39_what_dies_does_not_clean_up'
+
+[[change]]
+rule = 'R39'
+what = 'a dead process waits for a part, and says so in the log'
+file = 'crates/batchwright/src/testing/watched.rs'
+find = '''
+            self.process.is_gone().await;
+            self.process.all_answers().await;
+            Ok(Take::Wait)
+'''
+replace = '''
+            self.process.is_gone().await;
+            std::future::pending().await
+'''
+test = 'batchwright::testing::r39_a_dead_process_says_nothing'
+
+[[change]]
+rule = 'R39'
+what = 'a crash only comes if the names are the same as without one'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            (at.start, at.when, at.act.what, at.nth, wait)
+'''
+replace = '''
+            (at.start, at.when, at.act.clone(), at.nth, wait)
+'''
+test = 'batchwright::testing::r39_finds_a_clock_in_the_name_of_a_step'
+
+[[change]]
+rule = 'R39'
+what = 'a crash only comes in the first start'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        for (n, at) in moments.iter().enumerate() {
+'''
+replace = '''
+        for (n, at) in moments.iter().enumerate().filter(|(_, at)| at.start == 1) {
+'''
+test = 'batchwright::testing::r39_a_crash_comes_in_a_later_start_too'
+
+[[change]]
+rule = 'R39'
+what = 'the wait of a function is taken for that of another one'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        let moment = so_far.come(When::Since, &act, Some(nth));
+'''
+replace = '''
+        let moment = so_far.come(When::Since, &act, Some(nth.min(1)));
+'''
+test = 'batchwright::testing::r39_finds_the_one_of_two_that_is_careless'
+
+[[change]]
+rule = 'R39'
+what = 'everything that is alike is tried'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        for n in 0..ALIKE {
+            wanted[group[n * last / (ALIKE - 1)]] = true;
+        }
+'''
+replace = '''
+        for n in 0..=last {
+            wanted[group[n]] = true;
+        }
+'''
+test = 'batchwright::testing::r39_of_what_is_alike_some_are_tried'
+
+[[change]]
+rule = 'R39'
+what = 'the last one of those that are alike is not tried'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            wanted[group[n * last / (ALIKE - 1)]] = true;
+'''
+replace = '''
+            wanted[group[n * last / ALIKE]] = true;
+'''
+test = 'batchwright::testing::r39_of_what_is_alike_some_are_tried'
+
+[[change]]
+rule = 'R39'
+what = 'what the job has done is shown in full'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+                Some((_, last, before)) if *before == done => *last = start,
+'''
+replace = '''
+                Some((_, last, before)) if *before == done && start == 0 => *last = start,
+'''
+test = 'batchwright::testing::r39_what_the_job_has_done_is_kept_short'
+
+[[change]]
+rule = 'R39'
+what = 'chunks goes on for one more'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            Plan::Chunks(chunks) if so_far.chunks >= chunks => Goes::Dies,
+'''
+replace = '''
+            Plan::Chunks(chunks) if so_far.chunks > chunks => Goes::Dies,
+'''
+test = 'batchwright::testing::r39_ends_after_so_many_chunks'
+
+[[change]]
+rule = 'R39'
+what = 'chunks of other parts are saved after the last one'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            Plan::Chunks(_) => Some(self.turns.lock().await),
+'''
+replace = '''
+            Plan::Chunks(0) => Some(self.turns.lock().await),
+'''
+test = 'batchwright::testing::r39_counts_the_chunks_of_all_parts'
+
+[[change]]
+rule = 'R39'
+what = 'a job with a thread of its own is not seen'
+file = 'crates/batchwright/src/testing/process.rs'
+find = '''
+    let Some(process) = process else {
+        return job.await;
+    };
+'''
+replace = '''
+    let Some(process) = process.filter(|process| process.has_died()) else {
+        return job.await;
+    };
+'''
+test = 'batchwright::testing::r39_a_careful_program_with_several_jobs_passes'
+
+[[change]]
+rule = 'R39'
+what = 'a job goes on after the program has come to its end'
+file = 'crates/batchwright/src/testing/process.rs'
+find = '''
+        self.died.set();
+        self.gone.set();
+'''
+replace = '''
+        if ended.is_none() {
+            self.died.set();
+        }
+        self.gone.set();
+'''
+test = 'batchwright::testing::r39_a_process_ends_with_its_program'
+
+[[change]]
+rule = 'R39'
+what = 'the same crash takes another way each time'
+file = 'crates/batchwright/src/testing/process.rs'
+find = '''
+    shared.dice = Dice::new(Some(1));
+'''
+replace = '''
+    shared.dice = Dice::new(None);
+'''
+test = 'batchwright::testing::r39_the_same_crash_takes_the_same_way'
+
+[[change]]
+rule = 'R39'
+what = 'a program is given up after one start that has failed'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+const STARTS: usize = 10;
+'''
+replace = '''
+const STARTS: usize = 2;
+'''
+test = 'batchwright::testing::r39_finds_a_clock_in_the_parameters'
+
+[[change]]
+rule = 'R39'
+what = 'the time of a start is that of the paused clock'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+    let began = Instant::now();
+    while began.elapsed() < limit {
+'''
+replace = '''
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < limit {
+'''
+test = 'batchwright::testing::r39_what_dies_does_not_clean_up'
+
+[[change]]
+rule = 'R39'
+what = 'a test in which no job does anything passes'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+                Some(Ok(_)) if self.case.is_idle() => return Err(self.nothing_to_do().into()),
+'''
+replace = ''
+test = 'batchwright::testing::r39_a_test_whose_run_is_completed_already_fails'
+
+[[change]]
+rule = 'R39'
+what = 'a test that starts nothing passes'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+    if troubles.is_empty() {
+'''
+replace = '''
+    if troubles.is_empty() && case.jobs().0 {
+'''
+test = 'batchwright::testing::r39_a_test_without_a_job_fails'
+
+[[change]]
+rule = 'R39'
+what = 'nobody says that a database does not go together with a paused clock'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+        if is_paused() && case.jobs() != (true, false) {
+'''
+replace = '''
+        if is_paused() && case.jobs() == (true, false) {
+'''
+test = 'batchwright::testing::r39_a_database_on_a_paused_clock_is_named'
+
+[[change]]
+rule = 'R39'
+what = 'at_crash runs the crash after that one'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+        .checked_sub(1)
+'''
+replace = '''
+        .checked_sub(0)
+'''
+test = 'batchwright::testing::r39_a_crash_can_be_run_alone'
+
+[[change]]
+rule = 'R39'
+what = 'a fake table has its rows before the transaction is saved'
+file = 'crates/batchwright/src/testing/fake.rs'
+find = '''
+        tx.on_commit(move || lock(&all).extend(rows));
+'''
+replace = '''
+        let _ = tx;
+        lock(&all).extend(rows);
+'''
+test = 'batchwright::testing::r39_a_careful_writer_passes'
+
+[[change]]
+rule = 'R39'
+what = 'what a fake sends is there all at once'
+file = 'crates/batchwright/src/testing/fake.rs'
+find = '''
+            lock(&self.0).push(item.clone());
+            yield_now().await;
+        }
+'''
+replace = '''
+            lock(&self.0).push(item.clone());
+        }
+        yield_now().await;
+'''
+test = 'batchwright::testing::r39_finds_a_run_that_takes_the_half_for_all'
+
+[[change]]
+rule = 'R39'
+what = 'a crash is called what was planned, and not what has come about'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+            Plan::Trouble(Trouble { fault, .. }) => Some(Trouble { fault: *fault, at }),
+'''
+replace = '''
+            Plan::Trouble(planned) => Some(planned.clone()).filter(|_| at.start > 0),
+'''
+test = 'batchwright::testing::r39_finds_a_clock_in_the_name_of_a_step'
+
+[[change]]
+rule = 'R39'
+what = 'chunks can be asked for none at all'
+file = 'crates/batchwright/src/testing.rs'
+find = 'if chunks == 0 {'
+replace = 'if chunks == u64::MAX {'
+test = 'batchwright::testing::r39_chunks_says_what_goes_wrong'
+
+[[change]]
+rule = 'R39'
+what = 'the crashes come in the order of the moments, and not the easiest to understand first'
+file = 'crates/batchwright/src/testing/case.rs'
+find = '''
+        some.sort_by_key(|trouble| trouble.fault);
+'''
+replace = '''
+        some.sort_by_key(|trouble| trouble.at.start);
+'''
+test = 'batchwright::testing::r39_something_goes_wrong_at_every_moment'
+
+[[change]]
+rule = 'R39'
+what = 'a call of the engine does not reach the store of the job'
+file = 'crates/batchwright/src/testing/watched.rs'
+find = '''
+        self.store.room(is_urgent)
+'''
+replace = '''
+        let _ = is_urgent;
+        Box::pin(ready(Room::default()))
+'''
+test = 'batchwright::testing::r39_every_call_reaches_the_store_of_the_job'
+
+[[change]]
+rule = 'R39'
+what = 'the run of chunks stays open, and with it what its parts have begun'
+file = 'crates/batchwright/src/testing.rs'
+find = '''
+        let given_up = store.abandon(job, &key).await;
+'''
+replace = '''
+        let given_up: Result<(), Error> = Ok(());
+'''
+test = 'batchwright::testing::r39_ends_after_so_many_chunks'

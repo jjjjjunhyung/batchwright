@@ -62,6 +62,8 @@
 //! - `signal`, on by default: [`Job::stop_on_signals`].
 //! - `cli`: the program `batchwright`, which looks at the runs in any of these databases and changes them. It is for
 //!   `cargo install`. A program of yours has the same commands without a feature, see [`operate`].
+//! - `testing`: the module of this name, which lets the process of a job die at every moment of a test. It is for the tests of a program,
+//!   so it belongs to the `dev-dependencies`.
 //!
 //! The rules behind this are in [`docs/rules.md`](https://github.com/jjjjjunhyung/batchwright/blob/main/docs/rules.md) of the
 //! repository, each with a number.
@@ -94,6 +96,8 @@ mod step;
 mod steps;
 pub mod store;
 mod words;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 /// Whether the driver of one of the databases says that its error passes (R19). A function can use both, and only one of them
 /// keeps the history.

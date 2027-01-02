@@ -44,7 +44,10 @@ NEEDS = {
 # The tests that are beside the code, and not in a file of their own.
 BESIDE = {"lib": ["--lib"], "bins": ["--bins"]}
 # The features these tests need. The other database is left out, because everything is built again for each change.
-FEATURES = {"postgres": "postgres", "spawn": "postgres", "rows": "postgres", "mongodb": "mongodb", "documents": "mongodb"}
+FEATURES = {
+    "postgres": "postgres", "spawn": "postgres", "rows": "postgres", "mongodb": "mongodb", "documents": "mongodb",
+    "testing": "testing",
+}
 # Longer than any test takes. A change that makes one hang is noticed, too.
 LIMIT = 180
 

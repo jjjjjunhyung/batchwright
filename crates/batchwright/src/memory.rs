@@ -2,7 +2,8 @@
 //!
 //! This is for tests of a job, and for jobs that nobody has to carry on after a crash. Everything else is as with a database:
 //! chunks, parts, bad items, tries, limits. But the next program knows nothing of the runs of this one, so a job that was
-//! killed begins from the beginning, and only processes that share a database can share a run.
+//! killed begins from the beginning, and only processes that share a database can share a run. In a test the process of a job can die and be
+//! started again all the same: see the module `testing`, behind the feature of this name.
 //!
 //! ```
 //! use batchwright::memory::{Memory, MemoryTx};

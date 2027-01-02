@@ -30,6 +30,8 @@ mongodb = ["dep:mongodb", "serde_json/preserve_order"]
 # The program `batchwright`, for whoever operates jobs: all databases, and TLS for them. PostgreSQL has the same library for that as the
 # driver of MongoDB, and the certificates that the system trusts.
 cli = ["mongodb", "postgres", "sqlx?/tls-rustls-aws-lc-rs-native-roots"]
+# Lets the process of a job die at every moment of a test. For the `dev-dependencies` of a program.
+testing = []
 
 [dependencies]
 csv = { version = "1.3", optional = true }
@@ -85,6 +87,14 @@ required-features = ["postgres", "mongodb"]
 [[test]]
 name = "documents"
 required-features = ["mongodb"]
+
+[[test]]
+name = "testing"
+required-features = ["testing"]
+
+[[test]]
+name = "crashes"
+required-features = ["postgres", "mongodb", "testing"]
 
 [[example]]
 name = "import_postgres"
