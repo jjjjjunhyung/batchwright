@@ -56,6 +56,18 @@ pub(crate) fn how_long(time: Duration) -> String {
     }
 }
 
+/// How large something is: `999 bytes`, `1.0 kB` or `55.6 MB`. With a thousand for each step, as a disk has it on its label.
+pub(crate) fn how_much(bytes: u64) -> String {
+    let units = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "kB")];
+    match units.iter().find(|(unit, _)| bytes >= *unit) {
+        None => many(bytes, "byte"),
+        Some((unit, name)) => {
+            let tenths = bytes % unit / (unit / 10);
+            format!("{}.{tenths} {name}", number(bytes / unit))
+        }
+    }
+}
+
 /// How long ago something was. Roughly, because nobody wants to read more: `5 minutes ago`
 pub(crate) fn ago(time: Duration) -> String {
     let seconds = time.as_secs();
@@ -211,6 +223,18 @@ mod tests {
         ];
         for (seconds, text) in since {
             assert_eq!(ago(Duration::from_secs(seconds)), text);
+        }
+        let large = [
+            (0, "0 bytes"),
+            (1, "1 byte"),
+            (999, "999 bytes"),
+            (1_000, "1.0 kB"),
+            (55_650_000, "55.6 MB"),
+            (999_999_999, "999.9 MB"),
+            (7_000_000_000_000, "7,000.0 GB"),
+        ];
+        for (bytes, text) in large {
+            assert_eq!(how_much(bytes), text);
         }
         let set = [
             (0, "0 seconds"),

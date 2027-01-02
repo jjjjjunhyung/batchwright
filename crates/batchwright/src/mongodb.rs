@@ -63,10 +63,10 @@ mod errors;
 
 use crate::progress::Times;
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, HUNDRED_YEARS, Opened,
-    Other, Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo,
-    StepId, StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo,
-    check_note, host, left_in_doubt, limited, unknown_state,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, FileInfo, Finished, Fut, HUNDRED_YEARS,
+    Opened, Other, Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled,
+    StartInfo, StepId, StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work,
+    WorkInfo, check_note, host, left_in_doubt, limited, noted_file, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 pub use documents::{DocumentKey, Documents, DocumentsReader, documents};
@@ -3266,12 +3266,18 @@ impl Store for Mongo {
                 .find(doc! { "run": run, "renamed_to": { "$exists": false } })
                 .sort(doc! { "created_at": 1, "step": 1 });
             let steps: Vec<_> = steps.await?.try_collect().await?;
+            // The note about its file, of a part that has begun one. It is a text.
+            let has_file =
+                doc! { "$regexMatch": { "input": "$sending", "regex": r#"^\{"file":"# } };
+            let its_file = doc! { "$cond": [
+                { "$and": [{ "$not": "$done" }, has_file] }, { "part": "$part", "note": "$sending" }, "$$REMOVE",
+            ] };
             let sums = [
                 doc! { "$match": { "run": run } },
                 doc! { "$group": {
                     "_id": "$step", "done": { "$sum": { "$cond": ["$done", 1_i64, 0_i64] } }, "read": { "$sum": "$read" },
                     "written": { "$sum": "$written" }, "rejected": { "$sum": "$rejected" }, "in_doubt": { "$sum": "$in_doubt" },
-                    "saved_at": { "$max": "$saved_at" },
+                    "saved_at": { "$max": "$saved_at" }, "files": { "$push": its_file },
                 } },
             ];
             let sums: Vec<_> = self.of("part").aggregate(sums).await?.try_collect().await?;
@@ -3284,7 +3290,7 @@ impl Store for Mongo {
             ];
             let leases = self.of("lease").aggregate(leases).await?;
             let leases: Vec<_> = leases.try_collect().await?;
-            let mut held = BTreeMap::<String, (u64, Vec<i32>)>::new();
+            let mut held = BTreeMap::<String, (u64, Vec<usize>)>::new();
             for some in leases.chunks(SOME) {
                 for free in self.sort_out(some.to_vec(), 0).await?.0 {
                     let (owned, given_up) =
@@ -3292,7 +3298,7 @@ impl Store for Mongo {
                     match free.lease.get_bool("owned")? {
                         true => *owned += 1,
                         false if free.vanished >= VANISHED_LIMIT => {
-                            given_up.push(free.lease.get_i32("part")?);
+                            given_up.push(free.lease.get_i32("part")?.try_into()?);
                         }
                         false => {}
                     }
@@ -3303,6 +3309,7 @@ impl Store for Mongo {
                 let sums = sums.iter().find(|sums| is_text(sums, "_id", name));
                 let (owned, mut given_up) = held.remove(name).unwrap_or_default();
                 given_up.sort_unstable();
+                let files = sums.map_or(Ok(vec![]), files)?;
                 Ok(StepInfo {
                     step: name.into(),
                     parts: step.get_i32("parts")?.try_into()?,
@@ -3312,6 +3319,7 @@ impl Store for Mongo {
                     owned,
                     given_up,
                     counts: sums.map_or(Ok(Counts::default()), counts)?,
+                    files,
                     failure: step.get_str("failure").ok().map(Into::into),
                     created_at: time(step, "created_at")?,
                     saved_at: sums.and_then(|sums| time(sums, "saved_at").ok()),
@@ -3345,7 +3353,7 @@ impl Store for Mongo {
             let rows = rows.iter().map(|row| {
                 Ok(RejectInfo {
                     step: row.get_str("step")?.into(),
-                    part: row.get_i32("part")?,
+                    part: row.get_i32("part")?.try_into()?,
                     position: json(row, "position")?.unwrap_or_default(),
                     kind: row.get_str("kind")?.into(),
                     reason: row.get_str("reason")?.into(),
@@ -3408,7 +3416,7 @@ fn run_info(run: &Document) -> Result<RunInfo> {
         run: run.get_i64("_id")?,
         job: run.get_str("job")?.into(),
         key: run.get_str("key")?.into(),
-        round: run.get_i32("round")?,
+        round: run.get_i32("round")?.try_into()?,
         state: run.get_str("state")?.into(),
         params: json(run, "params")?,
         value: json(run, "value")?,
@@ -3417,6 +3425,18 @@ fn run_info(run: &Document) -> Result<RunInfo> {
         unblocked_at: time(run, "unblocked_at").ok(),
         ..RunInfo::default()
     })
+}
+
+/// The files that the parts of a step have begun, by what was found about them.
+fn files(sums: &Document) -> Result<Vec<FileInfo>> {
+    let mut files = vec![];
+    for found in sums.get_array("files")? {
+        let found = found.as_document().ok_or("a file without a part")?;
+        let note = serde_json::from_str(found.get_str("note")?)?;
+        files.extend(noted_file(found.get_i32("part")?, &note));
+    }
+    files.sort_by_key(|file| file.part);
+    Ok(files)
 }
 
 fn start_info(start: &Document) -> Result<StartInfo> {

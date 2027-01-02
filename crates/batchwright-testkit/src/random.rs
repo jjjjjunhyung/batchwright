@@ -828,7 +828,7 @@ impl Seen {
         let gone = asked(async || store.rejects(info.run, 0, 100_000).await).await?;
         for reject in gone {
             let at = reject.position.as_i64().ok_or("a position is no number")?;
-            let at = (reject.part as usize, at);
+            let at = (reject.part, at);
             if let Some(other) = seen.gone.insert(at, reject) {
                 return Err(format!("{at:?} was recorded twice: {other:?}"));
             }

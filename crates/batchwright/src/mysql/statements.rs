@@ -653,15 +653,27 @@ const SUMS: &str = "cast(coalesce(sum(`read`), 0) as signed) as `read`, cast(coa
 const SUMMED: &str = "p.`read`, p.written, p.rejected, p.in_doubt";
 
 /// The steps of the run, without what is known about their leases. The parts are added up by themselves, because with some modes of the
-/// session a server takes no column beside a sum.
+/// session a server takes no column beside a sum. The last column says whether there is something to ask with [`files`].
 pub(crate) fn steps(run: i64) -> String {
     let [created, saved] = ["s.created_at", "max(saved_at)"].map(since_1970);
     format!(
-        "select s.step, s.parts, s.failure, {created}, p.done, {SUMMED}, p.saved
+        "select s.step, s.parts, s.failure, {created}, p.done, {SUMMED}, p.saved, p.files
         from batchwright_step s left join (
-            select step, cast(sum(done) as signed) as done, {SUMS}, {saved} as saved from batchwright_part where run = {run} group by step
+            select step, cast(sum(done) as signed) as done, {SUMS}, {saved} as saved, max({HAS_FILE}) as files
+            from batchwright_part where run = {run} group by step
         ) p on p.step = s.step
         where s.run = {run} and s.renamed_to is null order by s.created_at, s.step"
+    )
+}
+
+/// Whether a part that is not done has begun to write a file. Its note is a text here, and has nothing else in it then.
+const HAS_FILE: &str = "not done and coalesce(sending like '{\"file\":%', false)";
+
+/// The notes about the files that the parts of this step have begun.
+pub(crate) fn files(run: i64, step: &str) -> String {
+    let step = text(step);
+    format!(
+        "select part, sending from batchwright_part where run = {run} and step = {step} and {HAS_FILE} order by part"
     )
 }
 

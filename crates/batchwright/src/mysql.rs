@@ -35,12 +35,12 @@ use crate::source::Fingerprint;
 use crate::store::{
     Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
     RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished,
-    VANISHED_LIMIT, Work, limited,
+    VANISHED_LIMIT, Work, limited, noted_file,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 use answers::{
-    count, counts, int, reject_info, run_info, start_info, time, time_of, words, words_if_any,
-    work_info,
+    count, counts, int, is_true, json, reject_info, run_info, small, start_info, time, time_of,
+    words, words_if_any, work_info,
 };
 use calls::Locked;
 use connections::{CONNECT, Connections, Lent, ask};
@@ -934,13 +934,13 @@ impl Store for Mysql {
                 let used = answers[1].rows.iter().map(Used::of);
                 let mut used = used.collect::<Result<Vec<_>>>()?;
                 Used::add_what_is_inside(known, connection, (run, 0), &mut used).await?;
-                let mut of_steps: BTreeMap<&str, (u64, BTreeSet<i32>)> = BTreeMap::new();
+                let mut of_steps: BTreeMap<&str, (u64, BTreeSet<usize>)> = BTreeMap::new();
                 for one in &used {
                     let (owned, given_up) = of_steps.entry(&one.step).or_default();
                     if !one.is_free {
                         *owned += 1;
                     } else if one.vanished_for(0) >= VANISHED_LIMIT {
-                        given_up.insert(one.part);
+                        given_up.insert(one.part.try_into()?);
                     }
                 }
                 let info = |row: &MySqlRow| {
@@ -955,10 +955,22 @@ impl Store for Mysql {
                         saved_at: time(row, 9)?,
                         owned,
                         given_up: given_up.into_iter().collect(),
+                        files: vec![],
                         step,
                     })
                 };
-                answers[0].rows.iter().map(info).collect()
+                let steps = answers[0].rows.iter().map(info);
+                let mut steps = steps.collect::<Result<Vec<_>>>()?;
+                for (row, its) in answers[0].rows.iter().zip(&mut steps) {
+                    if is_true(row, 10)? {
+                        let files = known.sql(&statements::files(run, &its.step));
+                        for noted in &ask(connection, files).await?[0].rows {
+                            let note = json(noted, 1)?.unwrap_or_default();
+                            its.files.extend(noted_file(small(noted, 0)?, &note));
+                        }
+                    }
+                }
+                Ok(steps)
             }))
         })
     }

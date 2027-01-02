@@ -807,11 +807,11 @@ said on the level `DEBUG`, and so are each single wait for a connection (R15) an
 | `INFO` | `goes on with a part that was begun before`. If its processes have vanished before they saved anything this is a `WARN` | `step`, `part`, `position` |
 | `WARN` | `another process has the part now` | `step`, `part` |
 | `INFO` | that it waits for another process or for another step, once for each part | `step` |
+| `INFO` | `waits for a connection`, and which setting lets more functions have one, as soon as the parts of a step have waited for 5 seconds in all (R15). Once for each step at the top, with what is inside of it | `step`, `part` |
 | `INFO` | that `a signal`, `the program` or `somebody` `has asked this start to stop` (R29) | `signal` |
 | `WARN` | `a signal came again, and ends the program at once`, outside of the span | `signal`, `starts` |
 | `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
 | `WARN` | `a function panicked, and the job has gone on` | `step`, `error` |
-| `INFO` | `waits for a connection`, and which setting lets more functions have one, as soon as the parts of a step have waited for 5 seconds in all (R15). Once for each step at the top, with what is inside of it | `step`, `part` |
 
 A start asks the database for a sign of life every few seconds. So the first of these lines about the database comes within 10 seconds after
 it has gone away, also if only a function of the job works, which the engine cannot look into. A function that keeps the thread for itself
@@ -858,8 +858,10 @@ ended is not written about any more, however late a call arrives.
 
 **R40. What an operator asks and does is a command.** `operate::operate` gives a program the same commands for every store, and the program
 `batchwright` has them for everybody else. `runs`, `show`, `rejects` and `check` only look (R33). `show` alone has the answer to what has
-happened in the night: how the run stands and why, which steps have failed and why, what was set aside, what each start has done, where
-its time went, and what somebody can do now.
+happened in the night: how the run stands and why, which steps have failed and why, what was set aside, how far a file is that a step writes
+(R34), what each start has done, where its time went, and what somebody can do now. If a process has vanished after it has saved something,
+it counts as heard of at that moment, also if its last heartbeat was before that. `rejects` says what it means for an item to be in doubt
+(R22).
 
 `check` is for an alarm. It ends with 0 if all is well, and with 2 if something is not. Then it names each run with what is wrong with it: a
 job of which no run was completed in time (`--late`), also if it was never started, a run that nobody goes on with (`--idle`), and one that

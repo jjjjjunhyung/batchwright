@@ -2936,7 +2936,7 @@ async fn completed(db: &MongoDb) -> Mongo {
 }
 
 /// The numbers and rounds of the runs that are open.
-async fn open_runs(store: &Mongo) -> Vec<(i64, i32)> {
+async fn open_runs(store: &Mongo) -> Vec<(i64, u32)> {
     let runs = store.runs(&RunQuery::new().open()).await;
     let runs = runs.expect("no answer").into_iter();
     runs.map(|run| (run.run, run.round)).collect()

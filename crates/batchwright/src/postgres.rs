@@ -32,7 +32,7 @@ use crate::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, HUNDRED_YEARS, Opened,
     Other, Reject, RejectInfo, Room, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
     StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host,
-    left_in_doubt, limited, unknown_state,
+    left_in_doubt, limited, noted_file, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{CONNECT, Connections, Lent, Process};
@@ -1023,7 +1023,7 @@ fn run_info(row: &PgRow) -> Result<RunInfo> {
         run: row.try_get(0)?,
         job: row.try_get(1)?,
         key: row.try_get(2)?,
-        round: row.try_get(3)?,
+        round: row.try_get::<i32, _>(3)?.try_into()?,
         state: row.try_get(4)?,
         params: json(row.try_get(5)?)?,
         value: json(row.try_get(6)?)?,
@@ -1079,6 +1079,13 @@ fn work_info(row: &PgRow) -> Result<WorkInfo> {
 
 /// An answer to [`statements::steps`].
 fn step_info(row: &PgRow) -> Result<StepInfo> {
+    let given_up = row.try_get::<Vec<i32>, _>(11)?.into_iter();
+    let given_up = given_up.map(usize::try_from).collect::<Result<_, _>>()?;
+    let noted = json(row.try_get(12)?)?.unwrap_or_else(|| Value::Array(vec![]));
+    let noted: Vec<(i32, Value)> = serde_json::from_value(noted)?;
+    let files = noted
+        .iter()
+        .filter_map(|(part, note)| noted_file(*part, note));
     Ok(StepInfo {
         step: row.try_get(0)?,
         parts: count(row, 1)?,
@@ -1088,7 +1095,8 @@ fn step_info(row: &PgRow) -> Result<StepInfo> {
         counts: counts(row, 5)?,
         saved_at: time(row, 9)?,
         owned: count(row, 10)?,
-        given_up: row.try_get(11)?,
+        given_up,
+        files: files.collect(),
     })
 }
 
@@ -1096,7 +1104,7 @@ fn step_info(row: &PgRow) -> Result<StepInfo> {
 fn reject_info(row: &PgRow) -> Result<RejectInfo> {
     Ok(RejectInfo {
         step: row.try_get(0)?,
-        part: row.try_get(1)?,
+        part: row.try_get::<i32, _>(1)?.try_into()?,
         position: json(row.try_get(2)?)?.unwrap_or_default(),
         kind: row.try_get(3)?,
         reason: row.try_get(4)?,

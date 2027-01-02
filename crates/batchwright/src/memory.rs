@@ -39,7 +39,7 @@ use crate::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Inside, Opened, Other,
     Reject, RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo,
     Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host, is_inside,
-    left_in_doubt,
+    left_in_doubt, noted_file,
 };
 use crate::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ struct Tables {
 struct Run {
     job: String,
     key: String,
-    round: i32,
+    round: u32,
     state: State,
     params: Option<Value>,
     created: Moment,
@@ -344,7 +344,7 @@ fn within(step: &str, part: i32) -> String {
 }
 
 impl Run {
-    fn new(job: &str, key: &str, round: i32) -> Self {
+    fn new(job: &str, key: &str, round: u32) -> Self {
         Run {
             job: job.into(),
             key: key.into(),
@@ -960,6 +960,7 @@ impl Run {
             !lease.is_owned() && lease.vanished_for(0, self.saves(name, **part)) >= VANISHED_LIMIT
         };
         let used = || step.used.iter();
+        let file = |part: &i32| noted_file(*part, step.parts[*part as usize].sending.as_ref()?);
         StepInfo {
             step: name.into(),
             parts: step.parts.len() as u64,
@@ -967,8 +968,9 @@ impl Run {
             owned: used()
                 .filter(|part| step.parts[**part as usize].lease.is_owned())
                 .count() as u64,
-            given_up: used().filter(given_up).copied().collect(),
+            given_up: used().filter(given_up).map(|part| *part as usize).collect(),
             counts: step.done().counts,
+            files: step.used.union(&step.fresh).filter_map(file).collect(),
             failure: step.failure.clone(),
             created_at: step.created.time,
             saved_at: step
@@ -983,7 +985,7 @@ impl Run {
 fn reject_info(step: &str, part: i32, reject: &Reject, created_at: SystemTime) -> RejectInfo {
     RejectInfo {
         step: step.into(),
-        part,
+        part: part as usize,
         position: reject.position.clone(),
         kind: reject.kind.into(),
         reason: reject.reason.clone(),

@@ -68,7 +68,7 @@ pub struct Progress {
     /// start.
     pub step: Option<String>,
     /// The part for which something was saved, counting from 0. Nothing at the end of a step or of the start.
-    pub part: Option<i32>,
+    pub part: Option<usize>,
     /// How the step has ended, or the start if there is no step: `completed`, `stopped` or `failed`. Nothing as long as it goes on.
     pub ending: Option<&'static str>,
     /// What was saved.
@@ -302,7 +302,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             run: self.run,
             start: self.start,
             step: step.map(Into::into),
-            part,
+            part: part.and_then(|part| part.try_into().ok()),
             ending,
             counts,
             times,

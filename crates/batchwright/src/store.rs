@@ -360,6 +360,20 @@ const NOTED: [&str; 3] = ["maybe", "settled", "file"];
 /// What can be there about the file.
 const OF_A_FILE: [&str; 6] = ["name", "bytes", "fingerprint", "packed", "whole", "same_as"];
 
+/// The file that a part has begun to write, by its [note](Claim::sending). None if it writes none, or has written nothing yet.
+#[doc(hidden)]
+pub fn noted_file(part: i32, note: &Value) -> Option<FileInfo> {
+    let file = note.get("file")?;
+    let is_refused = file.get("same_as").is_some();
+    let noted = FileInfo {
+        part: usize::try_from(part).ok()?,
+        name: file["name"].as_str()?.into(),
+        bytes: file["bytes"].as_u64()?,
+        whole: file["whole"] == true,
+    };
+    Some(noted).filter(|_| !is_refused)
+}
+
 /// Refuses a [note](Claim::sending) with something in it that this version does not know. A newer one has written that, and whoever
 /// passes over it does something twice, or not at all (R6).
 #[doc(hidden)]
@@ -671,7 +685,7 @@ pub struct RunInfo {
     /// The key.
     pub key: String,
     /// 1, and one more with each [`again`](Store::again).
-    pub round: i32,
+    pub round: u32,
     /// `open`, `completed` or `abandoned` (R5).
     pub state: String,
     /// The parameters of the first start. Nothing if there was none since [`again`](Store::again).
@@ -730,7 +744,8 @@ pub struct StartInfo {
     pub host: String,
     /// When it began.
     pub began_at: SystemTime,
-    /// When it was heard of last.
+    /// When it was heard of last, by its heartbeat, which comes three times in each [`lease`](crate::Job::lease). So a process that has
+    /// vanished can have worked for a while after that. What was saved by then is in [`StepInfo::saved_at`].
     pub seen_at: SystemTime,
     /// When it ended.
     pub ended_at: Option<SystemTime>,
@@ -858,10 +873,12 @@ pub struct StepInfo {
     pub done: u64,
     /// How many of them somebody works on, as far as the leases tell.
     pub owned: u64,
-    /// The parts that were given up, because every process that worked on them vanished (R13).
-    pub given_up: Vec<i32>,
+    /// The parts that were given up, because every process that worked on them vanished (R13). The first part is 0.
+    pub given_up: Vec<usize>,
     /// The counts of all parts.
     pub counts: Counts,
+    /// The files that its parts have begun to [write](crate::Reading::write_to), as long as they do not have their names yet (R34).
+    pub files: Vec<FileInfo>,
     /// Why it has no result, if the job has gone on without it or somebody has taken it out of the run (R4).
     pub failure: Option<String>,
     /// When it began.
@@ -880,11 +897,27 @@ impl Default for StepInfo {
             owned: 0,
             given_up: vec![],
             counts: Counts::default(),
+            files: vec![],
             failure: None,
             created_at: SystemTime::UNIX_EPOCH,
             saved_at: None,
         }
     }
+}
+
+/// A file that a part has begun to [write](crate::Reading::write_to) and that does not have its name yet (R34). It is in the folder in which
+/// the finished one will be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileInfo {
+    /// The part that writes it, counting from 0.
+    pub part: usize,
+    /// What it is called until then. Each process that goes on with it makes a file with another name.
+    pub name: String,
+    /// How many bytes of it are saved. What is behind them does not count.
+    pub bytes: u64,
+    /// Whether everything is written, and only its name is missing. The next start needs the source no more.
+    pub whole: bool,
 }
 
 /// An item that was set aside, for somebody who looks at it (R21).
@@ -894,7 +927,7 @@ pub struct RejectInfo {
     /// The full name of the step.
     pub step: String,
     /// The part of the step, counting from 0.
-    pub part: i32,
+    pub part: usize,
     /// Where the item was read. What it looks like is up to the source.
     pub position: Value,
     /// `read`, `work`, `write`, `send` or `doubt`.
