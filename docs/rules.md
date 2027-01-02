@@ -817,10 +817,11 @@ A start asks the database for a sign of life every few seconds. So the first of 
 it has gone away, also if only a function of the job works, which the engine cannot look into. A function that keeps the thread for itself
 is not taken for a database that does not answer.
 
-The report of a start has the counts of each step, how long this start was in it, and where the time went (R38). It also has the numbers
-of the whole run, over all its starts and processes: what was read and written, what was set aside or is in doubt, and how many steps have
-no result. `is_clean` says that nothing of the last three was left. They are those that the run has from the moment of its end (R33), so
-no other question is asked for them, and a start that finds the run completed reports the same.
+The report of a start has the counts of each step, whether the step was done already when this start came to it, how long the start was in
+it, and where the time went (R38). It also has the numbers of the whole run, over all its starts and processes: what was read and written,
+what was set aside or is in doubt, and how many steps have no result. `is_clean` says that nothing of the last three was left. They are
+those that the run has from the moment of its end (R33), so no other question is asked for them, and a start that finds the run completed
+reports the same.
 
 **R33. Whoever looks at a run changes nothing.** `find`, `runs`, `starts`, `steps` and `rejects` read what is saved, and hold
 nobody up. Whether a process is alive is judged by its last heartbeat and its lease.

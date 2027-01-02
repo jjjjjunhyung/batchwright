@@ -150,9 +150,10 @@ impl<T> Report<T> {
     fn in_words(&self, step: &StepReport) -> String {
         let became = match &step.failure {
             Some(failure) => format!("without a result: {}", plain(failure)),
-            None if !step.elapsed.is_zero() => format!("in {}", how_long(step.elapsed)),
+            // The first line says it of all of them.
             None if self.already_completed => String::new(),
-            None => "done before".into(),
+            None if step.already_done => "done before".into(),
+            None => format!("in {}", how_long(step.elapsed)),
         };
         let mut all = vec![counts(step.counts), became];
         all.retain(|text| !text.is_empty());

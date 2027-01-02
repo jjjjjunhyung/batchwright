@@ -1,9 +1,11 @@
 //! What a start says at its end about the whole run: the rule R33.
 
+use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{Counts, Store};
-use batchwright::{Cx, Doubt, Error, Job, Part, Report, Result};
+use batchwright::{Cx, Doubt, Error, Job, Part, Report, Result, StepReport, list};
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
+use std::cell::Cell;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -122,6 +124,106 @@ async fn r33_a_report_is_clean_if_nothing_was_left_out() {
         (report.counts.in_doubt, report.left_out) = (0, 1);
         assert!(!report.is_clean());
     }
+}
+
+/// The steps of a report or of an error, and whether each was done when the start came to it.
+fn done_before(steps: &[StepReport]) -> Vec<(&str, bool, bool)> {
+    let steps = steps.iter();
+    steps
+        .map(|step| (&*step.name, step.done, step.already_done))
+        .collect()
+}
+
+/// By the clock of these tests nothing takes any time, as on a quick computer. That does not say who has done it.
+#[tokio::test(start_paused = true)]
+async fn r33_a_report_says_which_steps_were_done_before() {
+    let (store, fails) = (Memory::new(), Cell::new(true));
+    let import = async |cx: Cx<MemoryTx>| {
+        let numbers = cx.step("load").read(list("numbers", vec![1, 2, 3]));
+        numbers.write(async |_, _| Ok(())).await?;
+        let prices = cx
+            .step("prices")
+            .tx(async |_| Err::<(), _>("there is no file".into()));
+        if let Err(e) = prices.await {
+            cx.go_on_without(e).await?;
+        }
+        if fails.replace(false) {
+            return Err("not today".into());
+        }
+        Ok(cx.step("sum").tx(async |_| Ok(())).await?)
+    };
+    let job = async || Job::new("import", "1").run(&store, import).await;
+    let error = job().await.unwrap_err();
+    let first = [("load", true, false), ("prices", true, false)];
+    assert_eq!(done_before(error.steps()), first);
+
+    let report = job().await.unwrap();
+    let second = [
+        ("load", true, true),
+        ("prices", true, true),
+        ("sum", true, false),
+    ];
+    assert_eq!(done_before(&report.steps), second);
+    assert!(report.steps.iter().all(|step| step.elapsed.is_zero()));
+    let text = report.to_string();
+    let lines: Vec<_> = text.lines().skip(1).collect();
+    let expected = [
+        "  load: 3 read, 3 written, done before",
+        "  prices: without a result: step `prices` failed: there is no file",
+        "  sum: in 0 ms",
+    ];
+    assert_eq!(lines, expected);
+
+    let after = job().await.unwrap();
+    assert!(
+        after
+            .steps
+            .iter()
+            .all(|step| step.done && step.already_done)
+    );
+    assert!(after.to_string().ends_with("\n  sum: done"), "{after}");
+}
+
+/// The first process has tried it and failed. When it comes to the step once more, another one has done it meanwhile. And the third one has
+/// waited for that. So both were in the step before it was done.
+#[tokio::test(start_paused = true)]
+async fn r33_a_step_that_others_do_meanwhile_was_not_done_before() {
+    let sim = Sim::new(1);
+    let job = async |p: Process, fails: bool| {
+        let work = async |cx: Cx<SimTx>| {
+            let load = async || {
+                let load = async |_| {
+                    sleep(3 * SECOND).await;
+                    if fails {
+                        Err("it is broken".into())
+                    } else {
+                        Ok(())
+                    }
+                };
+                cx.step("load").run(load).await
+            };
+            if fails {
+                load().await.unwrap_err();
+                sleep(5 * SECOND).await;
+            }
+            Ok(load().await?)
+        };
+        p.job(Job::new("import", "1"), work).await
+    };
+    let start = async |name: &str, after: u32, fails: bool| {
+        sleep(after * SECOND).await;
+        job(sim.process(name), fails).await.unwrap()
+    };
+    let (first, _, third) = tokio::join!(
+        start("a", 0, true),
+        start("b", 4, false),
+        start("c", 5, false)
+    );
+    for report in [first, third] {
+        assert_eq!(done_before(&report.steps), [("load", true, false)]);
+    }
+    let last = job(sim.process("d"), true).await.unwrap();
+    assert_eq!(done_before(&last.steps), [("load", true, true)]);
 }
 
 /// A few lines for whoever looks at the output of the program.

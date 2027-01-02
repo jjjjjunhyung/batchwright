@@ -20,6 +20,9 @@ pub struct StepReport {
     /// Whether this start has seen the step done. If the run is completed and this start has not, then
     /// another process has finished it.
     pub done: bool,
+    /// Whether the step was done already when this start came to it. Then others have done everything that is in `counts`, and this start
+    /// nothing.
+    pub already_done: bool,
     /// The counts of all starts and processes if the step is done, else what this start saved.
     pub counts: Counts,
     /// How long this start was in the step, also while another process worked on it. Nothing for a step that another
@@ -37,6 +40,7 @@ impl StepReport {
         StepReport {
             name,
             done: false,
+            already_done: false,
             counts: Counts::default(),
             elapsed: Duration::ZERO,
             times: Times::default(),
@@ -48,6 +52,7 @@ impl StepReport {
     pub(crate) fn of_the_past(step: StepInfo) -> Self {
         StepReport {
             done: true,
+            already_done: true,
             counts: step.counts,
             failure: step.failure,
             ..StepReport::new(step.step)
@@ -417,6 +422,8 @@ impl Entered {
     pub fn done(&mut self, done: &Done) {
         self.state = State::Done;
         if let Some(step) = lock(&self.steps.0).get_mut(&self.name) {
+            // Not if the job comes to it once more, and others were faster since this start has worked on it.
+            step.report.already_done = self.was_done_before() && !step.has_begun;
             step.report.is_done(done);
         }
     }
