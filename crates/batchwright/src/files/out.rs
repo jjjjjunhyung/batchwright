@@ -27,41 +27,61 @@ use tracing::debug;
 /// A file that a step writes, for [`Reading::write_to`](crate::Reading::write_to).
 ///
 /// It gets its name when it is whole. Until then nobody sees anything of it there, and a file that had the name before stays as it is.
-/// Meanwhile its rows are in a file beside it, whose name begins with a dot and with the name of this one, such as
-/// `.orders.csv.17-5f2b9c0d1e3a4b5c-0-3c1d00a2b4c6d8e0`. Behind that comes the number of the run.
 ///
-/// The bytes of the items are written as they are, so whoever makes them also makes the ends of the lines:
+/// The bytes of the items are written as they are, and whoever makes them also makes the ends of the lines. Everything else is said here:
 ///
 /// ```
-/// use batchwright::OutFile;
+/// use batchwright::{OutFile, Result};
 ///
-/// // Lines with CSV from `csv_line`, a header and a line with the number of rows.
+/// // CSV, with items from `csv_line`. The last line has the number of the rows.
 /// let orders = OutFile::new("out/orders.csv")
 ///     .header("id,amount\n")
 ///     .footer(|counts| format!("TOTAL,{}\n", counts.written));
-/// // A JSON array of what `json_line` makes.
+///
+/// // A JSON array, with items from `json_line`.
 /// let orders = OutFile::new("out/orders.json").header("[\n").between(",").footer(|_| "]\n");
-/// // The items of `lines` have no line end.
+///
+/// // Items without a line end, such as those of `lines`.
 /// let names = OutFile::new("out/names.txt").between("\n").footer(|_| "\n");
-/// # drop((orders, names));
+///
+/// // Columns of a fixed width. `format!` cuts nothing off, and counts letters and not bytes. So look whether all of it fits.
+/// let orders = OutFile::new("out/orders.txt").header(format!("{:<29}\n", "ORDERS"));
+/// fn fixed(id: i64, name: &str, amount: i64) -> Result<String> {
+///     let line = format!("{id:>8}{name:<12}{amount:>9}\n");
+///     match line.len() {
+///         30 => Ok(line),
+///         _ => Err(format!("order {id} does not fit into its columns").into()),
+///     }
+/// }
+/// # drop((orders, names, fixed(1, "kim", 2).unwrap()));
+/// # fixed(1, "a name that is too long", 2).unwrap_err();
 /// ```
 ///
-/// What you have to know about the place where it is written:
+/// # The disk
 ///
-/// - The folder has to be there. A relative path begins in the folder in which the program is when `new` is called. So a start by hand, from
-///   another folder, does not find what the one before has written. Give it the whole path, or one from a setting.
-/// - **The disk has to outlive the process.** The next start goes on with the half written file. In a container that needs a volume, and if
-///   several computers work on the run, one that all of them share. Mount the folder and not the file alone, because nothing can take the
-///   place of a file that is mounted. If the half written file is gone, every start ends with an error of the kind
-///   [`Changed`](ErrorKind::Changed), until somebody gives the run up.
-/// - Another owner of a part first copies what is there. For that the disk needs room for the file once more.
-/// - Each part and each run needs a file of its own, so put the number of the [part](crate::Part::number) and something of the key of the
-///   run into the name. Two parts of a start with the same path are refused.
-/// - It is a new file, with the rights that a new file gets. If there was a link with this name, the file takes the place of the link, and
-///   not of what that points to.
-/// - Windows does not replace a file that another program has open, unless that one allows it. Then the step fails, and the next start only
-///   has to give the file its name.
-/// - What a run has left that was given up stays there. Delete the files whose names have its number.
+/// The next start goes on with what this one has written. So **the disk has to outlive the process**. In a container that needs a volume, and if
+/// processes on several computers work on the run, one that all of them share. If the half written file is gone, every start ends with
+/// an error of the kind [`Changed`](ErrorKind::Changed), until somebody gives the run up with [`abandon`](crate::store::Store::abandon). Mount
+/// the folder and not the file alone, because nothing can take the place of a file that is mounted.
+///
+/// While the step is at work, the rows are in a file beside this one, such as `.orders.csv.17-5f2b9c0d1e3a4b5c-0-3c1d00a2b4c6d8e0`. The 17
+/// is the number of the run. Each process that takes the part has one of its own, and first copies what is there. So there has to be room for
+/// the file twice. At the end only the finished one is left. But what a run has written that was given up stays there, so delete the files
+/// with its number.
+///
+/// # The name
+///
+/// - Each part of a step and each run needs a file of its own. So put the [number](crate::Part::number) of the part into the name, and
+///   something of the key of the run. Two parts of a start with the same file are refused. Nobody notices it if two runs write the same one,
+///   and the last one counts.
+/// - It has to be the same one in every start of the run. A date comes from the key, and not from the clock: after midnight the next start would
+///   ask for another file, which is refused.
+/// - A relative path begins in the folder in which the program is when [`new`](Self::new) is called. A start by hand from another folder does not
+///   find what the one before has written. So better take the whole path, or a setting.
+/// - The folder has to be there. The file has the rights of a new one, and not those of the file that it replaces. If the name was a link, it
+///   takes the place of the link.
+/// - Windows does not replace a file that another program has open, unless that one allows it. Then the step ends with an error, and the next
+///   start only has to give the file its name.
 #[derive(Clone)]
 pub struct OutFile {
     path: PathBuf,
@@ -121,9 +141,8 @@ impl OutFile {
     /// What the file ends with. The function gets the [`Counts`] of the part over all starts, and is called when all items are there, also
     /// if there was none.
     ///
-    /// It can be called again in the next start, so let it only depend on what it gets. A sum that the functions of the step add up in a
-    /// variable is wrong as soon as there is a second start, because that one only sees the rest of the items. So find the sum in a step of
-    /// its own:
+    /// Nothing else is known over all starts. If a function of the step adds up the amounts in a variable, the sum is wrong as soon as
+    /// there is a second start, because that one only sees the rest of the items. So find the sum in a step of its own:
     ///
     /// ```no_run
     /// # use batchwright::{Cx, OutFile, Result, csv, csv_line};
@@ -158,8 +177,8 @@ impl OutFile {
     ///     Ok(packed.finish()?)
     /// });
     /// // The same with `zstd`.
+    /// # mod zstd { pub fn encode_all(bytes: &[u8], _: i32) -> std::io::Result<Vec<u8>> { Ok(bytes.into()) } }
     /// let file = OutFile::new("out/orders.csv.zst").pack(|bytes| Ok(zstd::encode_all(bytes, 0)?));
-    /// # drop(file);
     /// ```
     ///
     /// The function gets the bytes of one save, with the header or the footer if these belong to it. What it returns has to be a packed file,

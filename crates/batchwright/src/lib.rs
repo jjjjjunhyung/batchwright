@@ -45,6 +45,7 @@
 //! |---|---|---|
 //! | [`read`](Step::read)`(..)`[`.write`](Reading::write) | items, into the database, in chunks | exactly once |
 //! | [`tx`](Step::tx) | one transaction | exactly once |
+//! | [`read`](Step::read)`(..)`[`.write_to`](Reading::write_to) | items, into a file, in chunks | once, and the file gets its name when it is whole |
 //! | [`read`](Step::read)`(..)`[`.send`](Reading::send) | items, to somewhere else, in chunks | once, and after a crash the chunk that is in doubt is sent again or recorded |
 //! | [`run`](Step::run) | anything | at least once |
 //! | [`parts`](Step::parts)`(..)`[`.each`](Parts::each) | any of these, for many parts at the same time | as above |
