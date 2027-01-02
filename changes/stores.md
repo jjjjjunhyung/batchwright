@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- PostgreSQL: the row in `batchwright_lease` that a process could leave behind, if it died right after the last save of a
+  part, goes away when the run is completed.
 - PostgreSQL: to take a part is as fast for a role that does not own the tables. A step with 20,000 parts took ten times
   as long for it. The engine does not run `analyze` any more, so the two warnings in the log of the server after each
   large split are gone as well.
