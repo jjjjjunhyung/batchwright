@@ -448,6 +448,35 @@ pub(crate) fn shown(mask: &Option<Mask>, data: &str) -> String {
     }
 }
 
+/// Whose fault an error of a function of the job is. The second one is what the database has to say about it.
+pub(crate) fn cause_of(error: &BoxError, in_database: Cause) -> Cause {
+    // What the program does wrong does not pass, also if such an error has a passing one in it or is marked as one.
+    let mut own = causes(&**error).filter_map(|e| e.downcast_ref::<Error>());
+    if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {
+        return Cause::Other;
+    }
+    if let Some(said) = find_own::<Said>(&**error) {
+        return said.cause;
+    }
+    // Also those that another job, which the function has run, has tried for as long as it could.
+    let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
+    if has_passed
+        || has::<NoAnswer>(&**error)
+        || has::<Gone>(&**error)
+        || has::<OfTheEngine>(&**error)
+    {
+        return Cause::Passing;
+    }
+    match in_database {
+        // It is about an item of that job.
+        Cause::Data if has::<Error>(&**error) => Cause::Other,
+        Cause::Other if got_no_answer(&**error) || crate::is_passing_elsewhere(&**error) => {
+            Cause::Passing
+        }
+        cause => cause,
+    }
+}
+
 /// The beginning of a text that is about to be stored. No database stores the character 0.
 pub(crate) fn short(text: &str) -> String {
     let start = text.chars().take(4_000);
@@ -495,31 +524,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
     }
 
     pub fn cause(&self, error: &BoxError) -> Cause {
-        // What the program does wrong does not pass, also if such an error has a passing one in it or is marked as one.
-        let mut own = causes(&**error).filter_map(|e| e.downcast_ref::<Error>());
-        if own.any(|e| e.kind() == ErrorKind::Misuse) || has::<Panicked>(&**error) {
-            return Cause::Other;
-        }
-        if let Some(said) = find_own::<Said>(&**error) {
-            return said.cause;
-        }
-        // Also those that another job, which the function has run, has tried for as long as it could.
-        let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
-        if has_passed
-            || has::<NoAnswer>(&**error)
-            || has::<Gone>(&**error)
-            || has::<OfTheEngine>(&**error)
-        {
-            return Cause::Passing;
-        }
-        match self.cause_in_database(error) {
-            // It is about an item of that job.
-            Cause::Data if has::<Error>(&**error) => Cause::Other,
-            Cause::Other if got_no_answer(&**error) || crate::is_passing_elsewhere(&**error) => {
-                Cause::Passing
-            }
-            cause => cause,
-        }
+        cause_of(error, self.cause_in_database(error))
     }
 
     /// Whether the database has failed, and neither the data is to blame nor does it pass.

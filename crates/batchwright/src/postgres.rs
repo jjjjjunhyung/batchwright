@@ -21,6 +21,7 @@
 //! ```
 
 mod connections;
+mod each;
 mod errors;
 mod rows;
 mod statements;
@@ -35,6 +36,7 @@ use crate::store::{
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 use connections::{CONNECT, Connections, Lent, Process};
+pub use each::each;
 pub(crate) use errors::cause;
 use errors::{code, error, of_the_engine, severity};
 pub use rows::{RowKey, Rows, RowsReader, rows};
@@ -304,7 +306,9 @@ impl PgTx {
             Ok(asked) if !asked.is_owned => return Err(CommitError::NotOwner),
             Ok(asked) if asked.is_now => return Ok(()),
             // What it sees can be from before the next owner, and it will not see what others do from now on.
-            Ok(_) => "a transaction with this isolation level has to begin anew after an error".into(),
+            Ok(_) => {
+                "a transaction with this isolation level has to begin anew after an error".into()
+            }
             // The savepoint ends with its transaction. So this is another one, which the function has begun, or there is none.
             Err(e) if matches!(code(&e).as_deref(), Some("3B001" | "25P01")) => {
                 return Err(CommitError::Ended);

@@ -53,11 +53,11 @@ use batchwright::store::{
 };
 use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Display};
 use std::future::pending;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
