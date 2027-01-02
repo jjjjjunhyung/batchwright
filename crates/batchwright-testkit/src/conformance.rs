@@ -4,6 +4,7 @@
 //! make a test of every check. The checks are written from `docs/rules.md`, `docs/tables.md` and
 //! the documentation of the trait, not from a store. A name begins with the rule that is checked.
 
+use batchwright::operate::operate_into;
 use batchwright::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Inside, LEFT_IN_DOUBT, Opened,
     Other, Reject, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, Store, TAKEN_OUT,
@@ -278,6 +279,8 @@ macro_rules! conformance {
             r33_a_start_that_was_refused_is_no_work_on_a_run
             r33_the_database_says_what_time_it_is
             r37_a_run_whose_starts_came_to_nothing_is_given_up
+            r40_an_operator_sees_every_run_as_it_is
+            r40_an_operator_changes_what_the_commands_say
             r33_old_runs_are_deleted_and_forgotten
             r33_no_run_has_the_number_of_a_deleted_one
             r38_what_each_start_has_done_is_kept
@@ -6606,6 +6609,231 @@ pub async fn r37_a_run_whose_starts_came_to_nothing_is_given_up<D: Database>(db:
         .iter()
         .filter(|start| start.ending.as_deref() == Some("refused"));
     assert_eq!((starts.len(), refused.count()), (14, 7));
+}
+
+/// The code and the output of a command, which has nothing to complain about.
+async fn says<S: Store>(store: &S, args: &[&str]) -> (u8, String) {
+    let words = args.iter().map(ToString::to_string).collect();
+    let (mut out, mut errors) = (vec![], vec![]);
+    let code = operate_into(store, words, &mut out, &mut errors).await;
+    let [out, errors] = [out, errors].map(|text| String::from_utf8(text).expect("it is UTF-8"));
+    assert_eq!(errors, "", "{args:?}");
+    (code, out)
+}
+
+/// A run for everything that can become of one, with the name of that as its key. In each of them an item was set aside.
+async fn all_kinds<D: Database>(db: &D) -> Vec<Start<'_, D>> {
+    let (store, mut all) = (db.process().await, vec![]);
+    for (row, key) in (1..).zip([
+        "works",
+        "failed",
+        "stopped",
+        "vanished",
+        "refused",
+        "lost",
+        "abandoned",
+        "completed",
+        "older",
+        "anew",
+    ]) {
+        let start = Start::new(db, key).await;
+        let mut claim = start.own_step("load", LONG).await;
+        let save = Save {
+            counts: counts(10, 9, 1, 0),
+            rejects: vec![set_aside("work", 1)],
+            done: !["works", "lost"].contains(&key),
+            ..chunk()
+        };
+        start.save(&mut claim, row, save).await;
+        start.note(&[work("load", SHORT)]).await;
+        let failed = Ending::Failed("it is broken".into());
+        match key {
+            "works" => {}
+            "vanished" => drop(start.beat_for(SHORT / 2, &[]).await),
+            "stopped" => drop(start.finish(&Ending::Stopped(None)).await),
+            "lost" => {
+                start.finish(&Ending::Stopped(None)).await;
+                let dies = Start::new(db, key).await;
+                for _ in 0..VANISHED_LIMIT {
+                    run_out(&dies.own(&claim.at, SHORT / 16).await).await;
+                }
+                dies.beat_for(SHORT / 2, &[]).await;
+                sleep(Duration::from_millis(20)).await;
+                Start::new(db, key).await.finish(&failed).await;
+            }
+            "completed" | "older" | "anew" => {
+                let completed = Ending::Completed(json!(row));
+                assert_eq!(start.finish(&completed).await, [""; 0]);
+            }
+            _ => drop(start.finish(&failed).await),
+        }
+        match key {
+            "refused" => {
+                let last = Start::new(db, key).await;
+                last.finish(&Ending::Refused("call `unblock`".into())).await;
+            }
+            "abandoned" => store.abandon(JOB, key).await.expect("it is open"),
+            "older" => db.forget_totals(start.run).await,
+            "anew" => store.again(JOB, key).await.expect("it is completed"),
+            _ => {}
+        }
+        all.push(start);
+    }
+    all
+}
+
+/// The words come from the same answers in every database, and the numbers are those of the calls. The one that `older` stands for was
+/// completed by 0.1.0.
+pub async fn r40_an_operator_sees_every_run_as_it_is<D: Database>(db: &D) {
+    let all = all_kinds(db).await;
+    sleep(SHORT).await;
+    let store = db.process().await;
+    let (code, out) = says(&store, &["runs"]).await;
+    let lines: Vec<_> = out.lines().filter(|line| !line.starts_with(' ')).collect();
+    let stands = [
+        ("anew", "waits for its first start, round 2", ""),
+        ("anew", "completed ", "9 written, 1 set aside"),
+        ("older", "completed ", "9 written, 1 set aside"),
+        ("completed", "completed ", "9 written, 1 set aside"),
+        ("abandoned", "abandoned ", "9 written, 1 set aside"),
+        ("lost", "failed ", "9 written, 1 set aside"),
+        ("refused", "refused ", "9 written, 1 set aside"),
+        ("vanished", "vanished ", "9 written, 1 set aside"),
+        ("stopped", "stopped ", "9 written, 1 set aside"),
+        ("failed", "failed ", "9 written, 1 set aside"),
+        ("works", "at work for ", "9 written, 1 set aside"),
+    ];
+    assert_eq!((code, lines.len()), (0, stands.len()), "{out}");
+    for (line, (key, state, became)) in lines.iter().zip(stands) {
+        let rest = line
+            .strip_prefix(JOB)
+            .expect("it begins with the job")
+            .trim_start();
+        let rest = rest
+            .strip_prefix(key)
+            .unwrap_or_else(|| panic!("{key}: {line}"));
+        assert!(
+            rest.trim_start().starts_with(state) && line.ends_with(became),
+            "{key}: {line}"
+        );
+    }
+
+    for start in &all {
+        let (run, key) = (start.run, &*start.key);
+        let text = says(&store, &["show", JOB, key]).await.1;
+        // A line can end anywhere.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let json = says(&store, &["show", JOB, key, "--json"]).await.1;
+        let shown: Value = serde_json::from_str(&json).expect("it is JSON");
+        if key == "anew" {
+            assert!(text.contains("Start the job with this key."), "{text}");
+            assert_eq!((&shown["round"], &shown["starts"]), (&json!(2), &json!(0)));
+            continue;
+        }
+        assert_eq!(
+            (&shown["run"], &shown["read"]),
+            (&json!(run.to_string()), &json!(10))
+        );
+        assert_eq!(
+            (&shown["written"], &shown["rejected"]),
+            (&json!(9), &json!(1))
+        );
+        let steps = store.steps(run).await.expect("no answer");
+        assert_eq!(shown["steps"][0]["step"], steps[0].step);
+        assert_eq!(shown["steps"][0]["given_up"], json!(steps[0].given_up));
+        let starts = store.starts(run, 9).await.expect("no answer");
+        let history = shown["history"].as_array().expect("it is a list");
+        let numbers: Vec<_> = history.iter().map(|start| &start["start"]).collect();
+        let known: Vec<_> = starts
+            .iter()
+            .map(|start| json!(start.start.to_string()))
+            .collect();
+        assert_eq!(numbers, known.iter().collect::<Vec<_>>());
+        let first = history.last().expect("it was started");
+        assert_eq!(
+            (&first["steps"][0]["step"], &first["steps"][0]["write_ms"]),
+            (&json!("load"), &json!(13))
+        );
+        for (is, wants) in [
+            (
+                key == "lost",
+                "every process that has worked on it vanished",
+            ),
+            (["refused", "lost"].contains(&key), "call `unblock job "),
+            (
+                ["failed", "refused", "lost"].contains(&key),
+                ": it is broken",
+            ),
+            (key == "vanished", "It was in the step `load`"),
+            (key == "abandoned", "`again job abandoned --yes`"),
+        ] {
+            assert_eq!(text.contains(wants), is, "{key}, {wants}:\n{text}");
+        }
+    }
+    let (code, out) = says(&store, &["rejects", JOB, "lost"]).await;
+    assert!(code == 0 && out.starts_with("load[0] at 1, "), "{out}");
+    let (code, out) = says(
+        &store,
+        &["check", "--idle", "0s", "--unclean", "--late", "job=1h"],
+    )
+    .await;
+    let problems = out.lines().map(|line| {
+        let (problem, run) = line.split_once(": ").expect("it says what it is");
+        let run = run.split_once(',').expect("it names the run").0;
+        (problem, run.rsplit_once(' ').expect("it has a key").1)
+    });
+    let idle = ["anew", "lost", "refused", "vanished", "stopped", "failed"];
+    let unclean = ["anew", "older", "completed"];
+    let idle = idle.map(|key| ("idle", key)).into_iter();
+    let expected: Vec<_> = idle.chain(unclean.map(|key| ("unclean", key))).collect();
+    assert_eq!((code, problems.collect::<Vec<_>>()), (2, expected), "{out}");
+}
+
+/// Each command does what the call of that name does, and says it.
+pub async fn r40_an_operator_changes_what_the_commands_say<D: Database>(db: &D) {
+    let all = all_kinds(db).await;
+    sleep(SHORT).await;
+    let store = db.process().await;
+    let state = async |key: &str| {
+        let run = store.find(JOB, key).await.expect("no answer");
+        let run: RunInfo = run.expect("it is there");
+        (run.round, run.state)
+    };
+    let ok = async |args: &[&str]| {
+        let (code, out) = says(&store, args).await;
+        assert_eq!(code, 0, "{args:?}: {out}");
+        out
+    };
+    assert!(ok(&["prepare"]).await.starts_with("the tables have all"));
+    let works = &all[0];
+    assert!(
+        ok(&["stop", JOB, "works"])
+            .await
+            .starts_with("asked one process to stop.")
+    );
+    assert!(works.beat_for(LONG, &[]).await.stop);
+    let lost = ok(&["unblock", JOB, "lost"]).await;
+    assert!(
+        lost.starts_with("the part that was given up can be taken again"),
+        "{lost}"
+    );
+    let next = Start::new(db, "lost").await;
+    assert!(matches!(next.look(&next.at("load")).await, Take::Part(_)));
+    ok(&["abandon", JOB, "works", "--yes"]).await;
+    assert_eq!(state("works").await, (1, "abandoned".into()));
+    ok(&["again", JOB, "completed", "--yes"]).await;
+    assert_eq!(state("completed").await, (2, "open".into()));
+    let failed = Start::new(db, "failed").await;
+    failed.split("mails", 2).await;
+    failed.finish(&Ending::Stopped(None)).await;
+    ok(&["drop-step", JOB, "failed", "mails", "--yes"]).await;
+    let steps = store.steps(failed.run).await.expect("no answer");
+    assert_eq!(steps[1].failure.as_deref(), Some(TAKEN_OUT));
+    sleep(Duration::from_millis(20)).await;
+    let deleted = ok(&["delete", "0s", "--yes"]).await;
+    // Of `works`, `abandoned`, `completed`, `older` and `anew` the rounds that have ended.
+    assert_eq!(deleted, "deleted 5 runs\n");
+    assert_eq!(ok(&["check", "--unclean"]).await, "all is well\n");
 }
 
 /// What a start has done for a step that it came to so long ago, with other numbers in every field.

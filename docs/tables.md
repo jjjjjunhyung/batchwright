@@ -49,7 +49,7 @@ know. That was so for 0.0.1, whose tables have version 1.
 | read, written | bigint, empty | what the steps at the top have read and written in all starts. These and the next two are there once the run is completed, unless 0.1.0 has done that (R33) |
 | rejected, in_doubt | bigint, empty | how many items were set aside, and how many are in doubt. Those of steps inside of parts are among them |
 | left_out | int, empty | how many steps have no result, because the job has gone on without them or somebody has taken them out of the run (R4) |
-| unblocked_at | time, empty | when somebody has called `unblock` last (R13) |
+| unblocked_at | time, empty | when somebody has called `unblock` last (R13, R37) |
 
 `batchwright_start`: one row per start of a run that was open at that moment.
 
@@ -59,7 +59,7 @@ know. That was so for 0.0.1, whose tables have version 1.
 | run | bigint | |
 | host | text | where it ran, with the number of the process |
 | began_at, seen_at, ended_at | time | `seen_at` moves three times per lease while the process lives |
-| ending | text, empty | `completed`, `stopped`, `failed` or `refused`. Empty and not seen for a while: it vanished (R5). One that was refused has done nothing in the run, for example because of other parameters (R3) |
+| ending | text, empty | `completed`, `stopped`, `failed` or `refused`. Empty and not seen for a while: it vanished (R5). One that was refused has done nothing in the run, for example because of other parameters (R3), or because the starts before it came to nothing (R37) |
 | failure | text, empty | the error and what caused it, at most 4,000 characters, also of a start that was stopped if something else went wrong in it (R29). It can contain data of an item, unless the job takes that out with `Job::mask` (R31) |
 | until | time | until when the start counts as alive (R2). It moves together with `seen_at` |
 | stop | bool | somebody has asked it to stop (R29) |
@@ -161,10 +161,13 @@ A program asks with the calls of `Store`, which are the same for every database:
 | Call | What it says |
 |---|---|
 | `find(job, key)` | the run with this key, its highest round: its state, how many starts are at work on it, how the last one has ended, what was read and written, and what was left out |
-| `runs(&RunQuery::new())` | the same for a hundred runs, the last ones first. `job`, `key`, `open`, `idle`, `unclean`, `ended_before` and `limit` say which ones |
+| `runs(&RunQuery::new())` | the same for a hundred runs, the last ones first. `job`, `key`, `open`, `idle`, `unclean`, `completed_within`, `ended_before` and `limit` say which ones |
 | `starts(run, limit)` | each start of a run, the last one first, and what it has done for each step at the top |
 | `steps(run)` | how far each step is, over all starts |
 | `rejects(run, skip, limit)` | the items that were set aside, and why |
+
+The same in words is one command: `show import-orders 2026-12-27`. The program that runs the job can have it, and so does the program
+`batchwright`, see the module `operate` of the crate. With `--json` other programs can read it, and that stays the same in all versions 1.x.
 
 The rest is for somebody with a client of the database, here for PostgreSQL. The tables may get more columns with every version, so
 name those that you want instead of asking for `*`.
@@ -264,17 +267,15 @@ db.batchwright_run.aggregate([
 
 ## What to do
 
-Do not change the tables by hand while a run is open. There are calls for it, on every `Store`:
+Do not change the tables by hand while a run is open. There are calls for it, on every `Store`, and a command for each of them (`operate`):
 
 | Call | When |
 |---|---|
 | `stop(job, key)` | the processes that work on the run shall end soon. They finish the chunk they are at, and the next start goes on there (R29) |
-| `unblock(job, key)` | parts were given up, because the processes that worked on them vanished (R13), and the reason is gone |
+| `unblock(job, key)` | parts were given up, because the processes that worked on them vanished (R13), or the last starts came to nothing and no other one begins (`max_starts`, R37), and the reason is gone |
 | `drop_step(job, key, step)` | the program does not have a step any more that is not done, and the run cannot be completed because of it (R4). The step counts as done after that, and what it has saved stays. A program that still comes to it gets an error |
 | `abandon(job, key)` | the run is not wanted any more, or its parameters or its input have changed (R5). If the call fails, make it again: only then can no process go on with the run |
 | `again(job, key)` | a run that is completed or was given up shall be done once more (R5). The next start does everything again, and what the earlier round wrote is still there. Make the first step of the job delete it, if that matters. If the call fails, look at the run before you repeat it: the new round can be there all the same, and once it is completed this would begin one more |
-
-[operate_postgres.rs](../crates/batchwright/examples/operate_postgres.rs) is a small program for them.
 
 ## What a role needs
 
@@ -311,6 +312,15 @@ table: with `alter default privileges` the role gets them by itself. This is wha
 | `again(..)` | S | S I U | | | | | | |
 | `delete(..)` | S | S D | | S | | | | |
 
+Somebody who only looks, such as an alarm that calls `batchwright check`, needs no more than to read them:
+
+```sql
+create role shop_watch login;
+grant usage on schema public to shop_watch;
+grant select on batchwright_version, batchwright_run, batchwright_start, batchwright_step, batchwright_part, batchwright_lease,
+    batchwright_reject, batchwright_work to shop_watch;
+```
+
 In MongoDB a user needs the role `readWrite` of the database for a start, for `prepare` and for every call that changes something. To
 look, `read` is enough. Let all programs that work on the same runs have the same user. A transaction that a dead process has left open
 is ended by whoever takes its part, but the server only lets the same user do that. Another one has to wait until the server ends it,
@@ -324,6 +334,9 @@ gone by since a run ended:
 ```rust
 store.delete(Duration::from_secs(90 * 24 * 60 * 60)).await?;
 ```
+
+The command for it is `delete 90d --yes`, and without `--yes` it only says what it would delete. Runs that are open stay, however old they
+are. `check --idle 30d` finds those that nobody goes on with.
 
 By hand, in PostgreSQL the other tables follow the run:
 
