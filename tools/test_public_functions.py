@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from public_functions import allowed, differences, last_before, shown
+from public_functions import FORM, allowed, differences, last_before, shown
 
 PUBLISHED = ["0.0.1", "0.1.0", "1.0.0-rc.1", "1.0.0", "1.9.0", "1.10.0", "1.10.1", "2.0.0-rc.1"]
 # A crate with one of everything that the comparison looks at.
@@ -95,7 +95,10 @@ class Types(unittest.TestCase):
             flags = ["--edition=2024", "--crate-name=small", "-Zunstable-options", "--output-format=json", f"--out-dir={folder}"]
             env = {**os.environ, "RUSTC_BOOTSTRAP": "1"}
             subprocess.run(["rustdoc", *flags, "--cap-lints=allow", str(path)], env=env, check=True)
-            return shown(json.loads(pathlib.Path(folder, "small.json").read_text(encoding="utf-8")))
+            written = json.loads(pathlib.Path(folder, "small.json").read_text(encoding="utf-8"))
+            if written["format_version"] != FORM:
+                raise unittest.SkipTest(f"this Rust writes the form {written['format_version']}, and not {FORM}")
+            return shown(written)
 
     def changed(self, was, now, **how):
         self.assertEqual(CRATE.count(was), 1, was)

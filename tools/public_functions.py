@@ -47,6 +47,9 @@ INDEX = "https://index.crates.io/ba/tc/batchwright"
 TOO_MUCH = 100
 # The guide is only there for rustdoc, and not with this (crates/batchwright/src/lib.rs).
 WITHOUT_GUIDE = "--cfg without_guide"
+# The form in which rustdoc writes down what it knows, which is not stable. This is that of Rust 1.100, as in ci.yml. With another Rust
+# run tools/test_public_functions.py with its number here, and look whether it still passes.
+FORM = 61
 
 
 def numbers(version):
@@ -90,7 +93,10 @@ def documentation(folder, *features):
     env = {**os.environ, "RUSTDOCFLAGS": flags, "RUSTC_BOOTSTRAP": "1", "CARGO_TARGET_DIR": target}
     command = ["cargo", "doc", "--quiet", "--no-deps", "--lib", "--package=batchwright", *features]
     subprocess.run(command, cwd=folder, env=env, check=True)
-    return json.loads(pathlib.Path(target, "doc/batchwright.json").read_text(encoding="utf-8"))
+    written = json.loads(pathlib.Path(target, "doc/batchwright.json").read_text(encoding="utf-8"))
+    if written["format_version"] != FORM:
+        sys.exit(f"this Rust writes the form {written['format_version']}, and {FORM} is known. See FORM in this file")
+    return written
 
 
 def documentation_of(version, features):
