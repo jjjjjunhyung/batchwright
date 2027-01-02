@@ -1,5 +1,6 @@
 name: CI
 
+# All jobs go on beside each other, and none of them is meant to take longer than a quarter of an hour. What does is in weekly.yml.
 on:
   push:
     branches: [main]
