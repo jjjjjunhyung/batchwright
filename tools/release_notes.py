@@ -80,7 +80,8 @@ def main(argv, root=ROOT):
         if texts.get("Unreleased"):
             raise SystemExit("CHANGELOG.md still lists unreleased changes")
         if changes and not is_candidate:
-            raise SystemExit("CHANGELOG.md does not have what changes/ says. tools/changelog.py makes a section of it")
+            how = "tools/changelog.py makes a section of it. If there is one already, write it in there and remove the file"
+            raise SystemExit(f"CHANGELOG.md does not have what changes/ says. {how}")
     print(with_targets(text, links))
 
 

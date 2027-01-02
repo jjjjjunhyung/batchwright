@@ -1,16 +1,27 @@
 name: Release
 
-# Publishes the version that a pushed tag names, such as v0.0.2. The checks run on the tagged commit, a
+# Publishes the version that a pushed tag names, such as v1.1.0. The checks run on the tagged commit, a
 # maintainer approves the environment `release`, the crate goes to crates.io, and its section of the changelog
 # becomes a GitHub release. No token is kept for it: this file and this environment have to be set as a trusted
 # publisher in the settings of the crate on crates.io. A version can be yanked later, but never replaced.
 #
-# Before that, main needs a commit with the new version in Cargo.toml, Cargo.lock, the README and the changelog, whose
-# section is made by `python3 tools/changelog.py 0.0.2`. Its checks have to pass, and so does
-# `python3 tools/release_notes.py v0.0.2`. The long checks of weekly.yml can be started by hand for it.
+# How a release is made, with 1.1.0 as its version:
 #
-# A tag with a hyphen, such as v1.1.0-rc.1, is a candidate for those who want to try it. For crates.io and GitHub it is a
-# prerelease and never the latest version, and the README and the changelog of its commit stay as they are.
+# 1. On a branch, write the version into Cargo.toml, where it stands twice, and into the README.
+# 2. `cargo update --workspace`, and the same in crates/batchwright-upgrade and in examples. Each of the three has a lock file, and
+#    this changes nothing in there but the version.
+# 3. `python3 tools/changelog.py 1.1.0` makes the section of the changelog from the files in changes/, and removes them.
+# 4. `python3 tools/release_notes.py v1.1.0` says what was forgotten. If nothing was, it prints the text of the release. Read it.
+# 5. Open a pull request with this. Once it is on main, start weekly.yml there by hand (`gh workflow run weekly.yml`), and wait until
+#    all of it has passed. It takes some hours.
+# 6. `git tag -a v1.1.0 -m v1.1.0 <the commit on main>`, and `git push origin v1.1.0`.
+# 7. Look at the run of this workflow. When all checks have passed, it waits for the approval of `release`.
+# 8. On a branch again: `cargo update batchwright` in crates/batchwright-nightly/last, so that it has the version that is published now,
+#    and take away what stands in tools/public_functions.toml, if there is such a file.
+#
+# A version with a hyphen, such as 1.1.0-rc.1, is a candidate for those who want to try it. For crates.io and GitHub it is a
+# prerelease and never the latest version. It goes the same way without the README in step 1, and without the steps 3 and 8: the
+# files in changes/ stay for 1.1.0, and the text of its release is made from them.
 #
 # A job that failed can be run again from the page of the run. If crates.io has the version though the job that
 # publishes it failed, only the GitHub release is missing: tools/release_notes.py prints its text.
