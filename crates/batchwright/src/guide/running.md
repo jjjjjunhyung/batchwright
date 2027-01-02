@@ -140,6 +140,7 @@ spec:
           - action: Ignore          # its computer is taken out of service, which is no failure
             onPodConditions:
               - type: DisruptionTarget
+                status: "True"
       template:
         spec:
           restartPolicy: Never      # `podFailurePolicy` needs this
