@@ -1,7 +1,7 @@
 
 # With MongoDB
 
-The same, with a database for each test:
+The same with a database for each test, which takes two or three times as long:
 
 ```
 use batchwright::mongodb::{Mongo, MongoTx};
