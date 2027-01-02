@@ -190,7 +190,7 @@ async fn r19_behind_an_item_that_ends_the_step_no_other_one_goes_out() {
         let error = sim.process(name).start(mail).await.error();
         let text = format!("{error:?}");
         assert!(
-            text.contains("the item at 6 cannot be sent: nothing was sent: no address"),
+            text.contains("the item at 6 cannot be sent: no address"),
             "{text}"
         );
         assert_eq!(sent_by(&sim, "a"), [1, 2, 3, 4, 5]);
@@ -351,7 +351,9 @@ async fn r23_one_item_too_many_in_doubt_ends_each_start() {
         let text = format!("{error:?}");
         assert_eq!(error.kind(), ErrorKind::Function, "{text}");
         assert!(
-            text.contains(&format!("the item at {item} cannot be sent: no answer")),
+            text.contains(&format!(
+                "the item at {item} may have been sent. It is recorded"
+            )),
             "{text}"
         );
         let part = sim.parts()[0].clone();
@@ -437,7 +439,7 @@ async fn r23_items_that_a_crash_has_left_in_doubt_end_no_start() {
             Some(5) => {
                 let error = b.error();
                 assert!(
-                    format!("{error:?}").contains("the item at 12 cannot be sent"),
+                    format!("{error:?}").contains("the item at 12 may have been sent"),
                     "{error:?}"
                 );
                 mail.start(sim.process("c")).await.completed();
@@ -476,7 +478,7 @@ async fn r23_each_part_has_its_own_number_of_items_without_an_answer() {
     };
     let error = sim.process("a").start(mail).await.error();
     assert!(
-        format!("{error:?}").contains("the item at 8 cannot be sent"),
+        format!("{error:?}").contains("the item at 8 may have been sent"),
         "{error:?}"
     );
     let parts = sim.parts();

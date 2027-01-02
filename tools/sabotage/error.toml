@@ -55,3 +55,43 @@ file = 'crates/batchwright/src/error.rs'
 find = 'let cause = or_why_not(cause);'
 replace = 'let cause = cause();'
 test = 'batchwright-testkit::chunks::r20_nor_is_it_if_there_are_no_words_for_its_error'
+
+[[change]]
+rule = 'R31'
+what = 'the text that others may see is not changed'
+file = 'crates/batchwright/src/error.rs'
+find = 'self.0.masked = Some(or_why_not(|| mask(&text)));'
+replace = 'self.0.masked = Some(or_why_not(|| (text, mask).0));'
+test = 'batchwright-testkit::starts::r31_a_program_can_print_its_error_as_others_may_see_it'
+
+[[change]]
+rule = 'R31'
+what = 'the error of a job does not hear of its function for texts'
+file = 'crates/batchwright/src/job.rs'
+find = 'Some(mask) => error.masked_by(|text| mask(text)),'
+replace = 'Some(_) => error,'
+test = 'batchwright-testkit::starts::r31_a_program_can_print_its_error_as_others_may_see_it'
+
+[[change]]
+rule = 'R31'
+what = 'a job shows the words of another one that it has run'
+file = 'crates/batchwright/src/error.rs'
+find = '(self.0.text, self.0.masked) = (None, None);'
+replace = 'self.0.text = None;'
+test = 'batchwright-testkit::starts::r31_the_error_of_a_job_around_another_one_is_masked_by_its_own_function'
+
+[[change]]
+rule = 'R23'
+what = 'an item that did not go out is told twice'
+file = 'crates/batchwright/src/error.rs'
+find = '''
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+'''
+replace = '''
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "nothing was sent: {}", self.0)
+'''
+test = 'batchwright-testkit::sending::r23_an_error_says_whether_something_may_have_arrived'

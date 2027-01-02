@@ -74,7 +74,7 @@ pub(super) fn run_info(row: &MySqlRow) -> Result<RunInfo> {
         run: int(row, 0)?,
         job: words(row, 1)?,
         key: words(row, 2)?,
-        round: small(row, 3)?,
+        round: count(row, 3)?.try_into()?,
         state: words(row, 4)?,
         params: json(row, 5)?,
         value: json(row, 6)?,
@@ -132,7 +132,7 @@ pub(super) fn work_info(row: &MySqlRow) -> Result<WorkInfo> {
 pub(super) fn reject_info(row: &MySqlRow) -> Result<RejectInfo> {
     Ok(RejectInfo {
         step: words(row, 0)?,
-        part: small(row, 1)?,
+        part: count(row, 1)?.try_into()?,
         position: json(row, 2)?.unwrap_or_default(),
         kind: words(row, 3)?,
         reason: words(row, 4)?,

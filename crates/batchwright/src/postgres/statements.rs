@@ -654,11 +654,14 @@ pub(crate) fn steps() -> String {
     let vanished = VANISHED.replace("{inside}", INSIDE).replace("$4", "0");
     format!(
         "select s.step, s.parts::bigint, s.failure, {created}, p.done, p.read, p.written, p.rejected, p.in_doubt, {saved},
-            l.owned, l.given_up
+            l.owned, l.given_up, p.files::text
         from batchwright_step s cross join lateral (
             select count(*) filter (where done) as done, coalesce(sum(read), 0)::bigint as read,
                 coalesce(sum(written), 0)::bigint as written, coalesce(sum(rejected), 0)::bigint as rejected,
-                coalesce(sum(in_doubt), 0)::bigint as in_doubt, max(saved_at) as saved_at
+                coalesce(sum(in_doubt), 0)::bigint as in_doubt, max(saved_at) as saved_at,
+                json_agg(json_build_array(part, sending) order by part) filter (
+                    where not done and sending -> 'file' is not null
+                ) as files
             from batchwright_part where run = s.run and step = s.step
         ) as p cross join lateral (
             select count(*) filter (where is_owned) as owned,

@@ -1,14 +1,18 @@
 //! The commands that only look.
 
 use super::args::{Key, short};
-use super::lines::word;
-use super::show::Whole;
+use super::lines::{word, wrapped};
+use super::show::{Whole, count_saves_as_heard};
 use super::{NOT_WELL, Operator, Trouble, json, refused};
 use crate::store::{RunInfo, RunQuery, StartInfo, Store};
 use std::time::Duration;
 
 /// How many items are read at once. All of them can be more than there is memory.
 const ITEMS: u32 = 1_000;
+
+/// What an operator has to know about the items that may have been sent.
+const IN_DOUBT: &str = "Nobody knows whether those that may have been sent have arrived, and no start sends them again. So look whether they are \
+                        there. What is missing has to be sent in another way.";
 
 /// How many starts of a run are read at least. Many of them can have been refused, and say little.
 const STARTS: u32 = 100;
@@ -43,7 +47,7 @@ impl<S: Store> Operator<'_, S> {
         shown: u32,
         json: bool,
     ) -> Result<(), Trouble> {
-        let run = match key {
+        let mut run = match key {
             Some(key) => self.find(&Key { job, key }).await?,
             None => {
                 let last = RunQuery::new().job(&*job).limit(1);
@@ -52,7 +56,7 @@ impl<S: Store> Operator<'_, S> {
             }
         };
         let steps = self.store.steps(run.run).await?;
-        let starts = self.last_starts(run.run, shown).await?;
+        let mut starts = self.last_starts(run.run, shown).await?;
         let shown = shown as usize;
         let text = match json {
             true => json::line(json::whole(
@@ -61,6 +65,7 @@ impl<S: Store> Operator<'_, S> {
                 &starts[..shown.min(starts.len())],
             )),
             false => {
+                count_saves_as_heard(&mut run, &steps, &mut starts);
                 let whole = Whole {
                     run: &run,
                     steps: &steps,
@@ -94,9 +99,11 @@ impl<S: Store> Operator<'_, S> {
         let run = self.find(run).await?;
         let teller = self.teller().await?;
         let (mut left, mut are_some) = (limit.unwrap_or(u64::MAX), false);
+        let mut are_in_doubt = false;
         loop {
             let some = u32::try_from(left).unwrap_or(u32::MAX).min(ITEMS);
             let items = self.store.rejects(run.run, skip, some).await?;
+            are_in_doubt |= items.iter().any(|item| item.kind == "doubt");
             let text = items.iter().map(|item| match json {
                 true => json::line(json::reject(item)),
                 false => teller.reject(item),
@@ -109,6 +116,7 @@ impl<S: Store> Operator<'_, S> {
             }
         }
         match are_some || json {
+            true if are_in_doubt && !json => self.says(&wrapped("", 0, IN_DOUBT)),
             true => Ok(()),
             false => self.says("there are none\n"),
         }

@@ -4,6 +4,7 @@ use crate::chunk::{Keep, Reading};
 use crate::error::{Error, ErrorKind, OfStep, Result};
 use crate::held::{AtWork, Held, Tried, Use, lost};
 use crate::json::stored;
+use crate::log::{debug, display, info, warn};
 use crate::progress::{Phase, Tally, ending_of};
 use crate::shared::{
     Clock, GO_ON, Pauses, Settings, Shared, list, lock, millis, names, pause, stopped,
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
-use tracing::{debug, info, warn};
 
 /// Between the name of a part and that of a step inside of it: `files[3] > load`.
 pub(crate) const INSIDE: &str = " > ";
@@ -388,7 +388,8 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// commits itself stays, whatever becomes of the step.
     ///
     /// If a statement may fail, do it in a savepoint, such as `tx.begin()` of sqlx makes. After an error PostgreSQL does
-    /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on.
+    /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on. MySQL and MariaDB
+    /// only undo this one statement, and save what the function has done before and after it.
     #[doc(alias("exactly_once", "tasklet", "transaction"))]
     pub async fn tx<T, W>(self, work: W) -> Result<T, Error>
     where
@@ -684,7 +685,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
         let (step, part) = (&*self.at.step, claim.part);
         let position = claim.position.as_ref();
         let position = position.map(|position| self.shared.shown(position));
-        let position = position.as_ref().map(tracing::field::display);
+        let position = position.as_ref().map(display);
         if claim.lease > self.shared.settings.lease {
             let lease_ms = millis(claim.lease);
             warn!(

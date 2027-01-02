@@ -53,6 +53,7 @@ pub fn json_lines<T>(path: impl AsRef<Path>) -> JsonLines<T> {
 }
 
 /// Made by [`json_lines`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct JsonLines<T> {
     settings: Settings,
     item: PhantomData<fn() -> T>,

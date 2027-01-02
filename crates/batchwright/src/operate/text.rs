@@ -63,6 +63,24 @@ pub(super) fn aside(run: &RunInfo) -> String {
     )
 }
 
+/// What is wrong with an item, and why. Nothing is said twice if the reason has the same words.
+fn what_is_wrong(kind: &str, reason: &str) -> String {
+    let what = match kind {
+        "read" => "cannot be read",
+        "work" => "its function has failed",
+        "write" => "the database refuses it",
+        "send" => "cannot be sent",
+        "doubt" => "may have been sent",
+        other => other,
+    };
+    // With 0.1.0 the reason of an item that did not go out begins like this.
+    let reason = reason.strip_prefix("nothing was sent: ").unwrap_or(reason);
+    match ["send", "doubt"].contains(&kind) && reason.starts_with("it may have been sent") {
+        true => reason.into(),
+        false => format!("{what}: {reason}"),
+    }
+}
+
 /// What a run has come to.
 fn became(run: &RunInfo) -> String {
     let written = match run.counts.written {
@@ -155,19 +173,11 @@ impl Teller {
             item,
             created_at,
         } = reject;
-        let what = match &**kind {
-            "read" => "cannot be read",
-            "work" => "its function has failed",
-            "write" => "the database refuses it",
-            "send" => "cannot be sent",
-            "doubt" => "may have been sent",
-            other => &plain(other),
-        };
         let (step, position) = (plain(step), plain(&position.to_string()));
         let ago = self.ago(*created_at);
         let text = format!(
-            "{step}[{part}] at {position}, {ago}: {what}: {}",
-            plain(reason)
+            "{step}[{part}] at {position}, {ago}: {}",
+            what_is_wrong(&plain(kind), &plain(reason))
         );
         let item = item.as_deref().map(|item| wrapped("    ", 4, &plain(item)));
         wrapped("", 4, &text) + &item.unwrap_or_default()
@@ -210,5 +220,43 @@ impl Teller {
             self.stands(run),
             became(run)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.1.0 has written some of these in other words, and a job can change them (`Job::mask`).
+    #[test]
+    fn r40_a_reason_says_nothing_twice() {
+        for (kind, reason, text) in [
+            ("send", "status 422", "cannot be sent: status 422"),
+            (
+                "send",
+                "nothing was sent: status 422",
+                "cannot be sent: status 422",
+            ),
+            (
+                "send",
+                "it may have been sent, and fails now: status 422",
+                "it may have been sent, and fails now: status 422",
+            ),
+            ("doubt", "it may have been sent", "it may have been sent"),
+            (
+                "doubt",
+                "it may have been sent: reset",
+                "it may have been sent: reset",
+            ),
+            ("doubt", "see the log", "may have been sent: see the log"),
+            (
+                "work",
+                "it may have been sent",
+                "its function has failed: it may have been sent",
+            ),
+            ("later", "no idea", "later: no idea"),
+        ] {
+            assert_eq!(what_is_wrong(kind, reason), text);
+        }
     }
 }

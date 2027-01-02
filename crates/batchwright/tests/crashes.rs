@@ -96,9 +96,8 @@ async fn import<S: Store + Clone>(
     let _ = crash.run(program).await?;
     let run = store.find("import", &crash.number().to_string()).await?;
     let run = run.ok_or("there is no run")?;
-    // In MongoDB the first of the two is from the clock of this computer, and can be a little ahead.
     let ended = run.ended_at.ok_or("it is open")?;
-    let took = ended.duration_since(run.created_at).unwrap_or_default();
+    let took = ended.duration_since(run.created_at)?;
     assert!(took < LEASE, "{took:?}");
     Ok(())
 }

@@ -3,6 +3,7 @@
 use super::ahead::{Hears, Next, Records, cut_off, read_on, said};
 use super::{Reader, Record, Source};
 use crate::error::{Error, ErrorKind, OfWork, Result};
+use crate::log::Instrument;
 use serde_json::Value;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -11,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinHandle, spawn_blocking};
-use tracing::Instrument;
 
 /// How many records a thread gets at once, at most.
 const MOST: usize = 250;

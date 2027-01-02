@@ -209,13 +209,13 @@ impl<R: Reader<Item: Send, Position: Clone + Send>> Reader for WithPosition<R> {
 ///
 /// [The guide](crate::guide::table_to_table#reading-rows) says when to take which of these functions.
 #[doc(alias("JdbcPagingItemReader", "cursor", "keyset", "pagination"))]
-pub fn pages<T, K, F, R>(name: &'static str, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
+pub fn pages<T, K, F, R>(name: impl Into<String>, fetch: F, key: fn(&T) -> K) -> Pages<T, K, F>
 where
     F: Fn(Option<K>) -> R,
     R: Future<Output = Result<Vec<T>>>,
 {
     Pages {
-        name,
+        name: name.into(),
         fetch,
         key,
         of: None,
@@ -223,8 +223,9 @@ where
 }
 
 /// Made by [`pages`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Pages<T, K, F> {
-    name: &'static str,
+    name: String,
     fetch: F,
     key: fn(&T) -> K,
     /// What the query asks for, in words.
@@ -255,7 +256,7 @@ impl<T, K, F> Pages<T, K, F> {
 impl<T, K, F: Clone> Clone for Pages<T, K, F> {
     fn clone(&self) -> Self {
         Pages {
-            name: self.name,
+            name: self.name.clone(),
             fetch: self.fetch.clone(),
             key: self.key,
             of: self.of.clone(),
@@ -384,7 +385,7 @@ impl<T, K: Serialize, F> Pages<T, K, F> {
     }
 
     fn unsorted(&self, next: &Value, last: &Value) -> BoxError {
-        let name = self.name;
+        let name = &self.name;
         let what = format!(
             "`{name}` {next} came after {last}: it has to be unique, and every page sorted by it, the smallest first"
         );
@@ -393,7 +394,7 @@ impl<T, K: Serialize, F> Pages<T, K, F> {
 
     /// For a query that gives a row again after it was saved.
     fn once_more(&self, key: &Value) -> BoxError {
-        let name = self.name;
+        let name = &self.name;
         let what = format!(
             "`{name}` {key} came once more after it was saved. The query has to leave out what it has given before. Let it ask for the \
              rows after the last key, and sort them by it, the smallest first. If it asks for what is not done yet instead, mark each \

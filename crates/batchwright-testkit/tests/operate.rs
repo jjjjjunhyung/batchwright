@@ -3,7 +3,8 @@
 use batchwright::memory::Memory;
 use batchwright::operate::{operate, operate_into};
 use batchwright::store::{RunQuery, Store};
-use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result};
+use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Report, Result, not_sent, passing};
+use batchwright_testkit::disk::Disk;
 use batchwright_testkit::process::{End, Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
 use serde_json::{Value, json};
@@ -315,6 +316,194 @@ async fn r40_an_operator_is_told_what_to_do() {
     assert_eq!(what, "Start the job with this key.");
 }
 
+/// A process that is killed before its first heartbeat, which comes after 10 seconds, can have saved a lot by then. So it counts as heard of
+/// when it has saved something last.
+#[tokio::test(start_paused = true)]
+async fn r40_a_process_was_alive_when_it_saved_something() {
+    let sim = Sim::new(1);
+    let show = async || {
+        let text = shown(&sim, "show import 1").await;
+        let first = text.lines().next().unwrap_or_default().to_owned();
+        let starts = text.lines().filter(|line| line.contains("): "));
+        let starts = starts.filter_map(|line| Some(line.split_once("): ")?.1.to_owned()));
+        (first, under("Why", &text), starts.collect::<Vec<_>>())
+    };
+    // This one dies after 9 seconds, and has saved something after 3, 6 and 9.
+    assert!(start(&sim, "1", What::Dies).await.died());
+    sleep(40 * SECOND).await;
+    let (first, why, starts) = show().await;
+    assert_eq!(first, "import 1: vanished 40 seconds ago");
+    assert!(
+        why.contains(" last heard of 40 seconds ago, on host."),
+        "{why}"
+    );
+    assert_eq!(
+        starts
+            .iter()
+            .map(|text| in_seconds(text))
+            .collect::<Vec<_>>(),
+        ["vanished after 9 s"]
+    );
+    // And this one before it has saved anything. What is there is not its work.
+    assert!(start(&sim, "1", What::Dies).await.died());
+    sleep(40 * SECOND).await;
+    let (first, _, starts) = show().await;
+    assert_eq!(first, "import 1: vanished 40 seconds ago");
+    assert_eq!(
+        starts
+            .iter()
+            .map(|text| in_seconds(text))
+            .collect::<Vec<_>>(),
+        ["vanished soon after that", "vanished after 9 s"]
+    );
+}
+
+/// Two processes work on the run, and the second one dies at once. What the first one saves after that says nothing about it, whatever becomes
+/// of the first one.
+#[tokio::test(start_paused = true)]
+async fn r40_what_others_save_is_no_sign_of_life() {
+    for dies in [false, true] {
+        let sim = Sim::new(1);
+        let job = async |p: Process| {
+            let work = async |cx: Cx<SimTx>| {
+                let files = cx.step("files").parts(async || Ok(vec![40, 1]));
+                let each = async |part: Part<SimTx>, numbers: i64| {
+                    let numbers = part.read(p.numbers(1..=numbers)).chunks(1);
+                    let write = async |_: &mut SimTx, _: &[i64]| {
+                        p.point("writes").await?;
+                        sleep(3 * SECOND).await;
+                        Ok(())
+                    };
+                    numbers.write(write).await?;
+                    Ok(())
+                };
+                Ok(files.each(1, each).await?)
+            };
+            p.job(Job::new("import", "1"), work).await
+        };
+        let first = match dies {
+            true => sim.process("first").on("writes", 38, Fault::DieBefore),
+            false => sim.process("first"),
+        };
+        let second = sim.process("second").on("writes", 1, Fault::DieBefore);
+        let later = async {
+            sleep(SECOND).await;
+            assert!(second.start(job).await.died());
+            sleep(80 * SECOND).await;
+            shown(&sim, "show import 1").await
+        };
+        let (_, meanwhile) = tokio::join!(first.start(job), later);
+        sleep(HOUR).await;
+        let after = shown(&sim, "show import 1").await;
+        for text in [&meanwhile, &after] {
+            let second = text.lines().find(|line| line.contains("): "));
+            let second = second.expect("it is the last one");
+            assert!(second.ends_with("): vanished soon after that"), "{text}");
+        }
+        let became = if dies {
+            "vanished after 1 min 51 s"
+        } else {
+            "completed after "
+        };
+        assert!(after.contains(became), "{after}");
+    }
+}
+
+/// A process dies in the middle of a file, and the next one before the file gets its name. If nobody goes on with it, somebody has to delete it.
+#[tokio::test(start_paused = true)]
+async fn r40_an_operator_sees_how_far_a_file_is() {
+    let (sim, disk) = (Sim::new(1), Disk::new());
+    let job = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let parts = cx.step("export").parts(async || Ok(vec![1, 2]));
+            let each = async |part: Part<SimTx>, first: i64| {
+                let numbers = part.read(p.numbers(first..=10)).chunks(3);
+                let lines = numbers.map(async |n| Ok(format!("{n}\n")));
+                let file = disk.file(&p, &format!("{}.txt", part.number()));
+                lines.write_to(file).await?;
+                Ok(())
+            };
+            Ok(parts.each(1, each).await?)
+        };
+        p.job(Job::new("import", "1"), work).await
+    };
+    let file = |name: &str, bytes: u64, whole: bool| {
+        let mut names = disk.names().into_iter();
+        let name = names.rfind(|its| its.starts_with(name));
+        json!({ "part": 0, "name": name, "bytes": bytes, "whole": whole })
+    };
+    for (point, nth, text, bytes, whole) in [
+        (
+            "write",
+            3,
+            "0 of 2 parts done, 6 read, 6 written, 12 bytes in its file, last saved 60 seconds ago",
+            12,
+            false,
+        ),
+        (
+            "give the file its name",
+            1,
+            "0 of 2 parts done, 10 read, 10 written, 21 bytes in its file, of which only the name is missing, last saved 60 seconds ago",
+            21,
+            true,
+        ),
+    ] {
+        let p = sim.process("host").on(point, nth, Fault::DieBefore);
+        assert!(p.start(job).await.died());
+        sleep(2 * LEASE).await;
+        let out = shown(&sim, "show import 1").await;
+        assert_eq!(under("Steps", &out), format!("export  {text}"), "{out}");
+        let out = shown(&sim, "show import 1 --json").await;
+        let out: Value = serde_json::from_str(&out).expect("it is JSON");
+        assert_eq!(
+            out["steps"][0]["files"],
+            json!([file(".0.txt.1-", bytes, whole)])
+        );
+    }
+    // The first part is done, and the second one has begun.
+    let p = sim.process("host").on("write", 2, Fault::DieBefore);
+    assert!(p.start(job).await.died());
+    let left = disk.names();
+    let left = left.iter().find(|name| name.starts_with(".1.txt.1-"));
+    let left = left.expect("it has begun this one").clone();
+    shown(&sim, "abandon import 1 --yes").await;
+    let what = under("What to do", &shown(&sim, "show import 1").await);
+    let delete = "Nobody needs what it has begun to write. It is still in the folder of the finished file, and can be deleted there: ";
+    assert!(what.ends_with(&format!("{delete}{left}.")), "{what}");
+}
+
+/// Two of four mails go wrong: for one the service says why, and of the other one nobody knows. Nothing is said twice, and whoever reads this
+/// hears what it means to be in doubt.
+#[tokio::test(start_paused = true)]
+async fn r40_an_item_that_may_have_been_sent_is_told_from_one_that_was_not() {
+    let sim = Sim::new(1);
+    let job = async |p: Process| {
+        let work = async |cx: Cx<SimTx>| {
+            let mails = cx
+                .step("mails")
+                .read(p.numbers(1..=4))
+                .max_rejects(1)
+                .max_in_doubt(1);
+            let send = async |n: &i64, _| match n {
+                2 => Err(not_sent("status 422")),
+                3 => Err(passing("connection reset")),
+                _ => Ok(()),
+            };
+            mails.send_one(Doubt::Record, send).await?;
+            Ok(())
+        };
+        p.job(Job::new("import", "1"), work).await
+    };
+    sim.process("host").start(job).await.completed();
+    let text = "\
+mails[0] at 2, just now: cannot be sent: status 422
+mails[0] at 3, just now: it may have been sent: connection reset
+Nobody knows whether those that may have been sent have arrived, and no start sends them again. So
+look whether they are there. What is missing has to be sent in another way.
+";
+    assert_eq!(shown(&sim, "rejects import 1").await, text);
+}
+
 /// A part that was given up, and one on which somebody works, while nothing is saved for a long time.
 #[tokio::test(start_paused = true)]
 async fn r40_an_operator_sees_which_part_was_given_up() {
@@ -421,11 +610,11 @@ async fn r40_the_fields_for_programs_stay() {
     wants["steps"] = json!([
         {
             "step": "load", "parts": 1, "done": 1, "owned": 0, "given_up": [], "read": 7, "written": 6, "rejected": 1, "in_doubt": 0,
-            "failure": null, "created_at": micros(steps[0].created_at), "saved_at": saved_at,
+            "failure": null, "created_at": micros(steps[0].created_at), "saved_at": saved_at, "files": [],
         },
         {
             "step": "mails", "parts": 1, "done": 0, "owned": 0, "given_up": [], "read": 0, "written": 0, "rejected": 0, "in_doubt": 0,
-            "failure": null, "created_at": micros(steps[1].created_at), "saved_at": null,
+            "failure": null, "created_at": micros(steps[1].created_at), "saved_at": null, "files": [],
         },
     ]);
     let history = works.iter().map(|work| {
@@ -868,8 +1057,15 @@ async fn r40_every_item_that_was_set_aside_is_listed() {
         assert_eq!(item["reason"], format!("{n} is broken"));
     }
     assert_eq!(reasons[2401]["kind"], "doubt");
-    assert_eq!(count("").await.lines().count(), 2402);
-    assert_eq!(count("--skip 2401").await.lines().count(), 1);
+    // What it means to be in doubt comes at the end, if one of them is.
+    let means = "Nobody knows whether those that may have been sent have arrived,";
+    let words = |text: &str| text.lines().filter(|line| line.starts_with(means)).count();
+    let text = count("").await;
+    assert_eq!((text.lines().count(), words(&text)), (2404, 1));
+    let text = count("--skip 2401").await;
+    assert_eq!((text.lines().count(), words(&text)), (3, 1));
+    let text = count("--limit 2400").await;
+    assert_eq!((text.lines().count(), words(&text)), (2400, 0));
     assert_eq!(count("--limit 0").await, "there are none\n");
     assert_eq!(count("--skip 3000").await, "there are none\n");
     let some: Vec<_> = all.lines().skip(900).take(1100).collect();

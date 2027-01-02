@@ -474,6 +474,9 @@ stay without an answer. All that were recorded as in doubt count, over all start
 is missing: what a crash has left in doubt never ends a step. An error that is `fatal` always does, however many items may
 be in doubt.
 
+The error of a step says of what it has sent whether that may have arrived, and what becomes of it: it goes out again, or it is recorded and
+the next start goes on behind it. Only of something that has not gone out it says that this cannot be sent.
+
 If only one item of a chunk goes out, `bad(error)` says that this one is to blame, and it is set aside (R21).
 
 A function that has a result for each item (`send_each`), or gets one at a time (`send_one`), says of each what became of
@@ -753,11 +756,12 @@ engine has asked it or a function of the job. An address of a database that cann
 reasons is kept, down to the words of the database. The error of the start has all of it, and the row of the start its
 first 4,000 characters.
 
-Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every
-text before it is stored or logged. The error that the start returns stays as it is. `Job::mask_data` changes the data itself before
-somebody sees it: the key of the run and the position of an item, in the log, in the table of the items that were set aside and in every
-error of the engine, also in the one that the start returns. What it makes of a position is kept as JSON if it is JSON, and otherwise as a
-text. What the next start needs stays as it is, which is the key in `batchwright_run` and the positions in `batchwright_part`.
+Such a text can have data of an item in it, for example the value that the database refuses. `Job::mask` changes every text before it is
+stored or logged. The error that the start returns stays as it is, and has the changed text beside it (`Error::masked`) for a program that
+prints it. `Job::mask_data` changes the data itself before somebody sees it: the key of the run and the position of an item, in the log, in
+the table of the items that were set aside and in every error of the engine, also in the one that the start returns. What it makes of a
+position is kept as JSON if it is JSON, and otherwise as a text. What the next start needs stays as it is, which is the key in
+`batchwright_run` and the positions in `batchwright_part`.
 
 If one of these two functions panics, or the code that puts an error of the job into words, the text is `it cannot be shown, because the
 function for it has panicked`. Nothing else ends because of it.
@@ -768,10 +772,11 @@ first (`Changed`, `GivenUp`, `Abandoned`, `Tables`, `Misuse`). It is 1 for the o
 
 ## Watching and operating
 
-**R32. A start says what it does.** It does so through `tracing`, with the target `batchwright`. All of it is in a span `job` with the
-fields `job` and `key`, and what is about a part in one span `part` with `step` and `part` inside of that. The spans are there on every
-level, and that of the start is closed when `Job::run` comes back. So a program that sends its spans away can end right after the job.
-A time is a number of milliseconds, in a field whose name ends with `_ms`.
+**R32. A start says what it does.** It does so through `tracing`. Every event and every span has the target `batchwright`, whatever it is
+about, so a filter can go by that in all versions 1.x. All of it is in a span `job` with the fields `job` and `key`, and what is about a
+part in one span `part` with `step` and `part` inside of that. The spans are there on every level, and that of the start is closed when
+`Job::run` comes back. So a program that sends its spans away can end right after the job. A time is a number of milliseconds, in a field
+whose name ends with `_ms`.
 
 These four say how a start has ended, one of them for each start that has begun and for each one that was refused. Their words, levels
 and fields stay the same in all versions 1.x, and so do the fields `job`, `key`, `step` and `part`. So an alarm can go by them. More
@@ -785,7 +790,7 @@ events and fields can come.
 | `WARN` | `the start has failed` | `run`, `start`, `elapsed_ms`, `error` |
 
 In between a start says what happens to it. A warning means that somebody may want to look, so what passes within a second is only
-said on the level `DEBUG`, and so are the wait for a connection (R15) and the steps inside of parts, of which there can be thousands.
+said on the level `DEBUG`, and so are each single wait for a connection (R15) and the steps inside of parts, of which there can be thousands.
 
 | | | Fields |
 |---|---|---|
@@ -803,6 +808,7 @@ said on the level `DEBUG`, and so are the wait for a connection (R15) and the st
 | `INFO` | `goes on with a part that was begun before`. If its processes have vanished before they saved anything this is a `WARN` | `step`, `part`, `position` |
 | `WARN` | `another process has the part now` | `step`, `part` |
 | `INFO` | that it waits for another process or for another step, once for each part | `step` |
+| `INFO` | `waits for a connection`, and which setting lets more functions have one, as soon as the parts of a step have waited for 5 seconds in all (R15). Once for each step at the top, with what is inside of it | `step`, `part` |
 | `INFO` | that `a signal`, `the program` or `somebody` `has asked this start to stop` (R29) | `signal` |
 | `WARN` | `a signal came again, and ends the program at once`, outside of the span | `signal`, `starts` |
 | `WARN` | `the job goes on without a step that has failed` | `step`, `failure` |
@@ -812,10 +818,11 @@ A start asks the database for a sign of life every few seconds. So the first of 
 it has gone away, also if only a function of the job works, which the engine cannot look into. A function that keeps the thread for itself
 is not taken for a database that does not answer.
 
-The report of a start has the counts of each step, how long this start was in it, and where the time went (R38). It also has the numbers
-of the whole run, over all its starts and processes: what was read and written, what was set aside or is in doubt, and how many steps have
-no result. `is_clean` says that nothing of the last three was left. They are those that the run has from the moment of its end (R33), so
-no other question is asked for them, and a start that finds the run completed reports the same.
+The report of a start has the counts of each step, whether the step was done already when this start came to it, how long the start was in
+it, and where the time went (R38). It also has the numbers of the whole run, over all its starts and processes: what was read and written,
+what was set aside or is in doubt, and how many steps have no result. `is_clean` says that nothing of the last three was left. They are
+those that the run has from the moment of its end (R33), so no other question is asked for them, and a start that finds the run completed
+reports the same.
 
 **R33. Whoever looks at a run changes nothing.** `find`, `runs`, `starts`, `steps` and `rejects` read what is saved, and hold
 nobody up. Whether a process is alive is judged by its last heartbeat and its lease.
@@ -826,7 +833,8 @@ run have read and written, what was set aside or is in doubt, and how many steps
 somebody asks. A run that is completed has these numbers from the moment of its end, so nobody has to add them up any more.
 
 Nobody has worked on a run because a start of it was refused (R5). So it counts as idle (`idle`) also if a scheduler tries it every minute.
-Whatever depends on the time, such as how long ago something was, goes by the clock of the database.
+Whatever depends on the time, such as how long ago something was, goes by the clock of the database. So do all times that are stored, because
+the clock of a program can be wrong by hours. Only in MongoDB a step has the time of its program until its parts are made, right after that.
 
 `delete` only takes runs that have ended, with everything about them. A start with the same key does its work again after
 that, in a run with another number.
@@ -851,8 +859,10 @@ ended is not written about any more, however late a call arrives.
 
 **R40. What an operator asks and does is a command.** `operate::operate` gives a program the same commands for every store, and the program
 `batchwright` has them for everybody else. `runs`, `show`, `rejects` and `check` only look (R33). `show` alone has the answer to what has
-happened in the night: how the run stands and why, which steps have failed and why, what was set aside, what each start has done, where
-its time went, and what somebody can do now.
+happened in the night: how the run stands and why, which steps have failed and why, what was set aside, how far a file is that a step writes
+(R34), what each start has done, where its time went, and what somebody can do now. If a process has vanished after it has saved something,
+it counts as heard of at that moment, also if its last heartbeat was before that. `rejects` says what it means for an item to be in doubt
+(R22).
 
 `check` is for an alarm. It ends with 0 if all is well, and with 2 if something is not. Then it names each run with what is wrong with it: a
 job of which no run was completed in time (`--late`), also if it was never started, a run that nobody goes on with (`--idle`), and one that
@@ -919,8 +929,8 @@ All of this is behind the feature `testing`. A program that is built without it 
   its way, which looks like any lost one. So the chunk is written again for as long as the step says, and then the step ends with
   an error that names this as a reason. Write fewer items at once (`chunks`).
 - That the server has vanished to which a function has a connection of its own, for example one from the pool. In
-  PostgreSQL the function waits until the operating system gives up, which takes Linux a quarter of an hour. So
-  give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
+  PostgreSQL, MySQL and MariaDB the function waits until the operating system gives up, which takes Linux a quarter of an hour.
+  So give its queries a time limit, and make the pool with `pool_options()`, which has an example of both. With
   `net.ipv4.tcp_retries2 = 8` Linux gives up in less than two minutes.
 - A value that changes the result but is neither among the parameters nor part of the source's own
   description, such as a changed `where` clause of a query for `pages` that does not say what it asks for (`of`, R28).

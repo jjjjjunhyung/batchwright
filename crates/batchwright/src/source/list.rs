@@ -41,6 +41,7 @@ where
 
 /// Made by [`list`].
 #[derive(Clone)]
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct List<T> {
     name: String,
     items: Arc<[T]>,

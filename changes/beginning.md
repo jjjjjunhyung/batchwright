@@ -20,8 +20,8 @@ Runs that 0.1.0 has begun go on, and processes with 0.1.0 can work beside new on
 version:
 
 - Look at the queries that you give to `pages`. Without an `order by` they could lose rows, and the run was completed
-  all the same. Most of these mistakes are an error now, but not all of them can be seen. `postgres::rows` and
-  `mongodb::documents` cannot make them.
+  all the same. Most of these mistakes are an error now, but not all of them can be seen. `postgres::rows`,
+  `mysql::rows` and `mongodb::documents` cannot make them.
 - Call `prepare` once with the new version, also while jobs are at work. If only migrations may change your database,
   run the statements in `postgres::ADDITIONS`. Until then a start ends with an error of the kind `Tables`, before it
   does anything.
@@ -40,6 +40,8 @@ These have another name or another form:
 - `Mongo::connect` returns an `Error` of this crate, as `Pg::connect` does.
 - A `match` on `Doubt` needs an arm for others that may come.
 - The position of a `Source` of your own has to be `Sync` as well.
+- The number of a part is a `usize` everywhere, as it is in `Part::number`: in `RejectInfo` and in `StepInfo::given_up`.
+  `RunInfo::round` is a `u32`.
 - A function of your own that names the type `Reading<Tx, S, P>` needs `S: Source`.
 - `RunQuery::parts` is gone, and `Store` has more functions. This is only for those who have a `Store` of their own.
   What is needed for that is not a part of the promise, and not in the documentation any more.

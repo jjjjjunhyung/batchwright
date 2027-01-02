@@ -1320,3 +1320,13 @@ file = 'crates/batchwright/src/postgres.rs'
 find = 'Error::new(ErrorKind::Misuse, what).because(e)'
 replace = 'Error::new(ErrorKind::Database, what).because(e)'
 test = 'batchwright::postgres::r31_an_address_that_is_none_is_refused'
+
+[[change]]
+rule = 'R34'
+what = 'nobody sees the files that a step writes'
+file = 'crates/batchwright/src/postgres/statements.rs'
+find = '''
+where not done and sending -> 'file' is not null'''
+replace = '''
+where not done and sending -> 'file' is null'''
+test = 'batchwright::postgres::r34_an_operator_sees_how_far_a_file_is'

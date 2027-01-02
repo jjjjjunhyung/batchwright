@@ -54,6 +54,7 @@ pub fn json_array<T>(path: impl AsRef<Path>) -> JsonArray<T> {
 }
 
 /// Made by [`json_array`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct JsonArray<T> {
     settings: Settings,
     item: PhantomData<fn() -> T>,
@@ -108,7 +109,7 @@ every_format!(
 );
 
 /// The number of an element, and where it ends. This is the position in a JSON array.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JsonArrayPosition {
     element: u64,
     next: u64,

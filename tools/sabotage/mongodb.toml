@@ -1570,8 +1570,8 @@ test = 'batchwright::mongodb::r33_whoever_looks_at_the_steps_changes_nothing'
 rule = 'R33'
 what = 'MongoDB: a run that is made after another one was deleted has its number'
 file = 'crates/batchwright/src/mongodb.rs'
-find = '"_id": random(), "round": 1, "state": "open"'
-replace = '"_id": start, "round": 1, "state": "open"'
+find = 'let mut new = new_run(random(), job, key, 1);'
+replace = 'let mut new = new_run(start, job, key, 1);'
 test = 'batchwright::mongodb::r33_no_run_has_the_number_of_a_deleted_one'
 
 [[change]]
@@ -1773,3 +1773,64 @@ file = 'crates/batchwright/src/mongodb.rs'
 find = 'ErrorKindOf::InvalidArgument { .. } => unreadable(e),'
 replace = 'ErrorKindOf::InvalidArgument { .. } => BoxError::from(e),'
 test = 'batchwright::mongodb::r31_an_address_that_is_none_is_refused'
+
+[[change]]
+rule = 'R34'
+what = 'nobody sees the files that a step writes'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'files.extend(noted_file(found.get_i32("part")?, &note));'
+replace = 'files.extend(noted_file(found.get_i32("part")?, &note).filter(|file| file.whole));'
+test = 'batchwright::mongodb::r34_an_operator_sees_how_far_a_file_is'
+
+[[change]]
+rule = 'R33'
+what = 'a run begins by the clock of the program, which is wrong by two hours'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '{ "created_at": "$$NOW" }] };'
+replace = '{ "created_at": DateTime::from_millis(DateTime::now().timestamp_millis() - 7_200_000) }] };'
+test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
+
+[[change]]
+rule = 'R33'
+what = 'an item is set aside by the clock of the program, which is wrong by two hours'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let now = *now.map_err(|e| CommitError::Refused(e.into()))?;'
+replace = 'let now = now.map_or_else(|_| DateTime::MIN, |now| DateTime::from_millis(now.timestamp_millis() - 7_200_000));'
+test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
+
+[[change]]
+rule = 'R33'
+what = 'an item is in doubt by the clock of the program, which is wrong by two hours'
+file = 'crates/batchwright/src/mongodb.rs'
+find = 'let now = DateTime::from_system_time(self.time_there().await?);'
+replace = 'let now = DateTime::from_millis(DateTime::now().timestamp_millis() - 7_200_000);'
+test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
+
+[[change]]
+rule = 'R33'
+what = 'a step keeps the time of the program that has split it'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '"$set": { "ready": true }, "$unset": { "inputs": "" }, "$currentDate": { "created_at": true },'
+replace = '"$set": { "ready": true }, "$unset": { "inputs": "" },'
+test = 'batchwright::mongodb::r33_every_time_is_one_of_the_server'
+
+[[change]]
+rule = 'R22'
+what = 'two who record the same items in doubt mix up their order'
+file = 'crates/batchwright/src/mongodb.rs'
+find = '''
+        for part in noted {
+            let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
+            let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
+            // By now the rows of the parts before this one are there, whoever has written them. So the items stay in the order of their parts.
+            let now = DateTime::from_system_time(self.time_there().await?);
+'''
+replace = '''
+        let now = DateTime::from_system_time(self.time_there().await?);
+        for part in noted {
+            let (id, note) = (part.get_str("_id")?, part.get_str("sending")?);
+            let (step, number) = (part.get_str("step")?, part.get_i32("part")?);
+            let in_doubt = left_in_doubt(&serde_json::from_str(note)?)?;
+'''
+test = 'batchwright::mongodb::r22_two_who_record_the_same_items_keep_their_order'

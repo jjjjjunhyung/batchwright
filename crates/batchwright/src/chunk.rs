@@ -746,9 +746,10 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// it on its own, after everything before it was saved. Two rows that do not go together in one statement, such
     /// as the same key twice in `insert .. on conflict do update`, are both written like this.
     ///
-    /// Each of these calls finds its transaction as new. What a call has done that was refused is taken back, in PostgreSQL with a
-    /// savepoint: its rows, its temporary tables, its settings with `set local` and its locks. What it has written is saved before the
-    /// next call. So a function needs to know nothing of the calls before, also if it chooses the isolation level of its transaction.
+    /// Each of these calls finds its transaction as new. What a call has done that was refused is taken back, in all databases but MongoDB
+    /// with a savepoint: its rows, and in PostgreSQL also its temporary tables, its settings with `set local` and its locks. What a call has
+    /// written is saved before the next one. So a function needs to know nothing of the calls before, also if it chooses the isolation
+    /// level of its transaction.
     ///
     /// An item can need the ones before it, but none that comes later, such as the row its foreign
     /// key refers to. A chunk can end between the two, and then the item is a bad one.

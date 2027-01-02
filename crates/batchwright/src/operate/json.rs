@@ -2,7 +2,7 @@
 //! away or means something else within 1.x (R40).
 
 use crate::progress::Times;
-use crate::store::{Counts, RejectInfo, RunInfo, StartInfo, StepInfo, WorkInfo};
+use crate::store::{Counts, FileInfo, RejectInfo, RunInfo, StartInfo, StepInfo, WorkInfo};
 use crate::words::{exactly_at, is_trick};
 use serde_json::{Map, Value, json};
 use std::fmt::Write;
@@ -97,8 +97,13 @@ fn step(step: &StepInfo) -> Object {
     let its = object(json!({
         "step": step.step, "parts": step.parts, "done": step.done, "owned": step.owned, "given_up": step.given_up,
         "failure": step.failure, "created_at": time(Some(step.created_at)), "saved_at": time(step.saved_at),
+        "files": step.files.iter().map(file).collect::<Vec<_>>(),
     }));
     with(its, counts(step.counts))
+}
+
+fn file(file: &FileInfo) -> Value {
+    json!({ "part": file.part, "name": file.name, "bytes": file.bytes, "whole": file.whole })
 }
 
 fn work(work: &WorkInfo) -> Object {

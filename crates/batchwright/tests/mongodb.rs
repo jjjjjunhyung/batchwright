@@ -9,7 +9,7 @@ mod half;
 
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::{
-    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, RunQuery, RunState, Save,
+    Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, Reject, RunQuery, RunState, Save,
     Settled, StepId, Store, TAKEN_OUT, Take, Work, causes,
 };
 use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, Times, pages};
@@ -24,6 +24,8 @@ use futures_util::future::{join, join_all};
 use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{Bson, DateTime, Document, bson, doc};
 use mongodb::error::{CommandError, Error, ErrorKind as ErrorKindOf, WriteFailure};
+use mongodb::event::EventHandler;
+use mongodb::event::command::CommandEvent;
 use mongodb::options::{
     Acknowledgment, ClientOptions, Hint, ServerAddress, ServerApi, ServerApiVersion,
     ServerMonitoringMode, UpdateModifications, WriteConcern,
@@ -40,7 +42,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -72,6 +74,9 @@ macro_rules! on {
         concat!($call, "\0\u{11}\0\0\0batchwright_step")
     };
 }
+
+/// The word of the call with which `again` makes the next round of a run.
+const NEW_ROUND: &str = "$replaceWith";
 
 /// A database of its own on the server.
 struct MongoDb {
@@ -1061,6 +1066,157 @@ fn r33_what_0_1_0_leaves_of_a_deleted_run_goes_away() {
     });
 }
 
+/// All times in here but the one that stands for none.
+fn times_in(value: &Bson, times: &mut Vec<DateTime>) {
+    match value {
+        Bson::DateTime(time) if time.timestamp_millis() != 0 => times.push(*time),
+        Bson::Array(all) => all.iter().for_each(|value| times_in(value, times)),
+        Bson::Document(all) => all.iter().for_each(|(_, value)| times_in(value, times)),
+        _ => {}
+    }
+}
+
+/// The clock of a program can be wrong by hours, and then a run would end before it has begun. So every time that is written is one of the
+/// server: no call has one in it that it wants to have written, unless the server has said it before. Only a split comes with that of its
+/// program, because all of it can be too large for anything else. It gets another one as soon as the parts are made.
+#[test]
+fn r33_every_time_is_one_of_the_server() {
+    run(database(), async |db: &MongoDb| {
+        let written = Arc::<Mutex<Vec<(String, Vec<DateTime>)>>>::default();
+        let mut options = ClientOptions::parse(&db.address).await.expect("no address");
+        let (heard, said) = (Arc::clone(&written), Mutex::new(vec![]));
+        options.command_event_handler = Some(EventHandler::callback(move |event| {
+            let mut said = said.lock().expect("no panic");
+            let call = match event {
+                CommandEvent::Started(call) => call,
+                CommandEvent::Succeeded(answer) => {
+                    return times_in(&answer.reply.into(), &mut said);
+                }
+                _ => return,
+            };
+            let mut times = vec![];
+            for name in ["documents", "update", "u"] {
+                let here = call.command.get(name);
+                let each = call.command.get_array("updates").into_iter().flatten();
+                let each = each.filter_map(|update| update.as_document()?.get(name));
+                here.into_iter()
+                    .chain(each)
+                    .for_each(|new| times_in(new, &mut times));
+            }
+            times.retain(|time| !said.contains(time));
+            let into = call.command.get_str(&call.command_name).unwrap_or_default();
+            let call = format!("{} {into}", call.command_name);
+            heard.lock().expect("no panic").push((call, times));
+        }));
+        let store = db.store_of(&Client::with_options(options).expect("no client"));
+        store.prepare().await.expect("nothing is in the way");
+
+        // A process has died before the parts of its step were made, and its clock was wrong by years.
+        let (at, start) = one_part(&store).await;
+        let late = StepId {
+            step: "late".into(),
+            ..at.clone()
+        };
+        let split = doc! {
+            "_id": format!("{}/late", at.run), "run": at.run, "step": "late", "parts": 1, "inputs": ["null"], "ready": false,
+            "start": start, "created_at": DateTime::from_millis(1),
+        };
+        let stored = db.of("batchwright_step").insert_one(split).await;
+        stored.expect("no step");
+        let mut claim = own(&store, &late, start, LONG).await;
+        // One item is set aside, and another one is in doubt when the step ends without a result.
+        let aside = Save {
+            seq: 1,
+            sending: Some(json!({ "maybe": [2] })),
+            rejects: vec![Reject {
+                position: json!(1),
+                kind: "work",
+                reason: "it is broken".into(),
+                item: None,
+            }],
+            ..Save::default()
+        };
+        let tx = store.begin(&claim).await.expect("no transaction");
+        store
+            .commit(tx, &claim, &aside)
+            .await
+            .expect("it is the owner");
+        claim.seq = 1;
+        store
+            .fail(&late, start, "it is broken", &[])
+            .await
+            .expect("it is open");
+        let prices = StepId {
+            step: "prices".into(),
+            ..at.clone()
+        };
+        store
+            .fail(&prices, start, "there is no file", &[])
+            .await
+            .expect("it is open");
+        let mut claim = own(&store, &at, start, LONG).await;
+        let saved = save_and(db, &store, &mut claim, number(), true).await;
+        saved.expect("it is the owner");
+        store.beat(start, LONG, &[]).await.expect("no answer");
+        let work = Work {
+            step: "step".into(),
+            began: SOON,
+            ended: Some(Duration::ZERO),
+            ending: Some("completed"),
+            failure: None,
+            parts: 1,
+            counts: Counts::default(),
+            times: Times::default(),
+        };
+        store.note(at.run, start, &[work]).await.expect("no answer");
+        let end = Ending::Completed(Value::Null);
+        let ended = store.finish(at.run, start, &end, &[]).await;
+        assert_eq!(undone(ended.expect("all is done")), [""; 0]);
+        store.again("job", "key").await.expect("it is completed");
+        store.stop("job", "key").await.expect("it is open");
+        store.unblock("job", "key").await.expect("it is open");
+        store.abandon("job", "key").await.expect("it is open");
+
+        let calls = written.lock().expect("no panic").clone();
+        let with_times = calls.iter().filter(|(_, times)| !times.is_empty());
+        let with_times: Vec<_> = with_times.map(|(call, _)| &**call).collect();
+        assert_eq!(with_times, ["insert batchwright_step"], "the split");
+        for call in [
+            "update batchwright_run",
+            "insert batchwright_reject",
+            "insert batchwright_lease",
+        ] {
+            assert!(
+                calls.iter().any(|(its, _)| its == call),
+                "{call} is heard: {calls:?}"
+            );
+        }
+        let now = store.now().await.expect("no answer");
+        let hour = Duration::from_secs(60 * 60);
+        let is_now = |time: SystemTime| time > now - hour && time <= now;
+        let runs = store.runs(&RunQuery::new()).await.expect("no answer");
+        let [anew, first] = &runs[..] else {
+            panic!("there are two rounds: {runs:?}");
+        };
+        let ends = [anew, first].map(|run| (run.created_at, run.ended_at.expect("it has ended")));
+        assert!(ends.iter().all(|(began, ended)| began <= ended), "{ends:?}");
+        let steps = store.steps(at.run).await.expect("no answer");
+        let names: Vec<_> = steps.iter().map(|step| &*step.step).collect();
+        assert_eq!(
+            names,
+            ["step", "late", "prices"],
+            "in the order in which they began"
+        );
+        let rejects = store.rejects(at.run, 0, 9).await.expect("no answer");
+        let kinds: Vec<_> = rejects.iter().map(|reject| &*reject.kind).collect();
+        assert_eq!(kinds, ["work", "doubt"]);
+        let all = ends.iter().flat_map(|(began, ended)| [*began, *ended]);
+        let all = all.chain(steps.iter().map(|step| step.created_at));
+        let mut all = all.chain(rejects.iter().map(|reject| reject.created_at));
+        assert!(all.all(is_now), "{ends:?} {steps:?} {rejects:?}");
+    });
+}
+
 /// A program of version 1 has begun a run, which goes on after `prepare`. Its start said nothing about how long it is alive. While it is
 /// heard of, it is in the way of one that wants to be alone, and half a minute after that it is in nobody's.
 #[test]
@@ -1706,7 +1862,8 @@ fn r8_a_step_that_has_failed_has_failed_under_all_names_or_under_none() {
             let steps = db.of("batchwright_step");
             let begun = undecided(its.run, its.start, other, fails);
             steps.insert_one(begun).await.expect("no step");
-            let (client, decides) = db.line(on!("update", step)).await;
+            // The step is there by then, and now one of the two becomes another name for the other one.
+            let (client, decides) = db.line("$unset").await;
             let late = db.store_of(&client);
             decides.hold();
             let (at, formerly) = (its.at(fails), [other.to_owned()]);
@@ -1820,16 +1977,20 @@ fn r2_two_that_want_to_be_alone_and_stand_still_never_both_work() {
                 other = &mut two => Some(other),
                 () = two_line.frozen() => None,
             };
+            // If the second one has its answer by now, its lease has begun. The first one can take longer than that.
+            let mut since = Instant::now();
             one_line.thaw();
             let one = one.await;
-            let since = Instant::now();
-            two_line.thaw();
             let stood_still = two_first.is_none();
             let two = match two_first {
                 Some(other) => other,
-                None => two.await,
+                None => {
+                    since = Instant::now();
+                    two_line.thaw();
+                    two.await
+                }
             };
-            // After that the first one would count as dead.
+            // After that the one that came first would count as dead.
             let is_alive = since.elapsed() < lease;
             let both = one.is_none() && two.is_none() && is_alive;
             assert!(!both, "both of them work: {key}");
@@ -2780,7 +2941,7 @@ async fn completed(db: &MongoDb) -> Mongo {
 }
 
 /// The numbers and rounds of the runs that are open.
-async fn open_runs(store: &Mongo) -> Vec<(i64, i32)> {
+async fn open_runs(store: &Mongo) -> Vec<(i64, u32)> {
     let runs = store.runs(&RunQuery::new().open()).await;
     let runs = runs.expect("no answer").into_iter();
     runs.map(|run| (run.run, run.round)).collect()
@@ -2795,7 +2956,7 @@ fn r5_there_is_one_open_round_if_the_last_one_is_deleted_meanwhile() {
         for (is_begun, dies) in [(true, false), (true, true), (false, false), (false, true)] {
             let when = format!("begun: {is_begun}, dies: {dies}");
             let store = completed(db).await;
-            let (client, line) = db.line(on!("insert", run)).await;
+            let (client, line) = db.line(NEW_ROUND).await;
             let slow = db.store_of(&client);
             line.hold();
             let again = tokio::spawn(async move { slow.again("job", "key").await });
@@ -2839,7 +3000,7 @@ fn r5_a_round_that_comes_too_late_is_not_left_behind() {
     run(database(), async |db: &MongoDb| {
         for dies in [false, true] {
             let store = completed(db).await;
-            let (client, line) = db.line(on!("insert", run)).await;
+            let (client, line) = db.line(NEW_ROUND).await;
             let slow = db.store_of(&client);
             line.hold();
             let again = tokio::spawn(async move { slow.again("job", "key").await });
@@ -2934,7 +3095,7 @@ fn r5_nobody_works_in_the_new_round_beside_an_old_owner() {
         let given_up = doc! { "$set": { "state": "abandoned", "ended_at": DateTime::now() } };
         let given_up = runs.update_one(doc! {}, given_up).await;
         assert_eq!(given_up.expect("no answer").modified_count, 1);
-        let (client, line) = db.line(on!("insert", run)).await;
+        let (client, line) = db.line(NEW_ROUND).await;
         let slow = db.store_of(&client);
         line.hold();
         let mut again = pin!(slow.again("job", "key"));
@@ -2993,7 +3154,7 @@ fn r5_a_late_round_comes_after_one_that_nobody_goes_on_with() {
     run(database(), async |db: &MongoDb| {
         for is_deleted in [false, true] {
             let store = completed(db).await;
-            let (client, line) = db.line(on!("insert", run)).await;
+            let (client, line) = db.line(NEW_ROUND).await;
             let slow = db.store_of(&client);
             line.hold();
             let again = tokio::spawn(async move { slow.again("job", "key").await });
@@ -3053,7 +3214,7 @@ fn r5_a_new_primary_hides_no_round_that_was_given_up() {
     run(database(), async |db: &MongoDb| {
         let near = completed(db).await;
         let (over, primary) = db.over_primary().await;
-        let (client, line) = over.line(on!("insert", run)).await;
+        let (client, line) = over.line(NEW_ROUND).await;
         let slow = over.store_of(&client);
         line.hold();
         let again = tokio::spawn(async move { slow.again("job", "key").await });
@@ -3148,7 +3309,7 @@ fn r5_a_run_that_two_have_begun_anew_is_open() {
         let near = db.process().await;
         let runs = db.of("batchwright_run");
         let lines = (0..8).map(async |_| {
-            let words = [on!("insert", run), "no such word"];
+            let words = [NEW_ROUND, "no such word"];
             let (client, [insert, late]) = db.lines(words).await;
             let (other, line) = db.line("no such word").await;
             (
@@ -3433,6 +3594,55 @@ fn r4_whoever_hears_that_a_step_has_failed_gets_its_last_counts() {
         assert_eq!(done.failure.as_deref(), Some("it is broken"));
         counts.in_doubt = 2;
         assert_eq!(done.counts, counts);
+    });
+}
+
+/// Two processes end the same step, and both record what was sent. One of them stands still before the item of the first part, and the other
+/// one behind it. So each has one item in the table, and they are in the order of their parts all the same.
+#[test]
+fn r22_two_who_record_the_same_items_keep_their_order() {
+    run(database(), async |db: &MongoDb| {
+        let store = db.process().await;
+        let (at, start) = parts(&store, 2).await;
+        for item in [3, 4] {
+            let claim = own(&store, &at, start, LONG).await;
+            let sends = Save {
+                seq: 1,
+                sending: Some(json!({ "maybe": [item] })),
+                ..Save::default()
+            };
+            let tx = store.begin(&claim).await.expect("no transaction");
+            let saved = store.commit(tx, &claim, &sends).await;
+            saved.expect("it is the owner");
+        }
+        let (client, records) = db.line("batchwright_reject").await;
+        let one = db.store_of(&client);
+        let (client, counts) = db.line("in_doubt").await;
+        let other = db.store_of(&client);
+        let mut one = pin!(one.fail(&at, start, "it is broken", &[]));
+        let mut other = pin!(other.fail(&at, start, "it is broken", &[]));
+        records.hold();
+        tokio::select! {
+            _ = &mut one => panic!("it has something to record"),
+            () = records.holds() => {}
+        }
+        // Until there is another time on the clock of the server.
+        sleep(SHORT / 10).await;
+        counts.hold();
+        tokio::select! {
+            _ = &mut other => panic!("it has something to record"),
+            () = counts.holds() => {}
+        }
+        records.go();
+        one.await.expect("the step cannot be ended");
+        counts.go();
+        other.await.expect("the step cannot be ended");
+        let recorded = store.rejects(at.run, 0, 10).await.expect("no answer");
+        let recorded: Vec<_> = recorded
+            .iter()
+            .map(|item| (item.part, &item.position))
+            .collect();
+        assert_eq!(recorded, [(0, &json!(3)), (1, &json!(4))]);
     });
 }
 

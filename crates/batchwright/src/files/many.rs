@@ -57,6 +57,7 @@ where
 }
 
 /// Made by [`files`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct Files<S>(Arc<All<S>>);
 
 struct All<S> {
@@ -95,7 +96,7 @@ impl<S> fmt::Debug for Files<S> {
 /// }).await?;
 /// # Ok(()) }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FilesPosition<P> {
     file: u64,
     at: P,

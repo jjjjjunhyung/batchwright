@@ -199,6 +199,7 @@ pub struct Look {
     /// The steps with the number of their parts, how many of these are done, and what became of the items: how many were read,
     /// written, set aside, and are in doubt.
     pub steps: Vec<(String, u64, u64, [u64; 4])>,
-    /// The items that were set aside: the step, the part, where the item was read, and the kind.
-    pub rejects: Vec<(String, i32, Value, String)>,
+    /// The items that were set aside: the step, the part, where the item was read, and the kind. Both versions have a type of their own for the
+    /// number of a part.
+    pub rejects: Vec<(String, i64, Value, String)>,
 }

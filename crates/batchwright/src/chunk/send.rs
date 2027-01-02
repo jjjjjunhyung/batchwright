@@ -1,7 +1,7 @@
 //! Sends the items of a chunk together (R22 to R24).
 
 use super::fill::Intake;
-use super::flow::{Flow, ends_the_step, is_back, is_bad, note};
+use super::flow::{Flow, ends_the_step, is_back, is_bad, may_have_arrived, note};
 use super::piece::Chunk;
 use super::{Doubt, Process, Reading, Uses};
 use crate::error::{BoxError, Error, Result};
@@ -240,7 +240,11 @@ impl<Tx: Send + 'static> Flow<'_, Tx> {
             };
             let (is_back, is_over) = (is_back(&error), shared.may_be_stopping());
             let is_to_blame = places.len() == 1 && is_bad(&error) && !is_over;
-            let what = format!("cannot send the chunk {}", self.name(chunk));
+            let which = format!("the chunk {}", self.name(chunk));
+            let what = match is_back {
+                true => format!("cannot send {which}"),
+                false => may_have_arrived(&which, doubt),
+            };
             // Nobody knows whether they have arrived, and they must not go out again. So they are recorded at once (R22).
             if !is_back && doubt == Doubt::Record && !is_to_blame {
                 let (reason, ends) = (self.lost_reason(&*error), ends_the_step(&error));

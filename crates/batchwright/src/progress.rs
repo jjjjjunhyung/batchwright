@@ -1,6 +1,7 @@
 //! How far a start has come, and where its time goes.
 
 use crate::error::{Error, ErrorKind, Panicked};
+use crate::log::{info, warn};
 use crate::shared::{NoAnswer, Shared, lock, millis};
 use crate::steps::{AtWork, Ended};
 use crate::store::{Cause, Counts};
@@ -12,7 +13,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::{info, warn};
 
 /// Where the time of some work went, and how often something was done for it.
 ///
@@ -52,8 +52,9 @@ impl std::ops::AddAssign for Times {
 
 /// How far a start has come, for somebody who watches it.
 ///
-/// The numbers are what is new since the last time. So whoever adds them up has all that the start has done.
-#[derive(Debug, Clone, PartialEq)]
+/// The numbers are what is new since the last time. So whoever adds them up has all that the start has done. A test of a function for
+/// [`watch`](crate::Job::watch) can begin with an empty one (`Progress::default()`).
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Progress {
     /// The name of the job.
@@ -68,7 +69,7 @@ pub struct Progress {
     /// start.
     pub step: Option<String>,
     /// The part for which something was saved, counting from 0. Nothing at the end of a step or of the start.
-    pub part: Option<i32>,
+    pub part: Option<usize>,
     /// How the step has ended, or the start if there is no step: `completed`, `stopped` or `failed`. Nothing as long as it goes on.
     pub ending: Option<&'static str>,
     /// What was saved.
@@ -302,7 +303,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
             run: self.run,
             start: self.start,
             step: step.map(Into::into),
-            part,
+            part: part.and_then(|part| part.try_into().ok()),
             ending,
             counts,
             times,

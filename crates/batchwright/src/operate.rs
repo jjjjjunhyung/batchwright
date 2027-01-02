@@ -96,12 +96,13 @@
 //! | | Fields |
 //! |---|---|
 //! | `runs` | `run`, `job`, `key`, `round`, `state`, `created_at`, `ended_at`, `unblocked_at`, `at_work`, `starts`, `read`, `written`, `rejected`, `in_doubt`, `left_out`, `params`, `value` and `last_start` with `start`, `host`, `began_at`, `seen_at`, `ended_at`, `is_alive`, `ending`, `failure` |
-//! | `show` | the same for one run, and with it `steps`, each with `step`, `parts`, `done`, `owned`, `given_up`, `read`, `written`, `rejected`, `in_doubt`, `failure`, `created_at`, `saved_at`, and `history`, the last starts. They have the fields of `last_start` and `steps`, each with `step`, `began_at`, `seen_at`, `ended_at`, `ending`, `failure`, `parts`, `read`, `written`, `rejected`, `in_doubt`, `chunks`, `tries`, `read_ms`, `work_ms`, `write_ms`, `save_ms`, `wait_ms` |
+//! | `show` | the same for one run, and with it `steps`, each with `step`, `parts`, `done`, `owned`, `given_up`, `read`, `written`, `rejected`, `in_doubt`, `failure`, `created_at`, `saved_at`, `files`, each with `part`, `name`, `bytes`, `whole`, and `history`, the last starts. They have the fields of `last_start` and `steps`, each with `step`, `began_at`, `seen_at`, `ended_at`, `ending`, `failure`, `parts`, `read`, `written`, `rejected`, `in_doubt`, `chunks`, `tries`, `read_ms`, `work_ms`, `write_ms`, `save_ms`, `wait_ms` |
 //! | `rejects` | `step`, `part`, `position`, `kind`, `reason`, `item`, `created_at` |
 //! | `check` | `problem`, which is `late`, `idle` or `unclean`, and the fields of the run as in `runs`. If a job was never completed there are only `problem` and `job` |
 //!
 //! They mean what [`RunInfo`], [`StartInfo`](crate::store::StartInfo), [`StepInfo`](crate::store::StepInfo),
-//! [`WorkInfo`](crate::store::WorkInfo) and [`RejectInfo`](crate::store::RejectInfo) say. A time is a text like `2026-12-27T03:12:05.123456Z`.
+//! [`FileInfo`](crate::store::FileInfo), [`WorkInfo`](crate::store::WorkInfo) and [`RejectInfo`](crate::store::RejectInfo) say. A time is a
+//! text like `2026-12-27T03:12:05.123456Z`.
 //! What there is none of is `null`. The numbers of runs and starts are texts, because many programs cannot read a number that is so large without
 //! changing it. For example, the keys of all runs whose process vanished:
 //!

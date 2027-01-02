@@ -1,0 +1,33 @@
+# Changes to log.rs, for tools/sabotage.py.
+
+[[change]]
+rule = 'R32'
+what = 'everything has the path of a module as its target'
+file = 'crates/batchwright/src/log.rs'
+find = 'pub(crate) const TARGET: &str = "batchwright";'
+replace = 'pub(crate) const TARGET: &str = module_path!();'
+test = 'batchwright-testkit::events::r32_every_event_and_every_span_has_the_same_target'
+
+[[change]]
+rule = 'R32'
+what = 'a warning has the path of its module as its target'
+file = 'crates/batchwright/src/log.rs'
+find = '::tracing::warn!(target: $crate::log::TARGET, $($said)+)'
+replace = '::tracing::warn!($($said)+)'
+test = 'batchwright-testkit::events::r32_every_event_and_every_span_has_the_same_target'
+
+[[change]]
+rule = 'R32'
+what = 'the spans have another target than the events'
+file = 'crates/batchwright/src/log.rs'
+find = '::tracing::error_span!(target: $crate::log::TARGET, $($said)+)'
+replace = '::tracing::error_span!($($said)+)'
+test = 'batchwright-testkit::events::r32_every_event_and_every_span_has_the_same_target'
+
+[[change]]
+rule = 'R32'
+what = 'one of the databases speaks by itself, and its warning has another target'
+file = 'crates/batchwright/src/mysql/tx.rs'
+find = 'use crate::log::warn;'
+replace = 'use tracing::warn;'
+test = 'batchwright::lib::log::tests::r32_nothing_is_said_without_the_target'

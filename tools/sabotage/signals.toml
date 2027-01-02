@@ -29,7 +29,7 @@ rule = 'R32'
 what = 'nobody hears why the program has ended at once'
 file = 'crates/batchwright/src/signals.rs'
 find = 'warn!('
-replace = 'tracing::debug!('
+replace = 'crate::log::debug!('
 test = 'batchwright-testkit::signals::r29_the_next_signal_ends_the_program_at_once'
 
 [[change]]

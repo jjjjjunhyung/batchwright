@@ -31,3 +31,11 @@ file = 'crates/batchwright/src/report.rs'
 find = '!step.name.contains(INSIDE) || step.failure.is_some()'
 replace = '!step.name.contains(INSIDE)'
 test = 'batchwright-testkit::report::r33_a_report_says_in_a_few_lines_what_was_done'
+
+[[change]]
+rule = 'R33'
+what = 'a step that has taken no time counts as done before'
+file = 'crates/batchwright/src/report.rs'
+find = 'None if step.already_done => "done before".into(),'
+replace = 'None if step.elapsed.is_zero() => "done before".into(),'
+test = 'batchwright-testkit::report::r33_a_report_says_which_steps_were_done_before'

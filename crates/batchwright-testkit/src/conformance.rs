@@ -322,6 +322,7 @@ macro_rules! conformance {
             r21_going_back_notices_that_the_part_has_another_owner
             r22_items_in_doubt_are_recorded_when_their_step_ends
             r34_a_file_that_was_begun_leaves_no_item_in_doubt
+            r34_an_operator_sees_how_far_a_file_is
             r28_steps_that_are_not_there_are_unfinished
             r28_what_was_begun_inside_of_a_part_is_found
             r29_whether_a_step_is_done_is_told_without_taking_a_part
@@ -5803,7 +5804,7 @@ pub async fn r4_a_step_that_nobody_needs_is_taken_out<D: Database>(db: &D) {
 /// The items of a run that were set aside, without the time.
 async fn rejects_of<D: Database>(
     start: &Start<'_, D>,
-) -> Vec<(String, i32, Value, String, String)> {
+) -> Vec<(String, usize, Value, String, String)> {
     let rejects = insist(&start.store, async || {
         Ok(start.store.rejects(start.run, 0, 100).await?)
     });
@@ -5815,7 +5816,7 @@ async fn rejects_of<D: Database>(
 }
 
 /// What `rejects_of` says about an item that was left in doubt.
-fn left_behind(step: &str, part: i32, position: Value) -> (String, i32, Value, String, String) {
+fn left_behind(step: &str, part: usize, position: Value) -> (String, usize, Value, String, String) {
     (
         step.into(),
         part,
@@ -5924,6 +5925,59 @@ pub async fn r34_a_file_that_was_begun_leaves_no_item_in_doubt<D: Database>(db: 
             assert!(row["sending"].is_null(), "a note was left behind: {row}");
         }
     }
+}
+
+/// Four parts have noted something: one how much of its file is written, one that only the name of it is missing, one that somebody else
+/// writes the same file, and one which items it sends. Nobody works on the first one any more, and the files of a part that is done are of
+/// no interest. Another step has none.
+pub async fn r34_an_operator_sees_how_far_a_file_is<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let (files, other) = (start.split("files", 6).await, start.split("other", 1).await);
+    let note = |name: &str, more: Value| {
+        let mut file = json!({ "name": name, "bytes": 1, "fingerprint": "0f" });
+        let more = more.as_object().cloned().unwrap_or_default();
+        file.as_object_mut().expect("it is one").extend(more);
+        json!({ "file": file })
+    };
+    let large = 7_u64 << 40;
+    let notes = [
+        note(".주문 \"1\".csv.7-0-1", json!({ "bytes": large })),
+        note(".b.csv.7-1-2", json!({ "whole": true, "packed": true })),
+        note(
+            ".a.csv.7-2-3",
+            json!({ "bytes": 0, "same_as": "step `other`" }),
+        ),
+        json!({ "maybe": [4] }),
+        note(".c.csv.7-4-5", json!({})),
+    ];
+    let save = |sending: &Value| Save {
+        sending: Some(sending.clone()),
+        ..Save::default()
+    };
+    let mut claims = vec![];
+    for noted in &notes {
+        let mut claim = start.own(&files, LONG).await;
+        assert_eq!(claim.part as usize, claims.len());
+        start.save(&mut claim, number(), save(noted)).await;
+        claims.push(claim);
+    }
+    start.release(&claims[0]).await;
+    start.save(&mut claims[4], number(), done()).await;
+    start.own(&other, LONG).await;
+    let steps = insist(&start.store, async || {
+        Ok(start.store.steps(start.run).await?)
+    });
+    let steps = steps.await.expect("the steps cannot be read");
+    let seen = steps[0].files.iter();
+    let seen: Vec<_> = seen
+        .map(|file| (file.part, &*file.name, file.bytes, file.whole))
+        .collect();
+    let expected = [
+        (0, ".주문 \"1\".csv.7-0-1", large, false),
+        (1, ".b.csv.7-1-2", 1, true),
+    ];
+    assert_eq!(seen, expected);
+    assert_eq!((&*steps[1].step, &*steps[1].files), ("other", &[][..]));
 }
 
 /// Names with characters that mean something else in a pattern or in a query, and a simple one.

@@ -560,6 +560,83 @@ async fn r31_whatever_the_function_for_the_data_does_the_run_goes_on() {
     }
 }
 
+/// A program prints the error of its start, and often the same people see that as the log. So the error has the text for them as well. But
+/// the program itself can still look at all of it.
+#[tokio::test(start_paused = true)]
+async fn r31_a_program_can_print_its_error_as_others_may_see_it() {
+    const DATA: &str = "kim@example.org";
+    let hide = |text: &str| text.replace(DATA, "***");
+    let job = |key: &str, params: &str| Job::new("job", key).params(&params);
+    let fails = async |cx: Cx<SimTx>| {
+        let mails = cx.step("mails").run(async |_| Err::<(), _>(DATA.into()));
+        Ok(mails.await?)
+    };
+    // What the parts have said is in the message, and not behind it.
+    let some_parts = async |cx: Cx<SimTx>| {
+        let parts = cx.step("files").parts(async || Ok(vec![1, 2]));
+        let each = async |_: Part<SimTx>, n: i64| Err(format!("{n}: {DATA}").into());
+        Ok(parts.each(1, each).await.map(drop)?)
+    };
+    for masks in [true, false] {
+        let sim = Sim::new(1);
+        let set = |job: Job| if masks { job.mask(hide) } else { job };
+        let a = sim.process("a");
+        let errors = [
+            a.job(set(job("1", DATA)), fails).await.unwrap_err(),
+            a.job(set(job("2", DATA)), some_parts).await.unwrap_err(),
+            // It is refused, because the run was begun with other parameters.
+            a.job(set(job("1", "other")), fails).await.unwrap_err(),
+        ];
+        for (error, start) in errors.iter().zip(sim.starts()) {
+            let all = format!("{error:?}");
+            assert!(all.contains(DATA), "{all}");
+            let wants = if masks { hide(&all) } else { all };
+            assert_eq!(error.masked(), wants);
+            assert_eq!(start.failure, Some(wants), "the table has the same");
+        }
+    }
+    // It is the same if the function for the text panics, or if nothing has begun yet.
+    let broken = Job::new("job", "").mask(|_| panic!("a bug in the mask"));
+    let error = Sim::new(1).process("a").job(broken, fails).await;
+    let hidden = "it cannot be shown, because the function for it has panicked";
+    assert_eq!(error.unwrap_err().masked(), hidden);
+}
+
+/// What the job inside hides is not hidden by the one around it, unless that one does so as well. But its own words are never missing.
+#[tokio::test(start_paused = true)]
+async fn r31_the_error_of_a_job_around_another_one_is_masked_by_its_own_function() {
+    let sim = Sim::new(1);
+    let p = sim.process("a");
+    for (masks, text) in [
+        (
+            false,
+            "step `all` failed: step `mails` failed: a secret address",
+        ),
+        (
+            true,
+            "step `all` failed: step `mails` failed: a *** address",
+        ),
+    ] {
+        let inner = async |_: bool| {
+            let job = Job::new("inner", masks).mask(|_| "hidden".into());
+            let fails = async |cx: Cx<SimTx>| {
+                let mails = cx.step("mails");
+                let mails = mails.run(async |_| Err::<(), _>("a secret address".into()));
+                Ok(mails.await?)
+            };
+            Ok(p.job(job, fails).await.map(drop)?)
+        };
+        let outer = Job::new("outer", masks);
+        let outer = match masks {
+            true => outer.mask(|text| text.replace("secret", "***")),
+            false => outer,
+        };
+        let work = async |cx: Cx<SimTx>| Ok(cx.step("all").run(inner).await?);
+        let error = p.job(outer, work).await.unwrap_err();
+        assert_eq!(error.masked(), text);
+    }
+}
+
 /// The key that cannot be one is not shown either.
 #[tokio::test(start_paused = true)]
 async fn r31_a_key_that_is_refused_is_not_shown() {

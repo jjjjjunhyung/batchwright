@@ -117,7 +117,8 @@ impl Visit for Line {
 
 impl Subscriber for Listener {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.everybody || metadata.target().starts_with("batchwright")
+        // Exactly this one (R32). So the tests about what is said do not find an event with another target.
+        self.everybody || metadata.target() == "batchwright"
     }
 
     fn new_span(&self, span: &Attributes<'_>) -> Id {

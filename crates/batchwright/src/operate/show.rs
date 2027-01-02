@@ -5,13 +5,16 @@ use super::text::{Teller, aside, end_of, failure_of};
 use crate::shared::list;
 use crate::step::INSIDE;
 use crate::store::{Counts, RunInfo, StartInfo, StepInfo, WorkInfo, in_vain};
-use crate::words::{at, counts, how_long, many, number, plain};
+use crate::words::{at, counts, how_long, how_much, many, number, plain};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::time::{Duration, SystemTime};
 
 /// So many steps are shown. If there are more, those that are not done are more interesting than the others.
 const STEPS: usize = 30;
+
+/// A start that was not heard of for longer than this has vanished before its first heartbeat, and nobody knows when.
+const HARDLY_ANY: Duration = Duration::from_secs(1);
 
 /// After this time without a save somebody can want to know that.
 const QUIET: Duration = Duration::from_secs(10 * 60);
@@ -25,6 +28,36 @@ pub(super) struct Whole<'a> {
 
 fn is_refused(start: &StartInfo) -> bool {
     start.ending.as_deref() == Some("refused")
+}
+
+/// A process that has vanished was alive when it saved something for the last time, and that can be long after its last heartbeat. So a start
+/// counts as heard of then. The tables do not say who has saved something. Of those that had begun by then and had not ended it was the one
+/// that was heard of last.
+pub(super) fn count_saves_as_heard(
+    run: &mut RunInfo,
+    steps: &[StepInfo],
+    starts: &mut [StartInfo],
+) {
+    let mut saves: Vec<_> = steps.iter().filter_map(|step| step.saved_at).collect();
+    saves.sort();
+    for save in saves {
+        let has_begun = |start: &&mut StartInfo| !is_refused(start) && start.began_at <= save;
+        let were_there = starts.iter_mut().filter(has_begun);
+        let were_there =
+            were_there.filter(|start| start.ended_at.is_none_or(|ended| ended >= save));
+        let Some(start) = were_there.max_by_key(|start| end_of(start)) else {
+            continue;
+        };
+        let has_vanished = start.ending.is_none() && !start.is_alive;
+        if has_vanished && start.seen_at < save {
+            start.seen_at = save;
+        }
+    }
+    let last = run.last_start.as_mut();
+    if let Some(last) = last.filter(|last| !last.is_alive) {
+        let same = starts.iter().find(|start| start.start == last.start);
+        last.seen_at = same.map_or(last.seen_at, |same| same.seen_at);
+    }
 }
 
 /// The names in the first column, and a text for each.
@@ -228,6 +261,14 @@ impl Teller {
                 "If its work is still wanted, {again} begins it anew, as round {}.",
                 run.round + 1
             ));
+            let left = whole.steps.iter().flat_map(|step| &step.files);
+            let left: Vec<_> = left.map(|file| plain(&file.name)).collect();
+            if !left.is_empty() {
+                what.push(format!(
+                    "Nobody needs what it has begun to write. It is still in the folder of the finished file, and can be deleted there: {}.",
+                    list(left)
+                ));
+            }
         }
         if whole.is_idle() {
             let (look, has_reason) = match whole.last().map(|last| last.ending.as_deref()) {
@@ -342,7 +383,7 @@ impl Teller {
         let saved = saved.map_or_else(String::new, |saved| {
             format!("last saved {}", self.ago(saved))
         });
-        joined([stands, counts(step.counts), saved], ", ")
+        joined([stands, counts(step.counts), in_files(step), saved], ", ")
     }
 
     /// So many starts, each with what it has done for its steps. Those that were refused one after the other are shown as one.
@@ -395,7 +436,10 @@ impl Teller {
             _ if refused == 1 => "refused".into(),
             Some(ending) => format!("{} after {}", plain(ending), long(end_of(start))),
             None if start.is_alive => format!("at work for {}", long(self.now)),
-            None => format!("vanished after {}", long(start.seen_at)),
+            None => match start.seen_at.duration_since(start.began_at) {
+                Ok(time) if time >= HARDLY_ANY => format!("vanished after {}", how_long(time)),
+                _ => "vanished soon after that".into(),
+            },
         };
         format!(
             "{} ({}): {stands}",
@@ -422,6 +466,21 @@ impl Teller {
         };
         let done = joined([stands, parts, counts(work.counts)], ", ");
         joined([done, where_time_went(work)], ". ")
+    }
+}
+
+/// How much the parts of a step have written into files that do not have their names yet (R34).
+fn in_files(step: &StepInfo) -> String {
+    let bytes = how_much(step.files.iter().map(|file| file.bytes).sum());
+    let whole = step.files.iter().filter(|file| file.whole).count();
+    match step.files.len() {
+        0 => String::new(),
+        1 if whole == 1 => format!("{bytes} in its file, of which only the name is missing"),
+        1 => format!("{bytes} in its file"),
+        files if whole > 0 => {
+            format!("{bytes} in {files} files, and of {whole} only the name is missing")
+        }
+        files => format!("{bytes} in {files} files"),
     }
 }
 

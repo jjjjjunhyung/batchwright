@@ -175,6 +175,7 @@ pub mod guide;
 mod held;
 mod job;
 mod json;
+mod log;
 pub mod memory;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;

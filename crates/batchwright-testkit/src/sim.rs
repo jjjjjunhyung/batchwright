@@ -49,7 +49,7 @@ use batchwright::store::{
     Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Opened, Other, Reject,
     RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
     StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, causes,
-    failed_call, is_inside, left_in_doubt, unknown_state,
+    failed_call, is_inside, left_in_doubt, noted_file, unknown_state,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
@@ -2107,7 +2107,7 @@ impl State {
     fn run_info(&self, r: &Run) -> RunInfo {
         let Totals { counts, left_out } = self.tables.totals_of(r.run);
         let mut info = RunInfo::default();
-        (info.run, info.round) = (r.run, r.round);
+        (info.run, info.round) = (r.run, r.round as u32);
         (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
         (info.params, info.value) = (r.params.clone(), r.value.clone());
         (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
@@ -2206,6 +2206,9 @@ impl State {
                 info.done += u64::from(part.done);
                 info.counts += part.counts;
                 info.saved_at = info.saved_at.max(part.saved_at.map(time));
+                let note = part.sending.as_ref().filter(|_| !part.done);
+                info.files
+                    .extend(note.and_then(|note| noted_file(part.part, note)));
             }
             for lease in self
                 .tables
@@ -2217,7 +2220,7 @@ impl State {
                 let saved = self.tables.saves(run, &s.step, lease.part);
                 info.owned += u64::from(is_owned);
                 if !is_owned && lease.vanished_for(0, saved) >= VANISHED_LIMIT {
-                    info.given_up.push(lease.part);
+                    info.given_up.push(lease.part as usize);
                 }
             }
             info
@@ -2229,8 +2232,9 @@ impl State {
         let rejects = self.tables.rejects.iter().filter(|r| r.run == run);
         let rejects = rejects.skip(skip as usize).take(limit as usize).map(|r| {
             let mut info = RejectInfo::default();
-            (info.step, info.part, info.position) = (r.step.clone(), r.part, r.position.clone());
-            (info.kind, info.reason) = (r.kind.into(), r.reason.clone());
+            (info.step, info.part) = (r.step.clone(), r.part as usize);
+            (info.position, info.kind) = (r.position.clone(), r.kind.into());
+            info.reason.clone_from(&r.reason);
             (info.item, info.created_at) = (r.item.clone(), time(r.created_at));
             info
         });

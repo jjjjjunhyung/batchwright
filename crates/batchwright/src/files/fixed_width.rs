@@ -5,6 +5,7 @@ use super::lines::{LinePosition, Settings, TextLines, skips_lines};
 use super::pieces::{Piece, in_pieces};
 use super::{SourceFile, every_format};
 use crate::error::{Error, ErrorKind, Result};
+use crate::log::info;
 use crate::source::{Reader, Record, Source};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -12,7 +13,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::info;
 
 /// Reads a file whose lines have columns of a fixed width, such as those of banks.
 ///
@@ -85,6 +85,7 @@ impl<N: Into<String>> From<(N, usize)> for Column {
 }
 
 /// Made by [`fixed_width`].
+#[must_use = "nothing is read until a step gets it with `read`"]
 pub struct FixedWidth<T> {
     settings: Settings,
     columns: Arc<[Column]>,

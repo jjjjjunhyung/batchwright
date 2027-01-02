@@ -2,6 +2,7 @@
 
 use super::{Reader, Record, SaveFirst, Source};
 use crate::error::{BoxError, Error, ErrorKind, Result, has};
+use crate::log::Instrument;
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::any::Any;
@@ -9,7 +10,6 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
-use tracing::Instrument;
 
 /// Reads the next records while others are worked on or saved. Made by [`Reading::ahead`](crate::Reading::ahead).
 #[derive(Debug, Clone)]
