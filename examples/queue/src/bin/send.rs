@@ -1,19 +1,22 @@
-//! Sends some payments to a queue, each with an id of its own: `cargo run -p queue-inbox --bin send -- payments 10000`.
+//! Sends the payments of a day to a queue, each with an id of its own:
+//!
+//! ```sh
+//! cargo run -p queue-inbox --bin send -- payments 2027-01-02 10000
+//! ```
 //!
 //! The id belongs to the payment and not to the call. So a sender that has not heard whether one has arrived sends it once more with the same
-//! id, and it counts once.
+//! id, and it counts once. Send the same day twice to see that.
 
 use lapin::options::{BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions};
 use lapin::types::FieldTable;
 use lapin::{BasicProperties, Connection, ConnectionProperties};
 use std::env::var;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    let [_, queue, number] = &args[..] else {
-        return Err("usage: send <queue> <number>".into());
+    let [_, queue, day, number] = &args[..] else {
+        return Err("usage: send <queue> <day> <number>".into());
     };
     let broker = var("AMQP").unwrap_or("amqp://guest:guest@127.0.0.1:5672/%2f".into());
     let connection = Connection::connect(&broker, ConnectionProperties::default()).await?;
@@ -26,12 +29,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .confirm_select(ConfirmSelectOptions::default())
         .await?;
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let mut sent = vec![];
     for number in 0..number.parse()? {
         // It is there after the broker was started again.
         let about = BasicProperties::default().with_delivery_mode(2);
-        let about = about.with_message_id(format!("{now}-{number}").into());
+        let about = about.with_message_id(format!("{day}/{number}").into());
         let (account, amount) = (number % 9, number % 100);
         let text = format!(r#"{{ "account": "A{account}", "amount": {amount} }}"#);
         let options = BasicPublishOptions::default();

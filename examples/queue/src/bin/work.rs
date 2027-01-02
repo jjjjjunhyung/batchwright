@@ -7,6 +7,8 @@
 //! cargo run -p queue-inbox --bin work
 //! ```
 //!
+//! Each start leaves a run behind, with some rows about it. `batchwright delete 90d` takes the old ones away.
+//!
 //! # Why it does not read from the queue
 //!
 //! A step goes on behind a position, and a queue has none. A source that acknowledges what it has read loses what was not saved yet
@@ -97,8 +99,8 @@ async fn run() -> Result<(), Error> {
     for key in open.chain([now]) {
         let job = Job::new(JOB, key).stop_on_signals();
         let job = job.stop_within(Duration::from_secs(25));
-        let ended = job.run(&store, async |cx| work(cx, &store).await);
-        ended.await.map(drop)?;
+        let report = job.run(&store, async |cx| work(cx, &store).await);
+        println!("{}", report.await?);
     }
     Ok(())
 }
