@@ -312,11 +312,12 @@ pub fn server(variable: &str) -> Option<String> {
     address
 }
 
-/// A name for a database that nobody else has.
+/// A name for a database that nobody else has, and no other process either that was started at the same moment.
 pub fn new_name() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.unwrap_or_default().as_micros();
-    format!("conformance_{now}_{}", i64::MAX - number())
+    let process = std::process::id();
+    format!("conformance_{now}_{process}_{}", i64::MAX - number())
 }
 
 /// How long one check may take. On a slow machine some of them need a minute.
