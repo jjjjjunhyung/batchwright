@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::ready;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
@@ -2316,6 +2316,38 @@ fn r20_a_writer_that_goes_on_in_another_transaction_is_not_called_again() {
             let written = db.rows_between(100 * n, 100 * n + 100).await.len();
             assert_eq!(written, usize::from(ends.starts_with("commit")), "`{ends}`");
         }
+    });
+}
+
+/// The statement in the documentation of `write_each`. Some rows are there already, and some keys come twice in a chunk.
+#[test]
+fn r21_one_statement_says_which_rows_were_written() {
+    run(database(), async |db: &Postgres| {
+        db.run("insert into rows values (3), (50)").await;
+        let store = db.store(PgPoolOptions::new());
+        let work = async |cx: Cx<PgTx>| {
+            // 101 to 110 have the keys of 1 to 10.
+            let items = cx.step("load").read(up_to(110)).chunks(60).max_rejects(99);
+            let write = async |tx: &mut PgTx, items: &[i64]| {
+                let ids: Vec<_> = items.iter().map(|n| (n - 1) % 100 + 1).collect();
+                let insert = "insert into rows select * from unnest($1::bigint[]) on conflict do nothing returning id";
+                let new = sqlx::query_scalar(insert).bind(&ids);
+                let new: Vec<i64> = new.fetch_all(&mut **tx).await?;
+                let mut new: HashSet<_> = new.into_iter().collect();
+                let results = ids.iter().map(|id| match new.remove(id) {
+                    true => Ok(()),
+                    false => Err(format!("there is an order {id} already").into()),
+                });
+                Ok(results.collect())
+            };
+            Ok(items.write_each(write).await?)
+        };
+        let done = Job::new("job", 1).run(&store, work).await;
+        let counts = done.expect("the job failed").value;
+        assert_eq!((counts.written, counts.rejected), (98, 12));
+        let expected: Vec<_> = [3, 50].into_iter().chain(101..=110).collect();
+        assert_eq!(set_aside(db).await, expected);
+        assert_eq!(db.rows().await, (1..=100).collect::<Vec<_>>());
     });
 }
 

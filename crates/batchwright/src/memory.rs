@@ -63,7 +63,8 @@ pub struct MemoryTx {
 
 impl MemoryTx {
     /// Does this when the transaction is committed, and never if it is not. It happens together with the save, so nobody
-    /// sees one without the other.
+    /// sees one without the other. What a writer has given it in a call that came to nothing is forgotten, because an item was
+    /// [`bad`](crate::bad) for example.
     ///
     /// It must not take long or panic, and cannot use the [`Memory`].
     pub fn on_commit(&mut self, work: impl FnOnce() + Send + 'static) {

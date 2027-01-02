@@ -722,6 +722,10 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// it on its own, after everything before it was saved. Two rows that do not go together in one statement, such
     /// as the same key twice in `insert .. on conflict do update`, are both written like this.
     ///
+    /// Each of these calls finds its transaction as new. What a call has done that was refused is taken back, in PostgreSQL with a
+    /// savepoint: its rows, its temporary tables, its settings with `set local` and its locks. What it has written is saved before the
+    /// next call. So a function needs to know nothing of the calls before, also if it chooses the isolation level of its transaction.
+    ///
     /// An item can need the ones before it, but none that comes later, such as the row its foreign
     /// key refers to. A chunk can end between the two, and then the item is a bad one.
     ///
@@ -760,29 +764,49 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// This is for input with many bad items. `write` looks for them itself, and writes the good ones several times on the way.
     /// Here the function finds them, and the whole chunk is saved in one transaction. It returns one result for each item,
     /// in the same order. An item with an error is set aside, up to the [limit](Self::max_rejects), and the function has to undo
-    /// what it has written for that one. In PostgreSQL this needs a savepoint for each item, because the database takes
-    /// nothing more in a transaction after an error:
+    /// what it has written for that one.
+    ///
+    /// The fastest way is one statement for all rows, if its answer says which of them were written:
     ///
     /// ```no_run
     /// # #[cfg(feature = "postgres")] mod example {
     /// # use batchwright::{Cx, Result, csv, postgres::PgTx};
-    /// # use sqlx::Connection;
+    /// # use std::collections::HashSet;
     /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
     /// # async fn job(cx: Cx<PgTx>) -> Result<()> {
     /// let orders = cx.step("load").read(csv::<Order>("orders.csv")).max_rejects(1000);
     /// orders.write_each(async |tx, orders| {
-    ///     let mut results = vec![];
-    ///     for order in orders {
-    ///         let mut savepoint = tx.begin().await?;
-    ///         let insert = sqlx::query("insert into orders values ($1)").bind(order.id);
-    ///         let written = insert.execute(&mut *savepoint).await;
-    ///         match written {
-    ///             Ok(_) => savepoint.commit().await?,
-    ///             Err(_) => savepoint.rollback().await?,
-    ///         }
-    ///         results.push(written.map(drop).map_err(Into::into));
-    ///     }
-    ///     Ok(results)
+    ///     let ids: Vec<_> = orders.iter().map(|order| order.id).collect();
+    ///     let insert = "insert into orders select * from unnest($1::bigint[]) on conflict do nothing returning id";
+    ///     let new: Vec<i64> = sqlx::query_scalar(insert).bind(&ids).fetch_all(&mut **tx).await?;
+    ///     // A key that comes twice in the chunk is there once in the answer, and the second one is the bad one.
+    ///     let mut new: HashSet<_> = new.into_iter().collect();
+    ///     let results = ids.iter().map(|id| match new.remove(id) {
+    ///         true => Ok(()),
+    ///         false => Err(format!("there is an order {id} already").into()),
+    ///     });
+    ///     Ok(results.collect())
+    /// }).await?;
+    /// # Ok(()) }
+    /// # }
+    /// ```
+    ///
+    /// If it is the database that refuses a row, for example because of a `check` or a foreign key, each row needs a statement of its own.
+    /// In PostgreSQL it also needs a savepoint then, because the database takes nothing more in a transaction after an error.
+    /// `postgres::each` sees to that, with a few of them for the whole chunk:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "postgres")] mod example {
+    /// # use batchwright::{Cx, Result, csv, postgres::{self, PgTx}};
+    /// # #[derive(serde::Deserialize)] struct Order { id: i64, customer: i64 }
+    /// # async fn job(cx: Cx<PgTx>) -> Result<()> {
+    /// let orders = cx.step("load").read(csv::<Order>("orders.csv")).max_rejects(1000);
+    /// orders.write_each(async |tx, orders| {
+    ///     postgres::each(tx, orders, async |tx, order| {
+    ///         let insert = sqlx::query("insert into orders values ($1, $2)").bind(order.id).bind(order.customer);
+    ///         insert.execute(&mut **tx).await?;
+    ///         Ok(())
+    ///     }).await
     /// }).await?;
     /// # Ok(()) }
     /// # }
