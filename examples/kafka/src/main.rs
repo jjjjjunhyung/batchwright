@@ -34,6 +34,7 @@ async fn load(cx: Cx<PgTx>, kafka: &Kafka, topic: &str) -> Result<()> {
     let load = partitions.each(4, async |part, range| {
         let messages = part.read(kafka.messages(range.clone())).chunks(5000);
         let save = async |tx: &mut PgTx, some: &[OwnedMessage]| {
+            // Another topic can have this name by now. What was read before this question is from the right one if that is still there.
             kafka.check(&range).await?;
             save(tx, &range.topic_id, some).await
         };

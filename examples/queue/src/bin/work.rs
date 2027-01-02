@@ -7,7 +7,7 @@
 //! cargo run -p queue-inbox --bin work
 //! ```
 //!
-//! Each start leaves a run behind, with some rows about it. `batchwright delete 90d` takes the old ones away.
+//! Each start leaves a run behind, with some rows about it. `batchwright delete 90d --yes` takes the old ones away.
 //!
 //! # Why it does not read from the queue
 //!

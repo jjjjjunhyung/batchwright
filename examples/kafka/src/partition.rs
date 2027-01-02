@@ -37,7 +37,7 @@ pub type Client = StreamConsumer<Listener>;
 /// Hears what the client says about its errors. By itself that logs all of them, and whoever reads gets them anyway.
 #[derive(Default)]
 pub struct Listener {
-    /// The offset at which a partition ends, if that was the last one of them.
+    /// The offset at which the partition ends, if the last error was about that.
     end: Mutex<Option<i64>>,
 }
 
