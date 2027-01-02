@@ -327,11 +327,11 @@ fn is_paused() -> bool {
     before.elapsed().is_zero()
 }
 
-/// Waits until this time is over, by a clock that nobody can pause.
+/// Waits until this time is over, by a clock that nobody can pause. On a paused one it looks each time that so much has passed there.
 async fn is_over(limit: Duration) {
     let began = Instant::now();
     while began.elapsed() < limit {
-        sleep(Duration::from_secs(1)).await;
+        sleep(limit).await;
     }
 }
 

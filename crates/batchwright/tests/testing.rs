@@ -135,6 +135,32 @@ async fn r39_finds_a_run_that_takes_the_half_for_all() {
     has(&found.await, &[r#"left: ["a header"]"#, when]);
 }
 
+/// The same in the second of two such steps, each of which waits for something. One after the other dies in the middle.
+#[tokio::test(start_paused = true)]
+async fn r39_finds_the_one_of_two_that_is_careless() {
+    let found = found(async |crash| {
+        let (store, good, bad) = (Memory::new(), Receiver::default(), Fake::new());
+        let job = async |cx: In| {
+            let send = async |_| match good.all().is_empty() {
+                true => good.gets(1).await,
+                false => Ok(()),
+            };
+            cx.step("good").run(send).await?;
+            let send = async |_| match bad.all().is_empty() {
+                true => bad.send(&[1, 2]).await,
+                false => Ok(()),
+            };
+            cx.step("bad").run(send).await?;
+            Ok(())
+        };
+        let _ = crash.run(async || start(&store, job).await).await?;
+        assert_eq!((good.all(), bad.all()), (vec![1], vec![1, 2]));
+        Ok(())
+    });
+    let when = "the process died while the function of `bad` was at work, where it waited for the 1st time.";
+    has(&found.await, &["left: ([1], [1])", when]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn r39_finds_what_is_sent_inside_of_a_transaction() {
     let found = found(async |crash| {
