@@ -173,15 +173,15 @@ rule = 'R15'
 what = 'a step fails because its transaction is gone'
 file = 'crates/batchwright/src/shared.rs'
 find = '''
-        if has_passed
-            || has::<NoAnswer>(&**error)
+    if has_passed
+        || has::<NoAnswer>(&**error)
 '''
 replace = '''
-        if has::<Gone>(&**error) {
-            return Cause::Other;
-        }
-        if has_passed
-            || has::<NoAnswer>(&**error)
+    if has::<Gone>(&**error) {
+        return Cause::Other;
+    }
+    if has_passed
+        || has::<NoAnswer>(&**error)
 '''
 test = 'batchwright-testkit::parts::r15_a_function_whose_transaction_is_gone_is_called_again'
 
@@ -343,17 +343,17 @@ rule = 'R19'
 what = 'a passing error is only found if nothing is around it'
 file = 'crates/batchwright/src/shared.rs'
 find = '''
-        if let Some(said) = find_own::<Said>(&**error) {
-            return said.cause;
-        }
-        // Also those that another job, which the function has run, has tried for as long as it could.
-        let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
+    if let Some(said) = find_own::<Said>(&**error) {
+        return said.cause;
+    }
+    // Also those that another job, which the function has run, has tried for as long as it could.
+    let has_passed = find::<Said>(&**error).is_some_and(|said| said.cause == Cause::Passing);
 '''
 replace = '''
-        if let Some(said) = error.downcast_ref::<Said>() {
-            return said.cause;
-        }
-        let has_passed = false;
+    if let Some(said) = error.downcast_ref::<Said>() {
+        return said.cause;
+    }
+    let has_passed = false;
 '''
 test = 'batchwright-testkit::chunks::r19_a_passing_error_is_found_inside_of_an_error_of_the_job'
 
@@ -414,7 +414,7 @@ rule = 'R19'
 what = 'that another job had no answer is an error of the function'
 file = 'crates/batchwright/src/shared.rs'
 find = '''
-            || has::<NoAnswer>(&**error)
+        || has::<NoAnswer>(&**error)
 '''
 replace = ''
 test = 'batchwright-testkit::parts::r19_what_another_job_has_given_up_can_work_the_next_time'
