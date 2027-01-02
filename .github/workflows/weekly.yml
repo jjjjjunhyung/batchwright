@@ -183,7 +183,7 @@ jobs:
           tool: nextest
           fallback: none
       - run: tools/databases.sh ${{ matrix.start }}
-      - run: cargo nextest run -p batchwright --all-features --test '*' --no-fail-fast --test-threads 8 --retries 2
+      - run: cargo nextest run -p batchwright --all-features --no-fail-fast --test-threads 8 --retries 2
 
   # All tests that need no database, with the lowest version of each dependency that Cargo.toml allows.
   minimal-versions:
