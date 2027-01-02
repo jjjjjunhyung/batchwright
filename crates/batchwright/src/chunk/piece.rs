@@ -21,8 +21,6 @@ pub(super) struct Chunk<O, K> {
     pub(super) done: bool,
     /// Whether the items may have been sent before.
     pub(super) again: bool,
-    /// Whether the database would refuse it. It has done so with all of this and what was in front of it, and that is written by now.
-    pub(super) is_refused: bool,
     /// The step ends in front of its first record, and this is the error. It has nothing else.
     pub(super) failed: Option<Error>,
 }
@@ -109,7 +107,6 @@ impl<O, K> Default for Chunk<O, K> {
             rejects: vec![],
             done: false,
             again: false,
-            is_refused: false,
             failed: None,
         }
     }
@@ -166,7 +163,6 @@ impl<O, K> Chunk<O, K> {
             rejects: self.rejects.split_off(rejects),
             done: std::mem::take(&mut self.done),
             again: self.again,
-            is_refused: false,
             failed: None,
         };
         rest.of.iter_mut().for_each(|at| *at -= from);

@@ -541,6 +541,34 @@ impl Pg {
         Ok(self.connections.lend(Some(begin)).await?.0)
     }
 
+    /// A transaction for a function of a job, with all of this in one message.
+    async fn begin_for(&self, claim: &Claim, has_savepoint: bool) -> Result<PgTx> {
+        // If this process is frozen or killed in the transaction, the database ends it, so that
+        // its locks are gone when the part has the next owner.
+        let limit = claim.lease.as_millis().min(i32::MAX as u128);
+        let mark = format!("{}/{}", claim.owner, TRANSACTIONS.fetch_add(1, Relaxed));
+        let mut sql = format!(
+            "begin; set local batchwright.tx = 'open'; set batchwright.mark = '{mark}';
+            set local idle_in_transaction_session_timeout = {limit}"
+        );
+        if self.known.get().is_some_and(|known| known.watches) {
+            // A statement that was cut off goes on until the server notices, and its locks hold up the next start.
+            let often = limit.min(2_000);
+            sql += &format!("; set local client_connection_check_interval = {often}");
+        }
+        if has_savepoint {
+            sql += &format!("; {SAVEPOINT}");
+        }
+        let (connection, process) = self.connections.lend(Some(&sql)).await?;
+        Ok(PgTx {
+            connection,
+            process,
+            mark,
+            lease: claim.lease,
+            has_savepoint,
+        })
+    }
+
     async fn known(&self) -> Result<&Known> {
         if let Some(known) = self.known.get() {
             return Ok(known);
@@ -1727,29 +1755,7 @@ impl Store for Pg {
     }
 
     fn begin<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<PgTx>> {
-        Box::pin(async move {
-            // If this process is frozen or killed in the transaction, the database ends it, so that
-            // its locks are gone when the part has the next owner.
-            let limit = claim.lease.as_millis().min(i32::MAX as u128);
-            let mark = format!("{}/{}", claim.owner, TRANSACTIONS.fetch_add(1, Relaxed));
-            let mut sql = format!(
-                "begin; set local batchwright.tx = 'open'; set batchwright.mark = '{mark}';
-                set local idle_in_transaction_session_timeout = {limit}"
-            );
-            if self.known.get().is_some_and(|known| known.watches) {
-                // A statement that was cut off goes on until the server notices, and its locks hold up the next start.
-                let often = limit.min(2_000);
-                sql += &format!("; set local client_connection_check_interval = {often}");
-            }
-            let (connection, process) = self.connections.lend(Some(&sql)).await?;
-            Ok(PgTx {
-                connection,
-                process,
-                mark,
-                lease: claim.lease,
-                has_savepoint: false,
-            })
-        })
+        Box::pin(self.begin_for(claim, false))
     }
 
     fn gone<'a>(&'a self, tx: &PgTx) -> Fut<'a, BoxError> {
@@ -1768,6 +1774,10 @@ impl Store for Pg {
 
     fn has_savepoints(&self) -> bool {
         true
+    }
+
+    fn begin_with_savepoint<'a>(&'a self, claim: &'a Claim) -> Fut<'a, Result<PgTx>> {
+        Box::pin(self.begin_for(claim, true))
     }
 
     fn savepoint<'a>(&'a self, tx: &'a mut PgTx) -> Fut<'a, Result<(), CommitError>> {

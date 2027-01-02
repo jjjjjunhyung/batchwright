@@ -141,9 +141,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let mut patience = held.patience();
         // Whether the database has refused the only item before.
         let mut refused = false;
-        if chunk.is_refused {
-            halve(&mut chunk, later);
-        }
         loop {
             // Since these were set aside, others before them were as well.
             let bad = chunk.bad();
@@ -249,7 +246,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             };
             search.is_on = true;
             if chunk.items.len() > 1 {
-                halve(&mut chunk, later);
+                later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
             } else if !refused {
                 // Other processes write as well, and what was in the way can be gone in a moment.
                 refused = true;
@@ -416,10 +413,8 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         let far = std::mem::take(&mut search.written).max(1);
         // But a long row of bad items must not keep the part from saving anything.
         let can_wait = chunk.rejects.len() < 2;
-        while let Some(mut next) = later.pop() {
+        while let Some(next) = later.pop() {
             if !can_wait || next.failed.is_some() || chunk.items.len() >= far {
-                // The bad one in it can have been this one.
-                next.is_refused = false;
                 later.push(next);
                 break;
             }
@@ -427,20 +422,6 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         }
         Ok(())
     }
-}
-
-/// Leaves the first half of the items in a chunk that was refused. The others come after it, and are refused as well if it is not.
-fn halve<O, K>(chunk: &mut Chunk<O, K>, later: &mut Vec<Chunk<O, K>>) {
-    let half = chunk.items.len() / 2;
-    if half == 0 {
-        return;
-    }
-    if let Some(next) = later.last_mut() {
-        next.is_refused = false;
-    }
-    let mut rest = chunk.split(chunk.of[half]);
-    rest.is_refused = true;
-    later.push(rest);
 }
 
 /// Whether the same comes out without a savepoint: it is an error of the engine, or the function has panicked and nobody calls it again.

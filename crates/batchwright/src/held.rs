@@ -455,36 +455,27 @@ impl<Tx: Send + 'static> Held<Tx> {
     }
 
     pub async fn begin(&self) -> Result<Tx, Tried> {
-        self.begin_one(false).await
+        self.begun(self.shared.store.begin(&self.claim)).await
     }
 
     /// The same with a savepoint at the beginning, for [`take_back`](Self::take_back).
     pub async fn begin_with_savepoint(&self) -> Result<Tx, Tried> {
-        self.begin_one(true).await
+        let begin = self.shared.store.begin_with_savepoint(&self.claim);
+        self.begun(begin).await
     }
 
-    async fn begin_one(&self, with_savepoint: bool) -> Result<Tx, Tried> {
+    async fn begun(&self, begin: Fut<'_, Result<Tx>>) -> Result<Tx, Tried> {
         let _saves = self.tally.measure(Phase::Save);
-        let (shared, store) = (&self.shared, &self.shared.store);
-        let begin = async {
-            let mut tx = store.begin(&self.claim).await?;
-            if with_savepoint {
-                store.savepoint(&mut tx).await.map_err(|e| match e {
-                    CommitError::Refused(e) | CommitError::Unknown(e) => e,
-                    // No function has come to it yet.
-                    other => format!("a new transaction is {other:?}").into(),
-                })?;
-            }
-            Ok(tx)
-        };
-        let begun = shared.limited("begin a transaction", begin).await;
-        begun.map_err(|e| match self.judge(e) {
-            // No item has come to the database, so none is to blame.
-            Tried::Data(e) | Tried::Failed(e) => {
-                Tried::Failed(refused("begin a transaction", e).into())
-            }
-            tried => tried,
-        })
+        self.shared
+            .limited("begin a transaction", begin)
+            .await
+            .map_err(|e| match self.judge(e) {
+                // No item has come to the database, so none is to blame.
+                Tried::Data(e) | Tried::Failed(e) => {
+                    Tried::Failed(refused("begin a transaction", e).into())
+                }
+                tried => tried,
+            })
     }
 
     /// Has a function of the job work in a transaction, for as long as the database knows that (R15).
