@@ -32,9 +32,11 @@ async fn load(cx: Cx<PgTx>, kafka: &Kafka, topic: &str) -> Result<()> {
 
     let partitions = cx.step("load").parts(async || Ok(ranges.clone()));
     let load = partitions.each(4, async |part, range| {
-        let topic_id = range.topic_id.clone();
-        let messages = part.read(kafka.messages(range)).chunks(1000);
-        let save = async |tx: &mut PgTx, some: &[OwnedMessage]| save(tx, &topic_id, some).await;
+        let messages = part.read(kafka.messages(range.clone())).chunks(5000);
+        let save = async |tx: &mut PgTx, some: &[OwnedMessage]| {
+            kafka.check(&range).await?;
+            save(tx, &range.topic_id, some).await
+        };
         messages.write(save).await?;
         Ok(())
     });

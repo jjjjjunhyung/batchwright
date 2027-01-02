@@ -6,10 +6,17 @@
 //!   part has the offset up to which it reads, from the moment at which the messages were given to the run.
 //! - **Offsets without a message.** The marks at the end of a transaction have one each, and what was aborted or compacted leaves gaps. If the
 //!   last offset of a part has no message, whoever waits for it waits for ever. So the client has to say that it is at the end.
+//! - **An end that comes too early.** The client says so as soon as the broker that answers has nothing more. That one can be behind the
+//!   others for a moment: a replica nearby (`client.rack`), or one that has just become the leader. Whoever takes this for the end
+//!   leaves out the last messages, and the run is completed without them. So the source looks where that end is.
 //! - **Messages that expire** before the next start. Unless the client is told otherwise it goes on with the newest one then, and nobody
 //!   hears of those in between.
 //! - **A topic that is made anew** under the same name. Its offsets begin at 0 again, so a saved one means another message. So the source
-//!   knows the topic by its id.
+//!   knows the topic by its id. The client does not care, and goes on with the new one. So ask once more before you save what it
+//!   has read: [`Kafka::check`].
+
+#[cfg(test)]
+mod tests;
 
 use crate::topic_id::topic_id;
 use batchwright::{Error, ErrorKind, Reader, Record, Result, Source, passing};
@@ -19,22 +26,31 @@ use rdkafka::message::{Message, OwnedMessage};
 use rdkafka::{ClientConfig, ClientContext, Offset, TopicPartitionList};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long to wait for an answer of the brokers.
 const ANSWER: Duration = Duration::from_secs(10);
 
-pub type Client = StreamConsumer<Quiet>;
+pub type Client = StreamConsumer<Listener>;
 
-/// By itself the client logs an error whenever it comes to the end of a partition. Whoever reads gets all of its errors anyway.
-pub struct Quiet;
-
-impl ClientContext for Quiet {
-    fn error(&self, _: KafkaError, _: &str) {}
+/// Hears what the client says about its errors. By itself that logs all of them, and whoever reads gets them anyway.
+#[derive(Default)]
+pub struct Listener {
+    /// The offset at which a partition ends, if that was the last one of them.
+    end: Mutex<Option<i64>>,
 }
 
-impl ConsumerContext for Quiet {}
+impl ClientContext for Listener {
+    /// The error for the end of a partition does not say where that is. Only its text does: `.. reached end of partition at offset 17 (..`.
+    fn error(&self, _: KafkaError, text: &str) {
+        let end = text.split_once("end of partition at offset ");
+        let end = end.and_then(|(_, end)| end.split(' ').next()?.parse().ok());
+        *self.end.lock().unwrap() = end;
+    }
+}
+
+impl ConsumerContext for Listener {}
 
 /// What a run reads of one partition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +85,7 @@ impl Kafka {
         // it has enough, unless the other setting says something else.
         config.set("queued.max.messages.kbytes", "8192");
         config.set("fetch.queue.backoff.ms", "50");
-        let client = Arc::new(config.create_with_context(Quiet)?);
+        let client = Arc::new(config.create_with_context(Listener::default())?);
         Ok(Kafka { config, client })
     }
 
@@ -107,6 +123,19 @@ impl Kafka {
         look.await
     }
 
+    /// Whether the topic still is the one that the range was taken from. Messages that were read before this are from that one then.
+    pub async fn check(&self, range: &Range) -> Result<()> {
+        let topic = range.topic.clone();
+        let now = self.ask(move |client| topic_id(client, &topic, ANSWER));
+        if now.await? != range.topic_id {
+            let topic = &range.topic;
+            let what =
+                format!("the topic {topic} was deleted and made anew since the run has begun");
+            return Err(Error::new(ErrorKind::Changed, what).into());
+        }
+        Ok(())
+    }
+
     /// The messages of a range, as a source.
     pub fn messages(&self, range: Range) -> Messages {
         let kafka = self.clone();
@@ -126,16 +155,8 @@ impl Source for Messages {
     type Reader = MessagesReader;
 
     async fn describe(&self) -> Result<Value> {
-        let topic = self.range.topic.clone();
-        let now = self.kafka.ask(move |it| topic_id(it, &topic, ANSWER));
-        let now = now.await?;
-        if now != self.range.topic_id {
-            let topic = &self.range.topic;
-            let what =
-                format!("the topic {topic} was deleted and made anew since the run has begun");
-            return Err(Error::new(ErrorKind::Changed, what).into());
-        }
-        Ok(json!({ "topic": now, "partition": self.range.partition }))
+        self.kafka.check(&self.range).await?;
+        Ok(json!({ "topic": self.range.topic_id, "partition": self.range.partition }))
     }
 
     async fn open(&self, after: Option<i64>) -> Result<MessagesReader> {
@@ -160,7 +181,7 @@ impl Source for Messages {
             );
             return Err(what.into());
         }
-        let consumer: Client = self.kafka.config.create_with_context(Quiet)?;
+        let consumer: Client = self.kafka.config.create_with_context(Listener::default())?;
         let mut list = TopicPartitionList::new();
         list.add_partition_offset(&topic, partition, Offset::Offset(next))?;
         consumer.assign(&list)?;
@@ -171,6 +192,7 @@ impl Source for Messages {
 /// Reads [`Messages`].
 pub struct MessagesReader {
     consumer: Client,
+    /// Everything in front of this offset was read.
     next: i64,
     to: i64,
 }
@@ -180,21 +202,23 @@ impl Reader for MessagesReader {
     type Position = i64;
 
     async fn next(&mut self) -> Result<Option<Record<OwnedMessage, i64>>> {
-        if self.next >= self.to {
-            return Ok(None);
-        }
-        match self.consumer.recv().await {
-            Ok(message) if message.offset() < self.to => {
-                let offset = message.offset();
-                self.next = offset + 1;
-                Ok(Some((Ok(message.detach()), offset)))
+        while self.next < self.to {
+            match self.consumer.recv().await {
+                Ok(message) if message.offset() < self.to => {
+                    let offset = message.offset();
+                    self.next = offset + 1;
+                    return Ok(Some((Ok(message.detach()), offset)));
+                }
+                Ok(_) => self.next = self.to,
+                // If that is in front of `to`, there is more to come.
+                Err(KafkaError::PartitionEOF(_)) => {
+                    let end = *self.consumer.context().end.lock().unwrap();
+                    self.next = end.ok_or("the client does not say where the partition ends")?;
+                }
+                // The engine opens the source anew then, and hears that the topic was deleted or what has expired.
+                Err(error) => return Err(passing(error)),
             }
-            Ok(_) | Err(KafkaError::PartitionEOF(_)) => {
-                self.next = self.to;
-                Ok(None)
-            }
-            // The engine opens the source anew then, and hears that the topic was deleted or what has expired.
-            Err(error) => Err(passing(error)),
         }
+        Ok(None)
     }
 }
