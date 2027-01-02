@@ -39,6 +39,8 @@
 //! # drop(report); Ok(()) }
 //! ```
 //!
+//! The [guide] begins with a first job and ends with the nights in production.
+//!
 //! # What a step can do
 //!
 //! | | Where the work goes | How often |
@@ -79,6 +81,8 @@ mod chunk;
 mod each;
 mod error;
 mod files;
+#[cfg(any(doc, doctest))]
+pub mod guide;
 mod held;
 mod job;
 mod json;

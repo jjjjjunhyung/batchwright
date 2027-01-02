@@ -1,0 +1,15 @@
+[`Fake`]: https://docs.rs/batchwright/latest/batchwright/testing/struct.Fake.html
+[`Mongo`]: https://docs.rs/batchwright/latest/batchwright/mongodb/struct.Mongo.html
+[`MongoTx`]: https://docs.rs/batchwright/latest/batchwright/mongodb/struct.MongoTx.html
+[`Mysql`]: https://docs.rs/batchwright/latest/batchwright/mysql/struct.Mysql.html
+[`MysqlTx`]: https://docs.rs/batchwright/latest/batchwright/mysql/struct.MysqlTx.html
+[`Pg`]: https://docs.rs/batchwright/latest/batchwright/postgres/struct.Pg.html
+[`PgTx`]: https://docs.rs/batchwright/latest/batchwright/postgres/struct.PgTx.html
+[`at_every_crash`]: https://docs.rs/batchwright/latest/batchwright/testing/fn.at_every_crash.html
+[`max_transactions`]: https://docs.rs/batchwright/latest/batchwright/postgres/struct.Pg.html#method.max_transactions
+[`mongodb::documents`]: https://docs.rs/batchwright/latest/batchwright/mongodb/fn.documents.html
+[`mysql::each`]: https://docs.rs/batchwright/latest/batchwright/mysql/fn.each.html
+[`mysql::rows`]: https://docs.rs/batchwright/latest/batchwright/mysql/fn.rows.html
+[`postgres::each`]: https://docs.rs/batchwright/latest/batchwright/postgres/fn.each.html
+[`rows`]: https://docs.rs/batchwright/latest/batchwright/postgres/fn.rows.html
+[`testing`]: https://docs.rs/batchwright/latest/batchwright/testing/index.html
