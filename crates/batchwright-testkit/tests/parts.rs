@@ -2621,6 +2621,7 @@ async fn with_a_server_that_vanishes(kind: &str, call: Option<usize>) -> (usize,
 /// transaction, the function is cut off and called again. Nobody waits until the old transaction is undone.
 #[tokio::test(start_paused = true)]
 async fn r15_a_function_whose_transaction_is_gone_is_called_again() {
+    let has_savepoints = Sim::new(1).has_savepoints();
     // The second call of the function with the bad item is one that looks for it.
     for (kind, call) in [
         ("tx", 1),
@@ -2633,7 +2634,7 @@ async fn r15_a_function_whose_transaction_is_gone_is_called_again() {
         let (undone_then, took) = with_a_server_that_vanishes(kind, Some(call)).await;
         // This call is the first one with a savepoint. So nothing has shown yet that savepoints do no harm, and the bad item has to be refused
         // once more without one (R21).
-        let more = usize::from((kind, call) == ("bad item", 2));
+        let more = usize::from(has_savepoints && (kind, call) == ("bad item", 2));
         assert_eq!(undone + more, undone_then, "{kind}, call {call}");
         assert!(took >= LEASE / 3, "{kind}, call {call}: {took:?}");
         assert!(took < LEASE / 3 + AT_ONCE, "{kind}, call {call}: {took:?}");

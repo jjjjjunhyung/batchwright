@@ -3441,7 +3441,8 @@ pub async fn r12_no_part_is_taken_if_a_step_before_it_got_lost<D: Database>(db: 
     };
     assert_eq!((first.part, first.again), (0, false), "nobody has had it");
     is_lost("one part has an owner").await;
-    let vanished = start.own(&next, SHORT).await;
+    // Long enough for the two questions after it, also on a busy computer.
+    let vanished = start.own(&next, SHORT * 10).await;
     is_lost("both parts have an owner").await;
     assert_eq!(start.look_after(&next, &all_done).await, Take::Wait);
     run_out(&vanished).await;
