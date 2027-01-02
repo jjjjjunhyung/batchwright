@@ -6755,10 +6755,7 @@ pub async fn r40_an_operator_sees_every_run_as_it_is<D: Database>(db: &D) {
             (&json!("load"), &json!(13))
         );
         for (is, wants) in [
-            (
-                key == "lost",
-                "every process that has worked on it vanished",
-            ),
+            (key == "lost", "that have worked on it vanished"),
             (["refused", "lost"].contains(&key), "call `unblock job "),
             (
                 ["failed", "refused", "lost"].contains(&key),
