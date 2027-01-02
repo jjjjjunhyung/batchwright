@@ -65,10 +65,12 @@ jobs:
       matrix:
         rules: ${{ fromJSON(needs.plan.outputs.shares) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     env:
       BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
       BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+      BATCHWRIGHT_MYSQL: mysql://root@127.0.0.1:3306/mysql
+      BATCHWRIGHT_MARIADB: mysql://root@127.0.0.1:3307/mysql
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,6 +79,7 @@ jobs:
         with:
           toolchain: stable
       - run: tools/databases.sh
+      - run: tools/databases.sh mysql
       - env:
           RULES: ${{ matrix.rules }}
         run: |
@@ -92,8 +95,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: PostgreSQL, address: "postgres://postgres:batch@127.0.0.1:5432/chaos" }
-          - { name: MongoDB, address: "mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs" }
+          - name: PostgreSQL
+            address: postgres://postgres:batch@127.0.0.1:5432/chaos
+            start: tools/databases.sh && docker exec batchwright-test-pg createdb -U postgres chaos
+          - name: MySQL
+            address: mysql://root@127.0.0.1:3306/chaos
+            start: tools/databases.sh mysql && docker exec batchwright-test-mysql mysqladmin -u root create chaos
+          - name: MariaDB
+            address: mysql://root@127.0.0.1:3307/chaos
+            start: tools/databases.sh mysql && docker exec batchwright-test-mariadb mariadb-admin -u root create chaos
+          # It makes a database when something is written into it.
+          - name: MongoDB
+            address: mongodb://127.0.0.1:27017/chaos?directConnection=true&replicaSet=rs
+            start: tools/databases.sh
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -103,8 +117,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: tools/databases.sh
-      - run: docker exec batchwright-test-pg createdb -U postgres chaos
+      - run: ${{ matrix.start }}
       - run: cargo build -p batchwright-chaos
       - env:
           ADDRESS: ${{ matrix.address }}
@@ -129,6 +142,8 @@ jobs:
     env:
       BATCHWRIGHT_PG: postgres://postgres:batch@127.0.0.1:5432/postgres
       BATCHWRIGHT_MONGODB: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+      BATCHWRIGHT_MYSQL: mysql://root@127.0.0.1:3306/mysql
+      BATCHWRIGHT_MARIADB: mysql://root@127.0.0.1:3307/mysql
       BATCHWRIGHT_SEED: ${{ needs.plan.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,11 +153,12 @@ jobs:
         with:
           toolchain: stable
       - run: tools/databases.sh
+      - run: tools/databases.sh mysql
       # In memory the clock goes on by itself, so a case takes a few milliseconds.
       - run: cargo test --release -p batchwright-testkit --test memory --test conformance random_jobs
         env:
           BATCHWRIGHT_CASES: "30000"
-      - run: cargo test --release -p batchwright --all-features --test postgres --test mongodb random_jobs
+      - run: cargo test --release -p batchwright --all-features --test postgres --test mysql --test mongodb random_jobs
         env:
           BATCHWRIGHT_CASES: "2000"
 
@@ -197,8 +213,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: PostgreSQL, address: "postgres://postgres:batch@127.0.0.1:5433/postgres" }
-          - { name: MongoDB, address: "mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs" }
+          - name: PostgreSQL
+            address: postgres://postgres:batch@127.0.0.1:5432/postgres
+            start: tools/databases.sh
+          - name: MySQL
+            address: mysql://root@127.0.0.1:3306/mysql
+            start: tools/databases.sh mysql
+          - name: MariaDB
+            address: mysql://root@127.0.0.1:3307/mysql
+            start: tools/databases.sh mysql
+          - name: MongoDB
+            address: mongodb://127.0.0.1:27017/?directConnection=true&replicaSet=rs
+            start: tools/databases.sh
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -208,11 +234,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: tools/databases.sh
-      # The one for the tests does not wait for the disk, and then a commit costs next to nothing.
-      - run: docker run -d --name bench-pg -e POSTGRES_PASSWORD=batch -p 127.0.0.1:5433:5432 postgres:17-alpine
+      - run: ${{ matrix.start }}
+        env:
+          # Otherwise a commit would cost next to nothing.
+          WAIT_FOR_DISK: 1
       - run: cargo build --release -p batchwright-bench
-      - run: until docker exec bench-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
       - name: Compare
         # With this one the step fails if the first of two programs does.
         shell: bash
