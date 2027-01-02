@@ -209,39 +209,58 @@ async fn mails_are_written_down_before_they_go_out() -> Result<()> {
     .await
 }
 
-/// The chapter promises 13 connections at most for four parts at the same time, also if all of them use the pool as much as they can.
+/// How many connections a process with this store has at most, if it works on so many parts at the same time and each of them uses the
+/// pool as much as it can.
+async fn most_connections(shop: &Shop<Pg>, store: &Pg, at_once: usize) -> Result<i64> {
+    shop.run_sql("truncate rows").await?;
+    let work = async |cx: Cx<PgTx>| {
+        let parts = cx.step("rows").parts(async || Ok((0..60).collect()));
+        let each = async |part: Part<PgTx>, number: i64| {
+            let write = async |tx: &mut PgTx| {
+                let wait = || sqlx::query("select pg_sleep(0.05)").execute(store.pool());
+                try_join(wait(), wait()).await?;
+                let insert = sqlx::query("insert into rows values ($1)").bind(number);
+                insert.execute(&mut **tx).await?;
+                Ok(())
+            };
+            Ok(part.tx(write).await?)
+        };
+        parts.each(at_once, each).await?;
+        Ok(())
+    };
+    let job = Job::new("example", at_once);
+    let working = async { Ok(job.run(store, work).await?.value) };
+    let mut most = 0;
+    let looking = async {
+        while shop.one::<i64>("select count(*) from rows").await? < 60 {
+            let sql = "select count(*) from pg_stat_activity where application_name = 'the_job'
+                and datname = current_database()";
+            most = shop.one::<i64>(sql).await?.max(most);
+        }
+        Ok::<_, batchwright::BoxError>(())
+    };
+    try_join(working, looking).await?;
+    Ok(most)
+}
+
+/// The chapter about the settings counts the connections of a process: 24 with `connect`, and 13 with the store that it shows.
 #[tokio::test]
 async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
     on_postgres("create table rows (id bigint)", async |shop| {
         let address = format!("{}?application_name=the_job", shop.address);
-        let store = settings::how_many_connections::connect(&address)?;
-        let work = async |cx: Cx<PgTx>| {
-            let parts = cx.step("rows").parts(async || Ok((0..40).collect()));
-            let each = async |part: Part<PgTx>, number: i64| {
-                let write = async |tx: &mut PgTx| {
-                    let wait = || sqlx::query("select pg_sleep(0.02)").execute(store.pool());
-                    try_join(wait(), wait()).await?;
-                    let insert = sqlx::query("insert into rows values ($1)").bind(number);
-                    insert.execute(&mut **tx).await?;
-                    Ok(())
-                };
-                Ok(part.tx(write).await?)
-            };
-            parts.each(4, each).await?;
-            Ok(())
-        };
-        let working = async { Ok(Job::new("example", "1").run(&store, work).await?.value) };
-        let mut most = 0;
-        let looking = async {
-            while shop.one::<i64>("select count(*) from rows").await? < 40 {
-                let sql = "select count(*) from pg_stat_activity where application_name = 'the_job'
-                    and datname = current_database()";
-                most = shop.one::<i64>(sql).await?.max(most);
-            }
-            Ok::<_, batchwright::BoxError>(())
-        };
-        try_join(working, looking).await?;
+        let small = settings::how_many_connections::connect(&address)?;
+        let most = most_connections(shop, &small, 4).await?;
         assert!((10..=13).contains(&most), "{most}");
+        // Its connections are closed when nobody has it any more, which takes a moment.
+        small.pool().close().await;
+        drop(small);
+        let none =
+            "select not exists (select from pg_stat_activity where application_name = 'the_job'
+            and datname = current_database())";
+        shop.until(none).await?;
+        let usual = Pg::connect(&address).await?;
+        let most = most_connections(shop, &usual, 20).await?;
+        assert!((20..=24).contains(&most), "{most}");
         Ok(())
     })
     .await

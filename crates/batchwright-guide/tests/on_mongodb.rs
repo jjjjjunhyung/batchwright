@@ -6,15 +6,18 @@ mod shop;
 
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::store::Store;
-use batchwright::{Cx, Job, Result, list};
+use batchwright::{Cx, Job, Part, Result, list};
 use batchwright_guide::{
     file, first_job, mongodb as module, mongodb_documents, read_in, table_to_table,
 };
 use futures_util::TryStreamExt;
+use futures_util::future::try_join;
 use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::{Collection, Database};
 use shop::{Shop, folder, on_mongodb};
 use std::fs;
+use std::time::Duration;
+use tokio::time::sleep;
 
 /// Runs the function of an example as a job with this key.
 async fn job<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -159,6 +162,47 @@ async fn the_documents_of_a_day_are_read() -> Result<()> {
         job(shop, "1", async |cx| of_day(cx, orders, "1").await).await?;
         let run = shop.store.find("example", "1").await?.expect("it is there");
         assert_eq!(run.counts.read, 1_500);
+        Ok(())
+    })
+    .await
+}
+
+/// The chapter about the settings counts up to 20 connections of a process, if its address does not say anything about it.
+#[tokio::test]
+async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
+    on_mongodb(&["rows"], async |shop| {
+        let address = format!("{}&appName={}", shop.address, shop.name);
+        let store = Mongo::connect(&address, &shop.name).await?;
+        let rows: Collection<Document> = store.client().database(&shop.name).collection("rows");
+        let work = async |cx: Cx<MongoTx>| {
+            let parts = cx.step("rows").parts(async || Ok((0..60).collect()));
+            let each = async |part: Part<MongoTx>, number: i64| {
+                let write = async |tx: &mut MongoTx| {
+                    sleep(Duration::from_millis(50)).await;
+                    rows.insert_one(doc! { "_id": number }).session(&mut **tx).await?;
+                    Ok(())
+                };
+                Ok(part.tx(write).await?)
+            };
+            parts.each(20, each).await?;
+            Ok(())
+        };
+        let working = async { Ok(Job::new("example", "1").run(&store, work).await?.value) };
+        let (admin, mut most) = (shop.store.client().database("admin"), 0);
+        let looking = async {
+            while rows.count_documents(doc! {}).await? < 60 {
+                // Beside these the driver has some of its own, by which it watches the server.
+                let all = doc! { "$currentOp": { "allUsers": true, "idleConnections": true } };
+                let its = doc! { "$match": { "appName": &shop.name, "connectionId": { "$exists": true } } };
+                let its = admin.aggregate([all, its, doc! { "$count": "count" }]).await?;
+                let its: Vec<Document> = its.try_collect().await?;
+                let count = its.first().map_or(Ok(0), |its| its.get_i32("count"))?;
+                most = most.max(count);
+            }
+            Ok::<_, batchwright::BoxError>(())
+        };
+        try_join(working, looking).await?;
+        assert!((8..=24).contains(&most), "{most}");
         Ok(())
     })
     .await

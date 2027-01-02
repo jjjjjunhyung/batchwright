@@ -1,0 +1,170 @@
+"""Whether what the documents say about the repository is so: the links, the numbers and the versions.
+
+What the engine does is in tests of the engine, and the examples are run by crates/batchwright-guide. This is about everything that a
+document says in passing, and that nobody thinks of who changes something else.
+"""
+
+import pathlib
+import re
+import tomllib
+import unittest
+
+import sabotage
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CRATE = ROOT / "crates/batchwright"
+GUIDE = CRATE / "src/guide"
+OURS = "https://github.com/jjjjjunhyung/batchwright"
+# What readers see of the guide on docs.rs.
+ON_DOCS_RS = "https://docs.rs/batchwright/latest/batchwright/guide/"
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def pages():
+    """Every page that somebody reads on GitHub, and the documentation in the code."""
+    folders = [ROOT, ROOT / "docs", ROOT / "changes", ROOT / "examples", GUIDE, CRATE / "src/testing"]
+    texts = {path: read(path) for folder in folders if folder.is_dir() for path in sorted(folder.glob("*.md"))}
+    for path in sorted((CRATE / "src").rglob("*.rs")):
+        lines = re.findall(r"^\s*//[/!] ?(.*)$", read(path), re.MULTILINE)
+        texts[path] = "\n".join(lines)
+    return texts
+
+
+def without_code(text):
+    return re.sub(r"^ *```.*?^ *```", "", text, flags=re.MULTILINE | re.DOTALL)
+
+
+def anchors(text):
+    """What a link can lead to behind a `#`: each heading, as GitHub and rustdoc write it."""
+    headings = re.findall(r"^#+ (.+)$", without_code(text), re.MULTILINE)
+    return {re.sub(r"[^\w\- ]", "", heading.lower()).strip().replace(" ", "-") for heading in headings}
+
+
+def one(pattern, text):
+    """The only thing that this stands for, however often it is there."""
+    found = set(re.findall(pattern, text))
+    assert len(found) == 1, f"{pattern}: {found}"
+    return found.pop()
+
+
+class Documents(unittest.TestCase):
+    def setUp(self):
+        self.pages = pages()
+
+    def test_every_link_leads_somewhere(self):
+        for path, text in self.pages.items():
+            text = without_code(text)
+            links = re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r"^\[[^\]]+\]: (\S+)", text, re.MULTILINE)
+            links += re.findall(r"<(https://[^>\s]+)>", text)
+            for link in links:
+                with self.subTest(page=str(path.relative_to(ROOT)), link=link):
+                    self.follow(path, link)
+
+    def follow(self, path, link):
+        link, _, anchor = link.partition("#")
+        file = None
+        if link.startswith(ON_DOCS_RS):
+            chapter = link.removeprefix(ON_DOCS_RS).removesuffix("/index.html").strip("/")
+            file = GUIDE / f"{chapter}.md" if chapter else CRATE / "src/guide.rs"
+        elif link.startswith(OURS):
+            there = re.fullmatch(r"/(?:blob|tree)/main/(.+)", link.removeprefix(OURS))
+            # Everything else is a page of GitHub itself, such as the one for a new issue.
+            if not there:
+                return
+            file = ROOT / there[1]
+        elif chapter := re.fullmatch(r"(?:crate::)?guide::(\w+)", link):
+            file = GUIDE / f"{chapter[1]}.md"
+        elif not link:
+            file = path
+        elif "::" in link or "://" in link or path.suffix == ".rs" or path.parent == GUIDE:
+            # rustdoc looks at the names of functions, and nobody can look at the pages of others here.
+            return
+        else:
+            file = (path.parent / link).resolve()
+        self.assertTrue(file.exists(), f"there is no {file}")
+        if anchor and file.suffix == ".md":
+            self.assertIn(anchor, anchors(read(file)))
+
+    def test_every_rule_that_is_named_is_there(self):
+        rules = re.findall(r"^\*\*R(\d+)\.", read(ROOT / "docs/rules.md"), re.MULTILINE)
+        numbers = sorted(map(int, rules))
+        self.assertEqual(numbers, list(range(1, len(numbers) + 1)), "a number is missing or there twice")
+        for path, text in self.pages.items():
+            for rule in re.findall(r"\bR(\d+)\b", without_code(text)):
+                self.assertIn(int(rule), numbers, path)
+        readme = read(ROOT / "README.md")
+        self.assertEqual(int(one(r"in (\d+) rules", readme)), len(numbers))
+
+    def test_the_readme_says_how_many_changes_break_the_rules(self):
+        said = int(one(r"more than ([\d,]+) changes", read(ROOT / "README.md")).replace(",", ""))
+        there = len(sabotage.read_changes())
+        self.assertLess(said, there)
+        self.assertLess(there - said, 300, "the README can say more by now")
+
+    def test_the_versions_are_those_that_are_tested(self):
+        ci = read(ROOT / ".github/workflows/ci.yml")
+        servers = read(ROOT / "tools/databases.sh")
+        usual = {
+            "PostgreSQL": one(r'"postgres:\$\{1:-([\d.]+)\}', servers),
+            "MongoDB": one(r'"mongo:\$\{2:-([\d.]+)\}"', servers),
+            "MySQL": one(r'"mysql:\$\{2:-([\d.]+)\}"', servers),
+            "MariaDB": one(r'"mariadb:\$\{3:-([\d.]+)\}"', servers),
+        }
+        tested = {name: {version} for name, version in usual.items()}
+        tested["PostgreSQL"] |= set(re.findall(r'postgres: "([\d.]+)"', ci))
+        tested["MongoDB"] |= set(re.findall(r'mongodb: "([\d.]+)"', ci))
+        for path, text in self.pages.items():
+            for name, versions in tested.items():
+                versions = sorted(versions, key=lambda version: [int(number) for number in version.split(".")])
+                for first, last in re.findall(rf"{name} ([\d.]+\d|\d+) to ([\d.]+\d|\d+)", text):
+                    self.assertEqual((first, last), (versions[0], versions[-1]), path)
+            for name in ["MySQL", "MariaDB"]:
+                for version in re.findall(rf"\b{name} (\d+\.\d+)", text):
+                    self.assertEqual(version, usual[name], path)
+
+    def test_rust_is_as_old_as_the_readme_says(self):
+        ci = read(ROOT / ".github/workflows/ci.yml")
+        tested = dict(re.findall(r'\{ features: (\w+), rust: "([\d.]+)" \}', ci))
+        manifest = tomllib.loads(read(CRATE / "Cargo.toml"))
+        self.assertEqual(manifest["package"]["rust-version"], tested["csv"])
+        for page in [ROOT / "README.md", CRATE / "src/lib.rs"]:
+            rows = [line for line in self.pages[page].splitlines() if line.startswith("|") and "Rust 1." in line]
+            said = {}
+            for row in rows:
+                feature = re.match(r"\| `(\w+)`", row)
+                said[feature[1] if feature else "none"] = re.search(r"Rust (1\.[\d.]*\d)", row)[1]
+            for feature in ["postgres", "mysql", "mongodb"]:
+                self.assertEqual(said[feature], tested[feature], page)
+            self.assertEqual(said.get("none", tested["csv"]), tested["csv"], page)
+        first_job = read(GUIDE / "first_job.md")
+        self.assertEqual(one(r"You need Rust ([\d.]+\d) or newer", first_job), tested["postgres"])
+
+    def test_the_tables_have_the_version_on_their_page(self):
+        version, additions = re.search(r"^Version (\d+), with (\d+) addition", read(ROOT / "docs/tables.md"), re.MULTILINE).groups()
+        for store in ["postgres", "mysql", "mongodb"]:
+            code = read(CRATE / f"src/{store}.rs")
+            self.assertEqual(one(r"const VERSION: i\d+ = (\d+);", code), version, store)
+        self.assertEqual(one(r"const ADDITIONS: i32 = (\d+);", read(CRATE / "src/mongodb.rs")), additions)
+        folder = CRATE / "src/postgres"
+        self.assertEqual(len(list(folder.glob("addition-*.sql"))), int(additions))
+
+    def test_the_guide_has_the_usual_values_of_the_settings(self):
+        job, shared = read(CRATE / "src/job.rs"), read(CRATE / "src/shared.rs")
+        seconds = {name: int(one(rf"\b{name}: Duration::from_secs\((\d+)\),", job)) for name in ["lease", "patience", "stall_limit"]}
+        pauses = one(r"first: Duration::from_millis\((\d+)\),\n\s*longest: Duration::from_secs\((\d+)\),", shared)
+        _, table = read(GUIDE / "settings.md").split("# What the settings are unless you set them\n")
+        said = dict(re.findall(r"^\| `(\w+)` \| ([^|]+?) \|", table.split("\n# ")[0], re.MULTILINE))
+        units = {"second": 1, "seconds": 1, "minutes": 60, "hour": 3600, "hours": 3600}
+        for name, value in seconds.items():
+            number, unit = said[name].split()
+            self.assertEqual(int(number) * units[unit], value, name)
+        first, longest = int(pauses[0]) / 1000, int(pauses[1])
+        each = [round(first * 4**n, 1) for n in range(4)]
+        self.assertEqual(said["pauses"], "{}, {}, {} and {} seconds, and then {}".format(*each, longest))
+
+
+if __name__ == "__main__":
+    unittest.main()

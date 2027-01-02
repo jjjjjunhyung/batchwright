@@ -118,8 +118,8 @@ rules, and not from the code:
   job loads more than 400,000 rows of real data like this, and the tables are compared with the files, row for row.
 - Processes with this version and with 0.1.0 share a run and are killed again and again, because a run that is open has
   to survive an update.
-- [A list of more than a thousand changes][sabotage] breaks the rules in the code, one after the other. Each time a test
-  has to notice.
+- [A list of more than 1,400 changes][sabotage] breaks the rules in the code, one after the other. Each time a test has
+  to notice.
 
 ## When to take it, and when not
 

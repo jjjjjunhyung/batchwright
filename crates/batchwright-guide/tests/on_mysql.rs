@@ -7,12 +7,13 @@ mod shop;
 
 use batchwright::mysql::{Mysql, MysqlTx};
 use batchwright::store::Store;
-use batchwright::{Cx, Job, Result, csv, list};
+use batchwright::{Cx, Job, Part, Result, csv, list};
 use batchwright_guide::{
     file, first_job, mysql, mysql_each, mysql_rows, mysql_tx, read_in, table_to_table,
 };
+use futures_util::future::try_join;
 use shop::{Shop, folder, on_mysql};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Connection, MySqlConnection};
 use std::fs;
 
 /// Runs the function of an example as a job with this key.
@@ -140,6 +141,49 @@ async fn items_with_two_statements_are_written_or_not() -> Result<()> {
             one(shop, "select cast(sum(due) as signed) from customers").await?,
             20 + 999
         );
+        Ok(())
+    })
+    .await
+}
+
+/// The chapter about the settings counts 24 connections of a process that uses `connect`, here as well.
+#[tokio::test]
+async fn a_process_has_no_more_connections_than_the_page_says() -> Result<()> {
+    on_mysql("create table `rows` (id bigint)", async |shop| {
+        let store = Mysql::connect(&shop.address).await?;
+        let work = async |cx: Cx<MysqlTx>| {
+            let parts = cx.step("rows").parts(async || Ok((0..60).collect()));
+            let each = async |part: Part<MysqlTx>, number: i64| {
+                let write = async |tx: &mut MysqlTx| {
+                    let wait = || sqlx::query("select sleep(0.05)").execute(store.pool());
+                    try_join(wait(), wait()).await?;
+                    let insert = sqlx::query("insert into `rows` values (?)").bind(number);
+                    insert.execute(&mut **tx).await?;
+                    Ok(())
+                };
+                Ok(part.tx(write).await?)
+            };
+            parts.each(20, each).await?;
+            Ok(())
+        };
+        let working = async { Ok(Job::new("example", "1").run(&store, work).await?.value) };
+        // Those of this test itself were there before, and no other one comes.
+        let mut looks = MySqlConnection::connect(&shop.address).await?;
+        let count = "select count(*) from information_schema.processlist where db = database()";
+        let before: i64 = sqlx::query_scalar(count).fetch_one(&mut looks).await?;
+        let mut most = 0;
+        let looking = async {
+            let mut done = 0;
+            while done < 60 {
+                let now: i64 = sqlx::query_scalar(count).fetch_one(&mut looks).await?;
+                most = most.max(now);
+                let rows = sqlx::query_scalar("select count(*) from `rows`");
+                done = rows.fetch_one(&mut looks).await?;
+            }
+            Ok::<_, batchwright::BoxError>(())
+        };
+        try_join(working, looking).await?;
+        assert!((20..=24).contains(&(most - before)), "{most} with {before}");
         Ok(())
     })
     .await
