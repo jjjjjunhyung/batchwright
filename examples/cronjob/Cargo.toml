@@ -16,9 +16,11 @@ serde_json.workspace = true
 # Both use the same TLS.
 sqlx = { workspace = true, features = ["derive", "tls-rustls-aws-lc-rs"] }
 tokio.workspace = true
+tracing = "0.1"
 tracing-subscriber = { workspace = true, features = ["json"] }
 
 [dev-dependencies]
+batchwright = { workspace = true, features = ["testing"] }
 kit.workspace = true
 
 [lints]

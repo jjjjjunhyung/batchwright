@@ -8,6 +8,8 @@ spec:
   backoffLimit: 3
   ttlSecondsAfterFinished: 86400
   template:
+    metadata:
+      labels: { app: settle }
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false

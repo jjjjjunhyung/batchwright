@@ -2,7 +2,7 @@
 # none of these ever becomes a dependency of the crate.
 [workspace]
 resolver = "3"
-members = ["avro", "cronjob", "kafka", "kit", "opentelemetry", "prometheus", "queue", "xml"]
+members = ["avro", "cronjob", "export", "kafka", "kit", "opentelemetry", "prometheus", "queue", "xml"]
 
 [workspace.package]
 edition = "2024"

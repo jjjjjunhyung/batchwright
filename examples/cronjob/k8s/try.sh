@@ -1,10 +1,11 @@
 #!/bin/sh
 # Runs the CronJob in a Kubernetes of its own, a k3s in a container, and checks what becomes of it: when its machine goes away in the middle,
-# when the database does, and when nobody has made the tables. Needs Docker, with about 2 GB of memory. Everything is removed at the end.
+# when the database does, and when nobody has made the tables. Needs Docker, with about 2 GB of memory. At the end everything is removed but
+# what Docker keeps of a build for the next one.
 set -eu
 cd "$(dirname "$0")/../../.."
 name="${NAME:-batchwright-try}"
-trap 'docker rm -f -v "$name-k3s" "$name-pg" "$name-service" >/dev/null 2>&1' EXIT
+trap '{ docker rm -f -v "$name-k3s" "$name-pg" "$name-service"; docker rmi "$name-settle" "$name-service"; } >/dev/null 2>&1' EXIT
 fail() { echo "WRONG: $*"; kubectl get pods; kubectl logs --tail=5 --prefix -l app=settle; exit 1; }
 kubectl() { docker exec -i "$name-k3s" kubectl "$@"; }
 sql() { docker exec -i "$name-pg" psql -qtAv ON_ERROR_STOP=1 -U postgres -c "$1"; }
@@ -28,9 +29,9 @@ until_ 90 kubectl wait --for=condition=Ready node --all --timeout=1s
 until_ 30 kubectl get serviceaccount default
 
 # What is only for this try: the image, two days of files, and who may do what in the database.
-docker tag "$name-settle" settle:latest
-docker save settle:latest | docker exec -i "$name-k3s" ctr -n k8s.io images import - >/dev/null
-docker rmi settle:latest >/dev/null
+images() { docker exec -i "$name-k3s" ctr -n k8s.io images "$@" >/dev/null; }
+docker save "$name-settle" | images import -
+images tag "docker.io/library/$name-settle:latest" docker.io/library/settle:latest
 days=$(sql "select (now() at time zone 'UTC')::date - back from unnest(array[2, 1]) as back")
 docker exec "$name-k3s" mkdir /orders
 for day in $days; do

@@ -5,7 +5,8 @@
 //! PUSHGATEWAY=http://127.0.0.1:9091 cargo run -p watch-prometheus -- prometheus/orders.csv 2027-01-02
 //! curl -s http://127.0.0.1:9091/metrics | grep ^batch
 //!
-//! METRICS_FILE=orders.prom cargo run -p watch-prometheus -- prometheus/orders.csv 2027-01-03
+//! # In a file. This run is completed already, so all that there is to say is when.
+//! METRICS_FILE=target/orders.prom cargo run -p watch-prometheus -- prometheus/orders.csv 2027-01-02
 //! ```
 
 mod numbers;

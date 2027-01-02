@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! docker compose up -d --wait postgres rabbitmq     # in the folder `examples`
-//! cargo run -p queue-inbox --bin send -- payments 10000
+//! cargo run -p queue-inbox --bin send -- payments 2027-01-02 10000
 //! cargo run -p queue-inbox --bin receive -- payments
 //! ```
 //!

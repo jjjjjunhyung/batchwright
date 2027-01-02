@@ -38,7 +38,8 @@ impl Telemetry {
         let about = Resource::builder().with_service_name(service).build();
         // Each start says what it has done itself, and all of them together have done the sum of it. The usual way are sums that grow, and then
         // each start would have to be a time series of its own. Prometheus takes this one with `--web.enable-otlp-receiver` and
-        // `--enable-feature=otlp-native-delta-ingestion`.
+        // `--enable-feature=otlp-native-delta-ingestion`. What came in six hours is `sum_over_time(batch_items_total[6h])` there, and not
+        // `increase`.
         let exporter = MetricExporter::builder()
             .with_http()
             .with_temporality(Temporality::Delta);

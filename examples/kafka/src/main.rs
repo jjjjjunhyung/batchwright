@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! docker compose up -d --wait postgres kafka     # in the folder `examples`
-//! cargo run -p kafka-partitions --bin fill -- orders 1000000
+//! cargo run -p kafka-partitions --bin fill -- orders 3000000
 //! cargo run -p kafka-partitions -- orders 2027-01-02
 //! ```
 //!
@@ -32,9 +32,12 @@ async fn load(cx: Cx<PgTx>, kafka: &Kafka, topic: &str) -> Result<()> {
 
     let partitions = cx.step("load").parts(async || Ok(ranges.clone()));
     let load = partitions.each(4, async |part, range| {
-        let topic_id = range.topic_id.clone();
-        let messages = part.read(kafka.messages(range)).chunks(1000);
-        let save = async |tx: &mut PgTx, some: &[OwnedMessage]| save(tx, &topic_id, some).await;
+        let messages = part.read(kafka.messages(range.clone())).chunks(5000);
+        let save = async |tx: &mut PgTx, some: &[OwnedMessage]| {
+            // Another topic can have this name by now. What was read before this question is from the right one if that is still there.
+            kafka.check(&range).await?;
+            save(tx, &range.topic_id, some).await
+        };
         messages.write(save).await?;
         Ok(())
     });
@@ -115,8 +118,8 @@ async fn run(topic: &str, key: &str) -> Result<(), Error> {
     for key in open.chain([key.to_string()]) {
         let job = Job::new(&name, key).stop_on_signals();
         let job = job.stop_within(Duration::from_secs(25));
-        let ended = job.run(&store, async |cx| load(cx, &kafka, topic).await);
-        ended.await.map(drop)?;
+        let report = job.run(&store, async |cx| load(cx, &kafka, topic).await);
+        println!("{}", report.await?);
     }
     Ok(())
 }

@@ -102,6 +102,25 @@ async fn what_is_no_record_ends_the_step() {
     }
 }
 
+#[tokio::test]
+async fn a_record_has_a_limit_and_the_file_has_none() {
+    let record = |mb: usize| format!("<b id='1'><text>{}</text></b>", "x".repeat(mb << 20));
+    for (sizes, expected) in [([40, 40], 2), ([1, 65], 1)] {
+        let path = file(format!("<a>{}</a>", sizes.map(record).concat()));
+        let mut reader = elements::<Order>(&path).open(None).await.unwrap();
+        let mut records = 0;
+        let ended = loop {
+            match reader.next().await {
+                Ok(Some(_)) => records += 1,
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        assert_eq!((records, ended.is_ok()), (expected, expected == 2));
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// No value changes without a word, but for a field that the type does not know.
 #[tokio::test]
 async fn what_the_parser_makes_of_a_text() {

@@ -1,5 +1,6 @@
 //! Needs PostgreSQL and RabbitMQ: `docker compose up -d --wait postgres rabbitmq`. Other addresses go into `BATCHWRIGHT_PG` and `AMQP`.
 
+use batchwright::{Job, postgres::Pg};
 use kit::{Db, new_name, run, server, signal};
 use lapin::options::{
     BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions, QueueDeleteOptions,
@@ -123,6 +124,18 @@ async fn each_message_counts_once_whoever_is_killed() {
     db.run(&repaired).await;
     run(&mut work()).await.with(0);
     assert_eq!(sum().await, all + 1_000_000);
+
+    // An old message is forgotten, unless the run that has it is still open.
+    let store = Pg::connect(&db.url).await.unwrap();
+    let open = Job::new("another", "1").run(&store, async |_| Err::<(), _>("it fails".into()));
+    open.await.unwrap_err();
+    let old = "update inbox set received_at = now() - interval '31 days' where id in ('m1', 'm2');
+               update inbox set run = (select run from batchwright_run where job = 'another') where id = 'm2'";
+    db.run(old).await;
+    run(&mut work()).await.with(0);
+    let left_of_these = "select count(*) from inbox where id in ('m1', 'm2')";
+    assert_eq!(db.number(left_of_these).await, 1);
+    assert_eq!(there().await, ALL + 5);
 
     // Those that were not acknowledged would be there again by now.
     sleep(Duration::from_millis(500)).await;

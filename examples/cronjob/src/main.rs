@@ -1,8 +1,9 @@
 //! Settles the orders of each day, every night, as a CronJob of Kubernetes: `k8s/cronjob.yaml`. What is done for a day is in `settle.rs`.
 //!
 //! ```sh
-//! settle            # all days up to yesterday that are not settled yet
-//! settle prepare    # makes the tables, as their owner, before a new version is rolled out
+//! settle                      # all days up to yesterday that are not settled yet
+//! settle prepare              # makes the tables, as their owner, before a new version is rolled out
+//! settle batch show settle    # how the last run stands, why, and what to do. `settle batch help` has all the others
 //! ```
 //!
 //! The day is the key of the run, so nothing is done twice, however often this is started. And it does not ask for yesterday alone. A night
@@ -10,9 +11,16 @@
 //! the same program again, and there is no command for a single day.
 //!
 //! How it ends tells Kubernetes what to do: 0 is good, 75 means start it again later, and 78 that somebody has to look at it first.
+//!
+//! But nobody hears from a job that was never started. So let something else ask every hour, with the same program:
+//!
+//! ```sh
+//! settle batch check --late settle=26h --idle 1h --unclean --since 1d    # ends with 2 if something is not well
+//! ```
 
 mod settle;
 
+use batchwright::operate::operate;
 use batchwright::postgres::Pg;
 use batchwright::store::Store;
 use batchwright::{Error, ErrorKind, Job};
@@ -21,6 +29,7 @@ use std::env::var;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Duration;
+use tracing::warn;
 
 const JOB: &str = "settle";
 
@@ -51,34 +60,52 @@ async fn run(store: &Pg, day: &str) -> Result<(), Error> {
         // Kubernetes sends SIGTERM, and kills after 30 seconds unless `terminationGracePeriodSeconds` says something else.
         .stop_on_signals()
         .stop_within(Duration::from_secs(25));
-    let ended = job.run(store, async |cx| settle(cx, store, day, &settings).await);
-    ended.await.map(drop)
+    let report = job.run(store, async |cx| settle(cx, store, day, &settings).await);
+    if !report.await?.is_clean() {
+        warn!(
+            day,
+            "it is settled without some orders: `settle batch rejects settle {day}`"
+        );
+    }
+    Ok(())
+}
+
+/// Settles what is not settled yet. A bad day does not keep the others waiting, and its error is returned at the end.
+async fn run_all(store: &Pg, days: &[String]) -> Result<(), Error> {
+    let mut first = None;
+    for day in days {
+        let before = store.find(JOB, day).await?;
+        // One that somebody has given up stays as it is.
+        if before.is_some_and(|run| run.state != "open") {
+            continue;
+        }
+        match run(store, day).await {
+            // It was told to stop, or the database is away. That is not about this day.
+            Err(error) if error.exit_code() == 75 => return Err(error),
+            Err(error) => drop(first.get_or_insert(error)),
+            Ok(()) => {}
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 async fn start(args: &[&str]) -> Result<ExitCode, Error> {
-    if !matches!(args, [] | ["prepare"]) {
-        return Err(Error::new(ErrorKind::Misuse, "usage: settle [prepare]"));
+    if !matches!(args, [] | ["prepare"] | ["batch", ..]) {
+        let usage = "usage: settle [prepare | batch <command>]";
+        return Err(Error::new(ErrorKind::Misuse, usage));
     }
     let address = setting("DATABASE_URL", "postgres://postgres:batch@127.0.0.1/settle");
     let store = Pg::connect(&address).await?;
     let refused =
         |e| Error::new(ErrorKind::Database, "the database has refused something").because(e);
     match args {
-        // The commands for whoever looks after the runs have their place here: `settle batch ..`.
+        ["batch", command @ ..] => return Ok(operate(&store, command.iter().copied()).await),
         ["prepare"] => {
             store.prepare().await?;
             let tables = sqlx::raw_sql(include_str!("../tables.sql"));
             tables.execute(store.pool()).await.map_err(refused)?;
         }
-        _ => {
-            for day in days(&store).await.map_err(refused)? {
-                // One that somebody has given up stays as it is.
-                let before = store.find(JOB, &day).await?;
-                if before.is_none_or(|run| run.state == "open") {
-                    run(&store, &day).await?;
-                }
-            }
-        }
+        _ => run_all(&store, &days(&store).await.map_err(refused)?).await?,
     }
     Ok(ExitCode::SUCCESS)
 }
