@@ -3,6 +3,7 @@
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::{checked, stored};
 use crate::progress::{Progress, Watch, ending_of, tells};
+use crate::report::Report;
 use crate::shared::{
     Dice, JobAtWork, Mask, Pauses, Settings, Shared, asks, beat, millis, names, pause, refused,
     shown, stopped, unavailable,
@@ -10,7 +11,7 @@ use crate::shared::{
 use crate::signals::Signals;
 use crate::step::{Cx, INSIDE};
 use crate::steps::StepReport;
-use crate::store::{Cause, Ending, Fut, HUNDRED_YEARS, Opened, RunState, Store};
+use crate::store::{Cause, Ending, Finished, Fut, HUNDRED_YEARS, Opened, RunState, Store, Totals};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::error::Error as _;
@@ -60,23 +61,6 @@ impl fmt::Debug for Job {
             .field("settings", settings);
         all.finish_non_exhaustive()
     }
-}
-
-/// How a run ended.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-#[must_use = "a run also completes with items that were set aside or are in doubt, so look at the counts of its steps"]
-pub struct Report<T> {
-    /// The number of the run, as it is in the tables.
-    pub run: i64,
-    /// What the job function returned.
-    pub value: T,
-    /// Whether the run was completed before this start, which then did nothing.
-    pub already_completed: bool,
-    /// The steps the program came to. If the run was completed before, the steps of the run without those inside of parts.
-    pub steps: Vec<StepReport>,
-    /// How long this start took.
-    pub elapsed: Duration,
 }
 
 impl Job {
@@ -639,13 +623,11 @@ impl Job {
             info!(run, start, elapsed_ms, "the run was completed before");
             let steps = steps.into_iter();
             let steps = steps.filter(|step| !step.step.contains(INSIDE));
-            return Ok(Report {
-                run: shared.run,
-                value,
-                already_completed: true,
-                steps: steps.map(StepReport::of_the_past).collect(),
-                elapsed: shared.began.elapsed(),
-            });
+            let steps = steps.map(StepReport::of_the_past).collect();
+            let mut report = Report::new(shared.run, value, steps, opened.totals);
+            report.already_completed = true;
+            report.elapsed = shared.began.elapsed();
+            return Ok(report);
         }
         info!(run = shared.run, start, "the start begins");
         // Nobody would see that it does not work until a second process takes a part (R11).
@@ -799,10 +781,12 @@ impl<Tx: Send + 'static> Shared<Tx> {
         });
         let limit = self.short_time();
         let is_written = self.note(limit).await;
+        let mut totals = Totals::default();
         if let Ok((stored, _)) = &ended {
             match self.finish(&Ending::Completed(stored.clone()), since).await {
-                Ok(undone) if undone.is_empty() => {}
-                Ok(undone) => {
+                Ok(Finished::Completed(all)) => totals = all,
+                Ok(Finished::Ended) => {}
+                Ok(Finished::Undone(undone)) => {
                     let what = || {
                         format!(
                             "the job returned without an error, but it is not done: step {} was begun, in this start or \
@@ -825,13 +809,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
                 if !is_written {
                     self.note(limit).await;
                 }
-                return Ok(Report {
-                    run: self.run,
-                    value,
-                    already_completed: false,
-                    steps: self.steps.reports(),
-                    elapsed: Duration::ZERO,
-                });
+                return Ok(Report::new(self.run, value, self.steps.reports(), totals));
             }
             Err(error) => error,
         };
@@ -850,7 +828,7 @@ impl<Tx: Send + 'static> Shared<Tx> {
 
     /// Notes the end of the start, which began at `since`. After the wish to stop there is half a
     /// lease for this, or what is left of the time of `stop_within`, also if the database does not answer (R29).
-    async fn finish(&self, ending: &Ending, since: Instant) -> Result<Vec<String>, Error> {
+    async fn finish(&self, ending: &Ending, since: Instant) -> Result<Finished, Error> {
         let begun = self.steps.begun("");
         let finish = || self.store.finish(self.run, self.start, ending, &begun);
         let what = "note the end of the start";

@@ -3,7 +3,8 @@
 //! An operator calls the functions of [`Store`], on the same `Pg`, `Mongo` or [`Memory`](crate::memory::Memory) that the jobs run
 //! with. Some of them only look: [`find`](Store::find) for one run and [`runs`](Store::runs) for many, and for what is in a run
 //! [`starts`](Store::starts), [`steps`](Store::steps) and [`rejects`](Store::rejects). The others change a run: [`stop`](Store::stop), [`abandon`](Store::abandon), [`again`](Store::again),
-//! [`unblock`](Store::unblock) and [`drop_step`](Store::drop_step), or delete old ones: [`delete`](Store::delete).
+//! [`unblock`](Store::unblock) and [`drop_step`](Store::drop_step), or delete old ones: [`delete`](Store::delete). The module
+//! [`operate`](crate::operate) makes commands of all of them.
 //!
 //! ```no_run
 //! # use batchwright::Result;
@@ -93,6 +94,16 @@ impl std::ops::AddAssign for Counts {
     }
 }
 
+/// What was done in a run, over all its starts, and what was left out in it (R33). It is stored with the run once that is completed.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// What the steps at the top have read and written, and how many items were set aside or are in doubt, wherever they were.
+    pub counts: Counts,
+    /// How many steps have no result, also inside of parts (R4).
+    pub left_out: u64,
+}
+
 /// A run, as [`Store::open`] found or made it.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +116,8 @@ pub struct Opened {
     pub params: Value,
     /// Another start that is at work on the run, if this one wants to be alone.
     pub other: Option<Other>,
+    /// What was done in the run. Only for one that is completed.
+    pub totals: Totals,
 }
 
 /// Where a run stands (R5).
@@ -428,8 +441,21 @@ pub enum Ending {
     Stopped(Option<String>),
     /// With this error.
     Failed(String),
-    /// Without any work, because the run was given up or begun with something else. This says with what.
+    /// Without any work, because the run was given up or begun with something else, or because the starts before this one came to nothing.
+    /// This says which.
     Refused(String),
+}
+
+/// What came of [`Store::finish`].
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finished {
+    /// The start has ended, and nothing has become of the run because of it.
+    Ended,
+    /// The start has ended and the run is completed, by this one or before it. This was done in it.
+    Completed(Totals),
+    /// These steps are not done, or not there. So nothing has changed (R4).
+    Undone(Vec<String>),
 }
 
 /// What an error says about whose fault it is (R19, R21).
@@ -456,9 +482,12 @@ pub enum Cause {
 /// let left = RunQuery::new().idle(HOUR);
 /// // These were completed, but not with everything.
 /// let unclean = RunQuery::new().job("import-orders").unclean();
+/// // Was there one today?
+/// let last = RunQuery::new().job("import-orders").completed_within(24 * HOUR).limit(1);
 /// // What would `delete` take?
 /// let old = RunQuery::new().ended_before(90 * 24 * HOUR).limit(10);
 /// # assert_eq!((left.most(), unclean.of_job(), old.most()), (100, Some("import-orders"), 10));
+/// # assert_eq!(last.completed_for(), Some(24 * HOUR));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunQuery {
@@ -467,6 +496,7 @@ pub struct RunQuery {
     open: bool,
     idle: Option<Duration>,
     unclean: bool,
+    completed_within: Option<Duration>,
     ended_before: Option<Duration>,
     limit: u32,
 }
@@ -479,6 +509,7 @@ impl Default for RunQuery {
             open: false,
             idle: None,
             unclean: false,
+            completed_within: None,
             ended_before: None,
             limit: 100,
         }
@@ -513,7 +544,8 @@ impl RunQuery {
     /// Only open ones on which nobody has worked for so long. With [`Duration::ZERO`] these are all on which nobody works now.
     ///
     /// The time counts from the last heartbeat of any of its starts, or from its beginning if it had none. So a run that stands between two
-    /// tries of a scheduler is among these as well, if the time is shorter than its pause.
+    /// tries of a scheduler is among these as well, if the time is shorter than its pause. A start that was refused is no work on the run,
+    /// so a scheduler that is refused every five minutes does not hide that nothing goes on.
     pub fn idle(mut self, time: Duration) -> Self {
         self.idle = Some(time);
         self
@@ -522,6 +554,12 @@ impl RunQuery {
     /// Only completed ones that are not [clean](RunInfo::is_clean): some items were set aside or are in doubt, or a step has no result.
     pub fn unclean(mut self) -> Self {
         self.unclean = true;
+        self
+    }
+
+    /// Only completed ones, and only if that was no longer ago than this. With [`Duration::MAX`] these are all that were ever completed.
+    pub fn completed_within(mut self, time: Duration) -> Self {
+        self.completed_within = Some(time);
         self
     }
 
@@ -566,6 +604,11 @@ impl RunQuery {
         self.unclean
     }
 
+    /// How long ago it can have been completed at most.
+    pub fn completed_for(&self) -> Option<Duration> {
+        self.completed_within
+    }
+
     /// How long ago it has to have ended at least.
     pub fn ended_for(&self) -> Option<Duration> {
         self.ended_before
@@ -608,6 +651,8 @@ pub struct RunInfo {
     pub created_at: SystemTime,
     /// When it was completed or given up.
     pub ended_at: Option<SystemTime>,
+    /// When somebody called [`unblock`](Store::unblock) last, unless that was with version 0.1.0.
+    pub unblocked_at: Option<SystemTime>,
     /// The start that is at work on it. Of several the one that was heard of last, and if there is none the one that began last.
     pub last_start: Option<StartInfo>,
     /// How many starts are at work on it, as far as their heartbeats tell. It can be others than the last one.
@@ -659,7 +704,8 @@ pub struct StartInfo {
     pub ended_at: Option<SystemTime>,
     /// Whether it is at work, as far as its heartbeats tell. If it is not and has no `ending`, the process has vanished.
     pub is_alive: bool,
-    /// `completed`, `stopped`, `failed` or `refused`. It was refused if the run was given up or begun with something else.
+    /// `completed`, `stopped`, `failed` or `refused`. It was refused if the run was given up or begun with something else, or if the starts
+    /// before it came to nothing (R37).
     pub ending: Option<String>,
     /// Why it did not come to the end of the job.
     pub failure: Option<String>,
@@ -705,6 +751,7 @@ impl Default for RunInfo {
             value: None,
             created_at: SystemTime::UNIX_EPOCH,
             ended_at: None,
+            unblocked_at: None,
             last_start: None,
             at_work: 0,
             starts: 0,
@@ -937,11 +984,12 @@ pub trait Store: Send + Sync + 'static {
     /// Ends a start. The parts it still has are free after this (R14).
     ///
     /// For [`Ending::Completed`] the run becomes completed, but only if every part of every
-    /// step is done, and those in `begun` are there. If not, nothing changes and the names of the
-    /// steps in question are returned (R4). If the run is completed already, there is nothing to
-    /// look at. A run that was given up cannot be completed: this is an [`Error`] of the kind
-    /// `Abandoned`, and one of the kind `Database` if the run does not know the start. The other
-    /// endings need nothing and leave the run as it is, and an unknown start is not written down.
+    /// step is done, and those in `begun` are there. If not, nothing changes and the answer has the names of the
+    /// steps in question (R4). If the run is completed already, there is nothing to
+    /// look at. Either way the answer says what was done in all of its starts. Whoever completes the run writes that down in the same
+    /// transaction. Version 0.1.0 does not, and then it is added up. A run that was given up cannot be completed: this is an [`Error`] of the
+    /// kind `Abandoned`, and one of the kind `Database` if the run does not know the start. The other
+    /// endings need nothing and leave the run as it is, and an unknown start is not written down. The answer is [`Finished::Ended`] then.
     /// This holds for [`Ending::AlreadyCompleted`] too: a failover can have opened the run again.
     ///
     /// `begun` are the steps at the top that the program has come to. One that is not in the
@@ -954,7 +1002,7 @@ pub trait Store: Send + Sync + 'static {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>>;
+    ) -> Fut<'a, Result<Finished>>;
 
     /// The steps that were begun and are not done, in the order they were begun, without those
     /// inside of their parts (R8). `within` is empty for the steps at the top. For those inside of
@@ -1212,6 +1260,18 @@ pub trait Store: Send + Sync + 'static {
     // From here on nobody limits the calls, so they have to fail by themselves if the database does not answer (R15). `limited` does
     // that.
 
+    /// Makes the tables, or adds what is missing in them (R6). Does nothing if nothing is missing, so every program can call it before its
+    /// first start, also while jobs are at work. `Pg` and `Mongo` have a function of the same name, which says what rights it needs.
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(ready(Err(cannot("make its tables"))))
+    }
+
+    /// What time it is for the database. All times in the tables go by its clock, which can be another one than that of this computer.
+    #[doc(hidden)]
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(ready(Ok(SystemTime::now())))
+    }
+
     /// Gives an open run up. Whoever works on it cannot save anything any more (R5). If this fails
     /// half way, it can be done again. [`again`](Store::again) does what is missing, too, and so does the first start in a later round.
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
@@ -1224,7 +1284,8 @@ pub trait Store: Send + Sync + 'static {
     /// once more. If the round is completed by then, another one would begin.
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
-    /// Lets the parts of an open run that were given up be taken again (R13).
+    /// Lets an open run go on that the engine has given up: parts whose processes vanished, one after the other, can be taken again (R13), and
+    /// [`max_starts`](crate::Job::max_starts) counts from now on (R37). What has gone wrong before that should be gone by then.
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Asks all starts that work on an open run now to stop, as with [`Job::stop_on`](crate::Job::stop_on) (R29). They
@@ -1360,6 +1421,7 @@ mod tests {
         let (query, all) = (RunQuery::new(), RunQuery::new);
         assert_eq!((query.of_job(), query.of_key()), (None, None));
         assert_eq!((query.idle_for(), query.ended_for()), (None, None));
+        assert_eq!(query.completed_for(), None);
         assert!(!query.is_open() && !query.is_unclean());
         assert_eq!(query.most(), 100);
 
@@ -1371,6 +1433,7 @@ mod tests {
         assert_eq!((idle.idle_for(), idle.is_open()), (Some(second), true));
         assert!(all().unclean().is_unclean());
         assert_eq!(all().ended_before(second).ended_for(), Some(second));
+        assert_eq!(all().completed_within(second).completed_for(), Some(second));
     }
 
     /// A newer version can write more into a note, and into the state of a run.

@@ -28,9 +28,9 @@ mod statements;
 use crate::progress::Times;
 use crate::shared::NoAnswer;
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
-    Reject, RejectInfo, Room, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
-    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, HUNDRED_YEARS, Opened,
+    Other, Reject, RejectInfo, Room, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
+    StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host,
     left_in_doubt, limited, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
@@ -967,6 +967,7 @@ fn run_info(row: &PgRow) -> Result<RunInfo> {
         at_work: count(row, 14)?,
         starts: count(row, 15)?,
         last_start: has_starts.then(|| start_info(row, 16)).transpose()?,
+        unblocked_at: time(row, 24)?,
     })
 }
 
@@ -1096,9 +1097,12 @@ impl Pg {
                 break (run, state, params, value);
             }
         };
-        let mut other = None;
+        let (mut other, mut totals) = (None, Totals::default());
         let state = match state.as_str() {
-            "completed" => RunState::Completed(json(value)?.unwrap_or_default()),
+            "completed" => {
+                totals = Self::totals(known, connection, run).await?;
+                RunState::Completed(json(value)?.unwrap_or_default())
+            }
             "abandoned" => RunState::Abandoned,
             "open" => {
                 let sql = if alone { ALONE } else { START };
@@ -1120,6 +1124,16 @@ impl Pg {
             state,
             params: serde_json::from_str(&params)?,
             other,
+            totals,
+        })
+    }
+
+    async fn totals(known: &Known, connection: &mut PgConnection, run: i64) -> Result<Totals> {
+        let query = sqlx::query(known.sql(&statements::totals())).bind(run);
+        let row = query.fetch_one(connection).await?;
+        Ok(Totals {
+            counts: counts(&row, 0)?,
+            left_out: count(&row, 4)?,
         })
     }
 
@@ -1204,19 +1218,20 @@ impl Pg {
         start: i64,
         ending: &Ending,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         // From here on nobody can split a step, so what is done stays all there is.
         let sql = "select r.state from batchwright_run r join batchwright_start b using (run)
             where r.run = $1 and b.start = $2 for no key update of r";
         let query = sqlx::query_scalar(known.sql(sql)).bind(run).bind(start);
         let state: Option<String> = query.fetch_optional(&mut *tx).await?;
+        let is_completed = matches!(ending, Ending::Completed(_));
         let (ending, failure) = match (ending, state.as_deref()) {
             (Ending::Completed(_), None) => {
                 let what = "the database does not know this start any more, so it has lost its last commits, probably in a \
                             failover";
                 return Err(Error::new(ErrorKind::Database, what).into());
             }
-            (_, None) => return Ok(vec![]),
+            (_, None) => return Ok(Finished::Ended),
             (Ending::Completed(_), Some("abandoned")) => {
                 return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
             }
@@ -1227,7 +1242,7 @@ impl Pg {
                 if state == "open" {
                     let undone = undone(tx, known, run, "", begun).await?;
                     if !undone.is_empty() {
-                        return Ok(undone);
+                        return Ok(Finished::Undone(undone));
                     }
                     let query = sqlx::query(known.sql(&statements::complete()));
                     let query = query.bind(run).bind(text(value));
@@ -1250,7 +1265,10 @@ impl Pg {
             .bind(ending)
             .bind(failure);
         query.execute(&mut *tx).await?;
-        Ok(vec![])
+        Ok(match is_completed {
+            true => Finished::Completed(Self::totals(known, tx, run).await?),
+            false => Finished::Ended,
+        })
     }
 
     async fn split_on(
@@ -1494,13 +1512,13 @@ impl Store for Pg {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         Box::pin(async move {
             let known = self.known().await?;
             let mut tx = self.begin_own(BEGIN).await?;
-            let undone = Self::finish_in(known, &mut tx, run, start, ending, begun);
-            let undone = undone.await;
-            tx.end(undone).await.map_err(of_the_engine)
+            let finished = Self::finish_in(known, &mut tx, run, start, ending, begun);
+            let finished = finished.await;
+            tx.end(finished).await.map_err(of_the_engine)
         })
     }
 
@@ -1820,6 +1838,17 @@ impl Store for Pg {
         errors::words(error)
     }
 
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(Pg::prepare(self))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(self.look("ask for the time", async move |_, connection| {
+            let now = sqlx::query(AssertSqlSafe(statements::now()));
+            time_of(&now.fetch_one(connection).await?, 0)
+        }))
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         let given_up = self.change_run("give up the run", (job, key), move |state| {
             if state == "completed" {
@@ -1904,7 +1933,9 @@ impl Store for Pg {
             let runs = runs
                 .bind(seconds(query.idle_for()))
                 .bind(seconds(query.ended_for()));
-            let runs = runs.bind(i64::from(query.most()));
+            let runs = runs
+                .bind(i64::from(query.most()))
+                .bind(seconds(query.completed_for()));
             let rows = runs.fetch_all(connection).await?;
             rows.iter().map(run_info).collect()
         }))
@@ -1916,6 +1947,7 @@ impl Store for Pg {
                 .bind(job)
                 .bind(key);
             let run = run.bind(None::<f64>).bind(None::<f64>).bind(1_i64);
+            let run = run.bind(None::<f64>);
             let row = run.fetch_optional(connection).await?;
             row.as_ref().map(run_info).transpose()
         }))

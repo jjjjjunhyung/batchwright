@@ -35,9 +35,10 @@
 
 use crate::step::INSIDE;
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Inside, Opened, Other, Reject,
-    RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host, is_inside, left_in_doubt,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Inside, Opened, Other,
+    Reject, RejectInfo, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo,
+    Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, host, is_inside,
+    left_in_doubt,
 };
 use crate::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
@@ -534,6 +535,10 @@ impl Tables {
             },
             params: found.params.get_or_insert_with(|| params.clone()).clone(),
             other: None,
+            totals: match &found.state {
+                State::Completed(_) => found.totals(),
+                _ => Totals::default(),
+            },
         };
         let mut alive = found.starts.iter().filter(|s| s.is_alive());
         if !found.is_open() || alive.any(|s| s.start == start) {
@@ -575,7 +580,7 @@ impl Tables {
         start: i64,
         ending: &Ending,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         let run = self.runs.get_mut(&run);
         let run = run.filter(|run| run.starts.iter().any(|s| s.start == start));
         let (name, failure) = match ending {
@@ -589,7 +594,7 @@ impl Tables {
                 let what = "the run does not know this start";
                 return Err(Error::new(ErrorKind::Database, what).into());
             }
-            (_, None) => return Ok(vec![]),
+            (_, None) => return Ok(Finished::Ended),
             (_, Some(run)) => run,
         };
         if let Ending::Completed(value) = ending {
@@ -601,7 +606,7 @@ impl Tables {
                 State::Open => {
                     let undone = run.undone("", begun);
                     if !undone.is_empty() {
-                        return Ok(undone);
+                        return Ok(Finished::Undone(undone));
                     }
                     run.end(State::Completed(value.clone()));
                 }
@@ -612,7 +617,10 @@ impl Tables {
             (start.ended, start.ending) = (Some(Moment::now()), Some(name));
             start.failure = failure;
         }
-        Ok(vec![])
+        Ok(match ending {
+            Ending::Completed(_) => Finished::Completed(run.totals()),
+            _ => Finished::Ended,
+        })
     }
 
     fn split(
@@ -879,6 +887,7 @@ impl Run {
             value,
             created_at: self.created.time,
             ended_at: self.ended.map(|ended| ended.time),
+            unblocked_at: self.unblocked.map(|unblocked| unblocked.time),
             last_start: last.map(|(_, start)| start.info()),
             at_work: starts().filter(|start| start.is_alive()).count() as u64,
             starts: self.starts.len() as u64,
@@ -910,23 +919,33 @@ impl Run {
         failed.count() as u64
     }
 
+    fn totals(&self) -> Totals {
+        Totals {
+            counts: self.counts(),
+            left_out: self.left_out(),
+        }
+    }
+
     /// Whether it is one of those that somebody asks for.
     fn is_like(&self, query: &RunQuery) -> bool {
         let is_idle = |time: Duration| {
-            let mut starts = self.starts.iter();
+            // One that was refused has not worked.
+            let mut starts = self.starts.iter().filter(|s| s.ending != Some("refused"));
             self.created.at.elapsed() >= time
                 && starts.all(|start| !start.is_alive() && start.silence() >= time)
         };
         let has_ended = |time: Duration| self.ended.is_some_and(|ended| ended.at.elapsed() > time);
-        let is_unclean = || {
-            let is_clean = self.rejects.is_empty() && self.left_out() == 0;
-            matches!(self.state, State::Completed(_)) && !is_clean
+        let is_completed = matches!(self.state, State::Completed(_));
+        let is_unclean = || is_completed && !(self.rejects.is_empty() && self.left_out() == 0);
+        let was_completed = |time: Duration| {
+            is_completed && self.ended.is_some_and(|ended| ended.at.elapsed() <= time)
         };
         query.of_job().is_none_or(|job| self.job == job)
             && query.of_key().is_none_or(|key| self.key == key)
             && (!query.is_open() || self.is_open())
             && query.idle_for().is_none_or(is_idle)
             && (!query.is_unclean() || is_unclean())
+            && query.completed_for().is_none_or(was_completed)
             && query.ended_for().is_none_or(has_ended)
     }
 
@@ -1074,7 +1093,7 @@ impl Store for Memory {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         self.with(move |tables| tables.finish(run, start, ending, begun))
     }
 
@@ -1259,6 +1278,11 @@ impl Store for Memory {
 
     fn cause(&self, _: &(dyn StdError + 'static)) -> Option<Cause> {
         None // It has no errors of its own.
+    }
+
+    /// There is nothing to make.
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(ready(Ok(())))
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {

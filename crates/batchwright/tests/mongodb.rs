@@ -15,7 +15,7 @@ use batchwright::store::{
 use batchwright::{BoxError, Cx, ErrorKind, Job, Part, Result, Times, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
-    Database, End, Line, Remote, assert_causes, new_name, run, server,
+    Database, End, Line, Remote, assert_causes, new_name, run, server, undone,
 };
 use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
@@ -393,10 +393,6 @@ impl Database for MongoDb {
         assert_eq!(older.expect("no version").modified_count, 1);
         let dropped = self.of("batchwright_work").drop().await;
         dropped.expect("the collection cannot be removed");
-    }
-
-    async fn prepare(store: &Mongo) -> Result<(), batchwright::Error> {
-        store.prepare().await
     }
 
     async fn set_state(&self, run: i64, state: &'static str) {
@@ -1540,7 +1536,7 @@ fn r4_a_step_under_two_names_is_not_done() {
             let completes = other.finish(its.run, its.start, &completed, &[]);
             let completes = async {
                 let left = timeout(SOON, completes).await.expect("no end");
-                left.expect("no answer")
+                undone(left.expect("no answer"))
             };
             let goes_on = async {
                 if meanwhile {
@@ -1572,7 +1568,7 @@ fn r4_a_new_primary_hides_no_step_from_whoever_completes_the_run() {
         steps.insert_one(begun).await.expect("no step");
         let completed = Ending::Completed(Value::Null);
         let left = far.finish(its.run, its.start, &completed, &[]).await;
-        assert_eq!(left.expect("no answer"), ["a"]);
+        assert_eq!(undone(left.expect("no answer")), ["a"]);
     });
 }
 
@@ -1625,7 +1621,7 @@ fn r4_what_is_not_sure_completes_no_run() {
         saved.expect("the owner can save");
         let completed = Ending::Completed(Value::Null);
         let left = far.finish(at.run, start, &completed, &[]).await;
-        assert_eq!(left.expect("no answer"), ["step"]);
+        assert_eq!(undone(left.expect("no answer")), ["step"]);
     });
 }
 
@@ -2035,7 +2031,7 @@ fn r29_a_late_call_does_not_take_the_wish_to_stop_away() {
             assert!(beat.stop, "it does not hear of the wish");
             let ended = Ending::Completed(Value::Null);
             let left = near.finish(run, start, &ended, &[]).await;
-            assert_eq!(left.expect("no answer"), [""; 0]);
+            assert_eq!(undone(left.expect("no answer")), [""; 0]);
             near.delete(Duration::ZERO).await.expect("no answer");
         }
     });
@@ -2224,7 +2220,7 @@ fn r29_a_start_that_writes_itself_down_twice_hears_of_the_wish_to_stop() {
                 if is_replaced {
                     let run = open(&near, other).await.run;
                     let ended = near.finish(run, other, &Ending::Stopped(None), &[]).await;
-                    assert_eq!(ended.expect("no answer"), [""; 0]);
+                    assert_eq!(undone(ended.expect("no answer")), [""; 0]);
                 }
                 assert_eq!(open(&near, start).await.other, None, "{key}");
                 let beat = near.beat(start, LONG, &[]).await.expect("no answer");
@@ -2778,8 +2774,8 @@ async fn completed(db: &MongoDb) -> Mongo {
     let saved = save_and(db, &store, &mut claim, number(), true).await;
     saved.expect("the owner can save");
     let ending = Ending::Completed(Value::Null);
-    let undone = store.finish(at.run, start, &ending, &[]).await;
-    assert_eq!(undone.expect("the run can be completed"), [""; 0]);
+    let left = store.finish(at.run, start, &ending, &[]).await;
+    assert_eq!(undone(left.expect("the run can be completed")), [""; 0]);
     store
 }
 
@@ -2895,7 +2891,7 @@ fn r5_a_call_begins_one_round() {
                 if opened.state == RunState::Open {
                     let ending = Ending::Completed(Value::Null);
                     let left = near.finish(opened.run, start, &ending, &[]).await;
-                    assert_eq!(left.expect("no answer"), [""; 0]);
+                    assert_eq!(undone(left.expect("no answer")), [""; 0]);
                 }
             };
             complete().await;
@@ -3095,7 +3091,7 @@ fn r5_nobody_takes_a_round_away_that_somebody_else_has_begun() {
                 let run = opened.await.expect("no run").run;
                 let ending = Ending::Completed(Value::Null);
                 let left = near.finish(run, start, &ending, &[]).await;
-                assert_eq!(left.expect("no answer"), [""; 0]);
+                assert_eq!(undone(left.expect("no answer")), [""; 0]);
                 run
             };
             let delete = async |round: i32| {
@@ -3173,7 +3169,7 @@ fn r5_a_run_that_two_have_begun_anew_is_open() {
                 let run = opened.await.expect("no run").run;
                 let ending = Ending::Completed(Value::Null);
                 let left = near.finish(run, start, &ending, &[]).await;
-                assert_eq!(left.expect("no answer"), [""; 0]);
+                assert_eq!(undone(left.expect("no answer")), [""; 0]);
             };
             let delete = async |round: i32| {
                 let old = doc! { "key": &key, "state": "completed", "round": { "$lte": round } };
@@ -3812,7 +3808,7 @@ fn r11_a_split_that_comes_after_the_next_owner_is_for_nobody() {
             assert_eq!(taken.expect("no answer"), Take::NotSplit);
             let end = Ending::Completed(Value::Null);
             let left = near.finish(at.run, next, &end, &[]).await;
-            assert_eq!(left.expect("the start cannot end"), [""; 0]);
+            assert_eq!(undone(left.expect("the start cannot end")), [""; 0]);
         });
     }
 }
@@ -4237,8 +4233,8 @@ fn r7_no_lease_is_left_of_a_completed_run() {
         for call in 1..=2 {
             leases.insert_one(&left).await.expect("it is not back");
             let end = Ending::Completed(json!(1));
-            let undone = store.finish(at.run, start, &end, &[]).await;
-            assert_eq!(undone.expect("the run is not completed"), [""; 0]);
+            let left = store.finish(at.run, start, &end, &[]).await;
+            assert_eq!(undone(left.expect("the run is not completed")), [""; 0]);
             let left = leases.count_documents(doc! {}).await.expect("no answer");
             assert_eq!(left, 0, "after {call} calls");
         }

@@ -3,7 +3,7 @@
 
 use batchwright::memory::{Memory, MemoryTx};
 use batchwright::store::{RunQuery, Store};
-use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, bad, not_sent};
+use batchwright::{Cx, Doubt, ErrorKind, Job, Part, Result, bad, not_sent};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
 use batchwright_testkit::random::{self, Setting};
@@ -72,10 +72,6 @@ impl Database for InMemory {
 
     async fn make_older(&self) {
         unreachable!("there is only one version")
-    }
-
-    async fn prepare(_: &Memory) -> Result<(), Error> {
-        unreachable!("there is nothing to make")
     }
 
     async fn set_state(&self, _: i64, _: &'static str) {

@@ -494,6 +494,25 @@ const TOTALS: &str = "(
     select count(*)::int as left_out from batchwright_step where run = {run} and failure is not null and {unknown}
 ) as ended";
 
+/// The numbers of the run `r`, from its own row or from [`TOTALS`].
+const ITS_TOTALS: &str = "coalesce(r.read, done.read), coalesce(r.written, done.written), coalesce(r.rejected, aside.rejected),
+    coalesce(r.in_doubt, aside.in_doubt), coalesce(r.left_out, ended.left_out)::bigint";
+
+/// For the run `r`. One that is completed has its numbers, unless an older version has done that.
+fn totals_of_r() -> String {
+    TOTALS
+        .replace("{run}", "r.run")
+        .replace("{unknown}", "r.rejected is null")
+}
+
+/// What was done in the run $1, and what was left out in it.
+pub(crate) fn totals() -> String {
+    let totals = totals_of_r();
+    format!(
+        "select {ITS_TOTALS} from batchwright_run r cross join lateral {totals} where r.run = $1"
+    )
+}
+
 /// Marks the run $1 as completed, with the value $2.
 pub(crate) fn complete() -> String {
     let totals = TOTALS.replace("{run}", "$1").replace("{unknown}", "true");
@@ -506,14 +525,14 @@ pub(crate) fn complete() -> String {
 
 /// The runs that are like this. What is asked for is in the text, because one statement for all questions would be as slow as the
 /// slowest of them. $1 is the job, $2 the key, $3 for how many seconds nobody may have worked on it, $4 how many seconds ago it has to
-/// have ended, and $5 how many there are at most.
+/// have ended, $5 how many there are at most, and $6 how many seconds ago it can have been completed at most.
 pub(crate) fn runs(query: &RunQuery) -> String {
     let (is_alive, state) = (is_alive!(), query.is_open().then_some("state = 'open'"));
-    // It is as old as its last sign of life, and one that nobody has started is as old as the run.
+    // It is as old as its last sign of life, and one that nobody has started is as old as the run. A start that was refused has not worked.
     let idle = query.idle_for().map(|_| {
         concat!(
             "created_at <= clock_timestamp() - make_interval(secs => $3) and not exists (
-                select from batchwright_start b where b.run = r.run
+                select from batchwright_start b where b.run = r.run and b.ending is distinct from 'refused'
                     and (",
             is_alive!(),
             " or greatest(b.seen_at, b.ended_at) > clock_timestamp() - make_interval(secs => $3))
@@ -531,6 +550,9 @@ pub(crate) fn runs(query: &RunQuery) -> String {
         state,
         idle,
         query.is_unclean().then_some(unclean),
+        query.completed_for().map(
+            |_| "state = 'completed' and ended_at >= clock_timestamp() - make_interval(secs => $6)",
+        ),
         query
             .ended_for()
             .map(|_| "ended_at < clock_timestamp() - make_interval(secs => $4)"),
@@ -552,16 +574,20 @@ fn with_details(these: &str, order: &str, is_alive: &str) -> String {
         "s.began_at",
         "s.seen_at",
         "s.ended_at",
+        "r.unblocked_at",
     ];
-    let [created, ended, start_began, start_seen, start_ended] = times.map(micros);
-    let totals = TOTALS
-        .replace("{run}", "r.run")
-        .replace("{unknown}", "r.rejected is null");
+    let [
+        created,
+        ended,
+        start_began,
+        start_seen,
+        start_ended,
+        unblocked,
+    ] = times.map(micros);
+    let totals = totals_of_r();
     format!(
-        "select r.run, r.job, r.key, r.round, r.state, r.params::text, r.value::text, {created}, {ended},
-            coalesce(r.read, done.read), coalesce(r.written, done.written), coalesce(r.rejected, aside.rejected),
-            coalesce(r.in_doubt, aside.in_doubt), coalesce(r.left_out, ended.left_out)::bigint, a.at_work, a.starts,
-            s.start, s.host, {start_began}, {start_seen}, {start_ended}, s.is_alive, s.ending, s.failure
+        "select r.run, r.job, r.key, r.round, r.state, r.params::text, r.value::text, {created}, {ended}, {ITS_TOTALS}, a.at_work, a.starts,
+            s.start, s.host, {start_began}, {start_seen}, {start_ended}, s.is_alive, s.ending, s.failure, {unblocked}
         from (select * from batchwright_run r where {these} order by {order} limit $5) as r
         cross join lateral (
             select count(*) as starts, count(*) filter (where {is_alive}) as at_work from batchwright_start b where b.run = r.run
@@ -616,6 +642,11 @@ on conflict (start, step) do update set seen_at = excluded.seen_at, ended_at = e
     failure = excluded.failure, parts = excluded.parts, read = excluded.read, written = excluded.written, rejected = excluded.rejected,
     in_doubt = excluded.in_doubt, chunks = excluded.chunks, tries = excluded.tries, read_ms = excluded.read_ms,
     work_ms = excluded.work_ms, write_ms = excluded.write_ms, save_ms = excluded.save_ms, wait_ms = excluded.wait_ms";
+
+/// What time it is for the server.
+pub(crate) fn now() -> String {
+    format!("select {}", micros("clock_timestamp()"))
+}
 
 /// The steps of the run $1. A part is given up if its owners vanished $2 times.
 pub(crate) fn steps() -> String {

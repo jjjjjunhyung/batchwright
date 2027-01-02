@@ -44,17 +44,17 @@
 //! What an operator does goes through [`Store`]: `sim.abandon("import", "1").await`.
 
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, Opened, Other, Reject, RejectInfo,
-    Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, StepInfo, Store,
-    TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, causes, failed_call, is_inside,
-    left_in_doubt, unknown_state,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, Opened, Other, Reject,
+    RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
+    StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo, causes,
+    failed_call, is_inside, left_in_doubt, unknown_state,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Display};
-use std::future::pending;
+use std::future::{pending, ready};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
@@ -167,8 +167,8 @@ pub struct Run {
     pub value: Option<Value>,
     pub created_at: Duration,
     pub ended_at: Option<Duration>,
-    /// The counts and how many steps were left out, once it is completed.
-    pub totals: Option<(Counts, u64)>,
+    /// What was done in it and left out, once it is completed.
+    pub totals: Option<Totals>,
     pub unblocked_at: Option<Duration>,
 }
 
@@ -975,7 +975,7 @@ impl Tables {
 
     /// The counts of a run, and how many of its steps were left out. Those that have set something aside inside of a part are not in the
     /// counts of the step at the top if the job goes on without that one.
-    fn totals(&self, run: i64) -> (Counts, u64) {
+    fn totals(&self, run: i64) -> Totals {
         let mut counts = Counts::default();
         let at_the_top = self
             .parts
@@ -986,7 +986,16 @@ impl Tables {
         counts.in_doubt = rejects().filter(|r| r.kind == "doubt").count() as u64;
         counts.rejected = rejects().count() as u64 - counts.in_doubt;
         let steps = self.steps.iter().filter(|s| s.run == run);
-        (counts, steps.filter(|s| s.failure.is_some()).count() as u64)
+        let left_out = steps.filter(|s| s.failure.is_some()).count() as u64;
+        Totals { counts, left_out }
+    }
+
+    /// The same for one that is completed. It has its numbers, unless an older version has done that.
+    fn totals_of(&self, run: i64) -> Totals {
+        let run = self.runs.iter().find(|r| r.run == run);
+        run.map_or_else(Totals::default, |run| {
+            run.totals.unwrap_or_else(|| self.totals(run.run))
+        })
     }
 
     /// Whether the run knows a step by one of its older names (R8).
@@ -1377,7 +1386,12 @@ impl State {
                 },
                 params: run.params.get_or_insert_with(|| kept(params)).clone(),
                 other: None,
+                totals: Totals::default(),
             };
+            if let RunState::Completed(_) = opened.state {
+                let totals = tables.totals_of(opened.run);
+                return Ok(Opened { totals, ..opened });
+            }
             let is_at_work =
                 |s: &&Start| s.run == opened.run && s.ended_at.is_none() && s.until >= now;
             let mut at_work = tables.starts.iter().filter(is_at_work);
@@ -1429,7 +1443,7 @@ impl State {
         start: i64,
         ending: &Ending,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         let now = self.now();
         let (name, failure) = match ending {
             Ending::Completed(_) | Ending::AlreadyCompleted => ("completed", None),
@@ -1446,14 +1460,14 @@ impl State {
                 let what = "the run does not know this start";
                 Err(Error::new(ErrorKind::Database, what))?;
             }
-            _ if !known => return Ok(vec![]),
+            _ if !known => return Ok(Finished::Ended),
             (Ending::Completed(_), Some("abandoned")) => {
                 Err(Error::new(ErrorKind::Abandoned, "the run was given up"))?;
             }
             (Ending::Completed(_), Some("open")) => {
                 let undone = self.tables.undone_or_gone(run, "", begun);
                 if !undone.is_empty() {
-                    return Ok(undone);
+                    return Ok(Finished::Undone(undone));
                 }
             }
             (Ending::Completed(_), Some(other)) if other != "completed" => {
@@ -1479,7 +1493,10 @@ impl State {
                 start.failure = failure;
             }
         });
-        Ok(vec![])
+        Ok(match ending {
+            Ending::Completed(_) => Finished::Completed(self.tables.totals_of(run)),
+            _ => Finished::Ended,
+        })
     }
 
     fn unfinished(&self, run: i64, within: &str, begun: &[String]) -> Vec<Unfinished> {
@@ -1891,7 +1908,9 @@ impl State {
     fn is_like(&self, run: &Run, query: &RunQuery) -> bool {
         let now = self.now();
         let is_idle = |time: Duration| {
-            let mut starts = self.tables.starts.iter().filter(|s| s.run == run.run);
+            // One that was refused has not worked.
+            let has_worked = |s: &&Start| s.run == run.run && s.ending != Some("refused");
+            let mut starts = self.tables.starts.iter().filter(has_worked);
             let is_over = |since: Duration| now.saturating_sub(since) >= time;
             is_over(run.created_at)
                 && starts.all(|s| {
@@ -1901,8 +1920,9 @@ impl State {
         };
         let has_ended =
             |time: Duration| run.ended_at.is_some_and(|at| now.saturating_sub(at) > time);
+        let was_completed = |time: Duration| run.state == "completed" && !has_ended(time);
         let is_unclean = || {
-            let (counts, left_out) = run.totals.unwrap_or_else(|| self.tables.totals(run.run));
+            let Totals { counts, left_out } = self.tables.totals_of(run.run);
             run.state == "completed" && counts.rejected + counts.in_doubt + left_out > 0
         };
         query.of_job().is_none_or(|job| run.job == job)
@@ -1910,16 +1930,18 @@ impl State {
             && (!query.is_open() || run.state == "open")
             && query.idle_for().is_none_or(is_idle)
             && (!query.is_unclean() || is_unclean())
+            && query.completed_for().is_none_or(was_completed)
             && query.ended_for().is_none_or(has_ended)
     }
 
     fn run_info(&self, r: &Run) -> RunInfo {
-        let (counts, left_out) = r.totals.unwrap_or_else(|| self.tables.totals(r.run));
+        let Totals { counts, left_out } = self.tables.totals_of(r.run);
         let mut info = RunInfo::default();
         (info.run, info.round) = (r.run, r.round);
         (info.job, info.key, info.state) = (r.job.clone(), r.key.clone(), r.state.into());
         (info.params, info.value) = (r.params.clone(), r.value.clone());
         (info.created_at, info.ended_at) = (time(r.created_at), r.ended_at.map(time));
+        info.unblocked_at = r.unblocked_at.map(time);
         (info.counts, info.left_out) = (counts, left_out);
         let starts = self.tables.starts.iter().filter(|s| s.run == r.run);
         let starts: Vec<_> = starts.map(|s| self.start_info(s)).collect();
@@ -2120,10 +2142,10 @@ impl Store for Sim {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
-        let show = |_: &mut _, undone: &Vec<String>| match undone.is_empty() {
-            true => "ok".into(),
-            false => format!("not done: {undone:?}"),
+    ) -> Fut<'a, Result<Finished>> {
+        let show = |_: &mut _, finished: &Finished| match finished {
+            Finished::Ended | Finished::Completed(_) => "ok".into(),
+            Finished::Undone(undone) => format!("not done: {undone:?}"),
         };
         let finish = move |s: &mut State| s.finish(run, start, ending, begun);
         Box::pin(self.call(format!("finish: {ending:?}"), finish, show))
@@ -2383,6 +2405,14 @@ impl Store for Sim {
     fn cause(&self, error: &(dyn StdError + 'static)) -> Option<Cause> {
         let own = causes(error).find_map(|e| e.downcast_ref::<SimError>());
         own.map(|e| e.cause)
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(ready(Sim::prepare(self)))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Box::pin(ready(Ok(time(self.state().now()))))
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {

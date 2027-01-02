@@ -1,8 +1,8 @@
 //! The checks of `batchwright_testkit::conformance` on the database in memory. What it does in
 //! other ways than the real ones would not be found by the tests that use it.
 
+use batchwright::Result;
 use batchwright::store::Counts;
-use batchwright::{Error, Result};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::Database;
 use batchwright_testkit::process::Process;
@@ -58,12 +58,12 @@ impl Database for Memory {
                 .runs()
                 .iter()
                 .map(|r| {
-                    let counts = |one: fn(&Counts) -> u64| r.totals.map(|(counts, _)| one(&counts));
+                    let counts = |one: fn(&Counts) -> u64| r.totals.map(|its| one(&its.counts));
                     json!({
                         "run": r.run, "key": r.key, "state": r.state, "unblocked_at": r.unblocked_at.map(|at| at.as_secs_f64()),
                         "read": counts(|its| its.read), "written": counts(|its| its.written),
                         "rejected": counts(|its| its.rejected), "in_doubt": counts(|its| its.in_doubt),
-                        "left_out": r.totals.map(|(_, left_out)| left_out),
+                        "left_out": r.totals.map(|its| its.left_out),
                     })
                 })
                 .collect(),
@@ -108,10 +108,6 @@ impl Database for Memory {
 
     async fn make_older(&self) {
         self.0.make_older();
-    }
-
-    async fn prepare(store: &Process) -> Result<(), Error> {
-        store.sim().prepare()
     }
 
     async fn set_state(&self, run: i64, state: &'static str) {

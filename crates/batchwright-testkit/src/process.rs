@@ -105,8 +105,8 @@
 
 use crate::sim::{Flight, Sim, SimError, SimTx};
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
     failed_call,
 };
 use batchwright::{BoxError, Cx, Error, Job, Report, Result, Source, pages};
@@ -118,7 +118,7 @@ use std::fmt::{self, Debug};
 use std::future::{pending, poll_fn};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::ready;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, watch};
 use tokio::time::sleep;
 
@@ -631,7 +631,7 @@ impl Store for Process {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         let finish = move |sim: Sim| async move { sim.finish(run, start, ending, begun).await };
         Box::pin(self.call("finish", finish))
     }
@@ -831,6 +831,14 @@ impl Store for Process {
         self.sim.cause(error)
     }
 
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Store::prepare(&self.sim)
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        Store::now(&self.sim)
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         let abandon = move |sim: Sim| async move { sim.abandon(job, key).await };
         Box::pin(self.operate("abandon", abandon))
@@ -865,16 +873,19 @@ impl Store for Process {
         Store::runs(&self.sim, query)
     }
 
+    // A start with `max_starts` asks for this and the next two as well, and one that finds the run completed for the steps.
+
     fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
-        Store::find(&self.sim, job, key)
+        let find = move |sim: Sim| async move { Store::find(&sim, job, key).await };
+        Box::pin(self.operate("find", find))
     }
 
     fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
-        Store::starts(&self.sim, run, limit)
+        let starts = move |sim: Sim| async move { Store::starts(&sim, run, limit).await };
+        Box::pin(self.operate("starts", starts))
     }
 
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>> {
-        // A start that finds the run completed asks for them as well.
         let steps = move |sim: Sim| async move { Store::steps(&sim, run).await };
         Box::pin(self.operate("steps", steps))
     }

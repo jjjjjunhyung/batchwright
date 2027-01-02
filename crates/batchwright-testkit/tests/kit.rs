@@ -5,6 +5,7 @@ use batchwright::Result;
 use batchwright::store::{
     Cause, Claim, CommitError, Ending, RunState, Save, Settled, StepId, Store, Take,
 };
+use batchwright_testkit::conformance::undone;
 use batchwright_testkit::explore::{Case, Explorer, Found};
 use batchwright_testkit::process::{Fault, Process};
 use batchwright_testkit::sim::{Sim, SimTx};
@@ -546,11 +547,11 @@ async fn copy(p: Process, engine: Engine) -> Result<()> {
     let finished = insist(&p, async || p.finish(run, start, &ending, &begun).await).await;
     // Also if others have completed the run, because this start has a row if the answer to an
     // earlier call of `open` was lost. If not, the run does not know it.
-    let undone = match finished {
+    let left = match finished {
         Err(_) if opened.state != RunState::Open => vec![],
-        finished => finished?,
+        finished => undone(finished?),
     };
-    if !undone.is_empty() && engine != Engine::IgnoresUndone {
+    if !left.is_empty() && engine != Engine::IgnoresUndone {
         Err("the run is not done")?;
     }
     Ok(())

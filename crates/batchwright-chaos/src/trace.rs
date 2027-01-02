@@ -2,8 +2,8 @@
 
 use batchwright::Result;
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
 };
 use batchwright::{BoxError, Error};
 use serde_json::Value;
@@ -127,7 +127,7 @@ impl<S: Store> Store for Traced<S> {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         let what = format!("{ending:?} after {begun:?}");
         traced("finish", what, self.0.finish(run, start, ending, begun))
     }
@@ -297,6 +297,14 @@ impl<S: Store> Store for Traced<S> {
 
     fn words(&self, error: &(dyn StdError + 'static)) -> Option<String> {
         self.0.words(error)
+    }
+
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        self.0.prepare()
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        self.0.now()
     }
 
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {

@@ -14,6 +14,7 @@ use batchwright::{Cx, Doubt, Error, ErrorKind, Job, Part, Result, Times, pages};
 use batchwright_testkit::conformance;
 use batchwright_testkit::conformance::{
     Database, Line, Remote, assert_causes, assert_seen_through, new_name, run, run_for, server,
+    undone,
 };
 use batchwright_testkit::random::{self, Setting};
 use batchwright_testkit::records::records;
@@ -219,10 +220,6 @@ impl Database for Postgres {
     async fn make_older(&self) {
         self.set_version(None).await;
         self.run(include_str!("tables-2.sql")).await;
-    }
-
-    async fn prepare(store: &Pg) -> Result<(), Error> {
-        store.prepare().await
     }
 
     async fn set_state(&self, run: i64, state: &'static str) {
@@ -786,7 +783,7 @@ async fn whole_start(store: &Pg, key: &str) -> Result<()> {
         store.note(run, start, &[work(step)]).await?;
     }
     let ending = Ending::Completed(Value::Null);
-    let left = store.finish(run, start, &ending, &[]).await?;
+    let left = undone(store.finish(run, start, &ending, &[]).await?);
     assert_eq!(left, [""; 0]);
     Ok(())
 }
@@ -1897,8 +1894,8 @@ fn r5_a_start_makes_a_run_that_was_deleted_just_now() {
         for (first, late, alone) in [(1, 2, false), (3, 4, true)] {
             let old = open(&store, first, false).await.run;
             let ending = Ending::Completed(Value::Null);
-            let undone = store.finish(old, first, &ending, &[]).await;
-            assert_eq!(undone.expect("no answer"), [""; 0]);
+            let left = store.finish(old, first, &ending, &[]).await;
+            assert_eq!(undone(left.expect("no answer")), [""; 0]);
             let (pool, line) = db.line_of(PgPoolOptions::new(), "params::text");
             let slow = Pg::new(pool);
             line.hold();

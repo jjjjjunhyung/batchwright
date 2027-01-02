@@ -63,10 +63,10 @@ mod errors;
 
 use crate::progress::Times;
 use crate::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Fut, HUNDRED_YEARS, Opened, Other,
-    Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId,
-    StepInfo, Store, TAKEN_OUT, Take, Unfinished, VANISHED_LIMIT, Work, WorkInfo, check_note, host,
-    left_in_doubt, limited, unknown_state,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Fut, HUNDRED_YEARS, Opened,
+    Other, Reject, RejectInfo, Room, Rooms, RunInfo, RunQuery, RunState, Save, Settled, StartInfo,
+    StepId, StepInfo, Store, TAKEN_OUT, Take, Totals, Unfinished, VANISHED_LIMIT, Work, WorkInfo,
+    check_note, host, left_in_doubt, limited, unknown_state,
 };
 use crate::{BoxError, Error, ErrorKind, Result};
 pub use documents::{DocumentKey, Documents, DocumentsReader, documents};
@@ -336,13 +336,6 @@ impl MongoTx {
             lock(&self.sessions).has_ended(self.turn, session);
         }
     }
-}
-
-/// What was done in a run, and what was left out in it.
-#[derive(Default)]
-struct Totals {
-    counts: Counts,
-    left_out: u64,
 }
 
 /// What has become of an open round.
@@ -1743,6 +1736,16 @@ impl Mongo {
         Ok(all)
     }
 
+    /// The same for one that is completed. It has its numbers, unless an older version has done that.
+    async fn totals_of(&self, session: &mut ClientSession, run: &Document) -> Result<Totals> {
+        if let Some(totals) = own_totals(run)? {
+            return Ok(totals);
+        }
+        let sure = ReadConcern::majority();
+        let totals = self.totals(session, sure, &[run.get_i64("_id")?]).await?;
+        Ok(totals.into_values().next().unwrap_or_default())
+    }
+
     /// The runs that come out of these stages, with their starts and what was done in them.
     async fn with_details(&self, stages: Vec<Document>) -> Result<Vec<RunInfo>> {
         let runs = self.of("run").aggregate(stages).await?;
@@ -1788,10 +1791,7 @@ impl Mongo {
             let mut info = run_info(run)?;
             let Totals { counts, left_out } = match totals.remove(&info.run) {
                 Some(totals) => totals,
-                None => Totals {
-                    counts: counts(run)?,
-                    left_out: run.get_i64("left_out")?.try_into()?,
-                },
+                None => own_totals(run)?.unwrap_or_default(),
             };
             (info.counts, info.left_out) = (counts, left_out);
             let is_its = |row: &&Document, name| row.get_i64(name).is_ok_and(|run| run == info.run);
@@ -1813,16 +1813,16 @@ impl Mongo {
         run: i64,
         value: &Value,
         begun: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Finished> {
         let runs = self.of("run");
-        loop {
+        let totals = loop {
             // Only what is sure, because a failover could come before the run is completed. It can also come between two of these
             // reads, and then a step could be missing that is counted here. But in a session none is older than the one before.
             let found = runs.find_one(doc! { "_id": run });
             let found = found.session(&mut *session).await?;
             let found = found.unwrap_or_default();
             match found.get_str("state") {
-                Ok("completed") => break,
+                Ok("completed") => break self.totals_of(session, &found).await?,
                 Ok("open") => {}
                 Ok("abandoned") | Err(_) => {
                     return Err(Error::new(ErrorKind::Abandoned, "the run was given up").into());
@@ -1832,10 +1832,11 @@ impl Mongo {
             let sure = ReadConcern::majority();
             let undone = self.undone(session, sure.clone(), run, "", begun).await?;
             if !undone.is_empty() {
-                return Ok(undone);
+                return Ok(Finished::Undone(undone));
             }
             let totals = self.totals(session, sure, &[run]).await?;
-            let Totals { counts, left_out } = totals.into_values().next().unwrap_or_default();
+            let totals = totals.into_values().next().unwrap_or_default();
+            let Totals { counts, left_out } = totals;
             // Does not match if there was a split since then.
             let as_found =
                 doc! { "_id": run, "state": "open", "steps": found.get_i64("steps").unwrap_or(0) };
@@ -1845,12 +1846,12 @@ impl Mongo {
                 "left_out": number(left_out)?,
             } }];
             if runs.update_one(as_found, done).await?.matched_count == 1 {
-                break;
+                break totals;
             }
-        }
+        };
         // Those of parts whose last owner did not come to it. Whoever has completed the run may not have come to this either.
         self.of("lease").delete_many(doc! { "run": run }).await?;
-        Ok(vec![])
+        Ok(Finished::Completed(totals))
     }
 
     async fn take_part(
@@ -2240,6 +2241,17 @@ fn counts(row: &Document) -> Result<Counts> {
     })
 }
 
+/// What was done in a run, if that is in its own row: once it is completed, unless an older version has done that.
+fn own_totals(run: &Document) -> Result<Option<Totals>> {
+    if !run.contains_key("rejected") {
+        return Ok(None);
+    }
+    Ok(Some(Totals {
+        counts: counts(run)?,
+        left_out: run.get_i64("left_out")?.try_into()?,
+    }))
+}
+
 /// A time as BSON has it.
 fn millis(time: Duration) -> Result<i64> {
     Ok(i64::try_from(time.as_millis())?)
@@ -2339,9 +2351,13 @@ impl Store for Mongo {
                 runs.update_one(doc! { "_id": number, "params": null }, first)
                     .await?;
             };
-            let mut other = None;
+            let (mut other, mut totals) = (None, Totals::default());
             let state = match run.get_str("state")? {
-                "completed" => RunState::Completed(json(&run, "value")?.unwrap_or_default()),
+                "completed" => {
+                    let mut session = self.client.start_session().await?;
+                    totals = self.totals_of(&mut session, &run).await?;
+                    RunState::Completed(json(&run, "value")?.unwrap_or_default())
+                }
                 "abandoned" => RunState::Abandoned,
                 "open" => {
                     // Nobody works in a round as long as an earlier one that was given up has an owner.
@@ -2359,6 +2375,7 @@ impl Store for Mongo {
                 state,
                 params: json(&run, "params")?.unwrap_or_default(),
                 other,
+                totals,
             })
         })
     }
@@ -2369,7 +2386,7 @@ impl Store for Mongo {
         start: i64,
         ending: &'a Ending,
         begun: &'a [String],
-    ) -> Fut<'a, Result<Vec<String>>> {
+    ) -> Fut<'a, Result<Finished>> {
         Box::pin(async move {
             let mut session = self.client.start_session().await?;
             // Written and not only read. Whatever is read after this in the session is not older.
@@ -2379,16 +2396,17 @@ impl Store for Mongo {
                 vec![doc! { "$set": { "seen_at": "$$NOW" } }],
             );
             let known = known.session(&mut session).await?.matched_count == 1;
+            let mut finished = Finished::Ended;
             let (ending, failure) = match ending {
                 Ending::Completed(_) if !known => {
                     let what = "the database does not know this start any more, so it has lost its last commits";
                     return Err(Error::new(ErrorKind::Database, what).into());
                 }
-                _ if !known => return Ok(vec![]),
+                _ if !known => return Ok(finished),
                 Ending::Completed(value) => {
-                    let undone = self.complete(&mut session, run, value, begun).await?;
-                    if !undone.is_empty() {
-                        return Ok(undone);
+                    finished = self.complete(&mut session, run, value, begun).await?;
+                    if let Finished::Undone(_) = finished {
+                        return Ok(finished);
                     }
                     ("completed", None)
                 }
@@ -2407,7 +2425,7 @@ impl Store for Mongo {
             let _ = self.end_unsure(|its| its.start == start).await;
             let mine = doc! { "run": run, "start": start, "owner": { "$ne": 0_i64 } };
             self.of("lease").update_many(mine, nobody()).await?;
-            Ok(vec![])
+            Ok(finished)
         })
     }
 
@@ -2904,6 +2922,19 @@ impl Store for Mongo {
         errors::words(error)
     }
 
+    fn prepare(&self) -> Fut<'_, Result<(), Error>> {
+        Box::pin(Mongo::prepare(self))
+    }
+
+    fn now(&self) -> Fut<'_, Result<SystemTime, Error>> {
+        let now = async {
+            let admin = self.client.database("admin");
+            let hello = admin.run_command(doc! { "hello": 1 });
+            time(&hello.selection_criteria(primary()).await?, "localTime")
+        };
+        Box::pin(async { limited(now).await.map_err(|e| error("ask for the time", e)) })
+    }
+
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>> {
         Box::pin(async move {
             let abandoned = async {
@@ -3081,6 +3112,10 @@ impl Store for Mongo {
             if query.is_unclean() {
                 these.push(doc! { "state": "completed" });
             }
+            if let Some(time) = query.completed_for() {
+                let after = doc! { "$gte": ["$ended_at", ago(time)?] };
+                these.push(doc! { "state": "completed", "$expr": after });
+            }
             if let Some(ended) = query.ended_for() {
                 let before = doc! { "$lt": ["$ended_at", ago(ended)?] };
                 these.push(doc! { "ended_at": { "$ne": null }, "$expr": before });
@@ -3099,9 +3134,11 @@ impl Store for Mongo {
                 } }
             };
             if let Some(idle) = query.idle_for() {
-                // A run is as old as its last sign of life, and one that nobody has started is as old as itself.
+                // A run is as old as its last sign of life, and one that nobody has started is as old as itself. A start that was refused
+                // has not worked.
                 let seen = doc! { "$gt": [{ "$max": ["$seen_at", "$ended_at"] }, ago(idle)?] };
-                let is_busy = doc! { "$expr": { "$or": [is_alive(), seen] } };
+                let is_busy =
+                    doc! { "ending": { "$ne": "refused" }, "$expr": { "$or": [is_alive(), seen] } };
                 stages.push(first("batchwright_start", is_busy, "busy"));
                 stages.push(doc! { "$match": { "busy": [] } });
             }
@@ -3326,6 +3363,7 @@ fn run_info(run: &Document) -> Result<RunInfo> {
         value: json(run, "value")?,
         created_at: time(run, "created_at")?,
         ended_at: time(run, "ended_at").ok(),
+        unblocked_at: time(run, "unblocked_at").ok(),
         ..RunInfo::default()
     })
 }

@@ -80,12 +80,14 @@ pub mod mongodb;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod progress;
+mod report;
 mod shared;
 mod signals;
 mod source;
 mod step;
 mod steps;
 pub mod store;
+mod words;
 
 /// Whether the driver of one of the databases says that its error passes (R19). A function can use both, and only one of them
 /// keeps the history.
@@ -113,9 +115,10 @@ pub use files::lines::{LinePosition, Lines, LinesReader, lines};
 pub use files::many::{Files, FilesPosition, FilesReader, files};
 pub use files::packed::PackedFile;
 pub use files::pieces::Piece;
-pub use job::{Job, Report, Spawned};
+pub use job::{Job, Spawned};
 pub use json::as_json;
 pub use progress::{Progress, Times};
+pub use report::Report;
 pub use source::{
     Ahead, AheadReader, Compute, ComputeReader, List, ListReader, Pages, PagesReader, Reader,
     Record, Source, WithPosition, list, pages,

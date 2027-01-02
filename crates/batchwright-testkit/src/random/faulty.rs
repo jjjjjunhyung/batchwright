@@ -4,7 +4,7 @@ use super::{Random, lock};
 use crate::conformance::Database;
 use crate::process::{Fault, Process};
 use crate::sim::{Sim, SimTx};
-use batchwright::{Error, Result};
+use batchwright::Result;
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -86,10 +86,6 @@ impl Database for Faulty {
 
     async fn make_older(&self) {
         unreachable!("no random job changes the version")
-    }
-
-    async fn prepare(_: &Process) -> Result<(), Error> {
-        unreachable!("no random job makes the tables")
     }
 
     async fn set_state(&self, _: i64, _: &'static str) {

@@ -2,8 +2,8 @@
 //! around any store, also around a [`Process`](crate::process::Process), which has its faults at single calls.
 
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Done, Ending, Fut, Opened, RejectInfo, Room, RunInfo,
-    RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
+    Beat, Cause, Claim, CommitError, Done, Ending, Finished, Fut, Opened, RejectInfo, Room,
+    RunInfo, RunQuery, Save, Settled, StartInfo, StepId, StepInfo, Store, Take, Unfinished, Work,
 };
 use batchwright::{BoxError, Error, Result};
 use serde_json::Value;
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::future::pending;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
 /// What happens to the calls.
@@ -142,7 +142,7 @@ impl<S: Store, H: Hook> Store for Around<S, H> {
         open(
             job: &'a str, key: &'a str, params: &'a Value, start: i64, lease: Duration, alone: bool
         ) -> Result<Opened>;
-        finish(run: i64, start: i64, ending: &'a Ending, begun: &'a [String]) -> Result<Vec<String>>;
+        finish(run: i64, start: i64, ending: &'a Ending, begun: &'a [String]) -> Result<Finished>;
         unfinished(run: i64, within: &'a str, begun: &'a [String]) -> Result<Vec<Unfinished>>;
         begun(run: i64, within: &'a str) -> Result<Vec<String>>;
         split(
@@ -166,6 +166,8 @@ impl<S: Store, H: Hook> Store for Around<S, H> {
         commit(tx: Self::Tx, claim: &'a Claim, save: &'a Save) -> Result<(), CommitError>;
         rollback(tx: Self::Tx) -> ();
         settle(claim: &'a Claim, seq: i64) -> Result<Settled>;
+        prepare() -> Result<(), Error>;
+        now() -> Result<SystemTime, Error>;
         abandon(job: &'a str, key: &'a str) -> Result<(), Error>;
         again(job: &'a str, key: &'a str) -> Result<(), Error>;
         unblock(job: &'a str, key: &'a str) -> Result<(), Error>;

@@ -5,9 +5,9 @@
 //! the documentation of the trait, not from a store. A name begins with the rule that is checked.
 
 use batchwright::store::{
-    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Inside, LEFT_IN_DOUBT, Opened, Other,
-    Reject, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, Store, TAKEN_OUT, Take,
-    Unfinished, VANISHED_LIMIT, Work,
+    Beat, Cause, Claim, CommitError, Counts, Done, Ending, Finished, Inside, LEFT_IN_DOUBT, Opened,
+    Other, Reject, RunInfo, RunQuery, RunState, Save, Settled, StartInfo, StepId, Store, TAKEN_OUT,
+    Take, Totals, Unfinished, VANISHED_LIMIT, Work,
 };
 use batchwright::{BoxError, Error, ErrorKind, Result, Times};
 use futures_util::FutureExt;
@@ -92,9 +92,6 @@ pub trait Database: Sized {
 
     /// Puts the tables of 0.1.0 in the place of these, without any rows.
     fn make_older(&self) -> impl Future<Output = ()>;
-
-    /// What a program calls before its first start.
-    fn prepare(store: &Self::Store) -> impl Future<Output = Result<(), Error>>;
 
     /// Gives a run a state that this version of the crate does not know.
     fn set_state(&self, run: i64, state: &'static str) -> impl Future<Output = ()>;
@@ -277,6 +274,9 @@ macro_rules! conformance {
             r33_a_run_that_somebody_works_on_says_so
             r33_a_run_is_found_by_its_job_and_its_key
             r33_a_run_says_what_was_left_out_in_it
+            r33_the_end_of_a_run_says_what_was_done_in_it
+            r33_a_start_that_was_refused_is_no_work_on_a_run
+            r33_the_database_says_what_time_it_is
             r33_old_runs_are_deleted_and_forgotten
             r33_no_run_has_the_number_of_a_deleted_one
             r38_what_each_start_has_done_is_kept
@@ -595,11 +595,14 @@ impl<'a, D: Database> Start<'a, D> {
 
     /// Ends the start after the program has come to these steps.
     async fn finish_after(&self, begun: &[&str], ending: &Ending) -> Result<Vec<String>> {
+        Ok(undone(self.end(begun, ending).await?))
+    }
+
+    /// The same with all that the store says about it.
+    async fn end(&self, begun: &[&str], ending: &Ending) -> Result<Finished> {
         let begun = texts(begun);
-        insist(&self.store, || {
-            self.store.finish(self.run, self.id, ending, &begun)
-        })
-        .await
+        let end = || self.store.finish(self.run, self.id, ending, &begun);
+        insist(&self.store, end).await
     }
 
     async fn unfinished(&self, within: &str) -> Vec<Unfinished> {
@@ -665,6 +668,14 @@ impl<'a, D: Database> Start<'a, D> {
         insist(&self.store, || self.store.settle(claim, seq))
             .await
             .expect("`settle` failed")
+    }
+}
+
+/// The names of the steps that are not done, if this is why a start has not ended.
+pub fn undone(finished: Finished) -> Vec<String> {
+    match finished {
+        Finished::Undone(steps) => steps,
+        Finished::Ended | Finished::Completed(_) => vec![],
     }
 }
 
@@ -1242,7 +1253,7 @@ pub async fn r6_a_program_that_misses_something_in_the_tables_says_so<D: Databas
         assert_none(not_refused(&store, 1).await);
     }
     for _ in 0..2 {
-        let prepared = D::prepare(&other).await;
+        let prepared = other.prepare().await;
         prepared.expect("it adds what is missing");
     }
     let start = Start::by(db, store, "key").await;
@@ -1259,7 +1270,7 @@ pub async fn r6_more_than_a_program_knows_is_in_nobodys_way<D: Database>(db: &D)
     db.set_additions(99).await;
     let store = db.process().await;
     for _ in 0..2 {
-        let prepared = D::prepare(&store).await;
+        let prepared = store.prepare().await;
         prepared.expect("nothing is missing");
     }
     let version = db.table("version").await;
@@ -1286,7 +1297,7 @@ pub async fn r6_twenty_processes_prepare_at_once<D: Database>(db: &D) {
         }
         let begins = (0..20).map(async |process: i32| {
             let store = db.process().await;
-            let prepared = D::prepare(&store).await;
+            let prepared = store.prepare().await;
             prepared.map_err(|e| format!("empty: {is_empty}, process {process}: {e:?}"))?;
             let start = Start::by(db, store, "key").await;
             start.finish(&Ending::Stopped(None)).await;
@@ -1492,7 +1503,7 @@ pub async fn r4_processes_can_complete_a_run_together<D: Database>(db: &D) {
         assert_eq!(state, RunState::Completed(json!(run)));
         wrong.extend(
             ends.into_iter()
-                .filter(|end| !matches!(end, Ok(left) if left.is_empty())),
+                .filter(|end| !matches!(end, Ok(Finished::Completed(_)))),
         );
     }
     assert!(
@@ -3088,8 +3099,14 @@ pub async fn r13_whoever_looks_at_a_run_sees_when_it_was_unblocked<D: Database>(
         let row = rows.into_iter().find(|row| row["run"] == run);
         row.expect("the run is there")["unblocked_at"].clone()
     };
+    let told = async |key: &str| {
+        let run = start.store.find(JOB, key).await.expect("no answer");
+        let run: RunInfo = run.expect("the run is there");
+        run.unblocked_at
+    };
     assert_eq!(unblocked_at(start.run).await, Value::Null);
-    let mut last = Value::Null;
+    assert_eq!(told("key").await, None);
+    let (mut last, mut last_told) = (Value::Null, None);
     for _ in 0..2 {
         sleep(Duration::from_millis(20)).await;
         let unblocked = start.store.unblock(JOB, "key").await;
@@ -3097,8 +3114,12 @@ pub async fn r13_whoever_looks_at_a_run_sees_when_it_was_unblocked<D: Database>(
         let now = unblocked_at(start.run).await;
         assert_ne!(now, last, "it was unblocked once more");
         last = now;
+        let now = told("key").await;
+        assert!(now > last_told, "{now:?} is not after {last_told:?}");
+        last_told = now;
     }
     assert_eq!(unblocked_at(other.run).await, Value::Null);
+    assert_eq!(told("other").await, None);
 }
 
 /// What is given back does not count as vanished, and anything saved sets the count back.
@@ -6000,7 +6021,8 @@ pub async fn r30_what_an_operator_asks_for_is_followed<D: Database>(db: &D) {
 
     let query = RunQuery::new;
     let (now, long) = (Duration::ZERO, LONG);
-    let queries: [(RunQuery, &[&str]); 21] = [
+    let completed = ["anew", "left out", "doubt", "rejected", "clean"];
+    let queries: [(RunQuery, &[&str]); 27] = [
         (
             query(),
             &[
@@ -6033,6 +6055,15 @@ pub async fn r30_what_an_operator_asks_for_is_followed<D: Database>(db: &D) {
         ),
         (query().ended_before(now).unclean().key("doubt"), &["doubt"]),
         (query().ended_before(long), &[]),
+        (query().completed_within(long), &completed),
+        (query().completed_within(Duration::MAX), &completed),
+        (query().completed_within(now), &[]),
+        (query().completed_within(long).unclean(), &completed[1..4]),
+        (
+            query().completed_within(long).ended_before(now).limit(1),
+            &["anew"],
+        ),
+        (query().completed_within(long).open(), &[]),
     ];
     for (query, expected) in queries {
         assert_eq!(keys(&store, query.clone()).await, expected, "{query:?}");
@@ -6045,6 +6076,8 @@ pub async fn r30_what_an_operator_asks_for_is_followed<D: Database>(db: &D) {
     store.abandon(JOB, "anew").await.expect("it is open");
     store.again(JOB, "anew").await.expect("it was given up");
     assert_eq!(keys(&store, query().idle(LEASE)).await, ["dead"]);
+    let completed = query().completed_within(LEASE);
+    assert_eq!(keys(&store, completed).await, [""; 0], "that was before");
     let idle = ["anew", "dead", "stopped"];
     assert_eq!(keys(&store, query().idle(now)).await, idle);
     let ended = keys(&store, query().ended_before(LEASE)).await;
@@ -6430,6 +6463,102 @@ pub async fn r33_a_run_says_what_was_left_out_in_it<D: Database>(db: &D) {
     for _ in 0..2 {
         assert_eq!(keys(store, unclean.clone()).await, ["key"]);
         db.forget_totals(clean.run).await;
+    }
+}
+
+/// Whoever brings the end of a run to the store hears what was done in all of it, also a start that comes to the end later, and one that finds
+/// the run completed. Nobody has to ask for it once more. If 0.1.0 has completed the run it is added up.
+pub async fn r33_the_end_of_a_run_says_what_was_done_in_it<D: Database>(db: &D) {
+    let (first, second) = (Start::new(db, "key").await, Start::new(db, "key").await);
+    let late = Start::new(db, "key").await;
+    let completed = Ending::Completed(json!(1));
+    let end = async |start: &Start<'_, D>, begun: &[&str], ending: &Ending| {
+        let ended = start.end(begun, ending).await;
+        ended.expect("the end of the start cannot be noted")
+    };
+    let asks = async || open(&first.store, "key", &Value::Null).await;
+    let at = first.split("load", 2).await;
+    for (row, start) in [&first, &second].into_iter().enumerate() {
+        let mut claim = start.own(&at, LONG).await;
+        let save = Save {
+            counts: counts(10, 9, 1, 0),
+            rejects: vec![set_aside("work", 1)],
+            ..done()
+        };
+        if row == 1 {
+            let undone = Finished::Undone(texts(&["load", "prices"]));
+            assert_eq!(end(start, &["load", "prices"], &completed).await, undone);
+        }
+        start.save(&mut claim, row as i64, save).await;
+    }
+    first.fail(&first.at("prices"), "there is no file").await;
+    assert_eq!(asks().await.totals, Totals::default(), "it is open");
+
+    let totals = Totals {
+        counts: counts(20, 18, 2, 0),
+        left_out: 1,
+    };
+    for start in [&first, &second] {
+        let ended = end(start, &["load", "prices"], &completed).await;
+        assert_eq!(ended, Finished::Completed(totals));
+    }
+    assert_eq!(asks().await.totals, totals);
+    db.forget_totals(first.run).await;
+    assert_eq!(asks().await.totals, totals, "0.1.0 has completed it");
+    let ended = end(&late, &[], &completed).await;
+    assert_eq!(ended, Finished::Completed(totals), "0.1.0 has completed it");
+
+    let other = Start::new(db, "other").await;
+    for ending in [
+        Ending::AlreadyCompleted,
+        Ending::Stopped(None),
+        Ending::Failed("it is broken".into()),
+        Ending::Refused("other parameters".into()),
+    ] {
+        assert_eq!(end(&other, &[], &ending).await, Finished::Ended);
+    }
+}
+
+/// A scheduler starts a run again and again that was given up, and is refused each time. Nobody works on the run because of that, and whoever
+/// looks for such runs finds it.
+pub async fn r33_a_start_that_was_refused_is_no_work_on_a_run<D: Database>(db: &D) {
+    let store = db.process().await;
+    for key in ["refused", "failed"] {
+        let start = Start::new(db, key).await;
+        start.finish(&Ending::Failed("it is broken".into())).await;
+    }
+    let since = Instant::now();
+    // On which has nobody worked since then?
+    let idle = async || keys(&store, RunQuery::new().idle(since.elapsed())).await;
+    sleep(SHORT * 3).await;
+    assert_eq!(idle().await, ["failed", "refused"]);
+    for (key, ending) in [
+        ("refused", Ending::Refused("it was given up".into())),
+        ("failed", Ending::Failed("it is broken".into())),
+    ] {
+        Start::new(db, key).await.finish(&ending).await;
+    }
+    assert_eq!(idle().await, ["refused"]);
+    let works = Start::new(db, "refused").await;
+    assert_eq!(idle().await, [""; 0], "somebody works on it");
+    works.finish(&Ending::Stopped(None)).await;
+    assert_eq!(idle().await, [""; 0], "somebody has worked on it");
+}
+
+/// All times in the tables go by the clock of the database. So whoever says how long ago something was needs to know what time it is there.
+pub async fn r33_the_database_says_what_time_it_is<D: Database>(db: &D) {
+    let start = Start::new(db, "key").await;
+    let began = async || {
+        let run = start.store.find(JOB, "key").await.expect("no answer");
+        run.and_then(|run| run.last_start).expect("it was started")
+    };
+    let began = began().await.began_at;
+    for _ in 0..2 {
+        sleep(SHORT).await;
+        let now = start.store.now().await.expect("no answer");
+        let ago = now.duration_since(began).expect("the start was before");
+        assert!(ago >= SHORT - Duration::from_millis(10), "{ago:?}");
+        assert!(ago < LONG, "{ago:?}");
     }
 }
 
