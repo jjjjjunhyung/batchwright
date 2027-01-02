@@ -16,8 +16,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "te
 tracing.workspace = true
 
 [dev-dependencies]
-# Only this one has the type for the span that a thread is in.
-tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+# Only this one has the type for the span that a thread is in. It is the lowest version that `tracing` takes.
+tracing-core = { version = "0.1.33", default-features = false, features = ["std"] }
 # What a job can unpack its files with.
 flate2 = "1.1"
 zstd = { version = "0.13.3", default-features = false }
