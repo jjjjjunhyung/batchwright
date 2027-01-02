@@ -307,6 +307,7 @@ impl Crash {
 ///
 /// The test gets a [`Crash`], hands its program to [`run`](Crash::run) of that, and looks at what is there when this comes back. It makes its store
 /// anew each time, or starts another run, and everything else that the program changes as well.
+#[doc(alias("chaos", "fault_injection", "kill"))]
 pub async fn at_every_crash(test: impl AsyncFn(Crash) -> Result<()>) -> usize {
     let (troubles, limit) = without_a_crash(&test).await;
     let (all, mut crashes) = (troubles.len(), 0);
@@ -483,6 +484,7 @@ fn fails(failed: Failed, what: &str) -> ! {
 ///
 /// After the last chunk the process dies, as it does in [`at_every_crash`], so nothing else of the work is saved. An error of the work comes back,
 /// and so does one of the kind `Misuse` for 0 chunks.
+#[doc(alias = "start_step")]
 pub async fn chunks<S, T, W>(store: &S, chunks: u64, work: W) -> Result<RunInfo, Error>
 where
     S: Store + Clone,

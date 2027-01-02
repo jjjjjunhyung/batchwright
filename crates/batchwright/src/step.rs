@@ -32,6 +32,9 @@ pub(crate) const INSIDE: &str = " > ";
 const PATIENCE_FOR_OTHERS: Duration = Duration::from_secs(10);
 
 /// What a job gets to work with. `Tx` is the transaction of the database.
+///
+/// It keeps nothing for later starts. They find what the steps have [returned](Step::run), and nothing else.
+#[doc(alias("ExecutionContext", "context"))]
 pub struct Cx<Tx: Send + 'static>(pub(crate) Arc<Shared<Tx>>);
 
 impl<Tx: Send + 'static> Clone for Cx<Tx> {
@@ -61,6 +64,7 @@ impl<Tx: Send + 'static> Cx<Tx> {
     /// Before a step begins, the database is asked whether the steps that this start has seen done still
     /// are, except those inside of parts (R12). So for thousands of things take one step with
     /// [`parts`](Step::parts), and not a step for each.
+    #[doc(alias("StepBuilder", "checkpoint"))]
     pub fn step(&self, name: impl Into<String>) -> Step<Tx> {
         Step {
             shared: Arc::clone(&self.0),
@@ -95,6 +99,7 @@ impl<Tx: Send + 'static> Cx<Tx> {
     /// cx.step("send").run(async |_again| send(&token).await).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("allow_start_if_complete", "always"))]
     pub async fn each_start<T, W>(&self, name: impl Into<String>, work: W) -> Result<T, Error>
     where
         W: AsyncFn() -> Result<T>,
@@ -182,6 +187,7 @@ impl<Tx: Send + 'static> Cx<Tx> {
     /// }
     /// # Ok(()) }
     /// ```
+    #[doc(alias("allow_failure", "continue_on_error", "ignore_error"))]
     pub async fn go_on_without(&self, error: Error) -> Result<(), Error> {
         let shared = &self.0;
         // It can also be one of another job that this one has started.
@@ -265,6 +271,7 @@ impl<Tx: Send + 'static> Cx<Tx> {
     /// }).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("is_cancelled", "should_stop"))]
     pub fn stopping(&self) -> bool {
         let is_set = self.0.stop.is_set();
         self.0.told.fetch_or(is_set, Relaxed);
@@ -311,6 +318,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// step is not done twice while one version takes the place of the other.
     ///
     /// [The guide](crate::guide::running#changing-a-job-while-a-run-is-open) has everything else that can change.
+    #[doc(alias("rename", "renamed_from"))]
     pub fn formerly(mut self, name: &str) -> Self {
         self.formerly.push(format!("{}{name}", self.within));
         self
@@ -320,6 +328,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// [`job`](crate::Job::stall_limit) unless set, or as that of the step around it.
     ///
     /// Inside of a part it cannot be longer than there. While nothing is saved here, nothing is saved for that part either.
+    #[doc(alias("time_limit", "timeout"))]
     pub fn stall_limit(mut self, limit: Duration) -> Self {
         self.settings.stall_limit = limit;
         self
@@ -327,6 +336,7 @@ impl<Tx: Send + 'static> Step<Tx> {
 
     /// How long a passing error of a function of this step is tried again. As long as in the whole
     /// [`job`](crate::Job::patience) unless set, or as in the step around it. If the database is away, that of the job counts.
+    #[doc(alias("max_elapsed_time", "retry_timeout"))]
     pub fn patience(mut self, patience: Duration) -> Self {
         self.settings.patience = patience;
         self
@@ -334,6 +344,7 @@ impl<Tx: Send + 'static> Step<Tx> {
 
     /// How long to wait before a function of this step is called again that has returned a [`passing`](crate::passing) error. As
     /// long as in the whole [`job`](crate::Job::pauses) unless set, or as in the step around it.
+    #[doc(alias("backoff", "exponential_backoff", "retry_delay"))]
     pub fn pauses(mut self, pauses: RangeInclusive<Duration>) -> Self {
         self.settings.pauses = Pauses::new(pauses);
         self
@@ -359,6 +370,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// let day: String = cx.step("day").run(async |_again| Ok(std::fs::read_to_string("day.txt")?)).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("at_least_once", "idempotent", "tasklet"))]
     pub async fn run<T, W>(self, work: W) -> Result<T, Error>
     where
         T: Serialize + DeserializeOwned,
@@ -377,6 +389,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     ///
     /// If a statement may fail, do it in a savepoint, such as `tx.begin()` of sqlx makes. After an error PostgreSQL does
     /// nothing more in a transaction, and MongoDB ends it, so nothing could be saved in it if the function goes on.
+    #[doc(alias("exactly_once", "tasklet", "transaction"))]
     pub async fn tx<T, W>(self, work: W) -> Result<T, Error>
     where
         T: Serialize + DeserializeOwned,
@@ -386,6 +399,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     }
 
     /// Reads items, to be written or sent in chunks.
+    #[doc(alias("chunk", "reader"))]
     pub fn read<S: Source>(self, source: S) -> Reading<Tx, S, Keep> {
         Reading::new(Target::Step(self), source)
     }
@@ -399,6 +413,7 @@ impl<Tx: Send + 'static> Step<Tx> {
     /// both can call it, so it must not change anything.
     ///
     /// [The guide](crate::guide::table_to_table#parts) splits a table by ranges of its key.
+    #[doc(alias("parallel", "partition", "partitioner", "shard"))]
     pub fn parts<I, F>(self, split: F) -> Parts<Tx, I, F>
     where
         F: AsyncFn() -> Result<Vec<I>>,
@@ -1392,6 +1407,7 @@ where
     /// Parts that are worked on at the same moment only know of each other's items once these are saved. So each of them can pass it
     /// by the items that it sets aside in one chunk. For a share of the records of each part there is
     /// [`max_reject_share`](Reading::max_reject_share). If you need one of all parts, compare the [`Counts`] that the step returns.
+    #[doc(alias = "skip_limit")]
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.most_rejects = Some(items);
         self
@@ -1414,6 +1430,7 @@ where
     /// done by then. If it fails there, the step returns this error once, and the next start goes
     /// past the step. If the process dies there, nobody hears of it. What must not get lost is a
     /// step of its own, made with [`Part::step`].
+    #[doc(alias("concurrency", "for_each_concurrent", "grid_size", "throttle_limit"))]
     pub async fn each<W>(self, at_once: usize, work: W) -> Result<Counts, Error>
     where
         W: AsyncFn(Part<Tx>, I) -> Result<()>,
@@ -1758,6 +1775,7 @@ impl<Tx: Send + 'static> Begun<Tx> {
 }
 
 /// One part of a step. Made by [`Parts::each`].
+#[doc(alias("partition", "shard"))]
 pub struct Part<Tx: Send + 'static> {
     held: Arc<Held<Tx>>,
     within: String,

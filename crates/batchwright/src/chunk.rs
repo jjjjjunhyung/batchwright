@@ -191,14 +191,17 @@ where
 /// died before it could note the outcome.
 ///
 /// [The guide](crate::guide::sending) says when to take which of the two.
+#[doc(alias = "delivery_guarantee")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Doubt {
-    /// Send them again. Right for a receiver that recognizes what it already has. Give it a key for
+    /// Send them again, so that each item goes out at least once. Right for a receiver that recognizes what it already has. Give it a key for
     /// each item, and not one for the whole call: the same items can go out again in other chunks.
+    #[doc(alias("at_least_once", "idempotent"))]
     Resend,
-    /// Leave them out, and record them in the table `batchwright_reject`, so that somebody can
+    /// Leave them out, so that each item goes out at most once, and record them in the table `batchwright_reject`, so that somebody can
     /// look into it.
+    #[doc(alias = "at_most_once")]
     Record,
 }
 
@@ -303,6 +306,7 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
     /// }).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("ItemCountAware", "line_number"))]
     pub fn with_position(self) -> Reading<Tx, WithPosition<S>, Keep>
     where
         S::Position: Clone,
@@ -333,6 +337,7 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
     /// the record, after everything before it is saved. What was read ahead is thrown away if the start ends. A source that can only
     /// go on once its records are saved does not go together with this, such as [`pages`](crate::pages) with a query for what is not done
     /// yet. The step ends with an error then.
+    #[doc(alias("prefetch", "read_ahead"))]
     pub fn ahead(self, records: usize) -> Reading<Tx, Ahead<S>, Keep>
     where
         S: Source<Item: 'static, Position: Clone + 'static, Reader: 'static>,
@@ -377,6 +382,7 @@ impl<Tx: Send + 'static, S: Source> Reading<Tx, S, Keep> {
     ///
     /// The source reads on meanwhile as with [`ahead`](Self::ahead), some hundred records for each thread, and what is said there about
     /// sources holds here. Every part of a step has threads of its own.
+    #[doc(alias("parallel", "rayon", "threads"))]
     pub fn compute<O, F>(self, threads: usize, f: F) -> Reading<Tx, Compute<S, F>, Keep>
     where
         S: Source<Item: 'static, Position: Clone + 'static, Reader: 'static>,
@@ -432,6 +438,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// How many items are read for one transaction, or for one call of the sending function.
     /// 1000 unless set, and with [`send_one`](Self::send_one) as many as go out at the same time.
+    #[doc(alias("batch_size", "checkpoint", "chunk_size", "commit_interval"))]
     pub fn chunks(mut self, items: usize) -> Self {
         self.sizes.chunk = Some(items);
         self
@@ -462,6 +469,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// A source that waits for its next record holds the chunk up, unless it is read `ahead`. The time is about the chunk
     /// before it goes out: the answer to something that was sent is always waited for.
+    #[doc(alias("CompletionPolicy", "flush_interval", "linger", "max_wait"))]
     pub fn or_after(mut self, time: Duration) -> Self {
         self.sizes.or_after = Some(time);
         self
@@ -489,6 +497,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// The other functions get whole chunks, one after the other. To have several of them on
     /// their way at the same time, split the step into [`parts`](crate::Step::parts).
+    #[doc(alias("AsyncItemProcessor", "buffered", "concurrency", "throttle_limit"))]
     pub fn at_once(mut self, items: usize) -> Self {
         self.sizes.at_once = items;
         self
@@ -514,6 +523,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// Nothing is done with any item before so many records are there. If the first chunk does not have them all, they are read
     /// once more than the others, just to count them. Records that cannot be read count as well. This is asked for each part,
     /// as long as nothing was saved for it. A step whose split returns no parts reads nothing, and is not asked.
+    #[doc(alias("min_records", "non_empty"))]
     pub fn at_least(mut self, records: u64) -> Self {
         self.sizes.at_least = records;
         self
@@ -533,6 +543,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// For a limit that grows with the input there is [`max_reject_share`](Self::max_reject_share), and for one that holds for
     /// all parts of a step together [`Parts::max_rejects`](crate::Parts::max_rejects).
+    #[doc(alias("dead_letter", "fault_tolerant", "skip", "skip_limit"))]
     pub fn max_rejects(mut self, items: u64) -> Self {
         self.sizes.max_rejects = Some(items);
         self
@@ -559,6 +570,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// in front of this record. What was read before it is saved, so every later start ends at the same one.
     ///
     /// Without `max_rejects` there is no other limit then. If both are set, both hold.
+    #[doc(alias("SkipPolicy", "error_rate"))]
     pub fn max_reject_share(mut self, share: f64, from: u64) -> Self {
         self.sizes.share = Some(Share { most: share, from });
         self
@@ -586,14 +598,15 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// item that stays in doubt has its text if the start that records it has read it. A text has at most 4,000 characters.
     ///
     /// This comes behind [`with_position`](Self::with_position), which makes another item of it, and is refused in front of that.
+    #[doc(alias("SkipListener", "dead_letter", "quarantine"))]
     pub fn keep_rejected(mut self, text: fn(&S::Item) -> String) -> Self {
         self.keep = Some(text);
         self
     }
 
     /// How often an item is tried whose function returns a [`passing`](crate::passing) error, before it counts as a bad one
-    /// like any other. Unless this is set, such an item is tried until the [`patience`](crate::Job::patience) is over, and then
-    /// the step fails, because the item is not to blame.
+    /// like any other. The first try counts as well, so with `tries(1)` there is no second one. Unless this is set, such an item is tried
+    /// until the [`patience`](crate::Job::patience) is over, and then the step fails, because the item is not to blame.
     ///
     /// ```no_run
     /// # use batchwright::{Cx, Result, csv, passing};
@@ -620,6 +633,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// An error of which the database says that it passes, such as a lost connection, says nothing about the item and is none of its
     /// tries. An item that may have been sent, and must not go out again ([`Doubt::Record`]), has no other try.
+    #[doc(alias("max_attempts", "max_retries", "retry", "retry_limit"))]
     pub fn tries(mut self, times: u32) -> Self {
         self.sizes.tries = Some(times);
         self
@@ -648,6 +662,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// All items of the part that are in doubt count, over all starts, also those that a crash has left. But a crash never ends
     /// the step because of them: this is only asked when an answer is missing. Refused with [`Doubt::Resend`], and in a step
     /// that sends nothing.
+    #[doc(alias = "at_most_once")]
     pub fn max_in_doubt(mut self, items: u64) -> Self {
         self.sizes.max_in_doubt = Some(items);
         self
@@ -662,6 +677,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// After such an error the others of the chunk are called all the same. Then, after a [pause](crate::Job::pauses), only those that
     /// have failed are called again. If as many calls in a row fail as may work at the same time, the service is away, and no other
     /// item is begun before that pause.
+    #[doc(alias("ItemProcessor", "processor", "transform"))]
     pub fn map<O, F>(self, f: F) -> Reading<Tx, S, Map<P, F>>
     where
         P: Process<S::Item> + Single,
@@ -672,6 +688,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
 
     /// Turns every item into another one, or leaves it out. For the rest it is like
     /// [`map`](Self::map).
+    #[doc(alias("ItemProcessor", "filter"))]
     pub fn filter_map<O, F>(self, f: F) -> Reading<Tx, S, FilterMap<P, F>>
     where
         P: Process<S::Item> + Single,
@@ -707,6 +724,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// It comes behind [`map`](Self::map) and [`filter_map`](Self::filter_map), and no other function for items comes behind
     /// it. There is one call at a time, so [`at_once`](Self::at_once) is only about the functions in front of it.
+    #[doc(alias("enrich", "lookup", "map_batch"))]
     pub fn map_chunk<O, F>(self, f: F) -> Reading<Tx, S, MapChunk<P, F>>
     where
         P: Process<S::Item> + Single,
@@ -755,6 +773,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// }).await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("ItemWriter", "exactly_once", "sink", "writer"))]
     pub async fn write<W>(self, write: W) -> Result<Counts, Error>
     where
         P: Process<S::Item>,
@@ -912,6 +931,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// The settings of the step are those of [`write`](Self::write). No function gets the transaction here. So if something in the database
     /// has to change for each item as well, that is a step of its own.
+    #[doc(alias("FlatFileItemWriter", "export"))]
     pub async fn write_to(self, file: OutFile) -> Result<Counts, Error>
     where
         P: Process<S::Item, Out: AsRef<[u8]>>,
@@ -936,6 +956,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     ///
     /// Alone in its chunk, an item can also be set aside, up to the [limit](Self::max_rejects): with an error that is
     /// [`bad`](crate::bad).
+    #[doc(alias("KafkaItemWriter", "publish"))]
     pub async fn send<W>(self, doubt: Doubt, send: W) -> Result<Counts, Error>
     where
         P: Process<S::Item>,
@@ -1051,6 +1072,7 @@ impl<Tx: Send + 'static, S: Source, P> Reading<Tx, S, P> {
     /// same time. But then it waits for its slowest call, and the places of the others are free meanwhile. With
     /// `.at_once(20).chunks(200)` they are not, and if some calls take long this is several times faster. After a crash up to
     /// 200 items are in doubt then.
+    #[doc(alias("for_each", "webhook"))]
     pub async fn send_one<A, W>(self, doubt: Doubt, send: W) -> Result<Counts, Error>
     where
         P: Process<S::Item>,

@@ -319,8 +319,12 @@ mod tests {
         ] {
             assert_eq!(is_this_computer(host), is_here, "{host}");
         }
-        assert!(says_whether_tls("mysql://db.example.org/shop?ssl-mode=REQUIRED"));
-        assert!(!says_whether_tls("mysql://db.example.org/shop?ssl-ca=ssl-mode"));
+        assert!(says_whether_tls(
+            "mysql://db.example.org/shop?ssl-mode=REQUIRED"
+        ));
+        assert!(!says_whether_tls(
+            "mysql://db.example.org/shop?ssl-ca=ssl-mode"
+        ));
     }
 
     #[test]

@@ -126,6 +126,7 @@ impl Error {
     /// }
     /// # }
     /// ```
+    #[doc(alias("ExitCodeMapper", "exit_status"))]
     pub fn exit_code(&self) -> u8 {
         use ErrorKind::*;
         match self.0.kind {
@@ -380,6 +381,7 @@ pub(crate) fn chain(
 ///     }
 /// }
 /// ```
+#[doc(alias("retry", "retryable", "temporary", "transient"))]
 pub fn passing(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Passing, error)
 }
@@ -406,6 +408,7 @@ pub fn passing(error: impl Into<BoxError>) -> BoxError {
 ///     Ok(())
 /// }
 /// ```
+#[doc(alias("permanent", "reject", "skip"))]
 pub fn bad(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Data, error)
 }
@@ -425,6 +428,7 @@ pub fn bad(error: impl Into<BoxError>) -> BoxError {
 ///     }
 /// }
 /// ```
+#[doc(alias("abort", "no_skip", "unrecoverable"))]
 pub fn fatal(error: impl Into<BoxError>) -> BoxError {
     said(Cause::Other, error)
 }

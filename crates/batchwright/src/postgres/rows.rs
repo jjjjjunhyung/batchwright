@@ -101,6 +101,8 @@ impl From<Pg> for PgPool {
 /// # cx.step("copy").read(orders).write(async |tx, orders| Ok(())).await?;
 /// # Ok(()) }
 /// ```
+#[doc(alias("JdbcCursorItemReader", "JdbcPagingItemReader"))]
+#[doc(alias("keyset", "query", "select"))]
 pub fn rows<T>(db: impl Into<PgPool>, query: impl SqlSafeStr) -> Rows<T> {
     Rows {
         pool: db.into(),

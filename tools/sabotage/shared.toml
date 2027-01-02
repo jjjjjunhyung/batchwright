@@ -746,6 +746,14 @@ test = 'batchwright-testkit::starts::r31_whatever_the_function_for_the_data_does
 
 [[change]]
 rule = 'R32'
+what = 'a field of the line with which a start fails has another name'
+file = 'crates/batchwright/src/shared.rs'
+find = 'warn!(run, start, elapsed_ms, error = error_text, "{what}");'
+replace = 'warn!(run, start, elapsed_ms, why = error_text, "{what}");'
+test = 'batchwright-testkit::events::r32_the_lines_about_the_end_of_a_start_stay'
+
+[[change]]
+rule = 'R32'
 what = 'nobody hears that a start waits for something'
 file = 'crates/batchwright/src/shared.rs'
 find = 'if failing >= WORTH_A_WARNING {'

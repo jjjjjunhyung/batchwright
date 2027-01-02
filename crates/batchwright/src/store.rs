@@ -80,6 +80,7 @@ pub struct Counts {
     /// Items that were written or sent.
     pub written: u64,
     /// Items that were set aside, because they were to blame (R21).
+    #[doc(alias("skip_count", "skipped"))]
     pub rejected: u64,
     /// Items that may have been sent or not, and were not sent again (R22).
     pub in_doubt: u64,
@@ -663,6 +664,7 @@ fn no_savepoints() -> BoxError {
 }
 
 /// A run, for somebody who looks at it.
+#[doc(alias = "JobInstance")]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RunInfo {
@@ -722,6 +724,7 @@ impl RunInfo {
 }
 
 /// A start of a run.
+#[doc(alias = "JobExecution")]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct StartInfo {
@@ -748,6 +751,7 @@ pub struct StartInfo {
 
 /// What one start has done for a step at the top, with all that is inside of the step. It is written down now and then, so after a crash
 /// the last of it can be missing. What the step has come to in all starts is in [`StepInfo`].
+#[doc(alias = "StepExecution")]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct WorkInfo {
@@ -1012,6 +1016,8 @@ pub fn failed_call(
 }
 
 /// A database that keeps runs, and what an operator can do with them. See the [module](self) for an example, and for what is promised.
+#[doc(alias("JobExplorer", "JobOperator", "JobRepository"))]
+#[doc(alias("job_operator", "job_repository"))]
 pub trait Store: Send + Sync + 'static {
     /// A transaction of the database, as the functions of a job get it.
     type Tx: Send + 'static;
@@ -1338,7 +1344,7 @@ pub trait Store: Send + Sync + 'static {
     // that.
 
     /// Makes the tables, or adds what is missing in them (R6). Does nothing if nothing is missing, so every program can call it before its
-    /// first start, also while jobs are at work. `Pg` and `Mongo` have a function of the same name, which says what rights it needs.
+    /// first start, also while jobs are at work. `Pg`, `Mysql` and `Mongo` have a function of the same name, which says what rights it needs.
     ///
     /// ```
     /// # use batchwright::{Cx, Job, Result, memory::{Memory, MemoryTx}};
@@ -1354,6 +1360,7 @@ pub trait Store: Send + Sync + 'static {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<()> { start(Memory::new()).await }
     /// ```
+    #[doc(alias("create_tables", "migrate"))]
     fn prepare(&self) -> Fut<'_, Result<(), Error>> {
         Box::pin(ready(Err(cannot("make its tables"))))
     }
@@ -1366,22 +1373,33 @@ pub trait Store: Send + Sync + 'static {
 
     /// Gives an open run up. Whoever works on it cannot save anything any more (R5). If this fails
     /// half way, it can be done again. [`again`](Store::again) does what is missing, too, and so does the first start in a later round.
+    #[doc(alias("cancel", "give_up"))]
     fn abandon<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Begins a completed or abandoned run anew under the same key. What the earlier round
     /// wrote stays where it is (R5). There is never more than one open round, whoever else begins the run anew, starts or
     /// deletes it at the same moment.
     ///
+    /// A run that has failed or was stopped is still open and does not need this. Start the job with the same key, and it goes on.
+    ///
     /// The new round can be there although this fails, if the answer was lost. So look at the run before you call it
     /// once more. If the round is completed by then, another one would begin.
+    #[doc(alias("rerun", "start_next_instance"))]
     fn again<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Lets an open run go on that the engine has given up: parts whose processes vanished, one after the other, can be taken again (R13), and
     /// [`max_starts`](crate::Job::max_starts) counts from now on (R37). What has gone wrong before that should be gone by then.
+    ///
+    /// After a single process that has died nobody needs this. The next start goes on by itself once the [`lease`](crate::Job::lease) of that
+    /// one is over.
+    #[doc(alias("recover", "unlock"))]
     fn unblock<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<(), Error>>;
 
     /// Asks all starts that work on an open run now to stop, as with [`Job::stop_on`](crate::Job::stop_on) (R29). They
     /// hear of it with their next heartbeat, after a third of a lease at most. Returns how many there are.
+    ///
+    /// The next start goes on with the run. So if a scheduler starts the job again by itself, stop that first.
+    #[doc(alias("cancel", "interrupt", "pause"))]
     fn stop<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<u64, Error>>;
 
     /// Takes a step out of an open run that the program does not have any more (R4). From then on it counts as done, with what is not
@@ -1391,6 +1409,7 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// Refuses a step that is done, one that is not there, and one that somebody works on. Somebody who takes a part of it
     /// at this very moment loses that again.
+    #[doc(alias = "skip_step")]
     fn drop_step<'a>(
         &'a self,
         job: &'a str,
@@ -1417,6 +1436,7 @@ pub trait Store: Send + Sync + 'static {
     /// }
     /// # Ok(()) }
     /// ```
+    #[doc(alias("history", "list"))]
     fn runs<'a>(&'a self, query: &'a RunQuery) -> Fut<'a, Result<Vec<RunInfo>, Error>>;
 
     /// The run of a job with this key, or nothing if there is none. If it was begun [`again`](Store::again), this is its last round.
@@ -1434,6 +1454,7 @@ pub trait Store: Send + Sync + 'static {
     /// println!("{} starts, {} of them at work, {} items written", run.starts, run.at_work, run.counts.written);
     /// # Ok(()) }
     /// ```
+    #[doc(alias("get", "status"))]
     fn find<'a>(&'a self, job: &'a str, key: &'a str) -> Fut<'a, Result<Option<RunInfo>, Error>> {
         let _ = (job, key);
         Box::pin(ready(Err(cannot("find a run by its key"))))
@@ -1464,6 +1485,7 @@ pub trait Store: Send + Sync + 'static {
     /// }
     /// # Ok(()) }
     /// ```
+    #[doc(alias("attempts", "executions", "history"))]
     fn starts(&self, run: i64, limit: u32) -> Fut<'_, Result<Vec<StartInfo>, Error>> {
         let _ = (run, limit);
         Box::pin(ready(Err(cannot("list the starts of a run"))))
@@ -1471,16 +1493,19 @@ pub trait Store: Send + Sync + 'static {
 
     /// The steps of a run in the order they were begun, also those inside of parts. Not what is only another name for one of them
     /// (R8).
+    #[doc(alias = "StepExecution")]
     fn steps(&self, run: i64) -> Fut<'_, Result<Vec<StepInfo>, Error>>;
 
     /// The items of a run that were set aside, in the order in which that happened. Passes over the first `skip` of them, and
     /// returns `limit` at most.
+    #[doc(alias("dead_letter", "skipped"))]
     fn rejects(&self, run: i64, skip: u64, limit: u32) -> Fut<'_, Result<Vec<RejectInfo>, Error>>;
 
     /// Deletes the runs that ended longer ago than this, with everything about them. Returns how many there were. A run that
     /// is deleted is forgotten: a start with the same key does its work again.
     ///
     /// It deletes some at a time. If it fails half way, it can be called again.
+    #[doc(alias("archive", "cleanup", "purge", "retention"))]
     fn delete(&self, ended: Duration) -> Fut<'_, Result<u64, Error>>;
 }
 

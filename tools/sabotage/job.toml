@@ -354,6 +354,14 @@ test = 'batchwright-testkit::events::r32_a_time_is_a_number_of_milliseconds'
 
 [[change]]
 rule = 'R32'
+what = 'an alarm does not hear any more that a run is completed'
+file = 'crates/batchwright/src/job.rs'
+find = 'info!(run, start, elapsed_ms, "the run is completed");'
+replace = 'tracing::debug!(run, start, elapsed_ms, "the run is completed");'
+test = 'batchwright-testkit::events::r32_the_lines_about_the_end_of_a_start_stay'
+
+[[change]]
+rule = 'R32'
 what = 'nobody hears that the database is away while only a function works'
 file = 'crates/batchwright/src/job.rs'
 find = 'beside.add(asks(Arc::downgrade(&shared)));'

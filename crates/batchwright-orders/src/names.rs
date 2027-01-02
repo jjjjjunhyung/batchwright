@@ -6,7 +6,7 @@
 use crate::dice::Dice;
 use crate::order::{Actor, Faults, Nothing, play};
 use crate::place::{Place, number, text};
-use batchwright::store::{Ending, Save, StepId, Store, Take};
+use batchwright::store::{Ending, Finished, Save, StepId, Store, Take};
 use mongodb::bson::{Document, doc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,10 +155,10 @@ async fn complete(
         let since = story.now();
         let finish = process.store.finish(run, start, &completed, &[]);
         // After an error, and if it was cut off, nobody knows whether that has completed it.
-        let Some(Ok(left)) = process.door.call(finish).await else {
+        let Some(Ok(finished)) = process.door.call(finish).await else {
             continue;
         };
-        if left.is_empty() {
+        if matches!(finished, Finished::Completed(_)) {
             story.completed.store(since, SeqCst);
             story.ends(End::Completed);
             return Ok(());

@@ -109,6 +109,7 @@ macro_rules! every_format {
             /// # #[derive(serde::Deserialize)] struct Order { id: i64 }
             #[doc = concat!("let file = ", $file, ".by_time();")]
             /// ```
+            #[doc(alias = "mtime")]
             pub fn by_time(mut self) -> Self {
                 self.settings.file.by_time = true;
                 self
@@ -134,6 +135,7 @@ macro_rules! every_format {
             ///   save is kept in memory, up to 64 MiB, so that another try after a [`passing`](crate::passing) error does not begin
             ///   at the top.
             /// - It cannot be read in pieces.
+            #[doc(alias("decompress", "gzip", "zstd"))]
             pub fn unpack<R>(
                 mut self,
                 unpack: impl Fn($crate::PackedFile) -> $crate::Result<R> + Send + Sync + 'static,

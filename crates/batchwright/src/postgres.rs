@@ -74,6 +74,7 @@ const VERSION: i32 = 2;
 /// }
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[doc(alias("ddl", "migration"))]
 pub const SCHEMA: &str = include_str!("postgres/schema.sql");
 
 /// The statements that bring older tables up to date, one text for each version: the first one is for tables of version 1.
@@ -89,6 +90,7 @@ pub const UPGRADES: &[&str] = &[include_str!("postgres/upgrade-2.sql")];
 ///
 /// Programs with an older version of the crate go on with the tables, also while these run. A program that needs one that is not there
 /// says so, before it does anything.
+#[doc(alias = "migration")]
 pub const ADDITIONS: &[&str] = &[include_str!("postgres/addition-1.sql")];
 
 /// How long [`Pg::prepare`] waits for a lock. Everybody who wants to use the table waits behind it, and the server looks for a deadlock
@@ -154,6 +156,7 @@ async fn answers(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
 }
 
 /// Runs in PostgreSQL. The tables are found through the `search_path` of the connections, unless their [`schema`](Self::schema) is set.
+#[doc(alias = "PostgreSQL")]
 #[derive(Debug, Clone)]
 pub struct Pg {
     connections: Arc<Connections>,
@@ -460,6 +463,7 @@ impl Pg {
     /// store.prepare().await?;
     /// # Ok(()) }
     /// ```
+    #[doc(alias("create_tables", "migrate"))]
     pub async fn prepare(&self) -> Result<(), Error> {
         // Why it did not work the last time.
         let mut reason = None;

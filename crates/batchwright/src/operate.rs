@@ -10,7 +10,7 @@
 //! # async fn connect() -> Result<batchwright::memory::Memory> { Ok(batchwright::memory::Memory::new()) }
 //! # async fn import<Tx: Send>(cx: Cx<Tx>) -> Result<()> { Ok(()) }
 //! # async fn run() -> Result<ExitCode> {
-//! let store = connect().await?; // a `Pg`, a `Mongo` or any other store
+//! let store = connect().await?; // a `Pg`, a `Mysql`, a `Mongo` or any other store
 //! match std::env::args().nth(1).as_deref() {
 //!     // program batch show import-orders 2026-12-27
 //!     Some("batch") => Ok(operate(&store, std::env::args().skip(2)).await),
@@ -38,12 +38,12 @@
 //!
 //! | | |
 //! |---|---|
-//! | `--database <address>` | begins with `postgres://` or `mongodb://`. Everybody on the computer can see the arguments of a program, so an address with a password is better off in `DATABASE_URL` |
+//! | `--database <address>` | begins with `postgres://`, `mysql://`, `mariadb://` or `mongodb://`. Everybody on the computer can see the arguments of a program, so an address with a password is better off in `DATABASE_URL` |
 //! | `--schema <name>` | where the tables are, if the program says so with `Pg::schema` |
 //!
 //! It connects to PostgreSQL over TLS if the address says so (`sslmode=require`, or `verify-full` to know that it is the right server), and
-//! refuses an address of another computer that says nothing about it. The name of the database of MongoDB is in the address:
-//! `mongodb://db.example.org/shop`.
+//! refuses an address of another computer that says nothing about it. For MySQL and MariaDB it is the same with `ssl-mode=REQUIRED` and
+//! `VERIFY_IDENTITY`. The name of the database of MongoDB is in the address: `mongodb://db.example.org/shop`.
 //!
 //! Its version has to fit the tables. Within 1.x it can be older than the programs that run the jobs. If it is newer, it can say that something is
 //! missing in the tables. Then call `batchwright prepare`, with a role that may add to them, or use an older one. The programs go on either
@@ -151,6 +151,7 @@ use text::Teller;
 ///
 /// It writes to the standard output, and errors to the standard error. If nobody reads the output any more, as with `| head`, it ends, and
 /// that is no error.
+#[doc(alias("CommandLineJobOperator", "cli", "command_line", "job_operator"))]
 pub async fn operate<S: Store>(
     store: &S,
     args: impl IntoIterator<Item = impl Into<String>>,

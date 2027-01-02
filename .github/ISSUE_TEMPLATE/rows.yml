@@ -1,0 +1,84 @@
+name: Rows are missing or there twice
+description: Something is in the database, in a file or outside fewer or more times than it should be. Nothing is as important as this.
+title: "Rows: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave the run as it is, if you can: do not delete it, and do not begin it `again`. Its tables have most of what is needed to
+        find the reason.
+
+        Everybody can read what you write here. The key, the parameters, errors and items can have data in them that nobody may see. Take it
+        out, and say that you did.
+  - type: textarea
+    id: what
+    attributes:
+      label: What is there, and what should be there
+      description: Which rows, how many of them, and how you have noticed it.
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: "`cargo tree -p batchwright --depth 1` shows the first two."
+      value: |
+        batchwright:
+        sqlx or mongodb:
+        Rust:
+        System:
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options:
+        - PostgreSQL
+        - MySQL
+        - MariaDB
+        - MongoDB, replica set
+        - MongoDB, sharded cluster
+        - memory
+    validations:
+      required: true
+  - type: input
+    id: database-version
+    attributes:
+      label: Its version, and where it runs
+      description: Say so as well if something is between the program and the database, such as a pool or a proxy.
+      placeholder: 17.2, a managed service, through PgBouncer in transaction mode
+    validations:
+      required: true
+  - type: textarea
+    id: job
+    attributes:
+      label: The job
+      description: The step that it is about, with its source, its settings, and the functions that write or send. The steps before it too, if you can show them.
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: show
+    attributes:
+      label: What the run says about itself
+      description: |
+        The output of `show <job> <key> --starts 20`. The program `batchwright` has this command (`cargo install batchwright --features cli`), and so
+        does every program that uses `batchwright::operate`. The output of `rejects <job> <key>` helps as well, if something was set aside.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The log
+      description: What `tracing` has said in all starts of this run, from the level `INFO` on. If you can, drag the files into this field.
+    validations:
+      required: true
+  - type: textarea
+    id: between
+    attributes:
+      label: What happened to it
+      description: How many processes worked on it, and what came in between. Was one killed or stopped? Was the database away, or did another server take over? Was there a new version of the program or of the crate?
+    validations:
+      required: true

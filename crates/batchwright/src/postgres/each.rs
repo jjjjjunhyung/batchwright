@@ -60,6 +60,7 @@ impl Savepoints for PgTx {
 ///
 /// What the database only checks at the end of a transaction is not found here. Then the engine looks for the item, as with
 /// [`write`](crate::Reading::write).
+#[doc(alias = "savepoint")]
 pub async fn each<T, W>(tx: &mut PgTx, items: &[T], write: W) -> Result<Vec<Result<()>>>
 where
     W: AsyncFn(&mut PgTx, &T) -> Result<()>,

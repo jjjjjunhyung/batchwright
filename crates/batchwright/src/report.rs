@@ -30,6 +30,7 @@ use std::time::Duration;
 /// # assert!(text.starts_with("run 1 is completed, in ") && text.contains(": 3 read, 2 written, 1 set aside\n  load: 3 read, "), "{text}");
 /// # Ok(()) }
 /// ```
+#[doc(alias("JobExecution", "summary"))]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 #[must_use = "a run also completes with items that were set aside or are in doubt, so ask whether it `is_clean`"]
@@ -86,6 +87,7 @@ impl<T> Report<T> {
     /// ```
     ///
     /// [`RunInfo::is_clean`](crate::store::RunInfo::is_clean) says the same of a run that somebody looks at later.
+    #[doc(alias("completed_with_skips", "is_success"))]
     pub fn is_clean(&self) -> bool {
         let Counts {
             rejected, in_doubt, ..

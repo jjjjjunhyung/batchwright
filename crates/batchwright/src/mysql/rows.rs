@@ -104,6 +104,8 @@ impl From<Mysql> for MySqlPool {
 /// # cx.step("copy").read(orders).write(async |tx, orders| Ok(())).await?;
 /// # Ok(()) }
 /// ```
+#[doc(alias("JdbcCursorItemReader", "JdbcPagingItemReader"))]
+#[doc(alias("keyset", "query", "select"))]
 pub fn rows<T>(db: impl Into<MySqlPool>, query: impl SqlSafeStr) -> Rows<T> {
     Rows {
         pool: db.into(),

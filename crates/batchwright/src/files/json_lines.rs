@@ -44,6 +44,7 @@ use std::path::Path;
 ///
 /// A start reads all of the file once before the first line, to know its content, unless it goes [`by_time`](JsonLines::by_time).
 /// The path does not matter, a copy is the same file.
+#[doc(alias("jsonl", "ndjson"))]
 pub fn json_lines<T>(path: impl AsRef<Path>) -> JsonLines<T> {
     JsonLines {
         settings: Settings::new(path.as_ref()),
@@ -218,6 +219,7 @@ fn read<T: DeserializeOwned>(line: &[u8], place: impl Fn() -> String) -> Result<
 ///
 /// What it writes, `json_lines` reads back as the same value. So it is an error if JSON has no way to write the value: a
 /// number that is infinite or none, or more than 100 levels of lists and objects.
+#[doc(alias("JsonLineAggregator", "jsonl", "ndjson", "serialize"))]
 pub fn json_line<T: Serialize>(record: &T) -> Result<Vec<u8>> {
     check(record)?;
     let mut line = serde_json::to_vec(record)?;

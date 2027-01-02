@@ -72,6 +72,7 @@ macro_rules! in_pieces {
             ///   [`Parts::max_rejects`](crate::Parts::max_rejects).
             /// - Make the source once and use it in all parts, as above. Each new one reads all of the file to know its content.
             /// - Refused are `pieces(0)`, and a file with [`unpack`](Self::unpack), because nobody can jump to a place in there.
+            #[doc(alias("byte_range", "split"))]
             pub async fn pieces(&self, pieces: usize) -> $crate::Result<Vec<$crate::Piece>> {
                 self.cut(pieces).await
             }

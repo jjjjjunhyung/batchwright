@@ -129,6 +129,45 @@ class Changelog(unittest.TestCase):
         self.assertIn("- `lines(path)` reads a file line by line.\n- `find`.", notes)
         self.assertIn("  - with large files, by half of the time;\n  - with small ones.", notes)
 
+    def test_a_release_can_have_a_beginning(self):
+        self.write("changes/stores.md", STORES)
+        self.write("changes/beginning.md", "Much is new.\n\n### Coming from 1.0.0\n\n- Look at\n  your queries.\n")
+        want = """\
+Much is new.
+
+### Coming from 1.0.0
+
+- Look at
+  your queries.
+
+### Added
+
+- `find`.
+
+### Fixed
+
+- Nothing gets lost."""
+        self.assertEqual(self.says(changelog), want)
+        self.version("1.1.0-rc.1", "1.0.0")
+        self.assertIn("- Look at your queries.\n\n### Added", self.says(release_notes, "v1.1.0-rc.1"))
+
+        for text, words in [
+            ("Much is new.\n\n### Added\n\n- One.\n", "changes/beginning.md:3: a list below ### Added"),
+            ("\n", "changes/beginning.md is empty"),
+            ("| A | table |\n", "takes no such line here: '| A | table |'"),
+        ]:
+            with self.subTest(text):
+                self.write("changes/beginning.md", text)
+                self.refuses(words, changelog, "1.1.0", "2027-03-01")
+                self.assertEqual((self.root / "CHANGELOG.md").read_text(encoding="utf-8"), CHANGELOG)
+
+        self.write("changes/beginning.md", "Much is new.\n")
+        (self.root / "changes/stores.md").unlink()
+        self.says(changelog, "1.1.0", "2027-03-01")
+        text = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.1.0] - 2027-03-01\n\nMuch is new.\n\n## [1.0.0]", text)
+        self.assertEqual(changelog.files(self.root), [])
+
     def test_nothing_is_left_out(self):
         self.write("changes/files.md", FILES)
         self.refuses("does not have what changes/ says", release_notes, "v1.0.0")

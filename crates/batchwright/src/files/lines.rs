@@ -61,6 +61,7 @@ pub(super) use skips_lines;
 ///
 /// A start reads all of the file once before the first line, to know its content, unless it goes [`by_time`](Lines::by_time). The
 /// path does not matter, a copy is the same file.
+#[doc(alias("FlatFileItemReader", "text"))]
 pub fn lines(path: impl AsRef<Path>) -> Lines {
     let settings = Settings::new(path.as_ref());
     Lines { settings }

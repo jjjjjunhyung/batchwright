@@ -205,6 +205,47 @@ async fn r32_a_start_says_how_it_ended() {
     assert_eq!(events.with("the run was completed before").len(), 1);
 }
 
+/// Alarms go by these lines. So their words, their levels and their fields stay in all versions 1.x (docs/stability.md).
+#[tokio::test(start_paused = true)]
+async fn r32_the_lines_about_the_end_of_a_start_stay() {
+    let (store, events) = (Memory::new(), Events::new());
+    let job = || Job::new("import", "1");
+    // After the wish to stop no step begins.
+    let step = async |cx: Cx<MemoryTx>| {
+        sleep(Duration::from_secs(1)).await;
+        Ok(cx.step("load").run(async |_| Ok(())).await?)
+    };
+    let stopped = job().stop_on(async {}).run(&store, step).await;
+    stopped.expect_err("it was asked to stop");
+    let fails = async |_: Cx<MemoryTx>| Err::<(), _>("there is no file".into());
+    let failed = job().run(&store, fails).await;
+    failed.expect_err("something is wrong");
+    for already_completed in [false, true] {
+        let report = job().run(&store, step).await.expect("nothing is wrong");
+        assert_eq!(report.already_completed, already_completed);
+    }
+    for line in [
+        "INFO the start was stopped run=.. start=.. elapsed_ms=..",
+        "WARN the start has failed run=.. start=.. elapsed_ms=.. error=`import` failed: there is no file",
+        "INFO the run is completed run=.. start=.. elapsed_ms=..",
+        "INFO the run was completed before run=.. start=.. elapsed_ms=..",
+    ] {
+        let words = line
+            .split_once(' ')
+            .and_then(|(_, rest)| rest.split_once(" run="));
+        let said = events.with(words.expect("it has both").0);
+        // The numbers are others each time.
+        let said = said.iter().map(|said| {
+            let words = said.split(' ').map(|word| match word.split_once('=') {
+                Some((name, number)) if number.parse::<i64>().is_ok() => format!("{name}=.."),
+                _ => word.into(),
+            });
+            words.collect::<Vec<_>>().join(" ")
+        });
+        assert_eq!(said.collect::<Vec<_>>(), [line]);
+    }
+}
+
 /// Three parts at the same time in the only process there is, and one of them takes a minute. The workers that have nothing left to
 /// do wait for it, and not for another process.
 #[tokio::test(start_paused = true)]

@@ -60,6 +60,7 @@ use tracing::{info, warn};
 /// A start reads all of the file once before the first row, to know its content. The path does not matter, a copy is
 /// the same file. After the last row, and whenever reading begins again, the size and the time of the file tell whether
 /// it was changed, and if so it is read once more. All this happens on the thread of the job, a small piece at a time.
+#[doc(alias("FlatFileItemReader", "delimited", "tsv"))]
 pub fn csv<T>(path: impl AsRef<Path>) -> Csv<T> {
     let settings = Settings {
         file: SourceFile::new(path.as_ref(), "csv"),
@@ -112,6 +113,7 @@ impl<T> Clone for Csv<T> {
 
 impl<T> Csv<T> {
     /// What separates the fields. A comma unless set.
+    #[doc(alias = "separator")]
     pub fn delimiter(mut self, delimiter: u8) -> Self {
         self.settings.delimiter = delimiter;
         self
@@ -220,6 +222,7 @@ impl<T> Csv<T> {
     ///     Ok(text.into_owned())
     /// });
     /// ```
+    #[doc(alias("charset", "encoding"))]
     pub fn decode(mut self, decode: fn(&[u8]) -> Result<String>) -> Self {
         self.settings.file.decode = Some(decode);
         self
@@ -893,6 +896,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Field<V> {
 /// - A map is an error, and so are a struct with `#[serde(flatten)]` and a variant of an enum with several fields. Of one with a single
 ///   value only that is written, and not which variant it was. So give such an enum a text of its own.
 /// - The fields of a struct or a list inside of the record are written like its own, and can only be read by their order.
+#[doc(alias("DelimitedLineAggregator", "serialize"))]
 pub fn csv_line<T: Serialize>(record: &T) -> Result<Vec<u8>> {
     let write = |style| -> Result<Vec<u8>, ::csv::Error> {
         let mut line = ::csv::WriterBuilder::new()
