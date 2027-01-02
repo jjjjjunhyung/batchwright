@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::MutexGuard;
+use tracing::info;
 
 /// Of what only differs in the number of a chunk or a part so many are tried.
 const ALIKE: usize = 10;
@@ -266,8 +267,10 @@ impl Case {
         if !trouble.at.is(&moment) {
             return Goes::On;
         }
-        so_far.went_wrong = Some(moment);
-        match trouble.fault {
+        so_far.went_wrong = Some(moment.clone());
+        let (fault, at) = (trouble.fault, moment);
+        info!("this test wants it: {}", Trouble { fault, at });
+        match fault {
             Fault::Dies => Goes::Dies,
             Fault::Undoes => Goes::Undoes,
             Fault::Stops => Goes::Stops,

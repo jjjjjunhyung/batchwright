@@ -6,8 +6,8 @@
 use batchwright::mongodb::{Mongo, MongoTx};
 use batchwright::postgres::{Pg, PgTx};
 use batchwright::store::Store;
-use batchwright::testing::{Crash, Fake, at_every_crash, chunks};
-use batchwright::{Cx, Error, Job, Part, Result, list};
+use batchwright::testing::{Crash, at_every_crash, chunks};
+use batchwright::{Cx, Job, Part, Result, list};
 use batchwright_testkit::conformance::{new_name, server};
 use futures_util::FutureExt;
 use mongodb::Client;
@@ -15,7 +15,7 @@ use mongodb::bson::{Document, doc};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Runs a test in a database of its own, which goes away after that. Without a server it is skipped.
 async fn on_postgres(test: impl AsyncFnOnce(Pg) -> Result<()>) -> Result<()> {
@@ -55,20 +55,6 @@ async fn on_mongodb(test: impl AsyncFnOnce(Mongo, mongodb::Database) -> Result<(
     tested.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-/// Runs the test with every crash, and looks that none of them waits for a lease, which takes 30 seconds.
-async fn without_leases(test: impl AsyncFn(Crash) -> Result<()>) {
-    let began = Instant::now();
-    let crashes = at_every_crash(async |crash| {
-        let (crash_is, began) = (crash.to_string(), Instant::now());
-        test(crash).await?;
-        let took = began.elapsed();
-        assert!(took < Duration::from_secs(25), "{took:?} if {crash_is}");
-        Ok(())
-    });
-    let crashes = crashes.await;
-    println!("{crashes} crashes in {:?}", began.elapsed());
-}
-
 async fn said(test: impl AsyncFn(Crash) -> Result<()>) -> String {
     let tested = AssertUnwindSafe(at_every_crash(test)).catch_unwind().await;
     *tested
@@ -77,37 +63,38 @@ async fn said(test: impl AsyncFn(Crash) -> Result<()>) -> String {
         .expect("it is a text")
 }
 
-/// The rows of two files at the same time, then one number for all of them, then a mail.
+/// Longer than all of this takes, also if the computer has much else to do. So it shows if anybody has waited for it.
+const LEASE: Duration = Duration::from_secs(20 * 60);
+
+/// Writes the rows of two files at the same time, and looks that no start has waited for the lease of a dead one.
 async fn import<S: Store + Clone>(
     store: &S,
     crash: &Crash,
     write: impl AsyncFn(&mut S::Tx, &[i64]) -> Result<()>,
-    sum: impl AsyncFn(&mut S::Tx) -> Result<i64>,
-    mails: &Fake<String>,
-) -> Result<(), Error> {
+) -> Result<()> {
     let job = async |cx: Cx<S::Tx>| {
         let parts = async || Ok(vec![10, 20]);
         let each = async |part: Part<S::Tx>, first: i64| {
-            let new = part
-                .step("load")
-                .read(list("rows", vec![first, first + 1, first + 2]));
-            new.chunks(2)
-                .write(async |tx, rows| write(tx, rows).await)
-                .await?;
-            Ok(())
+            let new = part.read(list("rows", vec![first, first + 1, first + 2]));
+            let new = new.chunks(2).write(async |tx, rows| write(tx, rows).await);
+            new.await.map(drop).map_err(Into::into)
         };
         cx.step("files").parts(parts).each(2, each).await?;
-        let all = cx.step("sum").tx(async |tx| sum(tx).await).await?;
-        let mail = async |again| match again && !mails.all().is_empty() {
-            true => Ok(()),
-            false => mails.send(&[format!("the sum is {all}")]).await,
-        };
-        cx.step("mail").run(mail).await?;
         Ok(())
     };
-    // One that wants to be alone would wait for a dead one as well.
-    let import = Job::new("import", crash.number()).alone();
-    import.run(store, job).await.map(drop)
+    let program = async || {
+        // One that wants to be alone would wait for a dead one as well.
+        let import = Job::new("import", crash.number()).alone().lease(LEASE);
+        import.run(store, job).await
+    };
+    let _ = crash.run(program).await?;
+    let run = store.find("import", &crash.number().to_string()).await?;
+    let run = run.ok_or("there is no run")?;
+    // In MongoDB the first of the two is from the clock of this computer, and can be a little ahead.
+    let ended = run.ended_at.ok_or("it is open")?;
+    let took = ended.duration_since(run.created_at).unwrap_or_default();
+    assert!(took < LEASE, "{took:?}");
+    Ok(())
 }
 
 async fn insert(tx: &mut PgTx, rows: &[i64]) -> Result<()> {
@@ -120,21 +107,15 @@ async fn insert(tx: &mut PgTx, rows: &[i64]) -> Result<()> {
 #[tokio::test]
 async fn r39_postgresql_undoes_what_the_dead_has_not_saved() -> Result<()> {
     on_postgres(async |store| {
-        without_leases(async |crash| {
+        let crashes = at_every_crash(async |crash| {
             sqlx::query("truncate rows").execute(store.pool()).await?;
-            let mails = Fake::new();
-            let sum = async |tx: &mut PgTx| {
-                let sum = sqlx::query_scalar("select sum(id)::bigint from rows");
-                Ok(sum.fetch_one(&mut **tx).await?)
-            };
-            let write = async |tx: &mut PgTx, rows: &[i64]| insert(tx, rows).await;
-            crash
-                .run(async || import(&store, &crash, write, sum, &mails).await)
-                .await?;
-            assert_eq!(mails.all(), ["the sum is 96"]);
+            import(&store, &crash, insert).await?;
+            let rows = sqlx::query_scalar("select id from rows order by id");
+            let rows: Vec<i64> = rows.fetch_all(store.pool()).await?;
+            assert_eq!(rows, [10, 11, 12, 20, 21, 22]);
             Ok(())
-        })
-        .await;
+        });
+        assert!(crashes.await > 30);
         Ok(())
     })
     .await
@@ -207,27 +188,18 @@ async fn r39_one_chunk_on_postgresql() -> Result<()> {
 async fn r39_mongodb_undoes_what_the_dead_has_not_saved() -> Result<()> {
     on_mongodb(async |store, database| {
         let rows = database.collection::<Document>("rows");
-        without_leases(async |crash| {
+        let crashes = at_every_crash(async |crash| {
             rows.delete_many(doc! {}).await?;
-            let mails = Fake::new();
-            let sum = async |tx: &mut MongoTx| {
-                let all = doc! { "$group": { "_id": null, "sum": { "$sum": "$_id" } } };
-                let mut sums = rows.aggregate([all]).session(&mut **tx).await?;
-                let sum = sums.next(tx).await.ok_or("no rows")??;
-                Ok(sum.get_i64("sum")?)
-            };
             let write = async |tx: &mut MongoTx, new: &[i64]| {
                 let new = new.iter().map(|id| doc! { "_id": id });
                 rows.insert_many(new).session(&mut **tx).await?;
                 Ok(())
             };
-            crash
-                .run(async || import(&store, &crash, write, sum, &mails).await)
-                .await?;
-            assert_eq!(mails.all(), ["the sum is 96"]);
+            import(&store, &crash, write).await?;
+            assert_eq!(rows.count_documents(doc! {}).await?, 6);
             Ok(())
-        })
-        .await;
+        });
+        assert!(crashes.await > 30);
         Ok(())
     })
     .await

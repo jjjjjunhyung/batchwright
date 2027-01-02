@@ -6,9 +6,9 @@
 //! tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 //! ```
 //!
-//! The engine does each step once, or says that it may have done it before. But it does not see what else the functions of a job do. A
-//! table is emptied outside of a step, or a mail goes out in the middle of a transaction, and all of that works until the first real
-//! crash. [`at_every_crash`] has that crash in a test, and also the next one, until the process has died everywhere:
+//! The engine does each step once, or says that it may have done it before. But it does not see what else the functions of a job do. They
+//! empty a table outside of a step, or send a mail in the middle of a transaction, and all of that works until the first real crash.
+//! [`at_every_crash`] has that crash in a test, and all the others:
 //!
 //! ```
 //! use batchwright::memory::Memory;
@@ -50,8 +50,8 @@
 //! # async fn main() { every_order_is_there_once().await }
 //! ```
 //!
-//! That are 32 crashes, and they take less than a tenth of a second. On the [paused clock](https://docs.rs/tokio/latest/tokio/time/fn.pause.html) of tokio no pause takes any
-//! time either. If the job does not look at `again`, the test says so:
+//! These are 32 crashes, and all of them together take less than a tenth of a second. On a [paused clock] no pause takes any time either.
+//! If the job does not look at `again`, the test says so:
 //!
 //! ```text
 //! assertion `left == right` failed
@@ -63,6 +63,8 @@
 //!   2nd start: the run of `import` was begun, `mail` was begun, `mail` was saved as done, the run of `import` was completed
 //! `at_crash(18, ..)` in place of `at_every_crash(..)` runs this one alone.
 //! ```
+//!
+//! [paused clock]: https://docs.rs/tokio/latest/tokio/time/fn.pause.html
 //!
 //! # What goes wrong
 //!
@@ -96,6 +98,43 @@
 //! # One step, or one chunk
 //!
 //! [`chunks`] runs a part of a job, and ends it after so many chunks.
+//!
+//! # The same job with and without a database
+//!
+//! A job whose functions have SQL in them needs its database, in a test as well. If it gets these functions from outside, it also works in
+//! memory, where a test needs no server and is much quicker:
+//!
+//! ```
+//! use batchwright::memory::{Memory, MemoryTx};
+//! use batchwright::store::Store;
+//! use batchwright::testing::{Fake, at_every_crash};
+//! use batchwright::{Cx, Job, Result, list};
+//!
+//! /// The program calls it with its store and a function that has the type of `async fn insert(tx: &mut PgTx, rows: &[i64]) -> Result<()>`.
+//! async fn import<S: Store + Clone>(
+//!     store: &S,
+//!     insert: impl AsyncFn(&mut S::Tx, &[i64]) -> Result<()>,
+//! ) -> Result<()> {
+//!     let report = Job::new("import", "2026-12-27").run(store, async |cx: Cx<S::Tx>| {
+//!         let new = cx.step("load").read(list("orders", vec![1, 2, 3, 4, 5]));
+//!         new.chunks(2).write(async |tx, rows| insert(tx, rows).await).await?;
+//!         Ok(())
+//!     }).await?;
+//!     println!("{report:?}");
+//!     Ok(())
+//! }
+//!
+//! # #[tokio::main(flavor = "current_thread", start_paused = true)]
+//! # async fn main() {
+//! at_every_crash(async |crash| {
+//!     let (store, orders) = (Memory::new(), Fake::new());
+//!     let insert = async |tx: &mut MemoryTx, rows: &[i64]| orders.write(tx, rows).await;
+//!     crash.run(async || import(&store, insert).await).await?;
+//!     assert_eq!(orders.all(), [1, 2, 3, 4, 5]);
+//!     Ok(())
+//! }).await;
+//! # }
+//! ```
 //!
 //! # What it cannot see
 //!
@@ -279,7 +318,7 @@ pub async fn at_every_crash(test: impl AsyncFn(Crash) -> Result<()>) -> usize {
 }
 
 /// Runs a test as [`at_every_crash`] does, but only without a crash and with the one that has this number. It is for a look at one that the
-/// test does not survive, with a debugger or with more output.
+/// test does not survive, with a debugger or with more output. In the log of the engine is a line where it happens.
 ///
 /// The numbers can be others as soon as the job does something else, or with another version of this crate.
 pub async fn at_crash(number: usize, test: impl AsyncFn(Crash) -> Result<()>) {

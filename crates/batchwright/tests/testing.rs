@@ -1049,6 +1049,10 @@ async fn r39_a_dead_process_says_nothing() {
         "{warnings:?}"
     );
     assert_eq!(warnings.len(), 3);
+    // But the test says when it has let something happen.
+    let died =
+        "INFO this test wants it: the process died right after the 1st chunk of `load` was saved";
+    assert_eq!(events.with(died), [died]);
 }
 
 /// A start that is asked to stop ends with an error of that kind, and a transaction that was undone is done again in the same start.
@@ -1232,7 +1236,7 @@ async fn r39_the_documentation_shows_a_real_text() {
     };
     let careful = at_every_crash(async |crash| test(crash, true).await).await;
     assert!(
-        PAGE.contains(&format!("//! That are {careful} crashes, ")),
+        PAGE.contains(&format!("//! These are {careful} crashes, ")),
         "{careful}"
     );
 
