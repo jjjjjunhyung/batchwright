@@ -77,7 +77,7 @@ jobs:
         with:
           persist-credentials: false
       # It builds the image, and runs it in a cluster whose machine goes away in the middle.
-      - run: cronjob/k8s/try.sh
+      - run: JOBS=4 cronjob/k8s/try.sh
 
   tell:
     needs: [test, alarms, cluster]

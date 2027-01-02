@@ -1,5 +1,6 @@
 # In the folder of the repository, because the example takes the crate from there:
 #     docker build -f examples/cronjob/Dockerfile -t settle .
+# In a repository of your own build with `--locked`, so that the image has the versions that were tested.
 FROM rust:1-slim-trixie AS build
 # With little memory: --build-arg CARGO_BUILD_JOBS=2
 ARG CARGO_BUILD_JOBS
