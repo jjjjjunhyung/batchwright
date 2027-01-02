@@ -5,13 +5,14 @@
 
 mod shop;
 
+use batchwright::operate::operate_into;
 use batchwright::postgres::Pg;
 use batchwright::store::Store;
 use batchwright::{Result, mongodb::Mongo};
 use mongodb::bson::{Document, doc};
 use shop::{
     Shop, assert_logs, assert_words, block, folder, on_mongodb, on_mysql, on_postgres, read, sh,
-    without_numbers,
+    without_numbers, words,
 };
 use sqlx::AssertSqlSafe;
 use std::fs::{self, File};
@@ -178,6 +179,37 @@ async fn the_first_thing_that_a_reader_sees_works() -> Result<()> {
                 "select count(*) = 2498 and sum(amount) = (select amount from totals) from orders";
             assert!(shop.one::<bool>(sums).await?);
             assert_eq!(shop.one::<i64>("select count(*) from totals").await?, 1);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// What the README and the chapter about running a job show of a run that has failed in the night.
+#[tokio::test]
+async fn a_run_that_has_failed_looks_like_on_the_pages() -> Result<()> {
+    // Two bad orders are allowed, and then there is no table for the sum. Eleven are too many.
+    let nights = [
+        (README, vec![17, 1_800], "drop table totals"),
+        (RUNNING, (1..=11).map(|n| n * 100).collect(), ""),
+    ];
+    for (page, broken, before) in nights {
+        on_postgres(&block(README, "sql", 0), async |shop| {
+            let folder = folder("morning");
+            fs::write(folder.join("orders.csv"), orders(2_500, &broken))?;
+            shop.run_sql(before).await?;
+            let night = shop.run("readme::batchwright", &folder, &[]);
+            assert_eq!(night.code, Some(1), "{night}");
+            let (mut out, mut errors) = (vec![], vec![]);
+            let show = vec!["show".into(), "import-orders".into()];
+            let code = operate_into(&shop.store, show, &mut out, &mut errors).await;
+            assert_eq!((code, &*errors), (0, &[][..]));
+            let printed = block(page, "text", 0);
+            let printed = printed.trim_start_matches("$ batchwright show import-orders");
+            let (out, printed) = (words(&String::from_utf8(out)?), words(printed));
+            // The page leaves out what comes behind that.
+            assert_eq!(out[..printed.len().min(out.len())], printed);
             Ok(())
         })
         .await?;

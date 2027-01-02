@@ -246,12 +246,17 @@ pub fn assert_logs(said: &str, printed: &str) {
     }
 }
 
-/// Whether an output for people has all words that the page shows. Where a line ends depends on the numbers.
+/// The words of an output for people. Where a line ends depends on the numbers, and how long ago something was on the reader.
+pub fn words(text: &str) -> Vec<String> {
+    let mut text = without_numbers(text);
+    for ago in ["# hours ago", "# minutes ago", "# seconds ago"] {
+        text = text.replace(ago, "just now");
+    }
+    text.split_whitespace().map(Into::into).collect()
+}
+
+/// Whether an output for people has all words that the page shows.
 pub fn assert_words(said: &str, printed: &str) {
-    let words = |text: &str| -> Vec<String> {
-        let text = without_numbers(text);
-        text.split_whitespace().map(Into::into).collect()
-    };
     let there = words(said);
     for word in words(printed) {
         assert!(there.contains(&word), "`{word}` is not there:\n{said}");

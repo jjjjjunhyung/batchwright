@@ -183,7 +183,7 @@ step, `cx.go_on_without(error)` says so, and all later starts take the same way.
 | | |
 |---|---|
 | Files | CSV and other delimited files, columns of a fixed width, JSON Lines, a JSON array, lines of text. Also compressed ones with a crate such as `flate2` or `zstd`, several files as one input, and one large file in pieces that are read at the same time |
-| Databases | `postgres::rows`, `mysql::rows` and `mongodb::documents` read page after page, and write the order themselves. `pages` does so with a query of your own, or with anything else that has a unique key |
+| Databases | `postgres::rows`, `mysql::rows` and `mongodb::documents` read page after page, and write the order themselves. `pages` also reads like this, with a query of your own or from anything else that has a unique key |
 | Output | your own SQL or calls of the driver in the transaction of the chunk, files of the same formats, and every service that you can call |
 
 For Kafka, XML and Avro there are [examples] with a source to copy, and one for the messages of a queue, which go
