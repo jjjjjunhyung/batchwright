@@ -2784,7 +2784,11 @@ async fn r21_each_call_finds_its_transaction_as_new() {
             calls.borrow_mut().push(items.to_vec());
             tx.insert("calls", call, "").await?;
             insert(tx, items).await?;
-            if items.iter().any(|n| [3, 11, 12, 27].contains(n)) {
+            // What the writer finds itself leaves the transaction as it is, with all that was done in it.
+            if items.iter().any(|n| [11, 27].contains(n)) {
+                return Err(bad("nobody has ordered this"));
+            }
+            if items.iter().any(|n| [3, 12].contains(n)) {
                 tx.fail(Cause::Data).await?;
             }
             saved.borrow_mut().push(call);

@@ -424,13 +424,9 @@ pub fn has_every_test_of_r21(file: &str, tests: &[&str]) {
 ///
 /// ```
 /// # mod tests {
-/// #[test]
-/// fn r21_a_bad_item_is_set_aside() {}
-///
+/// # fn r21_a_bad_item_is_set_aside() {}
 /// mod without_savepoints {
-///     batchwright_testkit::without_savepoints! {
-///         r21_a_bad_item_is_set_aside
-///     }
+///     batchwright_testkit::without_savepoints! { r21_a_bad_item_is_set_aside }
 /// }
 /// # }
 /// ```
