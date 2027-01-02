@@ -1,7 +1,7 @@
 //! Files that a job writes (R34).
 
 use batchwright::memory::Memory;
-use batchwright::store::Store;
+use batchwright::store::{Cause, Store};
 use batchwright::{
     Counts, Doubt, Error, ErrorKind, Job, OutFile, Report, Result, Source, csv, csv_line,
     fixed_width, json_array, json_line, json_lines, lines, list,
@@ -230,6 +230,35 @@ async fn r34_a_half_written_file_that_is_gone_ends_every_start() {
     assert_eq!(disk.names(), ["numbers.txt"]);
 }
 
+/// The same once everything is written, and only the name is missing.
+#[tokio::test(start_paused = true)]
+async fn r34_a_whole_file_that_is_another_one_now_gets_no_name() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    let program =
+        async |p: Process| numbers(&p, disk.file(&p, "numbers.txt"), 1..=10, &called).await;
+    let first = sim.process("a");
+    let first = first.on("give the file its name", 1, Fault::DieBefore);
+    assert!(first.start(program).await.died());
+    let name = disk.names().remove(0);
+    let bytes = disk.bytes(&name).unwrap();
+    for other in [
+        &bytes[..20],
+        &[&bytes[..20], b"!"].concat(),
+        &[&bytes[..], b"!"].concat(),
+    ] {
+        disk.put(&name, other);
+        for start in ["b", "c"] {
+            let error = sim.process(start).start(program).await.error();
+            assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+            assert_eq!(disk.names(), [name.clone()]);
+        }
+    }
+    disk.put(&name, bytes);
+    sim.process("d").start(program).await.completed();
+    assert_eq!(disk.text("numbers.txt"), Some(lines_of(1..=10)));
+    assert_eq!(called.load(Relaxed), 10, "there was nothing to read");
+}
+
 /// Three parts, each with a file of its own, on the disk of this process.
 async fn three(p: &Process, disk: &Disk) -> Result<Report<Counts>, Error> {
     p.job(Job::new("job", 1), async |cx| {
@@ -296,8 +325,10 @@ async fn r34_an_old_file_stays_until_the_new_one_is_whole() {
         let name = disk.names().remove(0);
         let bytes = disk.bytes(&name).unwrap();
         std::fs::remove_file(disk.folder().join(&name)).unwrap();
+        let before = called.load(Relaxed);
         let error = sim.process("b").start(program).await.error();
         assert_eq!(error.kind(), ErrorKind::Changed, "{error:?}");
+        assert_eq!(called.load(Relaxed), before);
         assert_eq!(disk.text("numbers.txt"), Some(old.clone()));
 
         disk.put(&name, bytes);
@@ -484,6 +515,51 @@ async fn r19_a_disk_that_is_away_for_a_moment_is_asked_again() {
         assert_eq!(called.load(Relaxed), 10, "{what}");
         assert_eq!(disk.text("numbers.txt"), Some(lines_of(1..=10)), "{what}");
         assert_eq!(disk.names(), ["numbers.txt"]);
+    }
+}
+
+/// The disk does not want to delete a file right now, or does not answer at all. Nobody waits for that for long, and the next save tries it
+/// again.
+#[tokio::test(start_paused = true)]
+async fn r15_nobody_waits_for_a_file_that_cannot_be_deleted() {
+    for fault in [
+        Fault::FailBefore(Cause::Other),
+        Fault::FailBefore(Cause::Passing),
+        Fault::HangBefore,
+    ] {
+        let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+        let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+        let died = sim.process("a").on("commit", 1, Fault::DieAfter);
+        assert!(died.start(program).await.died());
+        let (before, process) = (sim.elapsed(), sim.process("b"));
+        process
+            .clone()
+            .on("delete", 1, fault.clone())
+            .start(program)
+            .await
+            .completed();
+        let deletes = process
+            .points()
+            .into_iter()
+            .filter(|point| point.name == "delete");
+        assert_eq!(deletes.count(), 2, "{fault:?}");
+        assert_eq!(disk.names(), ["a.txt"], "{fault:?}");
+        // One lease for the process that has died, and one for the disk.
+        assert!(
+            sim.elapsed() - before < Duration::from_secs(65),
+            "{fault:?}"
+        );
+
+        // The same for one that leaves nothing, because nothing was saved.
+        let (sim, disk) = (Sim::new(1), Disk::new());
+        let process = sim
+            .process("a")
+            .on("write", 1, Fault::FailBefore(Cause::Other));
+        let process = process.on("delete", 1, fault.clone());
+        let error = process
+            .start(async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await);
+        assert_eq!(error.await.error().kind(), ErrorKind::Function);
+        assert!(sim.elapsed() < Duration::from_secs(35), "{fault:?}");
     }
 }
 
@@ -1299,6 +1375,84 @@ async fn r29_a_file_is_gone_on_with_after_a_stop() {
     }
 }
 
+/// Each owner copies what was saved, and then the file of the one before goes away. So however often the run is gone on with, no more than
+/// two of them take room on the disk. The copy is on the disk before anything comes behind it.
+#[tokio::test(start_paused = true)]
+async fn r34_the_file_of_the_last_owner_goes_away_with_the_first_save() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+    let died = sim.process("a").on("write", 2, Fault::DieBefore);
+    assert!(died.start(program).await.died());
+    let first = disk.names();
+    let died = sim.process("b").on("write", 1, Fault::DieBefore);
+    assert!(died.start(program).await.died());
+    let mut names = disk.names();
+    names.retain(|name| !first.contains(name));
+    assert_eq!((first.len(), names.len()), (1, 1));
+    let died = sim.process("c").on("write", 2, Fault::DieBefore);
+    assert!(died.clone().start(program).await.died());
+    let left = disk.names();
+    assert_eq!(left.len(), 1);
+    assert!(left != first && left != names);
+
+    let points: Vec<_> = died.points().iter().map(|point| point.name).collect();
+    let on_disk = "wait until the disk has";
+    let order = [
+        "copy what was saved to",
+        on_disk,
+        "write",
+        on_disk,
+        "wait until the disk has the names in",
+        "look at",
+        "begin",
+        "commit",
+        "delete",
+        "delete",
+    ];
+    let begin = points.iter().position(|point| *point == order[0]).unwrap();
+    let rest = points[begin..].iter().filter(|point| **point != "beat");
+    assert_eq!(rest.copied().take(order.len()).collect::<Vec<_>>(), order);
+    sim.process("d").start(program).await.completed();
+    assert_eq!(disk.text("a.txt"), Some(lines_of(1..=10)));
+}
+
+/// A large file is copied in pieces, and a start that is asked to stop does not wait for the last one.
+#[tokio::test(start_paused = true)]
+async fn r29_a_start_stops_in_the_middle_of_a_copy() {
+    let (sim, disk) = (Sim::new(1), Disk::new());
+    let program = async |p: Process| {
+        p.job(Job::new("job", 1), async |cx| {
+            let numbers = cx.step("export").read(p.numbers(1..=4)).chunks(1);
+            let lines = numbers.map(async |n| Ok(vec![b'0' + n as u8; 1 << 20]));
+            Ok(lines.write_to(disk.file(&p, "a.txt")).await?)
+        })
+        .await
+    };
+    let died = sim.process("a").on("commit", 3, Fault::DieAfter);
+    assert!(died.start(program).await.died());
+    let first = disk.names();
+    let process = sim
+        .process("b")
+        .on("copy what was saved to", 1, Fault::Stop);
+    let error = process.start(program).await.error();
+    assert_eq!(error.kind(), ErrorKind::Stopped, "{error:?}");
+    let copies = process
+        .points()
+        .into_iter()
+        .filter(|point| point.name.starts_with("copy"));
+    assert_eq!(copies.count(), 1);
+    assert_eq!(disk.names(), first);
+    sim.process("c").start(program).await.completed();
+    let bytes = disk.bytes("a.txt").unwrap();
+    assert_eq!(bytes.len(), 4 << 20);
+    assert!(
+        bytes
+            .chunks(1 << 20)
+            .zip(b"1234")
+            .all(|(all, n)| all.iter().all(|b| b == n))
+    );
+}
+
 /// Giving the run up deletes nothing, and the next round begins with a file of its own. What the first one has left does no harm there.
 #[tokio::test(start_paused = true)]
 async fn r5_a_file_is_written_anew_in_the_next_round() {
@@ -1325,6 +1479,28 @@ async fn r5_a_file_is_written_anew_in_the_next_round() {
     sim.process("e").start(program).await.completed();
     assert_eq!(disk.text("numbers.txt"), Some(lines_of(1..=10)));
     assert_eq!(disk.names(), [first, "numbers.txt".into()]);
+}
+
+/// The process stands still when everything is written. Meanwhile the run is given up, and the next round writes the file. When the process
+/// wakes up it asks whether the part is still its own, before it gives its file the name.
+#[tokio::test(start_paused = true)]
+async fn r5_a_process_of_an_earlier_round_does_not_replace_the_file() {
+    let (sim, disk, called) = (Sim::new(1), Disk::new(), AtomicUsize::new(0));
+    let first = sim.process("a").on("commit", 4, Fault::FreezeAfter(200));
+    let others = async {
+        sleep(Duration::from_secs(60)).await;
+        let operator = sim.process("operator");
+        operator.abandon("job", "1").await.unwrap();
+        operator.again("job", "1").await.unwrap();
+        let process = sim.process("b");
+        let file = disk.file(&process, "a.txt");
+        drop(numbers(&process, file, 11..=20, &called).await.unwrap());
+    };
+    let program = async |p: Process| numbers(&p, disk.file(&p, "a.txt"), 1..=10, &called).await;
+    let (ended, ()) = tokio::join!(first.start(program), others);
+    assert_eq!(ended.error().kind(), ErrorKind::Abandoned);
+    assert!(sim.elapsed() >= Duration::from_secs(200));
+    assert_eq!(disk.text("a.txt"), Some(lines_of(11..=20)));
 }
 
 /// Somebody gives the run up while the step is at work. Nothing more is saved, and no file gets the name.

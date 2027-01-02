@@ -497,7 +497,7 @@ impl Folder {
             .await
     }
 
-    /// The same, and writes them into another file.
+    /// The same, and writes them into another file. Waits until the disk has them there.
     pub async fn copy(
         &self,
         from: &Arc<File>,
@@ -506,7 +506,9 @@ impl Folder {
         goes_on: impl Fn() -> Result<(), Error>,
     ) -> Result<Option<Print>> {
         let what = ("copy what was saved to", name.as_ref());
-        self.pass(what, from, Some(into), bytes, goes_on).await
+        let print = self.pass(what, from, Some(into), bytes, goes_on).await?;
+        self.sync(name, into).await?;
+        Ok(print)
     }
 
     async fn pass(
@@ -721,5 +723,23 @@ mod tests {
             let expected = name.map(|name| (folder, name.into()));
             assert_eq!(place, expected, "{path}");
         }
+    }
+
+    /// The work on a part can be cut off while the disk is still busy. What comes after that, such as deleting the file that was made there,
+    /// waits for its end.
+    #[tokio::test]
+    async fn r34_what_was_left_behind_is_done_before_the_rest() {
+        let name = format!("batchwright-out-{}", std::process::id());
+        let path = std::env::temp_dir().join(&name);
+        let (folder, _) = OutFile::new(&path).place().unwrap();
+        let slow = folder.act("create", &name, |path| {
+            std::thread::sleep(Duration::from_millis(100));
+            File::create(path).map(drop)
+        });
+        let cut_off = timeout(Duration::from_millis(20), slow).await;
+        assert!(cut_off.is_err());
+        assert!(folder.delete(&name).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!path.exists());
     }
 }

@@ -207,29 +207,17 @@ impl<'a, Tx: Send + 'static> Files<'a, Tx> {
         self.saved.as_ref().is_some_and(|saved| saved.whole)
     }
 
-    /// The files that can have what was saved. Mostly it is the first one. But if the database has lost its last commits, a later owner can
-    /// have deleted that, and then it has a copy itself, or the finished file has one.
-    fn all_that_may_have_it(&self) -> Vec<OsString> {
-        let Some(saved) = &self.saved else {
-            return vec![];
-        };
-        let others = self.left.iter().filter(|name| **name != saved.name);
-        let first = [OsString::from(&saved.name), self.name.clone()];
-        first.into_iter().chain(others.map(Into::into)).collect()
-    }
-
-    /// Fails if what was saved cannot be there any more. Nothing is copied yet, because the source could be away.
-    async fn can_go_on(&self) -> Result<()> {
-        let Some(saved) = &self.saved else {
+    /// Looks whether the last owner has left what was saved. It is only copied once there is something to write, because the source can be
+    /// away or another one. If it is not there, this looks at once who else has it.
+    async fn can_go_on(&mut self) -> Result<()> {
+        let Some(Written { name, bytes, .. }) = &self.saved else {
             return Ok(());
         };
-        for name in self.all_that_may_have_it() {
-            let size = self.folder.size(&name).await?;
-            if size.is_some_and(|size| size >= saved.bytes) {
-                return Ok(());
-            }
+        let size = self.folder.size(name).await?;
+        match size.is_some_and(|size| size >= *bytes) {
+            true => Ok(()),
+            false => self.fill().await,
         }
-        Err(self.is_gone().into())
     }
 
     /// Nobody may begin with a file that is not the one that was saved. Somebody has to say that all of the run begins anew.
@@ -254,24 +242,28 @@ impl<'a, Tx: Send + 'static> Files<'a, Tx> {
     }
 
     /// Puts what was saved into the own file, if it is not there yet.
+    ///
+    /// The last owner has it. But if the database has lost its last commits, a later one can have deleted that file. Then that one has a copy
+    /// itself, or the finished file has one.
     async fn fill(&mut self) -> Result<()> {
-        let Some(own) = self.own.as_ref().filter(|own| own.print.is_none()) else {
+        let saved = self.saved.as_ref();
+        let missing = self.own.as_ref().filter(|own| own.print.is_none());
+        let (Some(saved), Some(own)) = (saved, missing) else {
             return Ok(());
         };
-        let Written {
-            bytes, fingerprint, ..
-        } = self.saved.clone().unwrap_or_default();
-        for name in self.all_that_may_have_it() {
+        let others = self.left.iter().filter(|name| **name != saved.name);
+        let all = [&saved.name].into_iter().chain(others).map(OsString::from);
+        for name in all.chain([self.name.clone()]) {
             let Some(from) = self.folder.open(&name).await? else {
                 continue;
             };
             let into = (&*self.names.own, &own.file);
-            let copied = self.folder.copy(&from, into, bytes, || self.goes_on());
+            let copied = self
+                .folder
+                .copy(&from, into, saved.bytes, || self.goes_on());
             let print = copied.await?;
-            if let Some(print) = print.filter(|print| print.text() == fingerprint) {
-                self.own.iter_mut().for_each(|own| {
-                    own.print = Some(print.clone());
-                });
+            if let Some(print) = print.filter(|print| print.text() == saved.fingerprint) {
+                self.own.as_mut().expect("it was there just now").print = Some(print);
                 return Ok(());
             }
         }
