@@ -57,8 +57,10 @@ async fn run(file: &str, key: &str) -> Result<(), Error> {
     store.prepare().await?;
     let job = Job::new("load-orders", key).stop_on_signals();
     let job = job.stop_within(Duration::from_secs(25));
-    let ended = job.run(&store, async |cx| load(cx, file).await);
-    ended.await.map(drop)
+    let report = job.run(&store, async |cx| load(cx, file).await).await?;
+    // It also says how many orders were set aside. Somebody has to look at them.
+    println!("{report}");
+    Ok(())
 }
 
 #[tokio::main]

@@ -117,8 +117,8 @@ async fn run(topic: &str, key: &str) -> Result<(), Error> {
     for key in open.chain([key.to_string()]) {
         let job = Job::new(&name, key).stop_on_signals();
         let job = job.stop_within(Duration::from_secs(25));
-        let ended = job.run(&store, async |cx| load(cx, &kafka, topic).await);
-        ended.await.map(drop)?;
+        let report = job.run(&store, async |cx| load(cx, &kafka, topic).await);
+        println!("{}", report.await?);
     }
     Ok(())
 }

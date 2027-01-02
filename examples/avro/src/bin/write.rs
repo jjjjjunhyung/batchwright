@@ -1,4 +1,4 @@
-//! Writes an Avro file with some orders: `cargo run -p avro-file --bin write -- orders.avro 1000000`.
+//! Writes an Avro file with some orders: `cargo run -p avro-file --bin write -- target/orders.avro 1000000`.
 
 use apache_avro::{Codec, Schema, Writer, ZstandardSettings};
 use std::fs::File;
