@@ -96,9 +96,10 @@ know. That was so for 0.0.1, whose tables have version 1.
 | settings | json, empty | how the part reads its source, such as the separator of a CSV file (R28) |
 
 `batchwright_lease`: one row per part that is not done. It goes away when the part is done. It is a row of
-its own so that renewing a lease never waits for the transaction of a chunk, and never disturbs one. If a function
-has chosen the isolation level `repeatable read` or `serializable`, or if the process dies in MongoDB at the wrong
-moment, the row can stay for a while. The lease of a part that is done means nothing.
+its own so that renewing a lease never waits for the transaction of a chunk, and never disturbs one. If a process
+dies or loses its connection right after the last save of a part, the row can stay until the run is completed: in
+MongoDB, MySQL and MariaDB, and in PostgreSQL if a function has chosen the isolation level `repeatable read` or
+`serializable`. The lease of a part that is done means nothing.
 
 | Column | Type | Meaning |
 |---|---|---|

@@ -248,6 +248,14 @@ test = 'batchwright::postgres::r6_prepare_gives_way_to_a_job_that_it_meets'
 
 [[change]]
 rule = 'R7'
+what = 'PostgreSQL: the leases that are left of parts stay after the run is completed'
+file = 'crates/batchwright/src/postgres.rs'
+find = 'let left = "delete from batchwright_lease where run = $1";'
+replace = 'let left = "delete from batchwright_lease where run = $1 and false";'
+test = 'batchwright::postgres::r7_the_lease_of_a_part_that_is_done_means_nothing'
+
+[[change]]
+rule = 'R7'
 what = 'PostgreSQL: a step is not done while a part of it that is done still has a lease'
 file = 'crates/batchwright/src/postgres/statements.rs'
 find = '(select not p.done from batchwright_part p'

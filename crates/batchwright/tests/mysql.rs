@@ -2067,7 +2067,8 @@ async fn r7_the_lease_of_a_part_that_is_done_means_nothing(db: &My) {
         let done = timeout(20 * SHORT, job.run(&store, async |cx| work(cx, true).await)).await;
         let done = done.expect("somebody waits for a part that is done");
         let _ = done.expect(&key);
-        db.run("delete from batchwright_lease").await;
+        let left = db.table("lease").await;
+        assert!(left.is_empty(), "the run is completed: {left:?}");
     }
 }
 

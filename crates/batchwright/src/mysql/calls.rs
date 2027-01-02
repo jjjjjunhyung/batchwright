@@ -549,6 +549,9 @@ impl Mysql {
                     can_be_sent(value.len(), most_bytes)?;
                     let query = known.query(&statements::complete(run)).persistent(false);
                     query.bind(value).execute(&mut *tx).await?;
+                    // One can be left of a part whose process has died, or lost its connection, right after the last save.
+                    let left = format!("delete from batchwright_lease where run = {run}");
+                    ask(tx, known.sql(&left)).await?;
                 }
                 ("completed", None)
             }

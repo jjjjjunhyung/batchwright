@@ -260,6 +260,12 @@ impl<'a, S: Server> Scene<'a, S> {
                 // The run has begun the step under the new name, which this one does not know (R8).
                 "Changed" => !life.is_renamed && is_renamed && error.contains("another version"),
                 "GivenUp" => true,
+                // 0.1.0 does not begin anew if it stood still in the middle of this, and the database has ended it.
+                "Database" => {
+                    life.by == By::Old
+                        && error.starts_with("cannot prepare the tables")
+                        && error.contains("idle-in-transaction timeout")
+                }
                 _ => false,
             }
         };

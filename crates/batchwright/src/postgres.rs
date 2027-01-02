@@ -1327,6 +1327,10 @@ impl Pg {
                     let query = sqlx::query(known.sql(&statements::complete()));
                     let query = query.bind(run).bind(text(value));
                     query.execute(&mut *tx).await?;
+                    // One can be left of a part whose process has died right after the last save.
+                    let left = "delete from batchwright_lease where run = $1";
+                    let query = sqlx::query(known.sql(left)).bind(run);
+                    query.execute(&mut *tx).await?;
                 }
                 ("completed", None)
             }

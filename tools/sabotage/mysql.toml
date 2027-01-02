@@ -210,6 +210,14 @@ test = 'batchwright::mysql::conformance::on_mysql::r6_a_run_in_a_state_that_nobo
 
 [[change]]
 rule = 'R7'
+what = 'MySQL: the leases that are left of parts stay after the run is completed'
+file = 'crates/batchwright/src/mysql/calls.rs'
+find = 'let left = format!("delete from batchwright_lease where run = {run}");'
+replace = 'let left = format!("delete from batchwright_lease where run = {run} and false");'
+test = 'batchwright::mysql::on_mysql::r7_the_lease_of_a_part_that_is_done_means_nothing'
+
+[[change]]
+rule = 'R7'
 what = 'MySQL: a step is not done while a part of it that is done still has a lease'
 file = 'crates/batchwright/src/mysql/statements.rs'
 find = 'and p.part = l.part and p.done = 0"'
