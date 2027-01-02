@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::time::sleep;
 
-/// The processes have a lease of a second, so nobody waits for longer than some of these.
-const LIMIT: Duration = Duration::from_secs(120);
+/// The processes have a lease of a second, so nobody waits for longer than some of these. But each call can take half a second if the disk
+/// of the database has much else to do.
+const LIMIT: Duration = Duration::from_secs(300);
 
 /// How many cases one database is for.
 const CASES: u64 = 500;
