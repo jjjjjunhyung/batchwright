@@ -71,6 +71,10 @@ struct Search {
     is_on: bool,
     /// How many items were written since the last bad one.
     written: usize,
+    /// Whether a bad one was found.
+    has_found: bool,
+    /// So many of the next items were refused, together with others that are written by now.
+    suspects: usize,
 }
 
 /// How often in a row the database has refused the only item of a chunk.
@@ -164,6 +168,12 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
             if chunk.places.is_empty() && !chunk.done {
                 return Ok((None, false));
             }
+            // One of these has to be bad, so there is no use in trying all of them. But as long as no bad one was found, they may only not go
+            // together with the others.
+            let len = chunk.items.len();
+            if search.has_found && len > 1 && len == search.suspects {
+                later.push(chunk.split(chunk.of[len / 2]));
+            }
             let mut save = self.next(self.save(&chunk)?);
             save.counts.written = chunk.items.len() as u64;
             let wants_savepoint = search.is_on && self.savepoints != Savepoints::Off && !is_plain;
@@ -216,6 +226,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                     }
                     self.after(&save);
                     search.written += chunk.items.len();
+                    search.suspects = search.suspects.saturating_sub(chunk.items.len());
                     return Ok((chunk.places.pop(), save.done));
                 }
                 Tried::Lost => return Err(lost()),
@@ -261,6 +272,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
                 }
             };
             search.is_on = true;
+            search.suspects = chunk.items.len();
             if chunk.items.len() > 1 {
                 later.push(chunk.split(chunk.of[chunk.items.len() / 2]));
             } else {
@@ -443,6 +455,7 @@ impl<'a, Tx: Send + 'static> Flow<'a, Tx> {
         chunk.append(rest);
         // What was cut off while this one was looked for goes together again, as far as the next bad one seems to be.
         let far = std::mem::take(&mut search.written).max(1);
+        (search.has_found, search.suspects) = (true, 0);
         // But a long row of bad items must not keep the part from saving anything.
         let can_wait = chunk.rejects.len() < 2;
         while let Some(next) = later.pop() {
