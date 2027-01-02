@@ -428,8 +428,8 @@ async fn r40_an_operator_sees_how_far_a_file_is() {
         p.job(Job::new("import", "1"), work).await
     };
     let file = |name: &str, bytes: u64, whole: bool| {
-        let names = disk.names().into_iter();
-        let name = names.filter(|its| its.starts_with(name)).next_back();
+        let mut names = disk.names().into_iter();
+        let name = names.rfind(|its| its.starts_with(name));
         json!({ "part": 0, "name": name, "bytes": bytes, "whole": whole })
     };
     for (point, nth, text, bytes, whole) in [

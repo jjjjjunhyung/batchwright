@@ -371,7 +371,7 @@ pub fn noted_file(part: i32, note: &Value) -> Option<FileInfo> {
         bytes: file["bytes"].as_u64()?,
         whole: file["whole"] == true,
     };
-    Some(noted).filter(|_| !is_refused)
+    (!is_refused).then_some(noted)
 }
 
 /// Refuses a [note](Claim::sending) with something in it that this version does not know. A newer one has written that, and whoever

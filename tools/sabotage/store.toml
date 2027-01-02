@@ -88,6 +88,6 @@ test = 'batchwright-testkit::max_starts::r37_starts_that_vanish_count_once_their
 rule = 'R34'
 what = 'a file that somebody else writes is shown for the part that was refused because of it'
 file = 'crates/batchwright/src/store.rs'
-find = 'Some(noted).filter(|_| !is_refused)'
-replace = 'Some(noted).filter(|_| !is_refused || file["bytes"] == 0)'
+find = '(!is_refused).then_some(noted)'
+replace = '(!is_refused || file["bytes"] == 0).then_some(noted)'
 test = 'batchwright-testkit::memory::r34_an_operator_sees_how_far_a_file_is'
